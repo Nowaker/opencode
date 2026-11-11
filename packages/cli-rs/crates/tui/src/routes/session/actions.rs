@@ -159,7 +159,7 @@ impl Inner {
             async move {
                 let input = SessionUpdateInput {
                     session_id: session.clone(),
-                    title: Some(title),
+                    title: Some(Some(title)),
                     ..SessionUpdateInput::default()
                 };
                 remote.client().session_update(&input).await.map_err(|error| error.to_string())?;

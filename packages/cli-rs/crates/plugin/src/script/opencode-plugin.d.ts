@@ -3269,6 +3269,7 @@ declare module "opencode:plugin" {
     }
     capabilities?: {
       persistentPty?: boolean | null
+      sessionMetadataMergePatch?: boolean | null
     } | null
   }
 
@@ -6094,9 +6095,12 @@ declare module "opencode:plugin" {
       update: (input: {
         sessionID: string
         title?: string | null
-        metadata?: SessionMetadata | null
+        metadata?: SessionMetadata
         permissions?: PermissionRuleset | null
         archived?: boolean | null
+        experimental?: {
+          metadataMode?: "replace" | "merge" | null
+        } | null
       }) => Promise<void>
       view: (input: {
         sessionID: string

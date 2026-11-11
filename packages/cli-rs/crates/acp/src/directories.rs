@@ -78,7 +78,7 @@ pub async fn activate(client: &Client, session: &SessionInfo, directories: &[Str
         client
             .session_update(&SessionUpdateInput {
                 session_id: session.id.clone(),
-                permissions: permissions_changed.then_some(permissions),
+                permissions: permissions_changed.then_some(Some(permissions)),
                 metadata: metadata_changed.then_some(metadata),
                 ..SessionUpdateInput::default()
             })

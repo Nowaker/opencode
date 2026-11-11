@@ -41,13 +41,14 @@ Returns: `{ data: Session.Info }`
 
 ## PATCH /api/session/{sessionID}
 
-Update mutable session properties.
+Update mutable session properties. Metadata replaces the complete record unless experimental.metadataMode is merge. Merge support is advertised by server.info capabilities.sessionMetadataMergePatch.
 
 Body:
 - `title?: string`
 - `metadata?: Record<string, unknown>`
 - `permissions?: Permission.Ruleset`
 - `archived?: boolean` Archive the session with true or restore it with false. Repeating the current state is a no-op.
+- `experimental?: { metadataMode?: "replace" | "merge" }`
 
 Returns: nothing
 

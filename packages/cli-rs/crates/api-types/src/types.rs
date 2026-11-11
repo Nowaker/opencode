@@ -14,6 +14,8 @@ pub struct ServerInfoPaths {
 pub struct ServerInfoCapabilities {
     #[serde(rename = "persistentPty", default, skip_serializing_if = "Option::is_none")]
     pub persistent_pty: Option<bool>,
+    #[serde(rename = "sessionMetadataMergePatch", default, skip_serializing_if = "Option::is_none")]
+    pub session_metadata_merge_patch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -874,14 +876,33 @@ pub struct SessionSwitchModelInput {
     pub model: ModelRef,
 }
 
+literal_enum! {
+SessionUpdateInputExperimentalMetadataMode {
+    Replace => "replace",
+    Merge => "merge",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionUpdateInputExperimental {
+    #[serde(
+        rename = "metadataMode",
+        default,
+        deserialize_with = "crate::de::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata_mode: Option<Option<SessionUpdateInputExperimentalMetadataMode>>,
+}
+
 /// Input of `Client::session_update`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionUpdateInput {
     pub session_id: SessionID,
-    pub title: Option<String>,
+    pub title: Option<Option<String>>,
     pub metadata: Option<SessionMetadata>,
-    pub permissions: Option<PermissionRuleset>,
-    pub archived: Option<bool>,
+    pub permissions: Option<Option<PermissionRuleset>>,
+    pub archived: Option<Option<bool>>,
+    pub experimental: Option<Option<SessionUpdateInputExperimental>>,
 }
 
 literal_enum! {
