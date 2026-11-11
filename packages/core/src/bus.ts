@@ -150,6 +150,12 @@ export type PublishError<I extends readonly AnyPublishInput[]> = I[number][2] ex
     : never
   : never
 
+export interface PreparedInput<D extends Event.DurableDefinition, E, R, C = never> {
+  readonly aggregateID: string
+  readonly prepare: () => Effect.Effect<Event.Data<D>, E, R>
+  readonly options?: PublishOptions<C>
+}
+
 /** Marker/event union emitted by `log`. */
 export type LogItem = Event.Payload | EventLog.Synced
 
@@ -185,6 +191,11 @@ export interface Interface {
     data: Event.Data<D>,
     options?: PublishOptions<E>,
   ) => Effect.Effect<Event.Payload<D>, E>
+  /** Prepare durable data under the aggregate lock and inside the immediate write transaction. */
+  readonly publishPrepared: <D extends Event.DurableDefinition, E, R, C = never>(
+    definition: D,
+    input: PreparedInput<D, E, R, C>,
+  ) => Effect.Effect<Event.Payload<D>, E | C, R>
   readonly publishAll: <const I extends readonly [AnyPublishInput, ...AnyPublishInput[]]>(
     events: I,
   ) => Effect.Effect<PublishResult<I>, PublishError<I>>
@@ -320,24 +331,29 @@ export function configured(options?: Options) {
           }),
         )
 
-        function commitDurableEvent<E = never>(
+        function commitDurableEvent<E = never, R = never, C = never>(
           definition: Event.DurableDefinition,
-          event: Event.Payload,
+          publication: Event.Payload | {
+            readonly aggregateID: string
+            readonly prepare: () => Effect.Effect<Event.Payload, E, R>
+          },
           input?: {
             readonly seq: number
             readonly aggregateID: string
             readonly ownerID?: string
             readonly strictOwner?: boolean
           },
-          commit?: (seq: number) => Effect.Effect<void, E>,
+          commit?: PublishOptions<C>["commit"],
         ) {
           return Effect.gen(function* () {
             const durable = definition.durable
-            const aggregateID = yield* requireAggregateID(event.type, durable.aggregate, event.data)
+            const aggregateID = "prepare" in publication
+              ? publication.aggregateID
+              : yield* requireAggregateID(publication.type, durable.aggregate, publication.data)
             if (input && input.aggregateID !== aggregateID) {
               yield* Effect.die(
                 new InvalidDurableEventError({
-                  type: event.type,
+                  type: definition.type,
                   message: `Aggregate mismatch: expected ${input.aggregateID}, got ${aggregateID}`,
                 }),
               )
@@ -349,6 +365,17 @@ export function configured(options?: Options) {
                   .transaction(
                     () =>
                       Effect.gen(function* () {
+                        const event = "prepare" in publication ? yield* publication.prepare() : publication
+                        if ("prepare" in publication) {
+                          const preparedID = yield* requireAggregateID(event.type, durable.aggregate, event.data)
+                          if (preparedID !== aggregateID)
+                            return yield* Effect.die(
+                              new InvalidDurableEventError({
+                                type: event.type,
+                                message: `Aggregate mismatch: expected ${aggregateID}, got ${preparedID}`,
+                              }),
+                            )
+                        }
                         // Replay validates the supplied sequence against the owner's actual cursor.
                         const row = input ? yield* cursor(db, aggregateID) : undefined
                         const latest = input ? (row?.seq ?? -1) : yield* latestSequence(db, aggregateID)
@@ -563,6 +590,31 @@ export function configured(options?: Options) {
             const event = (yield* makePayload(definition, data, options)) as Event.Payload<D>
             return yield* publishEvent(definition, event, options?.commit)
           })
+        }
+
+        function publishPrepared<D extends Event.DurableDefinition, E, R, C = never>(
+          definition: D,
+          input: PreparedInput<D, E, R, C>,
+        ) {
+          return durableLocks.withLock(input.aggregateID)(
+            Effect.gen(function* () {
+              const committed = yield* commitDurableEvent(
+                definition,
+                {
+                  aggregateID: input.aggregateID,
+                  prepare: () =>
+                    Effect.suspend(input.prepare).pipe(
+                      Effect.flatMap((data) => makePayload(definition, data, input.options)),
+                    ),
+                },
+                undefined,
+                input.options?.commit,
+              )
+              if (!committed) return yield* Effect.die("A prepared publication cannot be skipped")
+              yield* notify(committed.event, true)
+              return committed.event as Event.Payload<D>
+            }),
+          )
         }
 
         function publishAll<const I extends readonly [AnyPublishInput, ...AnyPublishInput[]]>(events: I) {
@@ -928,6 +980,7 @@ export function configured(options?: Options) {
 
         return Service.of({
           publish,
+          publishPrepared,
           publishAll,
           subscribe,
           log,
