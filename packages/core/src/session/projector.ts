@@ -23,6 +23,12 @@ const encodeMessage = Schema.encodeSync(SessionMessage.Message)
 
 export class SessionAlreadyProjected extends Error {}
 
+export class SessionDeletionHeld extends Schema.TaggedErrorClass<SessionDeletionHeld>()("SessionDeletionHeld", {
+  sessionID: Schema.String,
+  hold: Schema.Literals(["transferPending", "approvedCallbackClaim"]),
+  message: Schema.String,
+}) {}
+
 type Usage = {
   cost: number
   tokens: {
@@ -274,7 +280,26 @@ const layer = Layer.effectDiscard(
       }),
     )
     yield* events.project(SessionV1.Event.Deleted, (event) =>
-      db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie),
+      Effect.gen(function* () {
+        const sessionID = event.data.sessionID
+        const row = eq(SessionTable.id, sessionID)
+        // Durable projection runs under the event's immediate transaction.
+        // Failing it here leaves the delete event available to replay after release.
+        const current = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+          .where(row).get().pipe(Effect.orDie)
+        const metadata = current?.metadata
+        if (MachineProvenance.transferPendingFor(sessionID, metadata)) {
+          return yield* Effect.die(new SessionDeletionHeld({
+            sessionID, hold: "transferPending", message: "Retry session deletion after the transfer hold clears.",
+          }))
+        }
+        if (MachineProvenance.hasApprovedCallbackClaim(metadata)) {
+          return yield* Effect.die(new SessionDeletionHeld({
+            sessionID, hold: "approvedCallbackClaim", message: "Retry session deletion after the callback claim clears.",
+          }))
+        }
+        yield* db.delete(SessionTable).where(row).run().pipe(Effect.orDie)
+      }),
     )
     yield* events.project(SessionV1.Event.MessageUpdated, (event) =>
       Effect.gen(function* () {

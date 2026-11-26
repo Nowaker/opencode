@@ -13,6 +13,8 @@ import type {
 type Dependencies = {
   readonly signal: AbortSignal
   readonly check: (sessionID: string) => Promise<ApprovedActionRefused | undefined>
+  readonly claim: (sessionID: string) => Promise<
+    ApprovedActionRefused | { readonly kind: "claimed"; readonly release: () => Promise<void> }>
   readonly owner: () => ApprovedActionOwner
   readonly hold: (work: () => Promise<void>) => Promise<void>
   readonly publish: (event: ApprovedActionActivity) => void
@@ -170,6 +172,7 @@ export function createApprovedAction(deps: Dependencies): ApprovedAction {
 
       // Do not invoke the runner until hold has returned and accepted the handoff.
       const handoff = Promise.withResolvers<boolean>()
+      const admission = Promise.withResolvers<Awaited<ReturnType<ApprovedAction["admit"]>>>()
       let entered = false
       let rejected = false
       try {
@@ -177,10 +180,36 @@ export function createApprovedAction(deps: Dependencies): ApprovedAction {
           if (entered) return
           entered = true
           if (!(await handoff.promise)) return
-          await execute(preparation, run).catch(() => undefined)
-          active.delete(preparation.binding)
+          try {
+            const denied = await check(binding.sessionID)
+            const failed = ownerRefusal(owner) ?? denied
+            if (failed) {
+              admission.resolve(failed)
+              return
+            }
+            const claim = await deps.claim(binding.sessionID)
+            if (claim.kind === "refused") {
+              admission.resolve(claim)
+              return
+            }
+            try {
+              const unavailable = ownerRefusal(owner)
+              if (unavailable) {
+                admission.resolve(unavailable)
+                return
+              }
+              admission.resolve({ kind: "admitted" })
+              await execute(preparation, run).catch(() => undefined)
+            } finally {
+              // Aborting the owner signal does not settle the plugin callback's promise.
+              await claim.release()
+            }
+          } finally {
+            active.delete(preparation.binding)
+          }
         }).catch(() => {
           rejected = true
+          admission.resolve(refused("owner-unavailable"))
         })
       } catch {
         rejected = true
@@ -194,7 +223,7 @@ export function createApprovedAction(deps: Dependencies): ApprovedAction {
         return failed
       }
       handoff.resolve(true)
-      return { kind: "admitted" }
+      return admission.promise
     },
     async settle(receipt) {
       const normalized = normalizeApprovedActionReceipt(receipt)

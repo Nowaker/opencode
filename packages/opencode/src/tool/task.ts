@@ -15,11 +15,12 @@ import { Effect, Exit, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
+import { MachineProvenance } from "@/session/machine-provenance"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
-  prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionV1.WithParts>
+  prompt(input: SessionPrompt.PromptInput): ReturnType<SessionPrompt.Interface["prompt"]>
 }
 
 const id = "task"
@@ -366,7 +367,10 @@ export const TaskTool = Tool.define(
       parameters: Parameters,
       jsonSchema: flags.experimentalBackgroundSubagents ? undefined : ToolJsonSchema.fromSchema(BaseParameters),
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
-        run(params, ctx).pipe(OwnerQuiescence.activity, Effect.orDie),
+        run(params, ctx).pipe(
+          OwnerQuiescence.activity,
+          Effect.catch((error) => MachineProvenance.isExecutionError(error) ? Effect.fail(error) : Effect.die(error)),
+        ),
     }
   }),
 )

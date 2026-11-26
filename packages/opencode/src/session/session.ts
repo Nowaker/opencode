@@ -34,7 +34,8 @@ import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { MessageV2 } from "./message-v2"
 import { MachineProvenance } from "./machine-provenance"
-import { mergeMetadata } from "@opencode-ai/schema/machine-provenance"
+import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/machine-provenance"
+import { ApprovedCallbackClaim } from "./approved-callback-claim"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { CybersecPreservation } from "./cybersec-preservation"
 import { LiveEvents } from "./live-events"
@@ -200,10 +201,11 @@ function settlePart(part: SessionV1.Part, end: number): SessionV1.Part {
 export function withoutRoutingJournals(metadata: Info["metadata"]) {
   const incoming: unknown = metadata?.vibeterm
   if (!isRecord(incoming)) return metadata
-  if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming)) {
+  if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming ||
+    hasApprovedCallbackClaim(metadata))) {
     return metadata
   }
-  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, ...vibeterm } = incoming
+  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, approvedCallbackClaim, ...vibeterm } = incoming
   return { ...metadata, vibeterm }
 }
 
@@ -222,6 +224,9 @@ function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFr
     },
   }
   delete result.vibeterm.lastExecution
+  delete result.vibeterm.transferHome
+  delete result.vibeterm.transferPending
+  delete result.vibeterm.transferReplica
   // A pause belongs to the session that was paused, never to its copy.
   delete result.pause
   return result
@@ -506,7 +511,13 @@ export class BusyError extends Schema.TaggedErrorClass<BusyError>()("SessionBusy
   sessionID: SessionID,
 }) {}
 
+export class ApprovedCallbackClaimError extends Schema.TaggedErrorClass<ApprovedCallbackClaimError>()(
+  "ApprovedCallbackClaimError",
+  { sessionID: SessionID, message: Schema.String },
+) {}
+
 export type NotFound = NotFoundError
+export type RemovalError = MessageHistoryState.Error | MachineProvenance.TransferPending | ApprovedCallbackClaimError
 
 export interface Interface {
   readonly list: (input?: ListInput) => Effect.Effect<Info[]>
@@ -519,10 +530,11 @@ export interface Interface {
     metadata?: typeof Metadata.Type
     permission?: PermissionV1.Ruleset
     workspaceID?: WorkspaceV2.ID
-  }) => Effect.Effect<Info>
-  readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound | MessageHistoryState.Error>
+  }) => Effect.Effect<Info, MachineProvenance.ExecutionError>
+  readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound | MessageHistoryState.Error | MachineProvenance.ExecutionError>
   readonly touch: (sessionID: SessionID) => Effect.Effect<void>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
+  readonly requireExecutionHome: (id: SessionID) => Effect.Effect<Info, MachineProvenance.ExecutionError>
   readonly setTitle: (input: {
     readonly sessionID: SessionID
     readonly title: string
@@ -567,11 +579,11 @@ export interface Interface {
     includeDiffBodies?: boolean
   }) => Effect.Effect<SessionV1.WithParts[], NotFound>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
-  readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound | MessageHistoryState.Error>
-  readonly removeMany: (sessionIDs: readonly SessionID[]) => Effect.Effect<void, MessageHistoryState.Error>
+  readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound | RemovalError>
+  readonly removeMany: (sessionIDs: readonly SessionID[]) => Effect.Effect<void, RemovalError>
   readonly updateMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
-  readonly createMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
-  readonly recordExecution: (sessionID: SessionID) => Effect.Effect<void>
+  readonly createMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T, MachineProvenance.ExecutionError>
+  readonly recordExecution: (sessionID: SessionID) => Effect.Effect<void, MachineProvenance.ExecutionError>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
   readonly removePart: (input: { sessionID: SessionID; messageID: MessageID; partID: PartID }) => Effect.Effect<PartID>
   readonly getPart: (input: {
@@ -676,6 +688,8 @@ const layer: Layer.Layer<
               .from(SessionTable)
               .where(eq(SessionTable.id, parentID))
               .get()
+              .pipe(Effect.orDie)
+            yield* MachineProvenance.assertExecutionHome({ id: parentID, metadata: parent?.metadata ?? undefined })
             const vibeterm = parent?.metadata?.vibeterm
             const stored = Schema.decodeUnknownOption(AutoSwitchSchema.StoredPreference)(
               isRecord(vibeterm) ? vibeterm.autoSwitch : undefined,
@@ -709,14 +723,21 @@ const layer: Layer.Layer<
             })
           }),
         ),
-      ).pipe(Effect.orDie)
+      ).pipe(Effect.catchTag("SqlError", Effect.die))
     })
 
-    const get = Effect.fn("Session.get")(function* (id: SessionID) {
+    const getRow = (id: SessionID) => Effect.gen(function* () {
       yield* SessionMaintenance.assertCurrent(db, id).pipe(Effect.orDie)
       const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(Effect.orDie)
       if (!row) return yield* Effect.fail(new NotFoundError({ message: `Session not found: ${id}` }))
-      return fromRow(row)
+      return row
+    })
+    const get = Effect.fn("Session.get")((id: SessionID) => getRow(id).pipe(Effect.map(fromRow)))
+
+    const requireExecutionHome = Effect.fn("Session.requireExecutionHome")(function* (id: SessionID) {
+      const session = yield* get(id).pipe(Effect.orDie)
+      yield* MachineProvenance.assertExecutionHome(session)
+      return session
     })
 
     const list = Effect.fn("Session.list")(function* (input?: ListInput) {
@@ -769,24 +790,35 @@ const layer: Layer.Layer<
       return rows.map((row) => ({ ...fromRow(row), project: projects.get(row.project_id) ?? null }))
     })
 
-    const children = Effect.fn("Session.children")(function* (parentID: SessionID) {
-      const rows = yield* db
+    const childRows = (parentID: SessionID) =>
+      db
         .select()
         .from(SessionTable)
         .where(and(eq(SessionTable.parent_id, parentID)))
         .all()
         .pipe(Effect.orDie)
-      return rows.map(fromRow)
-    })
+    const children = Effect.fn("Session.children")((parentID: SessionID) =>
+      childRows(parentID).pipe(Effect.map((rows) => rows.map(fromRow))),
+    )
 
-    const planRemoval = (roots: readonly Info[], covered?: ReadonlySet<SessionID>) =>
+    const planRemoval = (roots: readonly SessionRow[], covered?: ReadonlySet<SessionID>) =>
       Effect.gen(function* () {
         const ids = new Set<SessionID>()
         const postorder: Info[] = []
-        const visit = (info: Info): Effect.Effect<void, MessageHistoryState.Error> =>
+        const visit = (row: SessionRow): Effect.Effect<void, RemovalError> =>
           Effect.gen(function* () {
-            if (ids.has(info.id)) return
+            if (ids.has(row.id)) return
+            const info = fromRow(row)
             yield* MessageHistoryState.assertWritable(info)
+            // Only the pending hold blocks deletion. Released replicas can be
+            // removed even though they cannot admit execution here.
+            yield* MachineProvenance.assertNotStagedForRemoval(row)
+            if (hasApprovedCallbackClaim(row.metadata)) {
+              return yield* new ApprovedCallbackClaimError({
+                sessionID: row.id,
+                message: "This session cannot be deleted while an approved callback claim is present.",
+              })
+            }
             if (covered && !covered.has(info.id)) {
               return yield* new MessageHistoryState.Error({
                 sessionID: info.id,
@@ -795,14 +827,14 @@ const layer: Layer.Layer<
               })
             }
             ids.add(info.id)
-            yield* Effect.forEach(yield* children(info.id), visit, { discard: true })
+            yield* Effect.forEach(yield* childRows(info.id), visit, { discard: true })
             postorder.push(info)
           })
         yield* Effect.forEach(roots, visit, { discard: true })
         return { ids, postorder }
       })
 
-    const removeSessions = <E>(loadRoots: Effect.Effect<readonly Info[], E>) =>
+    const removeSessions = <E>(loadRoots: Effect.Effect<readonly SessionRow[], E>) =>
       OwnerQuiescence.activity(Effect.gen(function* () {
         const { ids } = yield* planRemoval(yield* loadRoots)
         // A broken session can be removed without instance state; job cancellation must precede the SQL write lock.
@@ -821,11 +853,11 @@ const layer: Layer.Layer<
       }))
 
     const remove = Effect.fn("Session.remove")((sessionID: SessionID) =>
-      removeSessions(get(sessionID).pipe(Effect.map((info) => [info]))),
+      removeSessions(getRow(sessionID).pipe(Effect.map((row) => [row]))),
     )
 
     const removeMany = Effect.fn("Session.removeMany")((sessionIDs: readonly SessionID[]) =>
-      removeSessions(Effect.forEach(sessionIDs, (id) => Effect.option(get(id))).pipe(
+      removeSessions(Effect.forEach(sessionIDs, (id) => Effect.option(getRow(id))).pipe(
         Effect.map((roots) => roots.flatMap(Option.toArray)),
       )),
     )
@@ -838,13 +870,22 @@ const layer: Layer.Layer<
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
 
-    const createMessage = <T extends SessionV1.Info>(msg: T): Effect.Effect<T> =>
-      Effect.gen(function* () {
+    const createMessage: Interface["createMessage"] = (msg) => {
+      const persist = Effect.gen(function* () {
         yield* updateMessage(MachineProvenance.create(msg))
         const stored = yield* db.select({ data: MessageTable.data }).from(MessageTable)
           .where(eq(MessageTable.id, msg.id)).get().pipe(Effect.orDie)
         return Object.assign(msg, { vibeterm: stored?.data.vibeterm })
-      }).pipe(Effect.withSpan("Session.createMessage"))
+      })
+      const admission =
+        msg.role === "user"
+          ? live.guard(
+              msg.sessionID,
+              DatabaseTransaction.batch(db, requireExecutionHome(msg.sessionID).pipe(Effect.andThen(persist))),
+            )
+          : persist
+      return admission.pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("Session.createMessage"))
+    }
 
   const updatePart = <T extends typeof SessionV1.Part.Type>(part: T): Effect.Effect<T> =>
       Effect.gen(function* () {
@@ -1018,6 +1059,12 @@ const layer: Layer.Layer<
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
     })
 
+    const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>
+      db.update(SessionTable)
+        .set({ metadata: ApprovedCallbackClaim.preserveInReplacement(metadata) })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+
     const setMetadata = Effect.fn("Session.setMetadata")(function* (input: typeof SetMetadataInput.Type) {
       yield* writeSession(
         input.sessionID,
@@ -1025,28 +1072,38 @@ const layer: Layer.Layer<
           // Generic metadata writers cannot replace the owner journals or roll back their revisions.
           const current = yield* get(input.sessionID)
           const { messageHistory: ignoredHistory, ...incoming } = input.metadata
-          const { autoSwitch, autoSwitchEpisode, cybersecPreservation } = current.metadata?.vibeterm ?? {}
+          const previous = current.metadata?.vibeterm
+          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
           const {
             autoSwitch: ignoredPreference,
             autoSwitchEpisode: ignoredEpisode,
             cybersecPreservation: ignoredPreservation,
+            lastExecution: ignoredExecution,
+            transferHome: ignoredHome,
+            transferPending: ignoredPending,
+            transferReplica: ignoredReplica,
+            approvedCallbackClaim: ignoredClaim,
             ...vibeterm
-          } = incoming.vibeterm ?? {}
+          } = incoming.vibeterm ?? previous ?? {}
           const metadata = {
             ...incoming,
             ...(current.metadata && Object.hasOwn(current.metadata, "messageHistory") && {
               messageHistory: current.metadata.messageHistory,
             }),
-            ...((autoSwitch || autoSwitchEpisode || cybersecPreservation !== undefined || incoming.vibeterm) && {
+            ...((previous || incoming.vibeterm) && {
               vibeterm: {
                 ...vibeterm,
                 autoSwitch,
                 autoSwitchEpisode,
                 ...(cybersecPreservation !== undefined && { cybersecPreservation }),
+                ...(lastExecution !== undefined && { lastExecution }),
+                ...(transferHome !== undefined && { transferHome }),
+                ...(transferPending !== undefined && { transferPending }),
+                ...(transferReplica !== undefined && { transferReplica }),
               },
             }),
           }
-          yield* db.update(SessionTable).set({ metadata }).where(eq(SessionTable.id, input.sessionID)).run()
+          yield* storeMetadata(input.sessionID, metadata)
           yield* publishPatch(input.sessionID, { metadata, time: { updated: Date.now() } })
         }),
       )
@@ -1072,12 +1129,7 @@ const layer: Layer.Layer<
               },
             }
             // The v1 projector gives existing Vibeterm keys precedence over the event payload.
-            yield* db
-              .update(SessionTable)
-              .set({ metadata })
-              .where(eq(SessionTable.id, current.id))
-              .run()
-              .pipe(Effect.orDie)
+            yield* storeMetadata(current.id, metadata).pipe(Effect.orDie)
             yield* events.publish(SessionV1.Event.Updated, { sessionID: current.id, info: { ...current, metadata } })
             return { status, changed: true }
           }),
@@ -1105,20 +1157,25 @@ const layer: Layer.Layer<
               autoSwitchEpisode: input.episode,
             },
           }
-          yield* db.update(SessionTable).set({ metadata }).where(eq(SessionTable.id, input.sessionID)).run()
+          yield* storeMetadata(input.sessionID, metadata)
           yield* publishPatch(input.sessionID, { metadata })
           return true
         }),
       )
 
     const recordExecution = Effect.fn("Session.recordExecution")(function* (sessionID: SessionID) {
-      const stamp = MachineProvenance.execution(sessionID)
-      if (!stamp) return
-      const current = (yield* get(sessionID).pipe(Effect.orDie)).metadata
-      yield* setMetadata({
+      yield* live.guard(
         sessionID,
-        metadata: { ...current, vibeterm: { ...current?.vibeterm, lastExecution: stamp } },
-      })
+        DatabaseTransaction.batch(db, Effect.gen(function* () {
+          const { metadata } = yield* requireExecutionHome(sessionID)
+          const stamp = MachineProvenance.execution(sessionID)
+          if (!stamp) return
+          yield* publishPatch(sessionID, {
+            metadata: { ...metadata, vibeterm: { ...metadata?.vibeterm, lastExecution: stamp } },
+            time: { updated: stamp.at },
+          }).pipe(Effect.orDie)
+        })),
+      ).pipe(Effect.catchTag("SqlError", Effect.die))
     })
 
     const setAgentModel = Effect.fn("Session.setAgentModel")(function* (input: {
@@ -1290,6 +1347,7 @@ const layer: Layer.Layer<
       updateMessage,
       createMessage,
       recordExecution,
+      requireExecutionHome,
       removeMessage,
       removePart,
       updatePart,

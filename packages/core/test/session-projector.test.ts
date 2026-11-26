@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { DateTime, Effect, Schema } from "effect"
+import { Cause, DateTime, Effect, Exit, Schema } from "effect"
 import { asc, eq, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -23,6 +23,7 @@ import { SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-
 import { testEffect } from "./lib/effect"
 import { Snapshot } from "@opencode-ai/core/snapshot"
 import { Location } from "@opencode-ai/core/location"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([Database.node, EventV2.node, SessionProjector.node])))
 const sessionsLayer = AppNodeBuilder.build(SessionV2.node, [[SessionExecution.node, SessionExecution.noopLayer]])
@@ -45,6 +46,62 @@ const assistantRow = (
 }
 
 describe("SessionProjector", () => {
+  for (const hold of ["transferPending", "approvedCallbackClaim"] as const) {
+    it.effect(`legacy delete replay does not consume the event while ${hold} is present`, () =>
+      Effect.gen(function* () {
+        const { db } = yield* Database.Service
+        const events = yield* EventV2.Service
+        yield* db.insert(ProjectTable)
+          .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
+        const info = {
+          id: sessionID,
+          projectID: Project.ID.global,
+          slug: "held-replica",
+          directory: "/project",
+          title: "held replica",
+          version: "test",
+          time: { created: 0, updated: 0 },
+        }
+        const replica = {
+          sessionId: sessionID,
+          jobId: "fixture-transfer",
+          machineId: "fixture-target",
+          sourceMachineId: "fixture-source",
+          machine: "target",
+          source: "source",
+          at: 1,
+        }
+        yield* events.publish(SessionV1.Event.Created, { sessionID, info })
+        const stored = db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+          .where(eq(SessionTable.id, sessionID))
+        const heldMetadata = { vibeterm: { transferReplica: replica, [hold]: hold === "transferPending" ? replica : null } }
+        yield* db.update(SessionTable).set({ metadata: heldMetadata }).where(eq(SessionTable.id, sessionID)).run()
+        const deletion = {
+          id: EventV2.ID.create(),
+          aggregateID: sessionID,
+          seq: 1,
+          type: EventV2.versionedType(SessionV1.Event.Deleted.type, 1),
+          data: { sessionID, info },
+        }
+        const persistedEvent = db.select({ id: EventTable.id }).from(EventTable).where(eq(EventTable.id, deletion.id))
+        const refused = yield* events.replay(deletion).pipe(Effect.exit)
+
+        expect(Exit.isFailure(refused)).toBe(true)
+        if (Exit.isFailure(refused)) {
+          expect(Cause.squash(refused.cause)).toMatchObject({ _tag: "SessionDeletionHeld", sessionID, hold })
+        }
+        expect(yield* stored.get()).toEqual({ metadata: heldMetadata })
+        expect(yield* persistedEvent.get()).toBeUndefined()
+
+        yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferReplica: replica } } })
+          .where(eq(SessionTable.id, sessionID)).run()
+        yield* events.replay(deletion)
+        expect(yield* stored.get()).toBeUndefined()
+        expect(yield* persistedEvent.get()).toEqual({ id: deletion.id })
+      }),
+    )
+  }
+
   it.effect("projects moved sessions without the transitional context epoch table", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service

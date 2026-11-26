@@ -119,6 +119,26 @@ export const admitHuman = Effect.fnUntraced(function* (input: ReturnType<typeof 
   return turn
 })
 
+
+export function transferFence(sessionId: SessionID, mode: "held" | "moved") {
+  const incoming = {
+    sessionId,
+    jobId: "approved-action-transfer-fixture",
+    machineId: process.env.VIBETERM_MACHINE_ID || "local-test-owner",
+    sourceMachineId: "source-test-owner",
+  }
+  if (mode === "held") return { transferPending: incoming }
+  return {
+    transferHome: {
+      ...incoming,
+      machineId: `${incoming.machineId}-remote`,
+      machine: "remote-test-owner",
+      at: 1,
+      source: "source-test-owner",
+    },
+  }
+}
+
 export const ownerIdle = pollWithTimeout(
   Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
   "the fixture runner did not drain",

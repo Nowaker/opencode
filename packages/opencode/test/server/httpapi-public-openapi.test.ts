@@ -295,10 +295,10 @@ describe("PublicApi OpenAPI v2 errors", () => {
     const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
 
     for (const [method, path, errors] of [
-      ["post", "/session/{sessionID}/shell", ["OwnerSealed", "SessionArchivedError", "SessionBusyError"]],
-      ["post", "/session/{sessionID}/revert", ["SessionBusyError"]],
-      ["post", "/session/{sessionID}/unrevert", ["SessionBusyError"]],
-      ["delete", "/session/{sessionID}/message/{messageID}", ["SessionBusyError"]],
+      ["post", "/session/{sessionID}/shell", ["ConflictError", "OwnerSealed", "ProtectedMessageHistoryError", "SessionArchivedError", "SessionBusyError"]],
+      ["post", "/session/{sessionID}/revert", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],
+      ["post", "/session/{sessionID}/unrevert", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],
+      ["delete", "/session/{sessionID}/message/{messageID}", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],
     ] as const) {
       expect(componentNames(spec.paths[path]?.[method]?.responses?.["409"]).sort()).toEqual([...errors])
     }

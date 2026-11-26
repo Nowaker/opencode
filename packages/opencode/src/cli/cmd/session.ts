@@ -65,6 +65,8 @@ export const SessionDeleteCommand = effectCmd({
         Effect.catchTags({
           NotFoundError: () => fail(`Session not found: ${args.sessionID}`),
           ProtectedMessageHistoryError: (error) => fail(`${error.sessionID}: ${error.message}`),
+          TransferPending: (error) => fail(`${error.sessionId}: ${error.message}`),
+          ApprovedCallbackClaimError: (error) => fail(`${error.sessionID}: ${error.message}`),
         }),
       )
     UI.println(UI.Style.TEXT_SUCCESS_BOLD + `Session ${args.sessionID} deleted` + UI.Style.TEXT_NORMAL)

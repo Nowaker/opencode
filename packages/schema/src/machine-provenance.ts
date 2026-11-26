@@ -33,6 +33,18 @@ export const LastExecution = Schema.Struct({
 })
 export interface LastExecution extends Schema.Schema.Type<typeof LastExecution> {}
 
+const decodeTransferPending = Schema.decodeUnknownOption(Schema.Struct({
+  sessionId: Schema.String,
+  jobId: Schema.String,
+  machineId: Schema.String,
+  sourceMachineId: Schema.String,
+}))
+
+export function transferPendingFor(sessionId: string, metadata: unknown) {
+  const pending = decodeTransferPending(record(record(metadata).vibeterm).transferPending)
+  return pending._tag === "Some" && pending.value.sessionId === sessionId ? pending.value : undefined
+}
+
 export function latest(sessionId: string, ...values: readonly unknown[]) {
   const decode = Schema.decodeUnknownOption(LastExecution)
   return values
@@ -56,16 +68,23 @@ const Note = Schema.Struct({
   updatedAt: Schema.Finite,
 })
 
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value))
+    : {}
+}
+
+export function hasApprovedCallbackClaim(metadata: unknown) {
+  return Object.hasOwn(record(record(metadata).vibeterm), "approvedCallbackClaim")
+}
+
 export function mergeMetadata(
   sessionId: string,
   incoming: Record<string, unknown> | undefined,
   current?: Record<string, unknown>,
 ) {
-  const record = (value: unknown): Record<string, unknown> =>
-    typeof value === "object" && value !== null && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value))
-      : {}
-  const next = record(incoming?.vibeterm)
+  // Only the current SQLite row owns the claim. Payloads and read projections never do.
+  const { approvedCallbackClaim: ignoredClaim, ...next } = record(incoming?.vibeterm)
   const previous = record(current?.vibeterm)
   const lastExecution = latest(sessionId, next.lastExecution, previous.lastExecution)
   const notes = new Map<string, Record<string, unknown> & typeof Note.Type>()

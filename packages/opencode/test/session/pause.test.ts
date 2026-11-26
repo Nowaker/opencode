@@ -7,7 +7,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
@@ -165,6 +165,9 @@ const heldSettle = LayerNode.make({
  * hook failed there with "database is locked" after the pause record was already cleared.
  */
 const failingNotice: { action?: SessionPause.Action } = {}
+const BeforeChatMessage = Context.Reference("test/BeforeChatMessage", {
+  defaultValue: () => Effect.void,
+})
 const realPlugin = Plugin.node.implementation as Layer.Layer<Plugin.Service>
 const flakyPlugin = LayerNode.make({
   service: Plugin.Service,
@@ -181,7 +184,9 @@ const flakyPlugin = LayerNode.make({
             failingNotice.action = undefined
             return Effect.die(new Error("SQLiteError: database is locked"))
           }
-          return real.trigger(name, input, output)
+          const trigger = real.trigger(name, input, output)
+          if (name !== "chat.message") return trigger
+          return Effect.flatMap(BeforeChatMessage, (before) => before.pipe(Effect.andThen(trigger)))
         },
       })
     }),
@@ -328,6 +333,79 @@ const text = (sessionID: SessionID, value: string, extra?: Partial<SessionPrompt
   parts: [{ type: "text" as const, text: value }],
   ...extra,
 })
+
+const moveHome = Effect.fnUntraced(function* (sessionID: SessionID) {
+  const { db } = yield* Database.Service
+  const transferHome = {
+    sessionId: sessionID,
+    jobId: "fixture-transfer",
+    at: 1,
+    machineId: "transfer-destination",
+    machine: "destination",
+    sourceMachineId: "transfer-source",
+    source: "source",
+  }
+  yield* db.update(SessionTable)
+    .set({ metadata: sql`json_set(coalesce(${SessionTable.metadata}, '{}'), '$.vibeterm.transferHome', json(${JSON.stringify(transferHome)}))` })
+    .where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+})
+
+for (const timing of ["before admission", "during prompt preparation"] as const) {
+  it.instance(`transfer home blocks new queued input ${timing}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const historical = yield* ctx.prompt.prompt(text(ctx.chat.id, "existing", { noReply: true }))
+      const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const move = moveHome(ctx.chat.id).pipe(Effect.provideService(Database.Service, yield* Database.Service))
+      if (timing === "before admission") yield* move
+
+      const result = yield* ctx.prompt.prompt(text(ctx.chat.id, "must not be appended", { noReply: true }), admission).pipe(
+        Effect.provideService(BeforeChatMessage, timing === "during prompt preparation" ? move : Effect.void),
+        Effect.exit,
+      )
+
+      expect(result._tag).toBe("Failure")
+      if (Exit.isFailure(result)) expect(Cause.hasFails(result.cause)).toBe(true)
+      expect((yield* Deferred.await(admission).pipe(Effect.result))._tag).toBe("Failure")
+      expect((yield* ctx.sessions.messages({ sessionID: ctx.chat.id })).map((item) => item.info.id)).toEqual([
+        historical.info.id,
+      ])
+    }),
+  )
+}
+
+it.instance("transfer home blocks unpause without clearing a durable pause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const { pause } = yield* ctx.prompt.pause({ sessionID: ctx.chat.id })
+    yield* moveHome(ctx.chat.id)
+
+    const result = yield* ctx.prompt.unpause({ sessionID: ctx.chat.id }).pipe(Effect.exit)
+
+    expect(result._tag).toBe("Failure")
+    expect(yield* ctx.pauses.get(ctx.chat.id)).toEqual(pause)
+  }),
+)
+
+for (const surface of ["shell", "command"] as const) {
+  it.instance(`transfer home blocks ${surface} before executing local commands`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const marker = path.join(directory, "transfer-marker")
+      const command = `touch '${marker}'`
+      const ctx = yield* setup({ command: { probe: { native: true, template: "!`" + command + "`" } } })
+      yield* moveHome(ctx.chat.id)
+      const sessionID = ctx.chat.id
+
+      const result = yield* (surface === "shell"
+        ? Effect.exit(ctx.prompt.shell({ sessionID, agent: "build", model: ref, command }))
+        : Effect.exit(ctx.prompt.command({ sessionID, command: "probe", arguments: "" })))
+
+      expect(result._tag).toBe("Failure")
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+  )
+}
 
 it.instance("a trusted refusal switches once and only a new submission after idle can return to Claude", () =>
   Effect.gen(function* () {
@@ -1168,10 +1246,6 @@ for (const action of ["unpause", "discard"] as const) {
             expectedPauseAt: observed.at,
             expectedPauseSource: observed.source,
           }
-          const request =
-            action === "unpause"
-              ? ctx.prompt.unpause(input).pipe(Effect.asVoid)
-              : ctx.prompt.discard(input).pipe(Effect.asVoid)
           const next = {
             ...observed,
             at: observed.at + (replacement.at ?? 0),
@@ -1180,11 +1254,13 @@ for (const action of ["unpause", "discard"] as const) {
           yield* ctx.pauses.write(ctx.chat.id, next)
           const before = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
 
-          const result = yield* request.pipe(Effect.exit)
+          const result = yield* (action === "unpause"
+            ? Effect.exit(ctx.prompt.unpause(input).pipe(Effect.asVoid))
+            : Effect.exit(ctx.prompt.discard(input).pipe(Effect.asVoid)))
 
-          expect(Exit.isFailure(result)).toBe(true)
+          expect(result._tag).toBe("Failure")
           expect(
-            Exit.isFailure(result) &&
+            result._tag === "Failure" &&
               result.cause.reasons.some(
                 (reason) => reason._tag === "Fail" && reason.error instanceof SessionPause.ChangedError,
               ),

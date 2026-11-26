@@ -215,7 +215,7 @@ export interface Interface {
     model: Provider.Model
   }) => Effect.Effect<boolean>
   readonly prune: (input: { sessionID: SessionID }) => Effect.Effect<void>
-  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop">
+  readonly process: (input: ProcessInput) => Effect.Effect<"continue" | "stop", MachineProvenance.ExecutionError>
   readonly create: (input: {
     sessionID: SessionID
     agent: string
@@ -223,7 +223,7 @@ export interface Interface {
     auto: boolean
     overflow?: boolean
     continuationMessageID?: MessageID
-  }) => Effect.Effect<void>
+  }) => Effect.Effect<void, MachineProvenance.ExecutionError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionCompaction") {}

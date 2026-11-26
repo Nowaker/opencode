@@ -51,7 +51,7 @@ const run = Effect.fn("Cli.debug.agent.body")(function* (
     }
     const params = parseToolParams(args.params)
     const toolCtx = yield* createToolContext(agent, ctx)
-    const result = yield* tool.execute(params, toolCtx)
+    const result = yield* tool.execute(params, toolCtx).pipe(Effect.catch((error) => fail(error.message)))
     process.stdout.write(JSON.stringify({ tool: toolID, input: params, result }, null, 2) + EOL)
     return
   }
@@ -127,7 +127,9 @@ const createToolContext = Effect.fn("Cli.debug.agent.createToolContext")(functio
   ctx: InstanceContext,
 ) {
   const sessionSvc = yield* Session.Service
-  const session = yield* sessionSvc.create({ title: `Debug tool run (${agent.name})` })
+  const session = yield* sessionSvc.create({ title: `Debug tool run (${agent.name})` }).pipe(
+    Effect.catch((error) => fail(error.message)),
+  )
   const messageID = MessageID.ascending()
   const model = agent.model
     ? agent.model

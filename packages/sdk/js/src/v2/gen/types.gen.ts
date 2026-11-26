@@ -2927,6 +2927,12 @@ export type ProtectedMessageHistoryError = {
   }
 }
 
+export type SessionTransferPendingError = {
+  _tag: "SessionTransferPendingError"
+  sessionID: string
+  message: string
+}
+
 export type SessionArchiveActor = {
   kind: "tui" | "tool" | "api" | "system"
   sessionID?: string
@@ -10336,6 +10342,10 @@ export type SessionCreateErrors = {
    * BadRequest | InvalidRequestError
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type SessionCreateError = SessionCreateErrors[keyof SessionCreateErrors]
@@ -10401,9 +10411,9 @@ export type SessionDeleteErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError
+   * OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError
    */
-  409: OwnerSealed | ProtectedMessageHistoryError
+  409: OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError
 }
 
 export type SessionDeleteError = SessionDeleteErrors[keyof SessionDeleteErrors]
@@ -10832,9 +10842,9 @@ export type SessionPromptErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
    */
-  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionPromptError = SessionPromptErrors[keyof SessionPromptErrors]
@@ -10973,9 +10983,9 @@ export type SessionForkErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError
+   * OwnerSealed | ProtectedMessageHistoryError | ConflictError
    */
-  409: OwnerSealed | ProtectedMessageHistoryError
+  409: OwnerSealed | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionForkError = SessionForkErrors[keyof SessionForkErrors]
@@ -11046,9 +11056,9 @@ export type SessionInitErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
    */
-  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionInitError = SessionInitErrors[keyof SessionInitErrors]
@@ -11164,9 +11174,9 @@ export type SessionSummarizeErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError
+   * OwnerSealed | ProtectedMessageHistoryError | ConflictError
    */
-  409: OwnerSealed | ProtectedMessageHistoryError
+  409: OwnerSealed | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionSummarizeError = SessionSummarizeErrors[keyof SessionSummarizeErrors]
@@ -11275,9 +11285,9 @@ export type SessionCommandErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+   * OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
    */
-  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+  409: OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionCommandError = SessionCommandErrors[keyof SessionCommandErrors]
@@ -11325,9 +11335,9 @@ export type SessionShellErrors = {
    */
   404: NotFoundError
   /**
-   * SessionBusyError | OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+   * SessionBusyError | OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
    */
-  409: SessionBusyError | OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError
+  409: SessionBusyError | OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionShellError = SessionShellErrors[keyof SessionShellErrors]
@@ -11566,9 +11576,9 @@ export type SessionSendNowErrors = {
    */
   404: NotFoundError
   /**
-   * SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError
+   * SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError
    */
-  409: SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError
+  409: SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionSendNowError = SessionSendNowErrors[keyof SessionSendNowErrors]
@@ -11671,9 +11681,9 @@ export type SessionUnpauseErrors = {
    */
   404: NotFoundError
   /**
-   * PauseChangedError | OwnerSealed | ProtectedMessageHistoryError
+   * PauseChangedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError
    */
-  409: PauseChangedError | OwnerSealed | ProtectedMessageHistoryError
+  409: PauseChangedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError
 }
 
 export type SessionUnpauseError = SessionUnpauseErrors[keyof SessionUnpauseErrors]
@@ -12513,9 +12523,9 @@ export type ExperimentalWorkspaceRemoveErrors = {
    */
   400: EffectHttpApiErrorBadRequest | InvalidRequestError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError
+   * OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError
    */
-  409: OwnerSealed | ProtectedMessageHistoryError
+  409: OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError
 }
 
 export type ExperimentalWorkspaceRemoveError =
