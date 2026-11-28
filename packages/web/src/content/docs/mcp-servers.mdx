@@ -217,6 +217,10 @@ If you have client credentials from the MCP server provider, you can configure t
 }
 ```
 
+When `scope` is set to a nonblank, space-separated list, OpenCode requests exactly those scopes in new authorization requests. It overrides the scopes the server advertises in its `401` `WWW-Authenticate` header or protected resource metadata, and OpenCode doesn't add `offline_access` automatically. Without `scope`, OpenCode uses the scopes it discovers from the server.
+
+If the server answers with a `403` `insufficient_scope` challenge that requires a scope outside your configured set, the request fails instead of broadening the permissions OpenCode asks for. To narrow the scopes of credentials you've already authorized, run `opencode mcp logout <server-name>` and then `opencode mcp auth <server-name>`.
+
 ---
 
 ### Authenticating
@@ -274,7 +278,7 @@ If you want to disable automatic OAuth for a server (e.g., for servers that use 
 | `oauth`        | Object \| false | OAuth config object, or `false` to disable OAuth auto-detection.                 |
 | `clientId`     | String          | OAuth client ID. If not provided, dynamic client registration will be attempted. |
 | `clientSecret` | String          | OAuth client secret, if required by the authorization server.                    |
-| `scope`        | String          | OAuth scopes to request during authorization.                                    |
+| `scope`        | String          | Space-separated scopes to request exactly, overriding discovered scopes.         |
 
 #### Debugging
 

@@ -36,7 +36,10 @@ export const OAuth = Schema.Struct({
   clientSecret: Schema.optional(Schema.String).annotate({
     description: "OAuth client secret (if required by the authorization server)",
   }),
-  scope: Schema.optional(Schema.String).annotate({ description: "OAuth scopes to request during authorization" }),
+  scope: Schema.optional(Schema.String).annotate({
+    description:
+      "Space-separated OAuth scopes to request exactly in new authorization requests. When nonblank, overrides scopes advertised by the server (401 WWW-Authenticate header or protected resource metadata), and offline_access is not added automatically. When omitted, scopes are discovered from the server. A 403 insufficient_scope challenge requiring scopes outside this set fails instead of broadening permissions.",
+  }),
   callbackPort: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))).annotate({
     description:
       "Port for the local OAuth callback server (default: 19876). Shorthand for redirectUri when only the port needs changing. Ignored if redirectUri is set.",
