@@ -445,7 +445,7 @@ You can configure the providers and models you want to use in your OpenCode conf
 
 The `small_model` option configures a separate model for lightweight tasks like title generation. By default, OpenCode tries to use a cheaper model if one is available from your provider, otherwise it falls back to your main model.
 
-Provider options can include `timeout`, `headerTimeout`, `chunkTimeout`, and `setCacheKey`:
+Provider options can include `timeout`, `headerTimeout`, `chunkTimeout`, `setCacheKey`, and `toolDeferral`:
 
 ```json title="opencode.json"
 {
@@ -466,6 +466,9 @@ Provider options can include `timeout`, `headerTimeout`, `chunkTimeout`, and `se
 - `headerTimeout` - Timeout in milliseconds to wait for response headers (default: 300000, or 5 minutes). This timer stops once headers arrive and does not limit the streamed response body. Set to `false` to disable.
 - `chunkTimeout` - Timeout in milliseconds between streamed response chunks (default: 300000, or 5 minutes). If no chunk arrives in time, the request is aborted. Set to `false` to disable.
 - `setCacheKey` - Ensure a cache key is always set for designated provider.
+- `toolDeferral` - Whether plugins may defer this provider's tools through the [`tool.deferral` hook](/docs/plugins#tool-deferral). `true` lets plugins choose which tools to defer; it doesn't enable a plugin or defer tools by itself. `false` skips the hook for this provider, so OpenCode sends the full schema for each available tool.
+
+When `toolDeferral` is omitted, plugins may defer as before, with one exception. If the provider ID is `anthropic`, it uses the Anthropic SDK, and its effective base URL matches one of the trusted Meridian inference endpoints supplied at launch, OpenCode sends the full schemas to Meridian and lets it decide what to defer. A host name that looks like Meridian isn't sufficient. Direct Anthropic and every other provider keep their existing defaults.
 
 You can also configure [local models](/docs/models#local). [Learn more](/docs/models).
 
