@@ -219,7 +219,7 @@ index a29a7d3a0f14d9cd800ef5b296485237350c666f..c362ae5fe6c62c8c8eae7e2e61de1eed
                  if (response.status === 401 && this._authProvider) {
                      // Prevent infinite recursion when server returns 401 after successful auth
                      if (this._hasCompletedAuthFlow) {
-@@ -335,7 +376,7 @@ class StreamableHTTPClientTransport {
+@@ -335,10 +376,15 @@ class StreamableHTTPClientTransport {
                      // Mark that we completed auth flow
                      this._hasCompletedAuthFlow = true;
                      // Purposely _not_ awaited, so we don't call onerror twice
@@ -228,7 +228,15 @@ index a29a7d3a0f14d9cd800ef5b296485237350c666f..c362ae5fe6c62c8c8eae7e2e61de1eed
                  }
                  if (response.status === 403 && this._authProvider) {
                      const { resourceMetadataUrl, scope, error } = (0, auth_js_1.extractWWWAuthenticateParams)(response);
-@@ -362,7 +403,7 @@ class StreamableHTTPClientTransport {
+                     if (error === 'insufficient_scope') {
++                        // The challenge can require more access but cannot widen an explicit client scope.
++                        const configuredScopes = this._authProvider.clientMetadata.scope?.trim().split(' ');
++                        if (configuredScopes?.[0] && scope?.split(' ').some(required => required && !configuredScopes.includes(required))) {
++                            throw new StreamableHTTPError(403, 'Server requires scopes outside the configured OAuth scope');
++                        }
+                         const wwwAuthHeader = response.headers.get('WWW-Authenticate');
+                         // Check if we've already tried upscoping with this header to prevent infinite loops.
+@@ -362,7 +408,7 @@ class StreamableHTTPClientTransport {
                          if (result !== 'AUTHORIZED') {
                              throw new auth_js_1.UnauthorizedError();
                          }
@@ -256,15 +264,16 @@ index 3617e787f0ba70447c99501aee7aa67584d89758..4a96d6a0328fa348b96f3869ab7e0bb7
                      reject(error);
                  });
 diff --git a/dist/cjs/client/auth.d.ts b/dist/cjs/client/auth.d.ts
-index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..e7dd57096e4f056bcd735d5081433beea1b32f04 100644
+index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..1f2f1c47ebba023abf5072c1e41ba82a33a08bf2 100644
 --- a/dist/cjs/client/auth.d.ts
 +++ b/dist/cjs/client/auth.d.ts
-@@ -205,6 +205,15 @@ export declare function parseErrorResponse(input: Response | string): Promise<OA
+@@ -205,6 +205,16 @@ export declare function parseErrorResponse(input: Response | string): Promise<OA
   * @returns A Promise that resolves to an OAuthError instance
   */
  export declare function parseErrorResponse(input: Response | string): Promise<OAuthError>;
 +/**
-+ * Selects scopes per the MCP spec and augments them for refresh token support.
++ * Uses the trimmed client metadata scope if nonblank. Otherwise, prefers the
++ * challenge scope over protected resource metadata and may add `offline_access`.
 + */
 +export declare function determineScope(options: {
 +    requestedScope?: string;
@@ -276,7 +285,7 @@ index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..e7dd57096e4f056bcd735d5081433bee
   * Orchestrates the full auth flow with a server.
   *
 diff --git a/dist/cjs/client/auth.js b/dist/cjs/client/auth.js
-index c2e4fa91d26f5336889f6afa416147db75fc4872..178d7cfd96412d53bc14bbc13a8f76c11f727ee7 100644
+index c2e4fa91d26f5336889f6afa416147db75fc4872..62d62b9312a046f17950087f7951752b7cbb37b6 100644
 --- a/dist/cjs/client/auth.js
 +++ b/dist/cjs/client/auth.js
 @@ -7,6 +7,7 @@ exports.UnauthorizedError = void 0;
@@ -287,15 +296,20 @@ index c2e4fa91d26f5336889f6afa416147db75fc4872..178d7cfd96412d53bc14bbc13a8f76c1
  exports.isHttpsUrl = isHttpsUrl;
  exports.selectResourceURL = selectResourceURL;
  exports.extractWWWAuthenticateParams = extractWWWAuthenticateParams;
-@@ -186,6 +187,19 @@ async function auth(provider, options) {
+@@ -186,6 +187,24 @@ async function auth(provider, options) {
          throw error;
      }
  }
 +/**
-+ * Selects scopes per the MCP spec and augments them for refresh token support.
++ * Uses the trimmed client metadata scope if nonblank. Otherwise, prefers the
++ * challenge scope over protected resource metadata and may add `offline_access`.
 + */
 +function determineScope({ requestedScope, resourceMetadata, authServerMetadata, clientMetadata }) {
-+    let effectiveScope = requestedScope || resourceMetadata?.scopes_supported?.join(' ') || clientMetadata.scope;
++    const explicitScope = clientMetadata.scope?.trim();
++    if (explicitScope) {
++        return explicitScope;
++    }
++    let effectiveScope = requestedScope || resourceMetadata?.scopes_supported?.join(' ') || undefined;
 +    if (effectiveScope &&
 +        authServerMetadata?.scopes_supported?.includes('offline_access') &&
 +        !effectiveScope.split(' ').includes('offline_access') &&
@@ -307,7 +321,7 @@ index c2e4fa91d26f5336889f6afa416147db75fc4872..178d7cfd96412d53bc14bbc13a8f76c1
  async function authInternal(provider, { serverUrl, authorizationCode, scope, resourceMetadataUrl, fetchFn }) {
      // Check if the provider has cached discovery state to skip discovery
      const cachedState = await provider.discoveryState?.();
-@@ -241,12 +255,12 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
+@@ -241,12 +260,12 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
          });
      }
      const resource = await selectResourceURL(serverUrl, provider, resourceMetadata);
@@ -326,7 +340,35 @@ index c2e4fa91d26f5336889f6afa416147db75fc4872..178d7cfd96412d53bc14bbc13a8f76c1
      // Handle client registration if needed
      let clientInformation = await Promise.resolve(provider.clientInformation());
      if (!clientInformation) {
-@@ -741,7 +755,7 @@ async function startAuthorization(authorizationServerUrl, { metadata, clientInfo
+@@ -273,8 +292,7 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
+             }
+             const fullInformation = await registerClient(authorizationServerUrl, {
+                 metadata,
+-                clientMetadata: provider.clientMetadata,
+-                scope: resolvedScope,
++                clientMetadata: { ...provider.clientMetadata, scope: resolvedScope },
+                 fetchFn
+             });
+             await provider.saveClientInformation(fullInformation);
+@@ -409,10 +427,11 @@ function extractFieldFromWwwAuth(response, fieldName) {
+     if (!wwwAuthHeader) {
+         return null;
+     }
+-    const pattern = new RegExp(`${fieldName}=(?:"([^"]+)"|([^\\s,]+))`);
+-    const match = wwwAuthHeader.match(pattern);
+-    if (match) {
+-        // Pattern matches: field_name="value" or field_name=value (unquoted)
+-        return match[1] || match[2];
+-    }
++    // Consume complete parameters in order; a quoted value can contain commas or parameter names.
++    const params = /(?:^Bearer +|(?:[ \t]*,)+)[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))/giy;
++    for (const [, name, quoted, token] of wwwAuthHeader.matchAll(params)) {
++        if (name.toLowerCase() === fieldName) {
++            return quoted === undefined ? token : quoted.replace(/\\(.)/g, '$1');
++        }
++    }
+     return null;
+@@ -741,7 +760,7 @@ async function startAuthorization(authorizationServerUrl, { metadata, clientInfo
      if (scope) {
          authorizationUrl.searchParams.set('scope', scope);
      }
@@ -336,15 +378,16 @@ index c2e4fa91d26f5336889f6afa416147db75fc4872..178d7cfd96412d53bc14bbc13a8f76c1
          // we need to set the prompt to "consent" to ensure the user is prompted to grant offline access
          // https://openid.net/specs/openid-connect-core-1_0.html#OfflineAccess
 diff --git a/dist/esm/client/auth.d.ts b/dist/esm/client/auth.d.ts
-index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..e7dd57096e4f056bcd735d5081433beea1b32f04 100644
+index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..1f2f1c47ebba023abf5072c1e41ba82a33a08bf2 100644
 --- a/dist/esm/client/auth.d.ts
 +++ b/dist/esm/client/auth.d.ts
-@@ -205,6 +205,15 @@ export declare function parseErrorResponse(input: Response | string): Promise<OA
+@@ -205,6 +205,16 @@ export declare function parseErrorResponse(input: Response | string): Promise<OA
   * @returns A Promise that resolves to an OAuthError instance
   */
  export declare function parseErrorResponse(input: Response | string): Promise<OAuthError>;
 +/**
-+ * Selects scopes per the MCP spec and augments them for refresh token support.
++ * Uses the trimmed client metadata scope if nonblank. Otherwise, prefers the
++ * challenge scope over protected resource metadata and may add `offline_access`.
 + */
 +export declare function determineScope(options: {
 +    requestedScope?: string;
@@ -356,18 +399,23 @@ index f4363ce7c94fbddf0e1d5943b1b26682bdbaa40e..e7dd57096e4f056bcd735d5081433bee
   * Orchestrates the full auth flow with a server.
   *
 diff --git a/dist/esm/client/auth.js b/dist/esm/client/auth.js
-index e183040fc2bba22ca1ccc784984f3310854403b7..d367661e580ee61a96654f7af78b2af61dcad98b 100644
+index e183040fc2bba22ca1ccc784984f3310854403b7..eb7d45f9d49a756e6bfc4c0953b6051eab258b79 100644
 --- a/dist/esm/client/auth.js
 +++ b/dist/esm/client/auth.js
-@@ -161,6 +161,19 @@ export async function auth(provider, options) {
+@@ -161,6 +161,24 @@ export async function auth(provider, options) {
          throw error;
      }
  }
 +/**
-+ * Selects scopes per the MCP spec and augments them for refresh token support.
++ * Uses the trimmed client metadata scope if nonblank. Otherwise, prefers the
++ * challenge scope over protected resource metadata and may add `offline_access`.
 + */
 +export function determineScope({ requestedScope, resourceMetadata, authServerMetadata, clientMetadata }) {
-+    let effectiveScope = requestedScope || resourceMetadata?.scopes_supported?.join(' ') || clientMetadata.scope;
++    const explicitScope = clientMetadata.scope?.trim();
++    if (explicitScope) {
++        return explicitScope;
++    }
++    let effectiveScope = requestedScope || resourceMetadata?.scopes_supported?.join(' ') || undefined;
 +    if (effectiveScope &&
 +        authServerMetadata?.scopes_supported?.includes('offline_access') &&
 +        !effectiveScope.split(' ').includes('offline_access') &&
@@ -379,7 +427,7 @@ index e183040fc2bba22ca1ccc784984f3310854403b7..d367661e580ee61a96654f7af78b2af6
  async function authInternal(provider, { serverUrl, authorizationCode, scope, resourceMetadataUrl, fetchFn }) {
      // Check if the provider has cached discovery state to skip discovery
      const cachedState = await provider.discoveryState?.();
-@@ -216,12 +229,12 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
+@@ -216,12 +234,12 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
          });
      }
      const resource = await selectResourceURL(serverUrl, provider, resourceMetadata);
@@ -398,7 +446,35 @@ index e183040fc2bba22ca1ccc784984f3310854403b7..d367661e580ee61a96654f7af78b2af6
      // Handle client registration if needed
      let clientInformation = await Promise.resolve(provider.clientInformation());
      if (!clientInformation) {
-@@ -716,7 +729,7 @@ export async function startAuthorization(authorizationServerUrl, { metadata, cli
+@@ -248,8 +266,7 @@ async function authInternal(provider, { serverUrl, authorizationCode, scope, res
+             }
+             const fullInformation = await registerClient(authorizationServerUrl, {
+                 metadata,
+-                clientMetadata: provider.clientMetadata,
+-                scope: resolvedScope,
++                clientMetadata: { ...provider.clientMetadata, scope: resolvedScope },
+                 fetchFn
+             });
+             await provider.saveClientInformation(fullInformation);
+@@ -384,10 +401,11 @@ function extractFieldFromWwwAuth(response, fieldName) {
+     if (!wwwAuthHeader) {
+         return null;
+     }
+-    const pattern = new RegExp(`${fieldName}=(?:"([^"]+)"|([^\\s,]+))`);
+-    const match = wwwAuthHeader.match(pattern);
+-    if (match) {
+-        // Pattern matches: field_name="value" or field_name=value (unquoted)
+-        return match[1] || match[2];
+-    }
++    // Consume complete parameters in order; a quoted value can contain commas or parameter names.
++    const params = /(?:^Bearer +|(?:[ \t]*,)+)[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))/giy;
++    for (const [, name, quoted, token] of wwwAuthHeader.matchAll(params)) {
++        if (name.toLowerCase() === fieldName) {
++            return quoted === undefined ? token : quoted.replace(/\\(.)/g, '$1');
++        }
++    }
+     return null;
+@@ -716,7 +734,7 @@ export async function startAuthorization(authorizationServerUrl, { metadata, cli
      if (scope) {
          authorizationUrl.searchParams.set('scope', scope);
      }
@@ -609,7 +685,7 @@ index 624172aa24ae255a67c083f9c19053343e4a0581..ac75b14545fda44aff7ff4d97cc5da88
                  if (response.status === 401 && this._authProvider) {
                      // Prevent infinite recursion when server returns 401 after successful auth
                      if (this._hasCompletedAuthFlow) {
-@@ -331,7 +372,7 @@ export class StreamableHTTPClientTransport {
+@@ -331,10 +372,15 @@ export class StreamableHTTPClientTransport {
                      // Mark that we completed auth flow
                      this._hasCompletedAuthFlow = true;
                      // Purposely _not_ awaited, so we don't call onerror twice
@@ -618,7 +694,15 @@ index 624172aa24ae255a67c083f9c19053343e4a0581..ac75b14545fda44aff7ff4d97cc5da88
                  }
                  if (response.status === 403 && this._authProvider) {
                      const { resourceMetadataUrl, scope, error } = extractWWWAuthenticateParams(response);
-@@ -358,7 +399,7 @@ export class StreamableHTTPClientTransport {
+                     if (error === 'insufficient_scope') {
++                        // The challenge can require more access but cannot widen an explicit client scope.
++                        const configuredScopes = this._authProvider.clientMetadata.scope?.trim().split(' ');
++                        if (configuredScopes?.[0] && scope?.split(' ').some(required => required && !configuredScopes.includes(required))) {
++                            throw new StreamableHTTPError(403, 'Server requires scopes outside the configured OAuth scope');
++                        }
+                         const wwwAuthHeader = response.headers.get('WWW-Authenticate');
+                         // Check if we've already tried upscoping with this header to prevent infinite loops.
+@@ -358,7 +404,7 @@ export class StreamableHTTPClientTransport {
                          if (result !== 'AUTHORIZED') {
                              throw new UnauthorizedError();
                          }
