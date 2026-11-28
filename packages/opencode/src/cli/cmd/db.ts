@@ -1,5 +1,6 @@
 import type { Argv } from "yargs"
 import { spawn } from "child_process"
+import { devNull } from "os"
 import { Database } from "@opencode-ai/core/database/database"
 import { Effect } from "effect"
 import { sql } from "drizzle-orm"
@@ -35,9 +36,12 @@ const QueryCommand = effectCmd({
       }
       return
     }
-    const child = spawn("sqlite3", [Database.path()], {
-      stdio: "inherit",
-    })
+    const output = process.platform === "win32" ? "NUL" : devNull
+    const child = spawn(
+      "sqlite3",
+      ["-cmd", `.output ${output}`, "-cmd", Database.walSizeLimitPragma, "-cmd", ".output stdout", Database.path()],
+      { stdio: "inherit" },
+    )
     yield* Effect.promise(() => new Promise((resolve) => child.on("close", resolve)))
   }),
 })

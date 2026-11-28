@@ -584,6 +584,8 @@ Database tools.
 opencode db [query]
 ```
 
+OpenCode's database connections retain at most 64 MiB of write-ahead log (WAL) space when they reuse the log after a checkpoint. An active log can grow past this size, for example while a reader holds an older snapshot. This does not limit the size of the database itself.
+
 #### Flags
 
 | Flag                                   | Description                    |

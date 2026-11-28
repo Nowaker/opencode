@@ -21,6 +21,8 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/storage/Database") {}
 
+export const walSizeLimitPragma = `PRAGMA main.journal_size_limit = ${64 * 1024 * 1024}`
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -42,6 +44,7 @@ const layer = Layer.effect(
     yield* db.run("PRAGMA synchronous = NORMAL")
     yield* db.run("PRAGMA cache_size = -64000")
     yield* db.run("PRAGMA foreign_keys = ON")
+    yield* db.run(walSizeLimitPragma)
     yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
     yield* DatabaseMigration.apply(db)
     yield* SessionMaintenance.install(db)
