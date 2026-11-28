@@ -1953,6 +1953,7 @@ const layer = Layer.effect(
         messages: input.msgs,
         promptOps: yield* ops(),
       }).pipe(
+        Effect.provideService(Provider.Service, provider),
         Effect.provideService(Plugin.Service, plugin),
         Effect.provideService(Permission.Service, permission),
         Effect.provideService(ToolRegistry.Service, registry),
@@ -2548,6 +2549,7 @@ const layer = Layer.effect(
                 autoSwitch: routeContext,
                 sourcePermission: agent.name !== sourceAgent.name ? sourceAgent.permission : undefined,
               }).pipe(
+                Effect.provideService(Provider.Service, provider),
                 Effect.provideService(Plugin.Service, plugin),
                 Effect.provideService(Permission.Service, permission),
                 Effect.provideService(ToolRegistry.Service, registry),

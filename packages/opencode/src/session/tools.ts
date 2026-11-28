@@ -696,6 +696,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     tools[key] = item
   }
 
+  const provider = yield* Provider.Service
+  if (!(yield* provider.allowsToolDeferral(input.model))) return tools
+
   const deferred: string[] = []
   for (const [id, item] of Object.entries(tools)) {
     const output = { deferred: false }

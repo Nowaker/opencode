@@ -1913,6 +1913,10 @@ export type ProviderConfig = {
     enterpriseUrl?: string
     setCacheKey?: boolean
     /**
+     * Allow plugins to defer tools. Defaults to false for the anthropic provider using the Anthropic SDK through trusted Meridian endpoints, and true otherwise.
+     */
+    toolDeferral?: boolean
+    /**
      * Timeout in milliseconds for full requests to this provider. Set to false to disable timeout.
      */
     timeout?: number | false

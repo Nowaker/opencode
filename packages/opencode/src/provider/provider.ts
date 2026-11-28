@@ -1380,6 +1380,7 @@ export interface Interface {
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
   readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
   readonly getLanguage: (model: Model, request?: LanguageOptions) => Effect.Effect<LanguageModelV3, ModelNotFoundError>
+  readonly allowsToolDeferral: (model: Model) => Effect.Effect<boolean>
   readonly closest: (
     providerID: ProviderV2.ID,
     query: string[],
@@ -2002,6 +2003,7 @@ const layer = Layer.effect(
 
         const baseURL = resolveBaseURL({ model, options, varsLoader: s.varsLoaders[model.providerID], envs: input.envs })
 
+        delete options.toolDeferral
         if (baseURL !== undefined) options["baseURL"] = baseURL
         if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
         if (model.headers)
@@ -2142,6 +2144,19 @@ const layer = Layer.effect(
       )
     })
 
+    const allowsToolDeferral = Effect.fn("Provider.allowsToolDeferral")(function* (model: Model) {
+      const s = yield* InstanceState.get(state)
+      const options = s.providers[model.providerID].options
+      if (typeof options.toolDeferral === "boolean") return options.toolDeferral
+      if (model.providerID !== "anthropic" || model.api.npm !== "@ai-sdk/anthropic") return true
+
+      const envs = yield* env.all()
+      const baseURL = resolveBaseURL({ model, options, varsLoader: s.varsLoaders[model.providerID], envs })
+      // The Anthropic SDK consults process.env only when its baseURL setting is nullish.
+      const sdkBaseURL = baseURL ?? (options.baseURL == null ? process.env.ANTHROPIC_BASE_URL : undefined)
+      return !MeridianAttribution.matchesBase(sdkBaseURL, model.api.npm)
+    })
+
     const closest = Effect.fn("Provider.closest")(function* (providerID: ProviderV2.ID, query: string[]) {
       const s = yield* InstanceState.get(state)
       const provider = s.providers[providerID]
@@ -2267,7 +2282,7 @@ const layer = Layer.effect(
       }
     })
 
-    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
+    return Service.of({ list, getProvider, getModel, getLanguage, allowsToolDeferral, closest, getSmallModel, defaultModel })
   }),
 )
 

@@ -26,6 +26,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { Cause, Clock, Deferred, Effect, Layer, Schema } from "effect"
 import { make } from "effect/testing/TestClock"
 import { testEffect } from "../lib/effect"
+import { ProviderTest } from "../fake/provider"
 import { snapshotMarkerTools } from "../fixture/snapshot-marker-tools"
 import { TestConfig } from "../fixture/config"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -73,7 +74,10 @@ const fakeTruncate = Truncate.Service.of({
   limits: () => Effect.succeed({ maxLines: 2000, maxBytes: 50 * 1024 }),
 } satisfies Truncate.Interface)
 
+const providerLayer = ProviderTest.fake().layer
+
 const layer = Layer.mergeAll(
+  providerLayer,
   Layer.succeed(Plugin.Service, fakePlugin),
   Layer.succeed(Permission.Service, fakePermission),
   Layer.succeed(MCP.Service, fakeMcp()),
@@ -194,6 +198,7 @@ function limitLayer(input: {
   plugin?: Plugin.Interface
 }) {
   return Layer.mergeAll(
+    providerLayer,
     Layer.succeed(Plugin.Service, input.plugin ?? fakePlugin),
     Layer.succeed(
       Permission.Service,
@@ -309,7 +314,7 @@ const snapshotPreflight = testEffect(
         }),
       ],
     ],
-  ),
+  ).pipe(Layer.merge(providerLayer)),
 )
 
 const checkSnapshotPreflight = (outcome: "timeout" | "abort") =>

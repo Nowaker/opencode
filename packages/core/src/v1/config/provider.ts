@@ -114,6 +114,12 @@ export const Info = Schema.Struct({
         setCacheKey: Schema.optional(Schema.Boolean).annotate({
           description: "Enable promptCacheKey for this provider (default false)",
         }),
+        toolDeferral: Schema.optional(
+          Schema.Boolean.annotate({
+            description:
+              "Allow plugins to defer tools. Defaults to false for the anthropic provider using the Anthropic SDK through trusted Meridian endpoints, and true otherwise.",
+          }),
+        ),
         timeout: Schema.optional(
           Schema.Union([PositiveInt, Schema.Literal(false)]).annotate({
             description: "Timeout in milliseconds for full requests to this provider. Set to false to disable timeout.",
