@@ -244,6 +244,8 @@ export function DialogSessionList() {
           : undefined
       return {
         title: isDeleting ? `Press ${deleteHint()} again to confirm` : x.title,
+        // A title records no write time, so only a dated time in it shows on the viewer's clock.
+        localizeTitle: !isDeleting,
         bg: isDeleting ? theme.error : undefined,
         value: x.id,
         category,

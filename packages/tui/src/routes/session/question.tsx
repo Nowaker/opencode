@@ -1,18 +1,22 @@
 import { createStore } from "solid-js/store"
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
-import type { TextareaRenderable } from "@opentui/core"
+import type { MouseEvent, TextareaRenderable } from "@opentui/core"
 import { selectedForeground, tint, useTheme } from "../../context/theme"
 import type { QuestionAnswer, QuestionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
+import { useSync } from "../../context/sync"
 import { SplitBorder } from "../../ui/border"
 import { useTuiConfig } from "../../config"
 import { useBindings, useOpencodeModeStack } from "../../keymap"
+import { timeUnder } from "../../ui/in-text-time"
+import { LocalizedText } from "../../ui/localized-text"
 
 const QUESTION_MODE = "question"
 
 export function QuestionPrompt(props: { request: QuestionRequest; directory?: string }) {
   const sdk = useSDK()
+  const sync = useSync()
   const { theme } = useTheme()
   const renderer = useRenderer()
   const tuiConfig = useTuiConfig()
@@ -31,6 +35,19 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
   })
 
   let textarea: TextareaRenderable | undefined
+
+  // A bare time in the question (`05:57Z`) is dated by when the asking tool started; without that
+  // record it stays as written.
+  const askedAt = createMemo(() => {
+    const tool = props.request.tool
+    if (!tool) return
+    const part = sync.data.part[tool.messageID]?.find((item) => item.type === "tool" && item.callID === tool.callID)
+    if (part?.type !== "tool" || part.state.status === "pending") return
+    return part.state.time.start
+  })
+  const format = () => tuiConfig.datetime_format
+  // A click on a time says what it was, and does not also pick the row it sits in.
+  const onTime = (event: MouseEvent) => !!renderer.getSelection()?.getSelectedText() || !!timeUnder(event, true)
 
   const question = createMemo(() => questions()[store.tab])
   const confirm = createMemo(() => !single() && store.tab === questions().length)
@@ -314,12 +331,12 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                     }
                     onMouseOver={() => setTabHover(index())}
                     onMouseOut={() => setTabHover(null)}
-                    onMouseUp={() => {
-                      if (renderer.getSelection()?.getSelectedText()) return
+                    onMouseUp={(event: MouseEvent) => {
+                      if (onTime(event)) return
                       selectTab(index())
                     }}
                   >
-                    <text
+                    <LocalizedText
                       fg={
                         isActive()
                           ? selectedForeground(theme, theme.accent)
@@ -327,9 +344,10 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                             ? theme.text
                             : theme.textMuted
                       }
-                    >
-                      {q.header}
-                    </text>
+                      text={q.header}
+                      createdAt={askedAt()}
+                      format={format()}
+                    />
                   </box>
                 )
               }}
@@ -355,10 +373,12 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
         <Show when={!confirm()}>
           <box paddingLeft={1} gap={1}>
             <box>
-              <text fg={theme.text}>
-                {question()?.question}
-                {multi() ? " (select all that apply)" : ""}
-              </text>
+              <LocalizedText
+                fg={theme.text}
+                text={`${question()?.question ?? ""}${multi() ? " (select all that apply)" : ""}`}
+                createdAt={askedAt()}
+                format={format()}
+              />
             </box>
             <box>
               <For each={options()}>
@@ -369,8 +389,8 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                     <box
                       onMouseOver={() => moveTo(i())}
                       onMouseDown={() => moveTo(i())}
-                      onMouseUp={() => {
-                        if (renderer.getSelection()?.getSelectedText()) return
+                      onMouseUp={(event: MouseEvent) => {
+                        if (onTime(event)) return
                         selectOption()
                       }}
                     >
@@ -381,9 +401,12 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                           </text>
                         </box>
                         <box backgroundColor={active() ? theme.backgroundElement : undefined}>
-                          <text fg={active() ? theme.secondary : picked() ? theme.success : theme.text}>
-                            {multi() ? `[${picked() ? "✓" : " "}] ${opt.label}` : opt.label}
-                          </text>
+                          <LocalizedText
+                            fg={active() ? theme.secondary : picked() ? theme.success : theme.text}
+                            text={multi() ? `[${picked() ? "✓" : " "}] ${opt.label}` : opt.label}
+                            createdAt={askedAt()}
+                            format={format()}
+                          />
                         </box>
                         <Show when={!multi()}>
                           <text fg={theme.success}>{picked() ? " ✓" : ""}</text>
@@ -391,7 +414,12 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                       </box>
 
                       <box paddingLeft={3}>
-                        <text fg={theme.textMuted}>{opt.description}</text>
+                        <LocalizedText
+                          fg={theme.textMuted}
+                          text={opt.description}
+                          createdAt={askedAt()}
+                          format={format()}
+                        />
                       </box>
                     </box>
                   )
@@ -465,13 +493,21 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
               const value = () => store.answers[index()]?.join(", ") ?? ""
               const answered = () => Boolean(value())
               return (
-                <box paddingLeft={1}>
-                  <text>
-                    <span style={{ fg: theme.textMuted }}>{q.header}:</span>{" "}
-                    <span style={{ fg: answered() ? theme.text : theme.error }}>
-                      {answered() ? value() : "(not answered)"}
-                    </span>
-                  </text>
+                <box paddingLeft={1} flexDirection="row">
+                  <LocalizedText
+                    flexShrink={0}
+                    fg={theme.textMuted}
+                    text={`${q.header}: `}
+                    createdAt={askedAt()}
+                    format={format()}
+                  />
+                  <LocalizedText
+                    flexShrink={1}
+                    fg={answered() ? theme.text : theme.error}
+                    text={answered() ? value() : "(not answered)"}
+                    createdAt={askedAt()}
+                    format={format()}
+                  />
                 </box>
               )
             }}
