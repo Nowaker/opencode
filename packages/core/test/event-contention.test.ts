@@ -20,16 +20,19 @@ const directory = Effect.acquireRelease(
   (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
 )
 
-for (const timeout of [10, 5000]) {
+for (const { busyTimeout, holdMs, testTimeout } of [
+  { busyTimeout: 10, holdMs: 260, testTimeout: 20_000 },
+  { busyTimeout: 5000, holdMs: 20_000, testTimeout: 40_000 },
+]) {
   it.live(
-    `durable publish executes once after a separate writer outlasts busy_timeout=${timeout}`,
+    `durable publish executes once after a separate writer outlasts busy_timeout=${busyTimeout}`,
     () =>
       Effect.gen(function* () {
         const tmp = yield* directory
         yield* Effect.gen(function* () {
           const db = (yield* Database.Service).db
           const events = yield* EventV2.Service
-          yield* db.run(`PRAGMA busy_timeout = ${timeout}`)
+          yield* db.run(`PRAGMA busy_timeout = ${busyTimeout}`)
           const projected: EventV2.ID[] = []
           const committed: number[] = []
           const notified: EventV2.ID[] = []
@@ -51,7 +54,7 @@ for (const timeout of [10, 5000]) {
             Effect.forkScoped,
           )
           yield* Effect.yieldNow
-          yield* holdSqliteWriter(`${tmp.path}/events.db`, timeout + 250)
+          yield* holdSqliteWriter(`${tmp.path}/events.db`, holdMs)
           const id = EventV2.ID.create()
           const result = yield* events
             .publish(definition, data, {
@@ -75,7 +78,7 @@ for (const timeout of [10, 5000]) {
           expect((yield* db.select().from(EventSequenceTable).get())?.seq).toBe(0)
         }).pipe(Effect.scoped, Effect.provide(database(`${tmp.path}/events.db`)))
       }),
-    20_000,
+    testTimeout,
   )
 }
 
