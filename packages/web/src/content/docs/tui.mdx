@@ -40,6 +40,16 @@ A resend looks the message up first and reuses the same message ID, so a prompt 
 
 ---
 
+### Sending the same prompt twice
+
+A TUI plugin can register a duplicate check for the prompts you type, with `api.prompt.registerAdmissionGuard({ check, claim, release })`. Only one check is active at a time: registering another replaces it. It sees what you send with Enter in normal mode: a plain prompt, editor context included, also the first prompt of a new session. It does not see shell commands, slash commands, or prompts a plugin sends with `api.prompt.submit` or `api.prompt.deliver`.
+
+When the check says the exact prompt was already sent, nothing is sent and the prompt keeps your text. A **Send this prompt again?** dialog opens on **Cancel**, so an Enter you are still holding does not confirm it. Press Enter or esc to keep the draft. Choose **Send Anyway** (right arrow, then Enter) to send it once, under the same message ID. If the check still reports a duplicate, a notice says so and nothing is sent. When the check cannot answer, the TUI shows **Could not check for a duplicate**, sends nothing and offers no **Send Anyway**. Press Enter again once the plugin can answer.
+
+The plugin's `check` and `claim` must answer synchronously with `{ status: "allow" | "duplicate" | "unavailable" }`. The TUI calls `release` only for a prompt that is certainly not stored: one it did not hand to the server, or one the server rejected and that a lookup by ID did not find.
+
+---
+
 ### Message actions
 
 Click a prompt in the conversation to act on it:

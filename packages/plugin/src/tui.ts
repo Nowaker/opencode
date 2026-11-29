@@ -29,6 +29,11 @@ import type { JSX, SolidPlugin } from "@opentui/solid"
 import type { Config as PluginConfig, PluginOptions } from "./index.js"
 import type { TuiComposerApi, TuiComposerCaret } from "./tui-prompt.js"
 export type {
+  TuiComposerAdmissionGuard,
+  TuiComposerAdmissionPart,
+  TuiComposerAdmissionRelease,
+  TuiComposerAdmissionRequest,
+  TuiComposerAdmissionVerdict,
   TuiComposerApi,
   TuiComposerCaret,
   TuiComposerDeliverRefusal,

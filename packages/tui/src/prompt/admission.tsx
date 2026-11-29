@@ -7,6 +7,7 @@ import { errorMessage } from "../util/error"
 import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { archiveError } from "./archive"
+import type { TuiComposerAdmissionRequest } from "@opencode-ai/plugin/tui"
 
 /*
  * A submitted prompt is held here, with the draft it came from, until the
@@ -46,6 +47,10 @@ export type Admission<Body> = {
    * same IDs, so a delivery that is not known to be stored is dropped here rather than handed back to the composer.
    */
   delivery?: boolean
+  /** What the admission guard claimed for this submission; released only when the entry is definitely not stored. */
+  claim?: TuiComposerAdmissionRequest
+  /** The message was found without its text part: rejected, but stored in part, so its claim is kept. */
+  partial?: boolean
 }
 
 export type AdmissionSend =
@@ -114,7 +119,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     if (found.type === "found" && found.partIDs.includes(entry.textPartID)) return remove(messageID)
     if (entry.delivery) return remove(messageID)
     if (found.type === "found")
-      return update(messageID, { state: "rejected", error: `${cause.message} (only partly saved)` })
+      return update(messageID, { state: "rejected", error: `${cause.message} (only partly saved)`, partial: true })
     if (found.type === "missing" && cause.type === "rejected") return update(messageID, { state: "rejected" })
     update(messageID, { state: "unknown" })
     watch(messageID, 0)
@@ -144,7 +149,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (!sessionID) return store.entries
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
-    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery">) {
+    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim">) {
       if (find(entry.messageID)) return
       setStore(
         produce((draft) => {

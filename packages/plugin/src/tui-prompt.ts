@@ -1,3 +1,4 @@
+import type { AgentPartInput, FilePartInput, TextPartInput } from "@opencode-ai/sdk/v2"
 import type { TuiPromptInfo } from "./tui.js"
 
 export type TuiComposerSnapshot = {
@@ -80,6 +81,70 @@ export type TuiComposerTypingObserver = {
 }
 
 /**
+ * One outgoing part, in send order, without its part ID. Typed text has pastes expanded inline, exactly as sent.
+ * Editor context is the leading text part with `synthetic: true` and `metadata.kind === "editor_context"`.
+ */
+export type TuiComposerAdmissionPart = Omit<TextPartInput, "id"> | Omit<FilePartInput, "id"> | Omit<AgentPartInput, "id">
+
+export type TuiComposerAdmissionRequest = {
+  readonly sessionID: string
+  /** The exact ID the prompt is dispatched under. Check, claim, release and a "Send anyway" retry all reuse it. */
+  readonly messageID: string
+  readonly draftID: string
+  /** A frozen copy. */
+  readonly parts: readonly TuiComposerAdmissionPart[]
+  /** `true` only on the one retry after the person chose "Send anyway". */
+  readonly allowDuplicate: boolean
+}
+
+/**
+ * `duplicate`: the same prompt is already known for this session; `detail` is shown in the dialog.
+ * `unavailable`: the guard cannot decide (store or fence unavailable); nothing is sent and no "Send anyway" is offered.
+ * A guard that throws counts as `unavailable`.
+ */
+export type TuiComposerAdmissionVerdict =
+  | { readonly status: "allow" }
+  | { readonly status: "duplicate"; readonly detail?: string }
+  | { readonly status: "unavailable"; readonly detail?: string }
+
+export type TuiComposerAdmissionRelease = {
+  readonly sessionID: string
+  readonly messageID: string
+  /**
+   * `not_dispatched`: claimed, then stopped before it was handed to the server (the claim threw).
+   * `rejected`: the server answered with a refusal and a lookup by ID found no such message, or it refused the
+   * session as archived; the draft went back to the composer. An archived refusal the person then unarchives is
+   * claimed again under the same `messageID` before it is resent.
+   */
+  readonly reason: "not_dispatched" | "rejected"
+}
+
+/**
+ * Guards the standard interactive composer's plain prompts: Enter or `prompt.submit` in normal mode, including a
+ * prompt that creates its session and the instant-startup send the person typed. Shell, server slash commands,
+ * `deliver()`, `submit()` and the CLI startup prompt are not guarded. Every callback runs synchronously on the
+ * input thread.
+ */
+export type TuiComposerAdmissionGuard = {
+  /**
+   * Read-only. Runs before the typing observer's `beforeSubmit` and before the draft clears. `duplicate` opens a
+   * dialog focused on Cancel, with "Send anyway"; nothing is recorded or sent until the person chooses.
+   */
+  check(request: TuiComposerAdmissionRequest): TuiComposerAdmissionVerdict
+  /**
+   * The atomic claim. Runs after `beforeSubmit` resolves, immediately before the prompt is handed to the server, with
+   * no await in between. Anything but `allow` claims nothing and sends nothing; `duplicate` opens the dialog once,
+   * and its retry reuses `messageID` without running `beforeSubmit` again.
+   */
+  claim(request: TuiComposerAdmissionRequest): TuiComposerAdmissionVerdict
+  /**
+   * Only after `claim` allowed, and only when the message is definitely not stored. Never for a transport error,
+   * a timeout, a partly saved message or any other unknown outcome, and never on a timer.
+   */
+  release(event: TuiComposerAdmissionRelease): void
+}
+
+/**
  * Why `seal()` refused; a refused seal changes nothing. `busy` means something already started can still change the
  * composer: a paste or the external editor still running, a prompt not yet admitted by the server, open
  * autocomplete, workspace or directory work, or a queued startup submit.
@@ -150,6 +215,8 @@ export type TuiComposerApi = {
    * It records an intent, not admission: only a persisted user message proves acceptance.
    */
   observeTyping?(observer: TuiComposerTypingObserver): () => void
+  /** One guard per TUI; a later registration replaces it, and each disposer removes only its own guard. */
+  registerAdmissionGuard?(guard: TuiComposerAdmissionGuard): () => void
   /**
     * Pauses composer input synchronously until release. Keys, pastes, mouse input, navigation and legacy prompt
     * mutations are blocked, not queued or accepted; the TUI shows persistent paused feedback. `replace()`/`submit()`

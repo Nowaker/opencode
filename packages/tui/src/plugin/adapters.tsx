@@ -194,7 +194,9 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
         input.composerSeal,
         input.promptSend,
       ),
-      ...(input.promptRef ? { observeTyping: input.promptRef.typing.observe } : {}),
+      ...(input.promptRef
+        ? { observeTyping: input.promptRef.typing.observe, registerAdmissionGuard: input.promptRef.admissionGuard.register }
+        : {}),
     },
     // Keep deprecated `api.command` working for v1 plugins; remove in v2.
     command: createCommandShim(input.keymap, input.dialog, input.tuiConfig.keybinds),
