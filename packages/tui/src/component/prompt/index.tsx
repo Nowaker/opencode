@@ -11,7 +11,12 @@ import {
   type Renderable,
 } from "@opentui/core"
 import type { CommandContext } from "@opentui/keymap"
-import type { TuiComposerCaret } from "@opencode-ai/plugin/tui"
+import type {
+  TuiComposerAdmissionRelease,
+  TuiComposerAdmissionRequest,
+  TuiComposerAdmissionVerdict,
+  TuiComposerCaret,
+} from "@opencode-ai/plugin/tui"
 import { createComputed, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
@@ -56,6 +61,7 @@ import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
+import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
 import { createFadeIn } from "../../util/signal"
@@ -147,6 +153,13 @@ type PromptSubmission = {
   readonly expected?: ExpectedPrompt
   readonly unarchive?: boolean
   readonly initialSessionTitle?: string
+  /** Prompts a plugin or the CLI put in the composer and sent; the admission guard sees only what a person sends. */
+  readonly unguarded?: boolean
+  /**
+   * The one retry after "Send anyway": the session already created for it, the same message ID, and whether the
+   * typing observer has already recorded that ID.
+   */
+  readonly retry?: { readonly sessionID: string; readonly messageID: string; readonly recorded: boolean }
 }
 
 const money = new Intl.NumberFormat("en-US", {
@@ -235,6 +248,7 @@ export function Prompt(props: PromptProps) {
   const exit = useExit()
   const composerSeal = useComposerSeal()
   const typingObservers = usePromptRef().typing
+  const admissionGuard = usePromptRef().admissionGuard
   const [recordingSubmit, setRecordingSubmit] = createSignal(false)
   const sealed = () => composerSeal?.sealed() === true
   const disabled = () => props.disabled === true || sealed() || recordingSubmit()
@@ -1034,7 +1048,7 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().length > 0 ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) { void submit({ expected }) },
+        submit(expected: ExpectedPrompt) { void submit({ expected, unguarded: true }) },
         caret: readCaret,
         place: placeCaret,
       }
@@ -1077,6 +1091,7 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => void submit(startup && {
         expected: { input: startup.input, parts: 0 },
         initialSessionTitle: startup.title,
+        unguarded: true,
       }))
     },
   }
@@ -1242,6 +1257,7 @@ export function Prompt(props: PromptProps) {
       produce((draft) => {
         const newMap = new Map<number, number>()
         const newParts: typeof draft.prompt.parts = []
+        let orderChanged = false
 
         for (const extmark of allExtmarks) {
           const partIndex = draft.extmarkToPartIndex.get(extmark.id)
@@ -1259,13 +1275,15 @@ export function Prompt(props: PromptProps) {
                 part.source.text.end = extmark.end
               }
               newMap.set(extmark.id, newParts.length)
+              if (partIndex !== newParts.length) orderChanged = true
               newParts.push(part)
             }
           }
         }
 
         draft.extmarkToPartIndex = newMap
-        draft.prompt.parts = newParts
+        // A delayed content event can be the editor acknowledging a replacement we already recorded.
+        if (orderChanged || newParts.length !== draft.prompt.parts.length) draft.prompt.parts = newParts
       }),
     )
   }
@@ -1380,6 +1398,63 @@ export function Prompt(props: PromptProps) {
     })
   }
 
+  // The guard gets a frozen copy; a throw, or an answer that is not a verdict (such as a Promise), is "unavailable".
+  function askAdmissionGuard(step: "check" | "claim", request: TuiComposerAdmissionRequest): TuiComposerAdmissionVerdict & { threw?: true } {
+    const guard = admissionGuard.current
+    if (!guard) return { status: "allow" }
+    const frozen = Object.freeze({ ...structuredClone(request), parts: Object.freeze(structuredClone(request.parts).map((part) => Object.freeze(part))) })
+    try {
+      const verdict: unknown = guard[step](frozen)
+      if (verdict && typeof verdict === "object" && "status" in verdict && (verdict.status === "allow" || verdict.status === "duplicate" || verdict.status === "unavailable"))
+        return verdict as TuiComposerAdmissionVerdict
+      return { status: "unavailable", detail: "the duplicate check gave no answer" }
+    } catch (error) {
+      return { status: "unavailable", detail: errorMessage(error), threw: true }
+    }
+  }
+
+  function releaseAdmission(event: TuiComposerAdmissionRelease) {
+    try {
+      admissionGuard.current?.release(event)
+    } catch (error) {
+      toast.show({ title: "Duplicate check", message: `Could not release the claim on an unsent prompt: ${errorMessage(error)}`, variant: "error" })
+    }
+  }
+
+  // Nothing was recorded or sent. Only "duplicate" on a first attempt offers the one "Send anyway" retry.
+  function refuseAdmission(verdict: Exclude<TuiComposerAdmissionVerdict, { status: "allow" }>, retryWith: PromptSubmission, again: boolean) {
+    const unchanged = "Prompt was not sent; your draft is unchanged."
+    if (verdict.status === "unavailable") {
+      toast.show({ title: "Could not check for a duplicate", message: `${verdict.detail ? `${verdict.detail}. ` : ""}${unchanged}`, variant: "error" })
+      return false
+    }
+    if (again) {
+      toast.show({ title: "Still a duplicate", message: `${verdict.detail ? `${verdict.detail}. ` : ""}${unchanged}`, variant: "error" })
+      return false
+    }
+    return showDuplicate(verdict.detail, retryWith)
+  }
+
+  function showDuplicate(detail: string | undefined, retryWith: PromptSubmission) {
+    const expected = { input: store.prompt.input, parts: store.prompt.parts.length }
+    let chosen = false
+    dialog.replace(() => (
+      <DialogConfirm
+        title="Send this prompt again?"
+        message={detail ?? "This exact prompt was already sent to this session."}
+        confirmLabel="send anyway"
+        initial="cancel"
+        onConfirm={() => {
+          if (chosen || !input || input.isDestroyed) return
+          chosen = true
+          // After the dialog closes, so the retry runs against the composer and not the dialog.
+          queueMicrotask(() => void submit({ ...retryWith, expected }))
+        }}
+      />
+    ))
+    return false
+  }
+
   createEffect(() => {
     const rejected = admissions().filter((entry) => entry.state === "rejected")
     untrack(() =>
@@ -1388,12 +1463,23 @@ export function Prompt(props: PromptProps) {
         const error = entry.error ?? "unknown error"
         const archive = entry.archive
         const body = structuredClone(unwrap(entry.body))
+        const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
         const draft = admission.release(entry.messageID)
         if (!draft) return
-        if (archive) return recoverArchived(archive, draft, () => admission.submit({
-          messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
-          prompt: draft, body: { ...body, unarchive: true },
-        }))
+        if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
+        if (archive) return recoverArchived(archive, draft, () => {
+          const verdict = claim ? askAdmissionGuard("claim", claim) : { status: "allow" as const }
+          if (claim && verdict.status !== "allow") {
+            if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
+            const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
+            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${giveBack(draft)}`, variant: "error" })
+            return
+          }
+          admission.submit({
+            messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
+            prompt: draft, body: { ...body, unarchive: true }, claim,
+          })
+        })
         const notice = `Not sent (${error}) - ${giveBack(draft)}`
         setUnsent(notice)
         toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
@@ -1684,7 +1770,8 @@ export function Prompt(props: PromptProps) {
     }
   }
 
-  async function submitInner({ expected, unarchive = false, initialSessionTitle }: PromptSubmission, timeMs: number) {
+  async function submitInner(options: PromptSubmission, timeMs: number) {
+    const { expected, unarchive = false, initialSessionTitle, retry } = options
     workspace.clearNotice()
     if (startupNotice()?.type === "changed") setStartupNotice(undefined)
 
@@ -1696,6 +1783,7 @@ export function Prompt(props: PromptProps) {
       syncExtmarksWithPromptParts()
     }
     if (expected && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
+    if (retry && (props.sessionID ?? retry.sessionID) !== retry.sessionID) return false
     if (disabled()) return false
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
@@ -1720,7 +1808,7 @@ export function Prompt(props: PromptProps) {
     const archive = archived()
     if (archive && !unarchive) {
       const expected = { input: store.prompt.input, parts: store.prompt.parts.length }
-      showArchived(archive, () => void submit({ expected, unarchive: true }))
+      showArchived(archive, () => void submit({ ...options, expected, unarchive: true }))
       return false
     }
     const workspaceID = workspaceSession?.workspaceID
@@ -1738,7 +1826,7 @@ export function Prompt(props: PromptProps) {
     }
 
     const variant = local.model.variant.current()
-    let sessionID = props.sessionID
+    let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
       const bindOwner =
@@ -1813,8 +1901,32 @@ export function Prompt(props: PromptProps) {
           ]
         : []
 
-    const messageID = Identifier.ascending("message")
-    if (currentMode !== "shell" && typingObservers.observed) {
+    const messageID = retry?.messageID ?? Identifier.ascending("message")
+    const serverCommand =
+      inputText.startsWith("/") &&
+      sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
+    const admissionRequest: TuiComposerAdmissionRequest | undefined =
+      !options.unguarded && currentMode === "normal" && !serverCommand && admissionGuard.current
+        ? {
+            sessionID,
+            messageID,
+            draftID: typing.draftID,
+            parts: structuredClone([
+              ...editorParts,
+              { type: "text" as const, text: inputText },
+              ...unwrap(store.prompt.parts).filter((part) => part.type !== "text"),
+            ]),
+            allowDuplicate: retry !== undefined,
+          }
+        : undefined
+    if (admissionRequest && !retry?.recorded) {
+      const verdict = askAdmissionGuard("check", admissionRequest)
+      if (verdict.status !== "allow") {
+        if (finishMoveProgress) move.finishSubmit()
+        return refuseAdmission(verdict, { ...options, retry: { sessionID, messageID, recorded: false } }, retry !== undefined)
+      }
+    }
+    if (currentMode !== "shell" && typingObservers.observed && !retry?.recorded) {
       typing.start(timeMs)
       const revision = handoffRevision
       setRecordingSubmit(true)
@@ -1848,10 +1960,7 @@ export function Prompt(props: PromptProps) {
         unarchive,
       }), draft, unarchive)
       setStore("mode", "normal")
-    } else if (
-      inputText.startsWith("/") &&
-      sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
-    ) {
+    } else if (serverCommand) {
       move.startSubmit()
       // Parse command from first line, preserve multi-line content in arguments
       const firstLineEnd = inputText.indexOf("\n")
@@ -1873,6 +1982,15 @@ export function Prompt(props: PromptProps) {
         unarchive,
       }), draft, unarchive)
     } else {
+      // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
+      if (admissionRequest) {
+        const verdict = askAdmissionGuard("claim", admissionRequest)
+        if (verdict.status !== "allow") {
+          if (verdict.threw) releaseAdmission({ sessionID, messageID, reason: "not_dispatched" })
+          if (finishMoveProgress) move.finishSubmit()
+          return refuseAdmission(verdict, { ...options, retry: { sessionID, messageID, recorded: true } }, retry !== undefined)
+        }
+      }
       move.startSubmit()
       // IDs are generated here so a failed send can be looked up and resent without a duplicate. Only the leading
       // parts get one: the server gives the rest IDs later, which keeps the parts in the order they were sent.
@@ -1895,6 +2013,7 @@ export function Prompt(props: PromptProps) {
           unpause: true,
           unarchive,
         },
+        claim: admissionRequest,
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
