@@ -22,7 +22,7 @@ function expectUnknownErrorBody(body: unknown) {
 }
 
 describe("HttpApi error middleware", () => {
-  it.live("logs one sanitized transaction diagnostic without changing the HTTP error body", () => {
+  it.live("offers manual retry guidance for SQLite BUSY and logs one sanitized transaction diagnostic", () => {
     const messages: unknown[] = []
     const privateText = "private SQL, parameter, prompt and native message"
     return Effect.gen(function* () {
@@ -43,7 +43,11 @@ describe("HttpApi error middleware", () => {
       const response = yield* HttpClientRequest.get("/sql-failure").pipe(HttpClient.execute)
       const body = yield* response.json
       expect(response.status).toBe(500)
-      expectUnknownErrorBody(body)
+      const decoded = Schema.decodeUnknownSync(NamedError.Unknown.Schema)(body)
+      expect(body).toEqual(decoded)
+      expect(decoded.data.ref).toMatch(/^err_[0-9a-f-]{8}$/)
+      expect(decoded.data.message).toMatch(/\bSQLITE_BUSY\b/)
+      expect(decoded.data.message).toMatch(/\b(?:retry|try again|resend|resubmit)\b/i)
       expect(JSON.stringify(body)).not.toContain(privateText)
       const logged = messages.filter((entry) => Array.isArray(entry) && entry[0] === "failed")
       expect(logged).toHaveLength(1)
@@ -55,7 +59,7 @@ describe("HttpApi error middleware", () => {
       ) {
         throw new Error("missing structured failure log")
       }
-      expect(entry[1].ref).toBe(Schema.decodeUnknownSync(NamedError.Unknown.Schema)(body).data.ref)
+      expect(entry[1].ref).toBe(decoded.data.ref)
       expect(entry[1].sqlite).toMatchObject({
         phase: "body",
         nested: false,

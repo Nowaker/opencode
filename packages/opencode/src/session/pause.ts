@@ -216,23 +216,20 @@ const layer = Layer.effect(
     })
 
     const mutate: Interface["mutate"] = (input, f) =>
-      db
-        .transaction(
-          () =>
-            Effect.gen(function* () {
-              const current = yield* get(input.sessionID)
-              if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
-                return yield* new ChangedError({ sessionID: input.sessionID })
-              if (input.expectedPauseSource !== undefined) {
-                const fields = ["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const
-                if (!current || fields.some((key) => current.source[key] !== input.expectedPauseSource?.[key]))
-                  return yield* new ChangedError({ sessionID: input.sessionID })
-              }
-              return yield* f(current)
-            }),
-          { behavior: "immediate" },
-        )
-        .pipe(Effect.catchTag("SqlError", Effect.die))
+      DatabaseTransaction.batch(
+        db,
+        Effect.gen(function* () {
+          const current = yield* get(input.sessionID)
+          if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
+            return yield* new ChangedError({ sessionID: input.sessionID })
+          if (input.expectedPauseSource !== undefined) {
+            const fields = ["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const
+            if (!current || fields.some((key) => current.source[key] !== input.expectedPauseSource?.[key]))
+              return yield* new ChangedError({ sessionID: input.sessionID })
+          }
+          return yield* f(current)
+        }),
+      ).pipe(Effect.catchTag("SqlError", Effect.die))
 
     const list = Effect.fn("SessionPause.list")(function* () {
       const ctx = yield* InstanceState.context

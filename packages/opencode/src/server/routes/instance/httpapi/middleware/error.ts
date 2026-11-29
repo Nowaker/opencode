@@ -1,5 +1,6 @@
 import { NamedError } from "@opencode-ai/core/util/error"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { SqlErrorMessage } from "@/session/sql-error"
 import { OwnerSealedError } from "../errors"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
 import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
@@ -39,7 +40,7 @@ export const errorLayer = HttpRouter.middleware<{ handles: unknown }>()((effect)
         Effect.as(
           HttpServerResponse.jsonUnsafe(
             new NamedError.Unknown({
-              message: "Unexpected server error. Check server logs for details.",
+              message: SqlErrorMessage.message(error) ?? "Unexpected server error. Check server logs for details.",
               ref,
             }).toObject(),
             { status: 500 },
