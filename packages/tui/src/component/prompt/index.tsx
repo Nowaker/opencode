@@ -42,7 +42,7 @@ import { useExit } from "../../context/exit"
 import { expandPromptInputPastedText, realignPromptInputMentions } from "../../prompt/mention"
 import { parseSlashHead } from "../../prompt/parse"
 import { createStore, produce, unwrap } from "solid-js/store"
-import { emptyPrompt, usePromptHistory, type PromptInfo, type PromptPartRef } from "../../prompt/history"
+import { emptyPrompt, usePromptHistory, type PromptFile, type PromptInfo, type PromptPartRef } from "../../prompt/history"
 import { captureDraft, registerComposer, saveDraft, savePendingInput, takeDraft } from "./draft-stash"
 import { createDraftObservation } from "./observation"
 import { PromptTextarea, type PendingInput } from "./textarea"
@@ -76,6 +76,16 @@ import { useInteractivity } from "../../context/interactivity"
 import { abbreviateHome } from "../../runtime"
 import { Slot } from "../../plugin/render"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
+import { SessionID } from "@opencode/schema/session-id"
+import { SessionMessage } from "@opencode/schema/session-message"
+import type {
+  ComposerAdmissionGuard,
+  ComposerAdmissionPart,
+  ComposerAdmissionRelease,
+  ComposerAdmissionRequest,
+  ComposerAdmissionVerdict,
+} from "@opencode/plugin/tui/composer"
+import { DialogConfirm } from "../../ui/dialog-confirm"
 import {
   deduplicatePromptImages,
   preserveMentionlessPromptAttachments,
@@ -175,6 +185,57 @@ function getEditorRangeLabel(selection: EditorSelection["ranges"][number]) {
   if (!hasEditorRangeSelection(selection)) return
   if (selection.selection.start.line === selection.selection.end.line) return `#${selection.selection.start.line}`
   return `#${selection.selection.start.line}-${selection.selection.end.line}`
+}
+
+function admissionParts(input: {
+  editorContext: string | undefined
+  text: string
+  files: readonly Pick<PromptFile, "uri" | "name" | "source">[] | undefined
+  agents: readonly { readonly name: string }[] | undefined
+  skills: readonly { readonly id: string }[] | undefined
+}) {
+  const parts: ComposerAdmissionPart[] = [
+    ...(input.editorContext === undefined ? [] : [{ type: "text" as const, text: input.editorContext, synthetic: true as const }]),
+    { type: "text", text: input.text },
+    ...(input.files ?? []).map((file) => {
+      const mime = /^data:([^;,]+)[;,]/.exec(file.uri)?.[1]
+      return {
+        type: "file" as const,
+        url: file.source?.type === "uri" ? file.source.uri : file.uri,
+        ...(file.name === undefined ? {} : { filename: file.name }),
+        ...(mime === undefined ? {} : { mime }),
+      }
+    }),
+    ...(input.agents ?? []).map((agent) => ({ type: "agent" as const, name: agent.name })),
+    ...(input.skills ?? []).map((skill) => ({ type: "skill" as const, id: skill.id })),
+  ]
+  return Object.freeze(parts.map((part) => Object.freeze(part)))
+}
+
+function admissionKey(request: ComposerAdmissionRequest) {
+  return { sessionID: request.sessionID, messageID: request.messageID }
+}
+
+// "Send anyway" resends only the draft and target the person confirmed.
+function sameAdmission(retry: ComposerAdmissionRequest, next: ComposerAdmissionRequest | undefined) {
+  return (
+    next !== undefined &&
+    next.sessionID === retry.sessionID &&
+    next.newSession === retry.newSession &&
+    JSON.stringify(next.parts) === JSON.stringify(retry.parts)
+  )
+}
+
+function isAdmissionVerdict(value: unknown): value is ComposerAdmissionVerdict {
+  if (typeof value !== "object" || value === null || !("status" in value)) return false
+  return value.status === "allow" || value.status === "duplicate" || value.status === "unavailable"
+}
+
+// The client throws a prompt request's declared error bodies (400/401/404/409/503) as Errors carrying the body's
+// `_tag`: the server answered and refused it. Transport and unexpected-status failures are ClientErrors, an unknown
+// outcome.
+function declaredRejection(error: unknown) {
+  return error instanceof Error && error.name !== "ClientError" && "_tag" in error && typeof error._tag === "string"
 }
 
 function formatEditorContext(selection: EditorSelection) {
@@ -1170,11 +1231,74 @@ export function Prompt(props: PromptProps) {
     if (startup.takeSubmit(stashSessionID)) untrack(() => void submit())
   })
 
+  // A guard that throws, or answers with anything but a verdict (a Promise included), is "unavailable".
+  function askAdmission(
+    guard: ComposerAdmissionGuard | undefined,
+    step: "check" | "claim",
+    request: ComposerAdmissionRequest,
+  ): ComposerAdmissionVerdict & { readonly threw?: true } {
+    if (!guard) return { status: "allow" }
+    try {
+      const verdict: unknown = guard[step](request)
+      if (isAdmissionVerdict(verdict)) return verdict
+      return { status: "unavailable", detail: "The duplicate check gave no answer" }
+    } catch (error) {
+      return { status: "unavailable", detail: errorMessage(error), threw: true }
+    }
+  }
+
+  function releaseAdmission(guard: ComposerAdmissionGuard, event: ComposerAdmissionRelease) {
+    try {
+      guard.release(event)
+    } catch (error) {
+      toast.show({
+        title: "Duplicate check",
+        message: `Could not release the claim on an unsent prompt: ${errorMessage(error)}`,
+        variant: "error",
+      })
+    }
+  }
+
+  // Nothing was sent. Only a first "duplicate" offers the one "Send anyway" retry, bound to the same IDs and draft.
+  function refuseAdmission(
+    verdict: Exclude<ComposerAdmissionVerdict, { status: "allow" }>,
+    request: ComposerAdmissionRequest,
+    delivery: SessionInbox.Delivery,
+    binding: SubmitBinding,
+  ) {
+    const unchanged = "Prompt was not sent; your draft is unchanged."
+    const message = `${verdict.detail ? `${verdict.detail}. ` : ""}${unchanged}`
+    if (verdict.status === "unavailable") {
+      toast.show({ title: "Could not check for a duplicate", message, variant: "error" })
+      return
+    }
+    if (request.allowDuplicate) {
+      toast.show({ title: "Still a duplicate", message, variant: "error" })
+      return
+    }
+    let chosen = false
+    dialog.replace(() => (
+      <DialogConfirm
+        title="Send this prompt again?"
+        message={verdict.detail ?? "This exact prompt was already sent to this session."}
+        label={{ confirm: "send anyway" }}
+        initial="cancel"
+        onConfirm={() => {
+          if (chosen || disposed || input.isDestroyed) return
+          chosen = true
+          // After the dialog has closed, so the retry runs against the composer.
+          queueMicrotask(() => void submit(delivery, binding, undefined, request))
+        }}
+      />
+    ))
+  }
+
   let submitting = false
   async function submit(
     delivery: SessionInbox.Delivery = "steer",
     binding?: SubmitBinding,
     requested?: { readonly captured: SubmitBinding | undefined },
+    retry?: ComposerAdmissionRequest,
   ) {
     if (disabled()) return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
@@ -1189,7 +1313,7 @@ export function Prompt(props: PromptProps) {
     submitIntent.enter()
     submitting = true
     try {
-      return await submitInner(delivery, binding, requested)
+      return await submitInner(delivery, binding, requested, retry)
     } finally {
       submitting = false
     }
@@ -1199,6 +1323,7 @@ export function Prompt(props: PromptProps) {
     delivery: SessionInbox.Delivery,
     binding: SubmitBinding | undefined,
     requested: { readonly captured: SubmitBinding | undefined } | undefined,
+    retry: ComposerAdmissionRequest | undefined,
   ) {
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
@@ -1276,6 +1401,54 @@ export function Prompt(props: PromptProps) {
     // snapshot unless the user has started typing something new.
     const currentMode = store.mode
     const entry = { ...store.prompt, mode: currentMode }
+
+    // The admission guard sees plain prompts only. A guarded new session gets its ID here, so check and claim see the
+    // ID it is then created under; a refusal hands an ID taken from the arguments back unused.
+    const guarded =
+      Boolean(trimmed) &&
+      currentMode !== "shell" &&
+      !(slashHead && isCommand) &&
+      (retry !== undefined || promptRef.admission.current !== undefined)
+    const takenSessionID = guarded && !props.sessionID ? args.takeNewSessionID() : undefined
+    const admissionSessionID = guarded
+      ? (props.sessionID ?? retry?.sessionID ?? takenSessionID ?? SessionID.create())
+      : undefined
+    const mintedSessionID = props.sessionID ? undefined : admissionSessionID
+    const argsSessionID = takenSessionID === mintedSessionID ? takenSessionID : undefined
+    if (takenSessionID !== undefined && argsSessionID === undefined) args.restoreNewSessionID(takenSessionID)
+    const giveBackSessionID = () => {
+      if (argsSessionID !== undefined) args.restoreNewSessionID(argsSessionID)
+    }
+    const admissionRequest: ComposerAdmissionRequest | undefined =
+      admissionSessionID === undefined
+        ? undefined
+        : Object.freeze({
+            sessionID: admissionSessionID,
+            messageID: retry?.messageID ?? SessionMessage.ID.create(),
+            parts: admissionParts({
+              editorContext: pendingEditorSelection && formatEditorContext(pendingEditorSelection),
+              text: inputText,
+              files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
+              agents: entry.agents,
+              skills: entry.skills,
+            }),
+            allowDuplicate: retry !== undefined,
+            ...(mintedSessionID === undefined ? {} : { newSession: true as const }),
+          })
+    if (retry && !sameAdmission(retry, admissionRequest)) {
+      giveBackSessionID()
+      toast.show({ message: "The prompt changed, so it was not sent", variant: "warning" })
+      return false
+    }
+    if (admissionRequest && !retry) {
+      const verdict = askAdmission(promptRef.admission.current, "check", admissionRequest)
+      if (verdict.status !== "allow") {
+        giveBackSessionID()
+        refuseAdmission(verdict, admissionRequest, delivery, chosen)
+        return false
+      }
+    }
+
     if (trimmed) {
       resetComposer()
       props.onSubmit?.()
@@ -1301,6 +1474,29 @@ export function Prompt(props: PromptProps) {
         },
       )
     }
+    // The claim is held from here until the prompt is stored; it is released only on definite evidence it was not.
+    let claimedBy: ComposerAdmissionGuard | undefined
+    const claimAdmission = () => {
+      if (!admissionRequest) return true
+      const guard = promptRef.admission.current
+      const verdict = askAdmission(guard, "claim", admissionRequest)
+      if (verdict.status === "allow") {
+        claimedBy = guard
+        return true
+      }
+      if (guard && verdict.threw)
+        releaseAdmission(guard, { ...admissionKey(admissionRequest), reason: "not_dispatched" })
+      restoreEntry()
+      giveBackSessionID()
+      if (finishMoveProgress) move.finishSubmit()
+      refuseAdmission(verdict, admissionRequest, delivery, chosen)
+      return false
+    }
+    const unclaim = (reason: ComposerAdmissionRelease["reason"]) => {
+      const guard = claimedBy
+      claimedBy = undefined
+      if (guard && admissionRequest) releaseAdmission(guard, { ...admissionKey(admissionRequest), reason })
+    }
 
     const variant = chosen.variant
     let sessionID = props.sessionID
@@ -1312,6 +1508,7 @@ export function Prompt(props: PromptProps) {
       const directory = await move.getDirectory()
       if (move.pending() && !directory) {
         restoreEntry()
+        giveBackSessionID()
         return false
       }
       finishMoveProgress = Boolean(move.progress())
@@ -1319,12 +1516,14 @@ export function Prompt(props: PromptProps) {
       // route (launch cwd, inherited session location, or picked project) and updated
       // by /cd before a session exists.
       const location = currentLocation.ref ?? data.location.default()
+      if (!claimAdmission()) return false
 
       // Optimistic create: the data layer mints the ID client-side and admits
       // a local session record synchronously, so the navigation below happens
       // immediately — enter feels sent even while the create round-trip is in
       // flight. Sends against the new session gate on the request.
-      const newSessionID = args.takeNewSessionID()
+      const newSessionID = mintedSessionID ?? args.takeNewSessionID()
+      const restorableSessionID = mintedSessionID === undefined ? newSessionID : argsSessionID
       const created = data.session.create({
         id: newSessionID,
         location: directory ? { directory } : location,
@@ -1335,7 +1534,8 @@ export function Prompt(props: PromptProps) {
           variant,
         },
       })
-      if (newSessionID !== undefined) created.request.catch(() => args.restoreNewSessionID(newSessionID))
+      if (restorableSessionID !== undefined)
+        created.request.catch(() => args.restoreNewSessionID(restorableSessionID))
       sessionID = created.id
       session = data.session.get(created.id)
       newSession = {
@@ -1426,15 +1626,22 @@ export function Prompt(props: PromptProps) {
       )
     } else {
       move.startSubmit()
-      if (!(await attempt("Failed to prepare session", prepareAgent))) return true
+      if (!(await attempt("Failed to prepare session", prepareAgent))) {
+        unclaim("not_dispatched")
+        return true
+      }
       // Revert must settle before optimistic admission: its committed echo
       // splices every local row at or after the boundary, which would include
       // a freshly admitted prompt.
       if (
         session?.revert &&
         !(await attempt("Failed to commit revert", () => client.api.session.revert.commit({ sessionID: target })))
-      )
+      ) {
+        unclaim("not_dispatched")
         return false
+      }
+      // A new session claimed before it was created; an existing one claims here, after every await of its preparation.
+      if (!newSession && !claimAdmission()) return false
       if (pendingEditorSelection) {
         // Keep editor context hidden while admitting it before the corresponding user prompt.
         const send = () =>
@@ -1446,15 +1653,21 @@ export function Prompt(props: PromptProps) {
         // Fold into the setup gate so the context still admits before the
         // user prompt once the session exists.
         if (newSession) newSession.gate = newSession.gate.then(send)
-        else if (!(await attempt("Failed to send editor context", send))) return false
+        else if (!(await attempt("Failed to send editor context", send))) {
+          unclaim("not_dispatched")
+          return false
+        }
       }
       // The data layer admits optimistically: the prompt renders immediately
       // and rolls back if the server rejects it, so submission does not wait
       // on the network. On rejection the row is already rolled back; restore
       // the composer unless the user has started typing something new.
+      // Set once the prompt request is about to be sent: a failure before it means the prompt was never dispatched.
+      let dispatched = false
       data.session
         .prompt({
           sessionID: target,
+          id: admissionRequest?.messageID,
           text: inputText,
           files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
           agents: entry.agents,
@@ -1464,9 +1677,16 @@ export function Prompt(props: PromptProps) {
           // Commit the captured selection after earlier admissions, including
           // compaction setup. Cached state may still precede their SSE echoes;
           // the server makes an unchanged selection a no-op.
-          prepare: commitModel,
+          prepare: async () => {
+            await commitModel()
+            dispatched = true
+          },
         })
-        .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to send prompt", error)))
+        .catch((error) => {
+          if (!dispatched) unclaim("not_dispatched")
+          else if (declaredRejection(error)) unclaim("rejected")
+          return newSession ? newSession.recover(error) : fail("Failed to send prompt", error)
+        })
       if (pendingEditorSelection) editor.markSelectionSent()
     }
 

@@ -1,4 +1,4 @@
-import type { Composer, ComposerObservation } from "@opencode/plugin/tui/composer"
+import type { Composer, ComposerAdmissionGuard, ComposerObservation } from "@opencode/plugin/tui/composer"
 import {
   createComputed,
   createRoot,
@@ -15,6 +15,7 @@ import { isDeepEqual } from "remeda"
 export function createComposerApi(
   read: () => ComposerObservation,
   lifetime: { readonly owner: Owner | null; readonly owned: Dispose[] },
+  admission: { register(guard: ComposerAdmissionGuard): () => void },
 ): Composer {
   const [active, setActive] = createSignal(true)
   const subscriptions = new Set<() => void>()
@@ -47,6 +48,16 @@ export function createComposerApi(
         })
         return dispose
       }, caller ?? lifetime.owner)
+    },
+    registerAdmissionGuard(guard) {
+      if (!active()) return () => {}
+      const unregister = admission.register(guard)
+      const dispose = () => {
+        if (!subscriptions.delete(dispose)) return
+        unregister()
+      }
+      subscriptions.add(dispose)
+      return dispose
     },
   }
 }

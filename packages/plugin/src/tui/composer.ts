@@ -49,4 +49,74 @@ export interface Composer {
    * the subscription. A retained API reports disposed after its lifetime ends.
    */
   subscribe(listener: (observation: ComposerObservation) => void): () => void
+  /**
+   * Guards the plain prompts a person sends from the final composer (Enter or submit, steer or queue), including the
+   * first prompt of a new session. Shell mode, slash commands and blank Enter are not guarded. One guard per TUI: a
+   * later registration replaces it, and each idempotent disposer removes only its own guard. Plugin deactivation
+   * disposes it too. Optional on older hosts.
+   */
+  registerAdmissionGuard?(guard: ComposerAdmissionGuard): () => void
+}
+
+/**
+ * One outgoing part, in send order: an optional leading editor-context text part (`synthetic: true`), the typed text
+ * with pastes expanded exactly as sent, then files, agents and skills. A file's `url` is the uri it is sent with;
+ * `mime` is present only for `data:` URLs.
+ */
+export type ComposerAdmissionPart =
+  | { readonly type: "text"; readonly text: string; readonly synthetic?: true }
+  | { readonly type: "file"; readonly url: string; readonly filename?: string; readonly mime?: string }
+  | { readonly type: "agent"; readonly name: string }
+  | { readonly type: "skill"; readonly id: string }
+
+export type ComposerAdmissionRequest = {
+  readonly sessionID: string
+  /** The exact ID the prompt is sent under. Check, claim, release and the "Send anyway" retry all reuse it. */
+  readonly messageID: string
+  /** A frozen copy. */
+  readonly parts: readonly ComposerAdmissionPart[]
+  /** `true` only on the one retry after the person chose "Send anyway". */
+  readonly allowDuplicate: boolean
+  /**
+   * Present only when this prompt creates `sessionID`: the host minted that ID and creates the session under it only
+   * after `claim` allows, so it is not stored during `check` or `claim`. A refusal creates no session.
+   */
+  readonly newSession?: true
+}
+
+/**
+ * `duplicate`: the same prompt is already known for this session; `detail` is shown in the dialog.
+ * `unavailable`: the guard cannot decide; nothing is sent and no "Send anyway" is offered.
+ * A guard that throws or answers with anything else (a Promise included) counts as `unavailable`.
+ */
+export type ComposerAdmissionVerdict =
+  | { readonly status: "allow" }
+  | { readonly status: "duplicate"; readonly detail?: string }
+  | { readonly status: "unavailable"; readonly detail?: string }
+
+export type ComposerAdmissionRelease = {
+  readonly sessionID: string
+  readonly messageID: string
+  /**
+   * `not_dispatched`: claimed, but the prompt request never ran (preparation or session creation failed, or the
+   * claim threw). `rejected`: the server answered the prompt request with a declared error. A transport error or
+   * any other unknown outcome is never released.
+   */
+  readonly reason: "not_dispatched" | "rejected"
+}
+
+/** Every callback runs synchronously on the input thread. */
+export type ComposerAdmissionGuard = {
+  /**
+   * Read-only. Runs before the draft clears and before any request. `duplicate` opens a dialog focused on Cancel,
+   * with "Send anyway"; nothing is sent until the person chooses.
+   */
+  check(request: ComposerAdmissionRequest): ComposerAdmissionVerdict
+  /**
+   * The atomic claim, immediately before the prompt (and its editor context) is handed to the transport. Anything
+   * but `allow` sends nothing; `duplicate` opens the dialog once, and its retry reuses `messageID`.
+   */
+  claim(request: ComposerAdmissionRequest): ComposerAdmissionVerdict
+  /** Only after `claim` allowed, and only with definite evidence the message was not stored. */
+  release(event: ComposerAdmissionRelease): void
 }

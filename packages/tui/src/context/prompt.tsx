@@ -1,6 +1,6 @@
 import { createSimpleContext } from "./helper"
 import type { PromptRef } from "../component/prompt"
-import type { ComposerObservation } from "@opencode/plugin/tui/composer"
+import type { ComposerAdmissionGuard, ComposerObservation } from "@opencode/plugin/tui/composer"
 import { createSignal, onCleanup } from "solid-js"
 import { mountedComposer } from "../component/prompt/draft-stash"
 import { useRoute } from "./route"
@@ -12,8 +12,22 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
     const [active, setActive] = createSignal(true)
     onCleanup(() => setActive(false))
     let current: PromptRef | undefined
+    // Wrapped so a disposer removes only its own registration, even when the same guard is registered again.
+    let admission: { readonly guard: ComposerAdmissionGuard } | undefined
 
     return {
+      admission: {
+        get current() {
+          return admission?.guard
+        },
+        register(guard: ComposerAdmissionGuard) {
+          const entry = { guard }
+          admission = entry
+          return () => {
+            if (admission === entry) admission = undefined
+          }
+        },
+      },
       get current() {
         return current
       },

@@ -14,6 +14,8 @@ export type DialogConfirmProps = {
     confirm?: string
     cancel?: string
   }
+  /** The button Enter picks when the dialog opens. Use "cancel" where a held or repeated Enter must not confirm. */
+  initial?: "confirm" | "cancel"
 }
 
 const keys = ["cancel", "confirm"] as const
@@ -23,7 +25,7 @@ export function DialogConfirm(props: DialogConfirmProps) {
   const theme = useTheme().surface("dialog")
   const newDesigns = useNewDesigns()
   const [store, setStore] = createStore({
-    active: "confirm" as "confirm" | "cancel",
+    active: props.initial ?? ("confirm" as "confirm" | "cancel"),
   })
 
   const choose = (key: "confirm" | "cancel") => {

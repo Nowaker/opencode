@@ -24,6 +24,20 @@ const observation: ComposerObservation = ctx.ui.composer?.current() ?? {
 }
 ```
 
+## TUI admission guard
+
+`ctx.ui.composer?.registerAdmissionGuard?.(guard)` lets a plugin refuse a duplicate prompt before it is sent. Both `composer` and the method are optional; older hosts lack them. One guard is active per TUI: a later registration replaces it, the returned disposer is idempotent and removes only its own registration, and plugin deactivation disposes it.
+
+It guards plain prompts a person sends from the final composer with Enter or submit (steer or queue), including the prompt that creates a new session. Shell mode, slash commands, exit words and blank Enter are not guarded.
+
+Every callback is synchronous and receives a frozen `ComposerAdmissionRequest`: `sessionID`, the exact `messageID` the prompt is sent under, `parts` in send order, `allowDuplicate`, and `newSession: true` when the host minted `sessionID` and creates the session only after `claim` allows. `parts` are an optional leading editor-context `{ type: "text", text, synthetic: true }`, the typed text with pastes expanded as sent, then `{ type: "file", url, filename?, mime? }` (`mime` only for `data:` URLs), `{ type: "agent", name }` and `{ type: "skill", id }`.
+
+- `check` runs before the draft clears and before any request. `duplicate` opens a "Send this prompt again?" dialog focused on Cancel; "Send anyway" retries once with the same IDs and `allowDuplicate: true`, calling `claim` but not `check`, only while the composer still holds the same draft. `unavailable` shows an error toast and sends nothing.
+- `claim` runs immediately before the prompt is handed to the transport (for a new session, before it is created). Anything but `allow` sends nothing and restores the draft.
+- `release` follows an allowed `claim` only with definite evidence: `not_dispatched` when the prompt request never ran, `rejected` when the server answered it with a declared error. Transport errors and unknown outcomes keep the claim.
+
+A guard that throws or returns anything but a verdict (a Promise included) counts as `unavailable`; a throwing `claim` is also released as `not_dispatched`.
+
 ## Packaging And Runtime `effect`
 
 When the OpenCode CLI loads server or TUI plugins, it resolves imports of `effect`, exported `effect/*` subpaths, and `@opencode/plugin` entrypoints (including imports from dependencies inside a plugin's `node_modules`) to the host's runtime module instances so fibers, loggers, and `Schema` parsers share one copy.

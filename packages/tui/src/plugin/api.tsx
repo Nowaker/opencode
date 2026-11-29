@@ -241,7 +241,11 @@ export function createPluginContext(input: {
       memory: (key, options) => host.storage.memory(`plugin.${input.id}.${key}`, options),
     },
     ui: {
-      composer: createComposerApi(() => host.prompt.observe(), { owner: host.owner, owned: input.owned }),
+      composer: createComposerApi(
+        () => host.prompt.observe(),
+        { owner: host.owner, owned: input.owned },
+        host.prompt.admission,
+      ),
       dialog: dialogApi,
       toast: toastApi,
       format: {

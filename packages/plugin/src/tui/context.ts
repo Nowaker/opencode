@@ -29,7 +29,16 @@ import type { JSX } from "@opentui/solid"
 import type { Store } from "solid-js/store"
 import type { Composer } from "./composer.js"
 
-export type { Composer, ComposerDraft, ComposerObservation } from "./composer.js"
+export type {
+  Composer,
+  ComposerAdmissionGuard,
+  ComposerAdmissionPart,
+  ComposerAdmissionRelease,
+  ComposerAdmissionRequest,
+  ComposerAdmissionVerdict,
+  ComposerDraft,
+  ComposerObservation,
+} from "./composer.js"
 
 export interface Storage {
   /**

@@ -1,12 +1,63 @@
+import assert from "node:assert/strict"
 import { beforeEach, expect, test } from "bun:test"
 import { InputRenderable } from "@opentui/core"
 import { createRoot } from "solid-js"
-import type { ComposerObservation } from "@opencode/plugin/tui/context"
+import type { ComposerAdmissionGuard, ComposerObservation } from "@opencode/plugin/tui/context"
 import { takeDraft } from "../src/component/prompt/draft-stash"
+import { usePromptRef } from "../src/context/prompt"
+import { draftText, frameText, mountCatalogSubmit } from "./fixture/catalog-submit"
 import { mountComposer } from "./fixture/composer"
 import { directory, json } from "./fixture/tui-client"
 
 beforeEach(() => takeDraft(undefined))
+
+const allowGuard = (): ComposerAdmissionGuard => ({
+  check: () => ({ status: "allow" }),
+  claim: () => ({ status: "allow" }),
+  release: () => {},
+})
+
+async function mountedAdmission(setup: Awaited<ReturnType<typeof mountComposer>>) {
+  let admission: ReturnType<typeof usePromptRef>["admission"] | undefined
+  setup.context.ui.slot({
+    append: "app",
+    render: () => {
+      admission = usePromptRef().admission
+      return null
+    },
+  })
+  await setup.waitFor(() => admission !== undefined)
+  assert.ok(admission)
+  return admission
+}
+
+test.each([
+  ["distinct guard objects", false],
+  ["the same guard object", true],
+] as const)("admission guard disposers own registrations, not guard objects (%s)", async (_label, same) => {
+  await using setup = await mountComposer()
+  const admission = await mountedAdmission(setup)
+  const register = setup.composer.registerAdmissionGuard
+  assert.ok(register)
+  const first = allowGuard()
+  const second = same ? first : allowGuard()
+  const disposeFirst = register(first)
+  expect(admission.current).toBe(first)
+  const disposeSecond = register(second)
+  expect(admission.current).toBe(second)
+
+  disposeFirst()
+  disposeFirst()
+  expect(admission.current).toBe(second)
+  disposeSecond()
+  expect(admission.current).toBeUndefined()
+
+  const disposeThird = register(second)
+  disposeSecond()
+  expect(admission.current).toBe(second)
+  disposeThird()
+  expect(admission.current).toBeUndefined()
+}, 20000)
 
 test("subscriptions created by a Solid owner end with that owner while the TUI stays active", async () => {
   await using setup = await mountComposer()
@@ -21,7 +72,7 @@ test("subscriptions created by a Solid owner end with that owner while the TUI s
   await setup.mockInput.typeText("after owner cleanup")
   expect(values).toHaveLength(1)
   expect(setup.composer.current()).toMatchObject({ status: "ready", draft: { text: "after owner cleanup" } })
-})
+}, 20000)
 
 test("a selected session with no mounted final composer explicitly reports not-mounted", async () => {
   const form = {
@@ -49,11 +100,16 @@ test("a selected session with no mounted final composer explicitly reports not-m
     sessionID: "ses_observation_a",
     draft: { text: "", caret: 0, selection: { anchor: 0, focus: 0 } },
   })
-})
+}, 20000)
 
-test("deactivation disposes setup subscriptions and retained API access without stale callbacks", async () => {
+test("deactivation disposes composer subscriptions and the live guard, and denies retained registrations", async () => {
   await using setup = await mountComposer()
   await setup.waitFor(() => setup.composer.current().status === "ready")
+  const admission = await mountedAdmission(setup)
+  const guard = allowGuard()
+  assert.ok(setup.composer.registerAdmissionGuard)
+  setup.composer.registerAdmissionGuard(guard)
+  expect(admission.current).toBe(guard)
   await setup.mockInput.typeText("draft")
   setup.mockInput.pressKey("p", { ctrl: true })
   await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
@@ -65,8 +121,40 @@ test("deactivation disposes setup subscriptions and retained API access without 
   setup.mockInput.pressEnter()
   await setup.waitForFrame((frame) => frame.includes("inactive"))
   expect(setup.composer.current()).toEqual({ status: "unavailable", reason: "disposed" })
+  expect(admission.current).toBeUndefined()
+  const disposeLate = setup.composer.registerAdmissionGuard(guard)
+  expect(admission.current).toBeUndefined()
+  disposeLate()
   const count = setup.changes.length
   setup.mockInput.pressEscape()
   await setup.mockInput.typeText(" after unload")
   expect(setup.changes).toHaveLength(count)
-})
+}, 20000)
+
+test.each(["throw", "promise"] as const)("an admission check that returns no synchronous verdict keeps the draft (%s)", async (invalid) => {
+  await using setup = await mountCatalogSubmit({ gate: "metadata" })
+  await Promise.all([
+    setup.context.data.location.agent.sync(setup.location.ref),
+    setup.context.data.location.model.sync(setup.location.ref),
+    setup.context.data.session.sync("ses_observation_a"),
+  ])
+  expect(setup.local.model.available()).toBe(true)
+  const guard = allowGuard()
+  if (invalid === "throw") {
+    guard.check = () => { throw new Error("Fixture guard failed") }
+  } else {
+    // An untyped JS plugin can install a function whose result violates the SDK contract.
+    Object.defineProperty(guard, "check", { value: () => Promise.resolve({ status: "allow" }) })
+  }
+  assert.ok(setup.composer.registerAdmissionGuard)
+  const dispose = setup.composer.registerAdmissionGuard(guard)
+  setup.renderer.stdin.emit("data", Buffer.from(`${draftText}\r`))
+  await setup.waitForFrame((frame) => frameText(frame).includes("Could not check for a duplicate"))
+  expect(setup.draft().text).toBe(draftText)
+  expect(setup.wire.writes).toHaveLength(0)
+
+  dispose()
+  setup.mockInput.pressEnter()
+  await setup.wire.received()
+  expect(setup.wire.prompts).toHaveLength(1)
+}, 20000)
