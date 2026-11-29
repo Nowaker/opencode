@@ -197,7 +197,14 @@ unix("disposing clears the zone immediately and never reconnects", async () => {
   using receiver = connect(resident)
   const peer = await receiver.peer
   await sendZone(peer, "Asia/Tokyo")
-  const closed = once(peer, "close")
+  // Stopping drops the socket with this frame still unread, which on Linux resets the stream: the
+  // peer may see ECONNRESET before it closes. Any other socket error still fails the test.
+  const closed = new Promise<void>((resolve, reject) => {
+    peer.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ECONNRESET") reject(error)
+    })
+    peer.once("close", () => resolve())
+  })
   peer.write('{"timeZone":"America/New_York"}\n')
 
   receiver.stop()
