@@ -145,4 +145,5 @@ contention without replaying tools, model calls, or non-idempotent callbacks.
 - 2026-10-11 [`ses_ed5f9f826ffeno6fI51rL96d5Q`](../sessions/2026-10-11-upstream-v1-19.md) -
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
-
+- 2026-11-29 [`ses_dd86b9228ffesvXuWbx8UJqZJ7`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_dd86b9228ffesvXuWbx8UJqZJ7): extend the existing acquisition-only recovery to v1 todo replacement, pause mutations, and project initialization and write bookkeeping. Terminal SQLite `BUSY` errors in the v1 turn and HTTP paths identify the lock and give manual recovery guidance; SQL failures never enter provider retry. See [session record](../sessions/2026-11-29-sqlite-write-acquisition.md). Landed as merge `2ff8874a82` on `dev-nowaker`.
+- No new retry policy, no change to the 5-second native busy timeout or the ~60-second acquisition budget, and no replay of a transaction callback, COMMIT, observers, a provider stream, or a tool. The instrumentation in `WriteHold` still reports long holds from the writer side. A slow autocommit statement's duration includes any waiting it did before acquiring the lock.
