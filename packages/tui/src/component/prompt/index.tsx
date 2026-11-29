@@ -1257,6 +1257,7 @@ export function Prompt(props: PromptProps) {
       produce((draft) => {
         const newMap = new Map<number, number>()
         const newParts: typeof draft.prompt.parts = []
+        let orderChanged = false
 
         for (const extmark of allExtmarks) {
           const partIndex = draft.extmarkToPartIndex.get(extmark.id)
@@ -1274,13 +1275,15 @@ export function Prompt(props: PromptProps) {
                 part.source.text.end = extmark.end
               }
               newMap.set(extmark.id, newParts.length)
+              if (partIndex !== newParts.length) orderChanged = true
               newParts.push(part)
             }
           }
         }
 
         draft.extmarkToPartIndex = newMap
-        draft.prompt.parts = newParts
+        // A delayed content event can be the editor acknowledging a replacement we already recorded.
+        if (orderChanged || newParts.length !== draft.prompt.parts.length) draft.prompt.parts = newParts
       }),
     )
   }
