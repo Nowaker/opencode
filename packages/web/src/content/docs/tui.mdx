@@ -124,6 +124,7 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | Session title | Top of the session sidebar | Renames the session (`/rename`) |
 | Session ID | Below the session title in the sidebar | Copies the ID |
 | Message ID (`msg_...`) | Message footers, when [`footer.message_id`](#footer) shows them | Copies the ID |
+| A time written in text | Underlined times the agent, a tool, a question or a notice wrote, shown on your clock. See [Times in text](#times-in-text) | Opens what was written: the original text, the instant in UTC, your time and timezone, how long ago, and whether the date was taken from the message |
 | An ID in the transcript | Text the agent or a tool wrote: a session or message ID, any other prefixed ID such as `prt_...`, or a tool call ID after a `callID:` label | Copies the ID, unless a plugin handles it (see below) |
 | An MCP server | MCP section of the session sidebar | Connects or disconnects that server, as `/mcps` does, without opening the dialog. The dot shows `⋯` until the server answers. |
 | A modified file | Modified Files section of the session sidebar | Opens the diff viewer (`/diff`) at that file |
@@ -833,6 +834,17 @@ With a supported Vibeterm attachment, these timestamps and the "today" cutoff us
 | `time` | `a`    | `am` or `pm`              |
 
 Uppercase `MM` is always the month and lowercase `mm` the minute. Each part accepts only its own tokens, so a time written as `HH:MM:SS` is rejected rather than shown with the month in place of the minute. Any other letter must be put in brackets: `h[h]mm` writes `2h20`. Digits, spaces and punctuation are written as they are.
+
+#### Times in text
+
+A time written with its timezone in what the agent, a tool, a question or a notice wrote, such as `2026-11-29T05:57Z`, `2026-11-28 23:57-06:00` or `05:57Z`, is shown underlined on your clock, in the viewer's timezone described above. A time from today shows the time and the timezone's short name (`11:57 PM CST`); an older or later one shows the date, then the time, both per `datetime_format`. Times update at midnight and when the viewer's timezone changes.
+
+- A time written without a date, such as `05:57Z`, takes the UTC date of the message or tool result it appears in. Where no write time is recorded, such as session titles, it stays as written; a full date and time is still converted.
+- Inline code, fenced code, link addresses, paths, URLs and `*_local` provenance fields keep the time as written. So does shell, file and search output, which is data rather than prose.
+- A time whose written copy cannot be matched to exactly one place on screen stays as written rather than guessing.
+- Copying from the TUI, by dragging, copy on select or `ctrl+c`, gives back the text as written. A time selected only in part is copied whole.
+- Your terminal's own selection, such as `shift`+drag or a selection made while mouse reporting is off, reads the screen and copies the time as shown. OpenCode cannot see or change that copy.
+- Click a time to see what was written. A click on an ID still acts on the ID.
 
 ### Tool output
 

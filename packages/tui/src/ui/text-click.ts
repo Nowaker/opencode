@@ -9,6 +9,8 @@ export function transcriptClick(input: {
   sessionID: string
   enabled: () => boolean
   run: TuiTextClickHandler
+  // Takes a click before the plugins do, as a click on a written time does.
+  time?: (event: MouseEvent) => boolean
 }) {
   let press: { x: number; y: number; target: MouseEvent["target"] } | undefined
   return {
@@ -22,9 +24,15 @@ export function transcriptClick(input: {
       const start = press
       press = undefined
       if (!plainLeft(event) || start?.x !== event.x || start.y !== event.y) return false
-      if (!input.enabled() || input.renderer.getSelection()?.getSelectedText()) return false
+      if (input.renderer.getSelection()?.getSelectedText()) return false
       const target = event.target
       if (!target || target !== start.target) return false
+      if (input.time?.(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        return true
+      }
+      if (!input.enabled()) return false
       const cells = input.renderer.currentRenderBuffer
       const left = Math.max(0, target.x)
       const right = Math.min(cells.width, target.x + target.width)
@@ -83,7 +91,8 @@ function renderedRow(cells: CliRenderer["currentRenderBuffer"], y: number, bound
   return text
 }
 
-function logicalText(target: MouseEvent["target"], event: MouseEvent) {
+// The logical line under a pointer in a text renderable, its index and the clicked cell within it.
+export function logicalText(target: MouseEvent["target"], event: { x: number; y: number }) {
   if (!(target instanceof TextBufferRenderable)) return
   const row = event.y - target.y + target.scrollY
   const info = target.lineInfo
@@ -94,5 +103,5 @@ function logicalText(target: MouseEvent["target"], event: MouseEvent) {
   if (source === undefined || start === undefined || offset === undefined || cell >= info.lineWidthCols[row]) return
   const text = target.plainText.split("\n")[source]
   if (text === undefined) return
-  return { text, column: offset - start + cell }
+  return { text, line: source, column: offset - start + cell }
 }

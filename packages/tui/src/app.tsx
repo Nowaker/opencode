@@ -27,6 +27,7 @@ import {
 } from "solid-js"
 import { TuiPathsProvider, TuiStartupProvider, TuiTerminalEnvironmentProvider, useTuiStartup } from "./context/runtime"
 import { DialogProvider, useDialog } from "./ui/dialog"
+import { DialogAlert } from "./ui/dialog-alert"
 import { DialogProvider as DialogProviderList } from "./component/dialog-provider"
 import { ErrorComponent } from "./component/error-component"
 import { PluginRouteMissing } from "./component/plugin-route-missing"
@@ -76,6 +77,7 @@ import { TuiConfigProvider, useTuiConfig, type TuiConfig } from "./config"
 import { createTuiApiAdapters } from "./plugin/adapters"
 import { copyText, onClick } from "./ui/click"
 import { createClickHandlers, createIdClick, idUnder } from "./ui/id-click"
+import { describe as describeTime, timeUnder } from "./ui/in-text-time"
 import type { TuiTextClickEvent } from "@opencode-ai/plugin/tui"
 import { createDirectoryClick, DirectoryClickContext } from "./ui/directory-click"
 import { createTuiApi } from "./plugin/api"
@@ -437,7 +439,13 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   const idClick = onClick((evt: MouseEvent) => {
     if (dialog.stack.length > 0) return false
     const found = idUnder(renderer.currentRenderBuffer, evt)
-    if (!found) return false
+    if (!found) {
+      // A written time outside the transcript (a question, a notice) says what it was.
+      const time = timeUnder(evt, true)
+      if (!time) return false
+      void DialogAlert.show(dialog, "Time", describeTime(time, Date.now(), tuiConfig.datetime_format))
+      return true
+    }
     const sessionID = route.data.type === "session" ? route.data.sessionID : undefined
     const ours =
       found.value === sessionID || (sessionID && sync.data.message[sessionID]?.some((x) => x.id === found.value))

@@ -42,6 +42,52 @@ export function todayTimeOrDateFirst(input: number, format?: DateTimeFormat): st
   return `${date(input, format)} ${time(input, format)}`
 }
 
+// A time someone wrote in text, on the viewer's clock: the time and its zone on the viewer's day,
+// otherwise the date and the time. Seconds, and up to three fraction digits, show as precisely as
+// they were written, unless `datetime_format.time` is set: that pattern says what a time shows.
+export function inTextTime(input: number, format?: DateTimeFormat, fractionDigits?: number): string {
+  const shown = writtenTime(input, format, fractionDigits)
+  if (isToday(input)) return `${shown} ${zoneName(input)}`
+  return `${date(input, format)} ${shown}`
+}
+
+// The time of day of a written time: `time`, or with `fractionDigits` (0 to 3) the time with its
+// seconds and that many fraction digits in the runtime locale.
+export function writtenTime(input: number, format?: DateTimeFormat, fractionDigits?: number): string {
+  if (format?.time || fractionDigits === undefined) return time(input, format)
+  return precise(input, fractionDigits)
+}
+
+const preciseFormats = new Map<string, Intl.DateTimeFormat>()
+
+function precise(input: number, digits: number) {
+  const zone = viewerTimeZone()
+  const key = `${zone ?? ""}|${digits}`
+  let format = preciseFormats.get(key)
+  if (!format) {
+    format = new Intl.DateTimeFormat(undefined, {
+      timeZone: zone,
+      hour: "numeric",
+      minute: "2-digit",
+      second: "2-digit",
+      ...(digits > 0 ? { fractionalSecondDigits: Math.min(3, digits) as 1 | 2 | 3 } : {}),
+    })
+    preciseFormats.set(key, format)
+  }
+  return format.format(input)
+}
+
+let zoneNames: { zone: string | undefined; format: Intl.DateTimeFormat } | undefined
+
+// The short name of the viewer's zone at an instant (`CST`, or `GMT-6` where the locale has no
+// abbreviation).
+export function zoneName(input: number): string {
+  const zone = viewerTimeZone()
+  if (!zoneNames || zoneNames.zone !== zone)
+    zoneNames = { zone, format: new Intl.DateTimeFormat(undefined, { timeZone: zone, timeZoneName: "short" }) }
+  return zoneNames.format.formatToParts(input).find((part) => part.type === "timeZoneName")?.value ?? ""
+}
+
 // Day.js tokens: MM is the month and mm the minute; text in [brackets] is printed as is.
 const PATTERN_TOKENS = /\[([^\]]*)\]|YYYY|YY|MM|M|DD|D|HH|H|hh|h|mm|m|ss|s|A|a/g
 
