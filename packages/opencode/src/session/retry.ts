@@ -1,3 +1,4 @@
+import { SqliteFailure } from "@opencode-ai/core/database/sqlite-error"
 import type { NamedError } from "@opencode-ai/core/util/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Cause, Clock, Duration, Effect, Schedule } from "effect"
@@ -187,6 +188,8 @@ export function policy(opts: {
 }) {
   return Schedule.fromStepWithMetadata(
     Effect.succeed((meta: Schedule.InputMetadata<unknown>) => {
+      // A storage failure may happen after the model or a tool already ran.
+      if (SqliteFailure.unwrap(meta.input)) return Cause.done(meta.attempt)
       const error = opts.parse(meta.input)
       const retry = retryable(error, opts.provider)
       if (!retry) return Cause.done(meta.attempt)

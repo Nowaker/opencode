@@ -8,6 +8,7 @@ import os from "os"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "./message-v2"
+import { SqlErrorMessage } from "./sql-error"
 import { SessionRevert } from "./revert"
 import { Session } from "./session"
 import { Agent } from "../agent/agent"
@@ -1453,7 +1454,9 @@ const layer = Layer.effect(
             yield* Effect.logError("send now failed", { sessionID, cause })
             yield* events.publish(Session.Event.Error, {
               sessionID,
-              error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
+              error: new NamedError.Unknown({
+                message: SqlErrorMessage.message(Cause.squash(cause)) ?? Cause.pretty(cause),
+              }).toObject(),
             })
           }),
         ),
@@ -2073,7 +2076,10 @@ const layer = Layer.effect(
             }
             yield* Deferred.fail(
               accepted,
-              new AdmissionRejected({ message: error instanceof Error ? error.message : Cause.pretty(exit.cause) }),
+              new AdmissionRejected({
+                message:
+                  SqlErrorMessage.message(error) ?? (error instanceof Error ? error.message : Cause.pretty(exit.cause)),
+              }),
             )
           }),
         ),

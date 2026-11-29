@@ -14,6 +14,7 @@ import { Provider } from "@/provider/provider"
 import { SessionCompaction } from "@/session/compaction"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "@/session/message-v2"
+import { SqlErrorMessage } from "@/session/sql-error"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
@@ -411,11 +412,14 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         Effect.onError((cause) => Deferred.failCause(admission, Cause.die(Cause.squash(cause)))),
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
-            if (Cause.squash(cause) instanceof SessionArchive.Error) return
+            const error = Cause.squash(cause)
+            if (error instanceof SessionArchive.Error) return
             yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
             yield* events.publish(Session.Event.Error, {
               sessionID: ctx.params.sessionID,
-              error: new NamedError.Unknown({ message: Cause.pretty(cause) }).toObject(),
+              error: new NamedError.Unknown({
+                message: SqlErrorMessage.message(error) ?? Cause.pretty(cause),
+              }).toObject(),
             })
           }),
         ),

@@ -20,7 +20,10 @@ export function message(error: unknown) {
       ? ": database table is locked"
       : ""
   const code = failure.nativeCode ? `; ${failure.nativeCode}${explanation}` : ""
-  return `${operation} (${failure.reason}${code})`
+  const guidance = failure.retryAcquisition
+    ? ". Wait for the database writer to finish, then check what was saved before you retry."
+    : ""
+  return `${operation} (${failure.reason}${code})${guidance}`
 }
 
 export * as SqlErrorMessage from "./sql-error"

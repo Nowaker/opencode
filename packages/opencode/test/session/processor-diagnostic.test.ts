@@ -44,17 +44,24 @@ for (const phase of ["acquire", "body", "finalize", "after_commit", "untracked",
   const failure = phase === "ordinary"
     ? new Error(privateText)
     : new EffectDrizzleQueryError({ query: "private query", params: [privateText], cause: Cause.fail(error) })
+  let dispatches = 0
   const root = LayerNode.group([SessionProcessor.node, Provider.node, Session.node, SessionStatus.node])
   const env = LayerNode.compile(root, [
     [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
     [SessionSummary.node, Layer.mock(SessionSummary.Service, { summarize: () => Effect.void })],
-    [LLM.node, Layer.mock(LLM.Service, { stream: () => Stream.fail(failure) })],
+    [LLM.node, Layer.mock(LLM.Service, {
+      stream: () => Stream.unwrap(Effect.sync(() => {
+        dispatches++
+        return Stream.fail(failure)
+      })),
+    })],
   ])
   const it = testEffect(env)
 
   it.instance(`processor halt preserves bounded diagnostics for ${phase} failures`, () => {
     const messages: unknown[] = []
     return Effect.gen(function* () {
+      dispatches = 0
       const instance = yield* TestInstance
       const session = yield* Session.Service
       const provider = yield* Provider.Service
@@ -85,6 +92,7 @@ for (const phase of ["acquire", "body", "finalize", "after_commit", "untracked",
       ])))
 
       expect(result).toBe("stop")
+      expect(dispatches).toBe(1)
       expect((yield* status.get(chat.id)).type).toBe("idle")
       expect(handle.message.error?.name).toBe("UnknownError")
       if (tracked) expect(JSON.stringify(handle.message.error)).not.toContain(privateText)
