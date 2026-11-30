@@ -13,6 +13,7 @@ import {
   type InTextTime,
 } from "../../src/ui/in-text-time"
 import { LocalizedText } from "../../src/ui/localized-text"
+import { collapseHeadTail } from "../../src/util/collapse-tool-output"
 import * as Selection from "../../src/util/selection"
 import { setViewerTimeZone } from "../../src/util/viewer-time-zone"
 
@@ -265,4 +266,27 @@ test("the exit summary's title shows dated times on the viewer's clock and keeps
     title: "A long title about the deploy at…",
     written: "A long title about the deploy at…",
   })
+})
+
+test("a collapsed preview converts only the times it shows whole", async () => {
+  const output = "05:57Z ok\nmiddle one\nmiddle two\nFinished 2026-11-28 09:45Z"
+  // The tail keeps the last nine characters, cutting the written date off its time.
+  const preview = collapseHeadTail(output, 1, 3, 27)
+  expect(preview).toBe("05:57Z ok\n(2 more lines)\n28 09:45Z")
+  // Read alone, the cut reads as a bare 09:45Z on the message's date: another instant.
+  expect(localizeText(preview, createdAt, format).text).toBe("2026-11-28 23:57 ok\n(2 more lines)\n28 03:45 CST")
+  const app = await testRender(
+    () => <LocalizedText text={preview} source={output} createdAt={createdAt} format={format} />,
+    { width: 40, height: 4 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame().split("\n").map((row) => row.trimEnd()).slice(0, 3)).toEqual([
+      "2026-11-28 23:57 ok",
+      "(2 more lines)",
+      "28 09:45Z",
+    ])
+  } finally {
+    app.renderer.destroy()
+  }
 })

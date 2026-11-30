@@ -61,11 +61,16 @@ export type Segment = { readonly text: string; readonly time?: InTextTime }
 
 // Plain text as segments to draw, with the times on the viewer's clock, and where each shows.
 export function localizeText(text: string, createdAt?: number, format?: DateTimeFormat) {
+  return localizeShown(text, locate(text, text, createdAt), format)
+}
+
+// `text` as segments with the times `found` in it (see `locate`) on the viewer's clock.
+export function localizeShown(text: string, found: readonly ShownTime[], format?: DateTimeFormat) {
   const segments: Segment[] = []
   const spans: ShownTime[] = []
   let at = 0
   let length = 0
-  for (const item of locate(text, text, createdAt)) {
+  for (const item of found) {
     if (item.start > at) {
       segments.push({ text: text.slice(at, item.start) })
       length += item.start - at
