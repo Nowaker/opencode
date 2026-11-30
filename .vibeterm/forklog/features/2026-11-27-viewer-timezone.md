@@ -46,3 +46,4 @@ TBD - requested through the coordinator (ses_ef8235798ffejGr4sa22eXmVNv); the TU
 | Workday | Event |
 |---|---|
 | 2026-11-27 | Accepted and merged as `b99651797b` |
+| 2026-11-30 | In-text times: assistant/system prose, questions, notices and titles show embedded timestamps on the viewer's clock (branch `in-text-times` `3e0ddfa207`, 10 commits by [`ses_dda490044ffeGYO4QV1PjOKiK5`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_dda490044ffeGYO4QV1PjOKiK5), independently reviewed by [`ses_dd6c89043ffex2LP8NHFfH4yye`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_dd6c89043ffex2LP8NHFfH4yye)); merged as `2934425d5b`. Evidence on hania-arch: real TUI PTY witness 1/0, 109/0 broader, final 16/0 plus full TUI typecheck. Typed prompts, code, whole JSON, stored rows and exports stay raw. Companion branches: Tools `in-text-times`, Portal `feat/in-text-times`, chat bridge `main-nowaker` `02b3748`. |
