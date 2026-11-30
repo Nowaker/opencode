@@ -10,7 +10,8 @@ import { copyText, onClick } from "../../ui/click"
 import { idUnder } from "../../ui/id-click"
 import { useToast } from "../../ui/toast"
 import { yamlSegments } from "../../util/message-blocks"
-import { provenanceView, splitVibetermHead } from "../../util/vibeterm-provenance"
+import { isAutomatedVtCall, isTransportVtCall } from "../../util/content-class/deliveries"
+import { parseProvenanceBlock, provenanceView, splitVibetermHead } from "../../util/vibeterm-provenance"
 
 // What the session-wide toggle last chose, and the sections opened or closed one at a time since, by
 // text part ID. They last until opencode exits.
@@ -66,6 +67,33 @@ export function vibetermHead(parts: Part[]) {
       body: full.body === split.body ? undefined : full.body,
     },
   }
+}
+
+const BLOCK = /\[vibeterm_metadata\]\r?\n[\s\S]*?\r?\n\[\/vibeterm_metadata\]/g
+
+// What wrote a delivery: the `call:` of its opening block, else its `source:`, as Tools' transcript
+// readers take it. A transport (a prompt relayed through vibeterm-api) passes on to the block it
+// carries, when the head holds one.
+function deliveryCall(head: VibetermHead) {
+  let call: string | undefined
+  for (const block of (head.full?.head ?? head.head).match(BLOCK) ?? []) {
+    const entries = parseProvenanceBlock(block) ?? []
+    const found =
+      entries.find((entry) => entry.key === "call" && entry.value.kind === "scalar") ??
+      entries.find((entry) => entry.key === "source" && entry.value.kind === "scalar")
+    if (found?.value.kind !== "scalar") break
+    call = found.value.value
+    if (!isTransportVtCall(call)) break
+  }
+  return call
+}
+
+// Whether a delivery is one of Vibeterm's machine deliveries (a hand-off, a scheduled wake-up, a
+// tool's notice), per the shared list. A person's answer or paste, and any call the list does not
+// know, is not.
+export function machineDelivery(head: VibetermHead) {
+  const call = deliveryCall(head)
+  return call !== undefined && isAutomatedVtCall(call)
 }
 
 // The top of a delivered message: its Vibeterm fields with the tag lines hidden, under a bar in the

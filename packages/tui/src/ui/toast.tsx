@@ -4,17 +4,23 @@ import { useTheme } from "../context/theme"
 import { useTerminalDimensions } from "@opentui/solid"
 import { SplitBorder } from "./border"
 import { TextAttributes } from "@opentui/core"
+import { useTuiConfig } from "../config"
+import { LocalizedText } from "./localized-text"
 export type ToastOptions = {
   title?: string
   message: string
   variant: "info" | "success" | "warning" | "error"
   duration: number
+  // When the text was written, dating a bare time in it (`05:57Z`): the time it was shown, unless the
+  // caller knows when the text it relays was written.
+  createdAt: number
 }
-type ToastInput = Omit<ToastOptions, "duration"> & { duration?: number }
+type ToastInput = Omit<ToastOptions, "duration" | "createdAt"> & { duration?: number; createdAt?: number }
 
 export function Toast() {
   const toast = useToast()
   const { theme } = useTheme()
+  const tuiConfig = useTuiConfig()
   const dimensions = useTerminalDimensions()
 
   return (
@@ -37,13 +43,25 @@ export function Toast() {
           customBorderChars={SplitBorder.customBorderChars}
         >
           <Show when={current().title}>
-            <text attributes={TextAttributes.BOLD} marginBottom={1} fg={theme.text}>
-              {current().title}
-            </text>
+            {(title) => (
+              <LocalizedText
+                attributes={TextAttributes.BOLD}
+                marginBottom={1}
+                fg={theme.text}
+                text={title()}
+                createdAt={current().createdAt}
+                format={tuiConfig.datetime_format}
+              />
+            )}
           </Show>
-          <text fg={theme.text} wrapMode="word" width="100%">
-            {current().message}
-          </text>
+          <LocalizedText
+            fg={theme.text}
+            wrapMode="word"
+            width="100%"
+            text={current().message}
+            createdAt={current().createdAt}
+            format={tuiConfig.datetime_format}
+          />
         </box>
       )}
     </Show>
@@ -59,7 +77,7 @@ function init() {
 
   const toast = {
     show(options: ToastInput) {
-      const toastOptions = { ...options, duration: options.duration ?? 5000 }
+      const toastOptions = { ...options, duration: options.duration ?? 5000, createdAt: options.createdAt ?? Date.now() }
       setStore("currentToast", toastOptions)
       if (timeoutHandle) clearTimeout(timeoutHandle)
       timeoutHandle = setTimeout(() => {

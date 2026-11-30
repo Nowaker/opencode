@@ -4,14 +4,16 @@ import {
   ScrollBoxRenderable,
   TextAttributes,
   type KeyEvent,
+  type MouseEvent,
   type Renderable,
+  type TextRenderable,
 } from "@opentui/core"
 import type { Binding } from "@opentui/keymap"
 import { useTheme, selectedForeground } from "../context/theme"
 import { entries, filter, flatMap, groupBy, pipe } from "remeda"
 import { batch, createEffect, createMemo, createSignal, For, Show, type JSX, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
-import { useTerminalDimensions } from "@opentui/solid"
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import * as fuzzysort from "fuzzysort"
 import { isDeepEqual } from "remeda"
 import { useDialog, type DialogContext } from "./dialog"
@@ -19,6 +21,8 @@ import { Locale } from "../util/locale"
 import { getScrollAcceleration } from "../util/scroll"
 import { useTuiConfig } from "../config"
 import { formatKeyBindings, useBindings, useKeymapSelector } from "../keymap"
+import { DialogAlert } from "./dialog-alert"
+import { describe, localizeText, record, timeUnder, type ShownTime } from "./in-text-time"
 
 export interface DialogSelectProps<T> {
   title: string
@@ -71,6 +75,9 @@ export interface DialogSelectOption<T = any> {
   footer?: JSX.Element | string
   titleWidth?: number
   truncateTitle?: boolean | "left"
+  // Draws the times written in `title` on the viewer's clock; `title` stays as written for the filter
+  // and the actions, a copy of the row gives it back, and a click on a time says what it was.
+  localizeTitle?: boolean
   category?: string
   categoryView?: JSX.Element
   disabled?: boolean
@@ -92,6 +99,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   type VisibleAction = (Action & { label: string }) | FooterHint
 
   const dialog = useDialog()
+  const renderer = useRenderer()
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -656,8 +664,16 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                             setStore("input", "mouse")
                             setFocusedAction(undefined)
                           }}
-                          onMouseUp={() => {
+                          onMouseUp={(event: MouseEvent) => {
                             if (props.locked) return
+                            // A time in the row says what it was instead of choosing the row; the app's own
+                            // time click stands down while a dialog is open.
+                            const time = timeUnder(event, true)
+                            if (time) {
+                              if (renderer.getSelection()?.getSelectedText()) return
+                              void DialogAlert.show(dialog, "Time", describe(time, Date.now(), tuiConfig.datetime_format))
+                              return
+                            }
                             option.onSelect?.(dialog)
                             props.onSelect?.(option)
                           }}
@@ -699,6 +715,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                               footer={flatten() ? (option.category ?? option.footer) : option.footer}
                               titleWidth={option.titleWidth}
                               truncateTitle={option.truncateTitle}
+                              localizeTitle={option.localizeTitle}
                               description={option.description !== category ? option.description : undefined}
                               active={active()}
                               current={current()}
@@ -750,11 +767,41 @@ function Option(props: {
   footer?: JSX.Element | string
   titleWidth?: number
   truncateTitle?: boolean | "left"
+  localizeTitle?: boolean
   gutter?: () => JSX.Element
   onMouseOver?: () => void
 }) {
   const { theme } = useTheme()
+  const tuiConfig = useTuiConfig()
   const fg = selectedForeground(theme)
+  const truncated = (title: string) =>
+    props.truncateTitle === false
+      ? title
+      : props.truncateTitle === "left"
+        ? Locale.truncateLeft(title, props.titleWidth ?? 61)
+        : Locale.truncate(title, props.titleWidth ?? 61)
+  // The title with its times on the viewer's clock, truncated as any title is; a time the ellipsis cuts
+  // into still shows what is left of it and copies whole.
+  const shown = createMemo(() => {
+    if (!props.localizeTitle) return
+    const local = localizeText(props.title, undefined, tuiConfig.datetime_format)
+    const text = truncated(local.text)
+    if (text === local.text) return { text, spans: local.spans }
+    const left = props.truncateTitle === "left"
+    const from = left ? local.text.length - text.length + 1 : 0
+    const to = left ? local.text.length : text.length - 1
+    const shift = left ? 1 - from : 0
+    const spans = local.spans
+      .filter((span) => span.end > from && span.start < to)
+      .map((span) => ({ ...span, start: Math.max(span.start, from) + shift, end: Math.min(span.end, to) + shift }))
+    return { text, spans }
+  })
+  let target: TextRenderable | undefined
+  createEffect(() => {
+    const title = shown()
+    if (!title || !target) return
+    record(target, title.text + (props.description ? ` ${props.description}` : ""), title.spans)
+  })
   const text = createMemo(() => {
     if (props.active && !props.muted) return fg
     if (props.muted && (props.active || props.current)) return theme.textMuted
@@ -781,13 +828,16 @@ function Option(props: {
         overflow="hidden"
         wrapMode="none"
         paddingLeft={3}
+        ref={(renderable: TextRenderable) => (target = renderable)}
       >
         {props.titleView ??
-          (props.truncateTitle === false
-            ? props.title
-            : props.truncateTitle === "left"
-              ? Locale.truncateLeft(props.title, props.titleWidth ?? 61)
-              : Locale.truncate(props.title, props.titleWidth ?? 61))}
+          (shown() ? (
+            <For each={segments(shown()!.text, shown()!.spans)}>
+              {(segment) => (segment.time ? <u>{segment.text}</u> : <span>{segment.text}</span>)}
+            </For>
+          ) : (
+            truncated(props.title)
+          ))}
         <Show when={props.description}>
           <span style={{ fg: props.active && !props.muted ? fg : theme.textMuted }}> {props.description}</span>
         </Show>
@@ -799,4 +849,17 @@ function Option(props: {
       </Show>
     </>
   )
+}
+
+// The pieces of `text` to draw, each shown time marked.
+function segments(text: string, spans: readonly ShownTime[]) {
+  const out: { text: string; time?: boolean }[] = []
+  let at = 0
+  for (const span of spans) {
+    if (span.start > at) out.push({ text: text.slice(at, span.start) })
+    out.push({ text: text.slice(span.start, span.end), time: true })
+    at = span.end
+  }
+  if (at < text.length) out.push({ text: text.slice(at) })
+  return out
 }

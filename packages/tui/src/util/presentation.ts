@@ -26,12 +26,14 @@ function wordmark(pad = "") {
   })
 }
 
-export function sessionEpilogue(input: { title: string; sessionID?: string }) {
+// `written` is the title as written, shown under it when the title shows its times converted.
+export function sessionEpilogue(input: { title: string; written?: string; sessionID?: string }) {
   const weak = (text: string) => `${dim}${text.padEnd(10, " ")}${reset}`
   return [
     ...wordmark("  "),
     "",
     `  ${weak("Session")}${bold}${input.title}${reset}`,
+    ...(input.written ? [`  ${weak("Written")}${input.written}`] : []),
     `  ${weak("Continue")}${bold}opencode -s ${input.sessionID}${reset}`,
     "",
   ].join("\n")

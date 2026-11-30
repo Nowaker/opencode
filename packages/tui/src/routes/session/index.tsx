@@ -94,6 +94,7 @@ import {
   provenanceExpanded,
   setProvenance,
   toggleAllProvenance,
+  machineDelivery,
   vibetermHead,
   VibetermSection,
 } from "./provenance"
@@ -165,6 +166,17 @@ import { LocationProvider } from "../../context/location"
 import { TuiLayout } from "../../layout"
 import { cellText, idUnder, markOwnIds } from "../../ui/id-click"
 import { transcriptClick } from "../../ui/text-click"
+import {
+  describe as describeTime,
+  localizeChunks,
+  localizeTitle,
+  record,
+  timeUnder,
+  type ShownTime,
+} from "../../ui/in-text-time"
+import { localizeMarkdown } from "../../ui/in-text-time-markdown"
+import { LocalizedText } from "../../ui/localized-text"
+import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
 import { onClick } from "../../ui/click"
@@ -314,8 +326,8 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
   })
 
   createEffect(() => {
-    const title = Locale.truncate(session()?.title ?? "", 50)
-    setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
+    const title = localizeTitle(session()?.title ?? "", 50, tuiConfig.datetime_format)
+    setEpilogue(sessionEpilogue({ ...title, sessionID: session()?.id }))
   })
   onCleanup(() => setEpilogue())
   const children = createMemo(() => {
@@ -601,6 +613,13 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     sessionID: route.sessionID,
     enabled: () => props.textClicks.active && dialog.stack.length === 0,
     run: props.textClicks.run,
+    time: (event) => {
+      if (dialog.stack.length > 0 || idUnder(renderer.currentRenderBuffer, event)) return false
+      const time = timeUnder(event, true)
+      if (!time) return false
+      void DialogAlert.show(dialog, "Time", describeTime(time, Date.now(), tuiConfig.datetime_format))
+      return true
+    },
   })
 
   event.on("session.status", (evt) => {
@@ -2027,6 +2046,13 @@ function UserMessage(props: {
   const shown = createMemo(() => ctx.filter()[TranscriptFilter.userKind(props.parts)].shown)
   const head = createMemo(() => vibetermHead(props.parts))
   const body = createMemo(() => head()?.body ?? text())
+  // Times convert only in what no person typed: a notice opencode or a plugin wrote, an approved
+  // action's outcome, or one of Vibeterm's machine deliveries. A typed prompt, a person's answer or
+  // paste, and a delivery the shared list does not know, stay exactly as written.
+  const written = createMemo(() => {
+    const found = head()
+    return !prompt() || props.parts.some(isReceipt) || (found !== undefined && machineDelivery(found))
+  })
 
   return (
     <>
@@ -2060,7 +2086,7 @@ function UserMessage(props: {
               flexShrink={0}
             >
               <Show when={body()}>
-                <UserText text={body()} />
+                <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} />
               </Show>
               <Show when={files().length}>
                 <box
@@ -2344,10 +2370,9 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   // layout never shifts. Click to open the full markdown block, click to close.
   const [expanded, setExpanded] = createSignal(false)
 
-  const content = createMemo(() => {
-    // OpenRouter encrypts some reasoning blocks; drop the placeholder.
-    return props.part.text.replace("[REDACTED]", "").trim()
-  })
+  // OpenRouter encrypts some reasoning blocks; drop the placeholder.
+  const written = createMemo(() => props.part.text.replace("[REDACTED]", ""))
+  const content = createMemo(() => written().trim())
   const opaque = createMemo(() => !content() && Boolean(props.part.metadata))
   // Reasoning is finalized when the server sets `time.end` (see processor.ts).
   // Flips independently of the parent message completing.
@@ -2359,6 +2384,12 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   })
   const summary = createMemo(() => reasoningSummary(content()))
   const syntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
+  // A body under a title is drawn with its own indentation; one without is drawn trimmed.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => (summary().title === null ? written() : undefined),
+  })
 
   const toggle = () => {
     if (!inMinimal() || opaque()) return
@@ -2397,6 +2428,7 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
         <Show when={!opaque() && (!inMinimal() || expanded()) && summary().body}>
           <box paddingLeft={inMinimal() ? 2 : 0} marginTop={1}>
             <code
+              ref={times.ref}
               filetype="markdown"
               drawUnstyledText={false}
               streaming={true}
@@ -2453,6 +2485,13 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   const ctx = use()
   const { theme, syntax } = useTheme()
   const text = createMemo(() => props.part.text.trim())
+  // Times are read in the text as written: the trim drops indentation that makes a first line code,
+  // and blocks alone cannot tell the whole text is one JSON document.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => props.part.text,
+  })
   return (
     <Show when={text()}>
       <box
@@ -2464,9 +2503,18 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
       >
         <Show
           when={text().length <= TRANSCRIPT_MARKDOWN_LIMIT}
-          fallback={<text fg={theme.markdownText}>{text()}</text>}
+          fallback={
+            <LocalizedText
+              fg={theme.markdownText}
+              text={text()}
+              source={props.part.text}
+              createdAt={props.message.time.created}
+              format={ctx.tui.datetime_format}
+            />
+          }
         >
           <markdown
+            ref={times.ref}
             syntaxStyle={syntax()}
             streaming={true}
             internalBlockMode="top-level"
@@ -2660,11 +2708,21 @@ function GenericTool(props: ToolProps) {
     if (toolOutputSetting(ctx.tui.syntax?.tool_output, props.tool) === "none") return
     return genericOutputModel(output())
   })
+  // Prose a tool wrote shows its times on the viewer's clock; data keeps them as written, whatever
+  // `syntax` colors. Times are read in the whole output as written, untrimmed, so a collapsed preview
+  // is judged as what it previews and an indented first line stays code. A tool records when the call
+  // finished, not when its text was written, so a bare time stays as written.
+  const prose = createMemo(() => (outputShown() && !genericOutputIsData(output()) ? props.output : undefined))
   const outputView = () => (
     <Show
       when={yamlOutput()}
       fallback={
-        <Show when={language()} fallback={<FileOutput model={fileModel()} shown={limited()} />}>
+        <Show
+          when={language()}
+          fallback={
+            <FileOutput model={fileModel()} shown={limited()} prose={prose()} />
+          }
+        >
           {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} />}
         </Show>
       }
@@ -2871,11 +2929,22 @@ function shiftHighlights(highlights: SimpleHighlight[], start: number, end: numb
   })
 }
 
-// `shown` colored by `model` when there is one, else plain.
-function FileOutput(props: { model: FileOutputModel | undefined; shown: string }) {
+// `shown` colored by `model` when there is one, else plain. Plain output given as `prose`, the whole
+// output `shown` previews, shows the times written with a date in it on the viewer's clock.
+function FileOutput(props: { model: FileOutputModel | undefined; shown: string; prose?: string }) {
   const { theme } = useTheme()
+  const ctx = use()
   return (
-    <Show when={props.model} fallback={<text fg={theme.text}>{props.shown}</text>}>
+    <Show
+      when={props.model}
+      fallback={
+        <Show when={props.prose} fallback={<text fg={theme.text}>{props.shown}</text>}>
+          {(prose) => (
+            <LocalizedText fg={theme.text} text={props.shown} source={prose()} format={ctx.tui.datetime_format} />
+          )}
+        </Show>
+      }
+    >
       {(model) => <FileOutputText model={model()} shown={props.shown} />}
     </Show>
   )
@@ -2884,7 +2953,8 @@ function FileOutput(props: { model: FileOutputModel | undefined; shown: string }
 // What the user wrote, with `syntax.user_messages` colored as markdown and the blocks of
 // `syntax.blocks` and plugins drawn by their formatter, in the same non-red palette as tool code.
 // The colors land on the typed characters, so the text wraps as it does plain.
-function UserText(props: { text: string }) {
+// `createdAt`, when given, converts the times in the text to the viewer's clock, dating a bare one.
+function UserText(props: { text: string; createdAt?: number }) {
   const ctx = use()
   const { theme, toolSyntax } = useTheme()
   const pluginRuntime = usePluginRuntime()
@@ -2923,7 +2993,13 @@ function UserText(props: { text: string }) {
     if (!result || result.segments !== segments()) return
     return messageChunks(props.text, result.segments, result.highlights, theme, toolSyntax())
   })
-  return <StyledOutput content={props.text} chunks={chunks()} fg={theme.text} />
+  const local = createMemo(() => {
+    if (props.createdAt === undefined) return
+    const base = chunks() ?? [{ __isChunk: true as const, text: props.text, fg: theme.text }]
+    const result = localizeChunks(base, props.text, props.createdAt, ctx.tui.datetime_format)
+    return result.spans.length > 0 ? result : undefined
+  })
+  return <StyledOutput content={props.text} chunks={local()?.chunks ?? chunks()} times={local()} fg={theme.text} />
 }
 
 // A user message as colored chunks: each text segment by its markdown highlights, each block's
@@ -2954,12 +3030,24 @@ export function messageChunks(
 // One text renderable whose content is the plain text, or the same text as colored chunks, so the
 // colors never change how it wraps. Chunks are set on the renderable rather than drawn as one
 // span each, which keeps a large output a single renderable.
-export function StyledOutput(props: { content: string; chunks?: TextChunk[]; fg: RGBA }) {
+// `times` are the written times the chunks show on the viewer's clock, for copy and click.
+export function StyledOutput(props: {
+  content: string
+  chunks?: TextChunk[]
+  fg: RGBA
+  times?: { text: string; spans: readonly ShownTime[] }
+}) {
   let text: TextRenderable | undefined
+  // Once times were shown, a later text without any clears them, so copy never maps stale spans.
+  let recorded = false
   const content = () => (props.chunks ? new StyledText(props.chunks) : props.content)
   createEffect(() => {
     const value = content()
     if (text) text.content = value
+    if (text && (props.times || recorded)) {
+      recorded = true
+      record(text, props.times?.text ?? "", props.times?.spans ?? [])
+    }
   })
   return (
     <text

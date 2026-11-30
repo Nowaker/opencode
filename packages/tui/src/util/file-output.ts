@@ -386,7 +386,7 @@ function commandWords(segment: string) {
 }
 
 // Output that is a whole JSON document or a diff, whatever printed it.
-function sniffLanguage(output: string) {
+export function sniffLanguage(output: string) {
   if (DIFF_START.test(output)) return "diff"
   return detectOutputLanguage(output)
 }

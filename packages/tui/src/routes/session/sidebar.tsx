@@ -1,6 +1,7 @@
 import { useProject } from "../../context/project"
 import { useSync } from "../../context/sync"
 import { createMemo, createSignal, Show } from "solid-js"
+import { TextAttributes, type MouseEvent } from "@opentui/core"
 import { useTheme } from "../../context/theme"
 import { TuiConfig, useTuiConfig } from "../../config"
 import { useKV } from "../../context/kv"
@@ -13,6 +14,8 @@ import { TuiLayout } from "../../layout"
 import { useOpencodeKeymap } from "../../keymap"
 import { onClick } from "../../ui/click"
 import { markOwnIds } from "../../ui/id-click"
+import { timeUnder } from "../../ui/in-text-time"
+import { LocalizedText } from "../../ui/localized-text"
 
 type KV = Pick<ReturnType<typeof useKV>, "get" | "set">
 type Config = Pick<TuiConfig.Info, "sidebar">
@@ -85,9 +88,18 @@ export function Sidebar(props: { sessionID: string; overlay?: boolean }) {
       share_url={session()!.share?.url}
     >
       <box paddingRight={TuiLayout.Sidebar.titlePaddingRight}>
-        <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("session.rename"))}>
-          <b>{session()!.title}</b>
-        </text>
+        {/* A title records no write time, so only a dated time in it is converted. A click on a time says
+            what it was instead of renaming. */}
+        <LocalizedText
+          fg={theme.text}
+          attributes={TextAttributes.BOLD}
+          text={session()!.title}
+          format={tuiConfig.datetime_format}
+          {...onClick((event: MouseEvent) => {
+            if (timeUnder(event, true)) return
+            keymap.dispatchCommand("session.rename")
+          })}
+        />
         <Show when={showSessionID()}>
           <text ref={markOwnIds} fg={theme.textMuted}>
             {props.sessionID}
