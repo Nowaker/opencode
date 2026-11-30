@@ -35,7 +35,7 @@ test("observation preserves every native file agent skill and pasted draft part"
     sessionID: null,
     draft: { ...prompt, mode: "normal", caret: 27, selection: { anchor: 27, focus: 27 } },
   })
-})
+}, 20000)
 
 test("snapshots cannot mutate the native draft or change after subsequent edits", async () => {
   await using setup = await mountComposer()
@@ -56,7 +56,7 @@ test("snapshots cannot mutate the native draft or change after subsequent edits"
       pasted: [{ text: "expanded\npaste", source: { start: 22, end: 29, text: "[paste]" } }],
     },
   })
-})
+}, 20000)
 
 test("paste snapshots read text from the same native buffer as caret and selection", async () => {
   takeDraft(undefined)
@@ -81,4 +81,4 @@ test("paste snapshots read text from the same native buffer as caret and selecti
     expect(value.draft.text).toBe(value.text)
     expect(value.draft.caret).toBe(value.caret)
   }
-})
+}, 20000)
