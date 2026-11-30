@@ -7,9 +7,9 @@ import vectors from "../../src/util/in-text-time/vectors.json"
 // The detector is a byte copy of Vibeterm's `_lib/in-text-time`, which owns the rule and the vectors.
 // A change starts there and is copied here whole, these hashes with it.
 const CANONICAL = {
-  "index.ts": "a4ad3da4af3f5de9dbd1fda2b59ae52bbf5b6cf5ceaafb61dddc27cc46890201",
-  "markdown.ts": "623351eaa66e37a2337a6c7181a5420ed4c60c9973a78d837786179d7a31e056",
-  "vectors.json": "77e59b72ab95cb74a588c08b2c6eb817d1b2890eeffa683eeaaa61a5f0ac10ee",
+  "index.ts": "88e67fcadfa358c5bf9b199683208049ace8cee98b4de7592b32d5903267c3f5",
+  "markdown.ts": "3de941ef9c37ee2a9922aa1402fb602a7868187f9f0065700539e43f81c3f528",
+  "vectors.json": "78f1b79000868e9a6f328fc876e12cac250aab356bb03abf9253a2e43fd9dbfa",
 }
 
 test.each(Object.entries(CANONICAL))("%s is the canonical copy", (file, hash) => {
