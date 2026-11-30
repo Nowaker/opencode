@@ -2,6 +2,7 @@
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import { PreventSchedulerYield } from "effect/Scheduler"
 import * as Scope from "effect/Scope"
 import type { SqlClient } from "effect/unstable/sql/SqlClient"
 import type { SqlError } from "effect/unstable/sql/SqlError"
@@ -25,6 +26,10 @@ export interface EffectSQLiteQueryEffectHKT extends QueryEffectHKTBase {
 }
 
 export type EffectSQLiteRunResult = readonly never[]
+
+export const PreventTransactionYield = Context.Reference<boolean>("opencode/EffectSQLite/PreventTransactionYield", {
+  defaultValue: () => false,
+})
 
 export interface EffectSQLiteSessionOptions {
   logger: EffectLoggerShape
@@ -140,14 +145,17 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
 
         return connection.pipe(
           Effect.flatMap(([scope, connection]) => {
-            const transaction = this.executeTransactionStatement(
+            // Apply only at the outer SQL boundary; savepoints inherit the runtime setting.
+            const preventYield = id === 0 && Context.get(services, PreventTransactionYield)
+            const transactionContext = preventYield ? Context.add(services, PreventSchedulerYield, true) : services
+            const statements = this.executeTransactionStatement(
               connection,
               id === 0 ? `begin ${config?.behavior ?? "deferred"}` : `savepoint effect_sql_${id}`,
             ).pipe(
               Effect.flatMap(() =>
                 Effect.provideContext(
                   restore(effect),
-                  Context.add(services, this.client.transactionService, [connection, id]),
+                  Context.add(transactionContext, this.client.transactionService, [connection, id]),
                 ).pipe(
                   Effect.exit,
                   Effect.flatMap((exit) => {
@@ -177,6 +185,7 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
               ),
             )
 
+            const transaction = preventYield ? Effect.provideService(statements, PreventSchedulerYield, true) : statements
             return scope === undefined
               ? transaction
               : transaction.pipe(Effect.onExit((exit) => Scope.close(scope, exit)))
