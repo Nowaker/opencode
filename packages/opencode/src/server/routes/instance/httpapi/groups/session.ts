@@ -26,6 +26,7 @@ import {
   ApiNotFoundError,
   AutoSwitchConflict,
   AutoSwitchUnavailable,
+  ConflictError,
   PermissionNotFoundError,
   ProtectedMessageHistoryError,
   PromptAdmissionError,
@@ -34,6 +35,7 @@ import {
   PauseChangedError,
   SessionBusyError,
   SessionArchivedError,
+  SessionTransferPendingError,
   OwnerSealedError,
   ServiceUnavailableError,
 } from "../errors"
@@ -294,7 +296,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, Session.CreateInput],
           success: described(Session.Info, "Successfully created session"),
-          error: HttpApiError.BadRequest,
+          error: [HttpApiError.BadRequest, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.create",
@@ -306,7 +308,14 @@ export const SessionApi = HttpApi.make("session")
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
           success: described(Schema.Boolean, "Successfully deleted session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            SessionTransferPendingError,
+            ConflictError,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.delete",
@@ -332,7 +341,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, ForkPayload],
           success: described(Session.Info, "200"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.fork",
@@ -357,7 +366,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: InitPayload,
           success: described(Schema.Boolean, "200"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.init",
@@ -395,7 +404,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: SummarizePayload,
           success: described(Schema.Boolean, "Summarized session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.summarize",
@@ -408,7 +417,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: PromptPayload,
           success: described(SessionV1.WithParts, "Created message"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.prompt",
@@ -442,7 +451,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: CommandPayload,
           success: described(SessionV1.WithParts, "Created message"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.command",
@@ -462,6 +471,7 @@ export const SessionApi = HttpApi.make("session")
             OwnerSealedError,
             SessionArchivedError,
             ProtectedMessageHistoryError,
+            ConflictError,
           ],
         }).annotateMerge(
           OpenApi.annotations({
@@ -556,7 +566,7 @@ export const SessionApi = HttpApi.make("session")
             Schema.Struct({ sessionID: SessionID, messageIDs: Schema.Array(MessageID) }),
             "The queued messages the new turn reads, oldest first",
           ),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, SendNowRefusedError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, SendNowRefusedError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.sendNow",
@@ -584,7 +594,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, UnpausePayload],
           success: described(SessionPrompt.UnpauseResult, "Unpaused"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, PauseChangedError, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, PauseChangedError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.unpause",

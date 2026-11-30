@@ -24,6 +24,7 @@ function fixture(deps: Partial<Pick<Parameters<typeof createApprovedAction>[0], 
   const action = createApprovedAction({
     signal: lifetime.signal,
     check: async () => undefined,
+    claim: async () => ({ kind: "claimed", release: async () => {} }),
     owner: () => owner,
     hold: (work) => {
       const running = work()

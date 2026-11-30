@@ -8,6 +8,7 @@ import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { Agent } from "@/agent/agent"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { MachineProvenance } from "@/session/machine-provenance"
 
 interface Metadata {
   [key: string]: any
@@ -62,7 +63,7 @@ export interface Def<
   description: string
   parameters: Parameters
   jsonSchema?: JSONSchema7
-  execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
+  execute(args: Schema.Schema.Type<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>, MachineProvenance.ExecutionError>
   formatValidationError?(error: unknown): string
   /** Default time limit in ms (`false`: none) the tool declares for its calls; the user's `tool_timeout.<id>` overrides it. */
   timeout?: number | false
@@ -150,7 +151,11 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
               ...(truncated.truncated && { outputPath: truncated.outputPath }),
             },
           }
-        }).pipe(OwnerQuiescence.activity, Effect.orDie, Effect.withSpan("Tool.execute", { attributes: attrs }))
+        }).pipe(
+          OwnerQuiescence.activity,
+          Effect.catchTag("ToolInvalidArgumentsError", Effect.die),
+          Effect.withSpan("Tool.execute", { attributes: attrs }),
+        )
       }
       return toolInfo
     })

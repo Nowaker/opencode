@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Deferred, Effect, Fiber } from "effect"
+import { Cause, Deferred, Effect, Fiber, Exit } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -13,7 +13,7 @@ import { MachineProvenance } from "@opencode-ai/schema/machine-provenance"
 import { Session } from "@/session/session"
 import { SessionRunState } from "@/session/run-state"
 import { MessageV2 } from "@/session/message-v2"
-import { MessageID } from "@/session/schema"
+import { MessageID, type SessionID } from "@/session/schema"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, MessageV2.node, SessionProjector.node, SessionRunState.node, EventV2.node, Database.node])))
@@ -98,6 +98,193 @@ function identity<A, E, R>(work: Effect.Effect<A, E, R>) {
     }),
   )
 }
+
+function transferredToB(sessionId: SessionID) {
+  return { sessionId, jobId: "job", at: 1, machineId: "machine-B", machine: "B", sourceMachineId: "machine-A", source: "A" }
+}
+
+for (const key of ["transferHome", "transferPending", "transferReplica"] as const) {
+  it.instance(`child creation refuses a parent fenced by ${key} without inserting a child`, () => identity(Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const parent = yield* sessions.create()
+    const home = transferredToB(parent.id)
+    if (key === "transferPending") process.env.VIBETERM_MACHINE_ID = home.machineId
+    yield* db.update(SessionTable).set({ metadata: { vibeterm: { [key]: home } } })
+      .where(eq(SessionTable.id, parent.id)).run()
+
+    const result = yield* Effect.exit(sessions.create({ parentID: parent.id }))
+
+    expect(result._tag).toBe("Failure")
+    if (Exit.isFailure(result)) {
+      expect(Cause.hasFails(result.cause)).toBe(true)
+      expect(Cause.squash(result.cause)).toMatchObject({
+        _tag: key === "transferPending" ? "TransferPending" : "WrongExecutionHome",
+        sessionId: parent.id,
+      })
+    }
+    expect(yield* sessions.children(parent.id)).toEqual([])
+  })))
+}
+
+it.instance("child creation uses the committed local home over a rollback replica and ignores another row's fence", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const moved = yield* sessions.create()
+  const unrelated = yield* sessions.create()
+  const transferReplica = transferredToB(moved.id)
+  const transferHome = { ...transferReplica, machineId: "machine-A", machine: "A" }
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome, transferReplica } } })
+    .where(eq(SessionTable.id, moved.id)).run()
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome: transferReplica } } })
+    .where(eq(SessionTable.id, unrelated.id)).run()
+
+  expect((yield* sessions.create({ parentID: moved.id })).parentID).toBe(moved.id)
+  expect((yield* sessions.create({ parentID: unrelated.id })).parentID).toBe(unrelated.id)
+})))
+
+it.instance("rollback replica survives metadata replacement, fences execution, and is absent on a native fork", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const source = yield* sessions.create()
+  const transferReplica = transferredToB(source.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferReplica, transferHome: { at: 1 } } } })
+    .where(eq(SessionTable.id, source.id)).run()
+
+  yield* sessions.setMetadata({ sessionID: source.id, metadata: { vibeterm: { transferReplica: null } } })
+  const execution = yield* sessions.recordExecution(source.id).pipe(Effect.exit)
+
+  expect(execution._tag).toBe("Failure")
+  if (Exit.isFailure(execution)) expect(Cause.squash(execution.cause)).toMatchObject({ _tag: "WrongExecutionHome" })
+  expect((yield* sessions.get(source.id)).metadata?.vibeterm?.transferReplica).toEqual(transferReplica)
+  const fork = yield* sessions.fork({ sessionID: source.id })
+  expect(fork.metadata?.vibeterm?.transferReplica).toBeUndefined()
+})))
+
+it.instance("transfer home refuses direct runner admission and preserves the last execution", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const runners = yield* SessionRunState.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID: session.id, role: "user", time: { created: 1 }, agent: "build", model })
+  yield* sessions.recordExecution(session.id)
+  const lastExecution = (yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution
+  const transferHome = transferredToB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome, lastExecution } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+  const message = { info, parts: [] }
+  const started = yield* Deferred.make<void>()
+
+  const result = yield* runners.ensureRunning(session.id, Effect.succeed(message),
+    Deferred.succeed(started, undefined).pipe(Effect.as(message))).pipe(Effect.exit)
+
+  expect(Exit.isFailure(result)).toBe(true)
+  if (Exit.isFailure(result)) expect(Cause.squash(result.cause)).toMatchObject({ _tag: "WrongExecutionHome" })
+  expect(yield* Deferred.isDone(started)).toBe(false)
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm).toMatchObject({ lastExecution, transferHome })
+})))
+
+it.instance("transfer home refuses direct restamping without local identity", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  yield* sessions.recordExecution(session.id)
+  const lastExecution = (yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution
+  const transferHome = transferredToB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome, lastExecution } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+  delete process.env.VIBETERM_MACHINE_ID
+
+  const result = yield* sessions.recordExecution(session.id).pipe(Effect.exit)
+
+  expect(Exit.isFailure(result)).toBe(true)
+  if (Exit.isFailure(result)) {
+    expect(Cause.hasFails(result.cause)).toBe(true)
+    expect(Cause.squash(result.cause)).toMatchObject({
+      _tag: "WrongExecutionHome",
+      message: expect.stringContaining("no Vibeterm machine identity"),
+    })
+  }
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm).toMatchObject({ lastExecution, transferHome })
+})))
+
+it.instance("transfer home survives ordinary metadata writes on its current home", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const transferHome = transferredToB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+  process.env.VIBETERM_MACHINE_ID = "machine-B"
+
+  yield* sessions.setMetadata({ sessionID: session.id, metadata: { trace: "next", vibeterm: { transferHome: null } } })
+  yield* sessions.recordExecution(session.id)
+
+  expect((yield* sessions.get(session.id)).metadata).toMatchObject({
+    trace: "next",
+    vibeterm: { transferHome, lastExecution: { machineId: "machine-B" } },
+  })
+})))
+
+it.instance("transfer staging blocks the destination after home is committed until the journal clears it", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const transferHome = transferredToB(session.id)
+  const { sessionId, jobId, machineId, sourceMachineId } = transferHome
+  const transferPending = { sessionId, jobId, machineId, sourceMachineId }
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome, transferPending } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+  process.env.VIBETERM_MACHINE_ID = machineId
+  yield* sessions.setMetadata({ sessionID: session.id, metadata: { vibeterm: { transferPending: null } } })
+
+  const blocked = yield* sessions.recordExecution(session.id).pipe(Effect.exit)
+  expect(Exit.isFailure(blocked)).toBe(true)
+  if (Exit.isFailure(blocked)) {
+    expect(Cause.hasFails(blocked.cause)).toBe(true)
+    expect(Cause.squash(blocked.cause)).toMatchObject({ _tag: "TransferPending" })
+  }
+  const stored = (yield* sessions.get(session.id)).metadata?.vibeterm
+  expect(stored).toMatchObject({ transferHome, transferPending })
+  expect(stored?.lastExecution).toBeUndefined()
+
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+  yield* sessions.recordExecution(session.id)
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution).toMatchObject({ sessionId, machineId })
+})))
+
+it.instance("transfer staging on another machine and malformed transfer home do not block the source", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const { sessionId, jobId, machineId, sourceMachineId } = transferredToB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: {
+    transferHome: { sessionId, jobId, machineId },
+    transferPending: { sessionId, jobId, machineId, sourceMachineId },
+  } } }).where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+
+  yield* sessions.recordExecution(session.id)
+
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution).toMatchObject({ sessionId, machineId: sourceMachineId })
+})))
+
+it.instance("transfer home does not follow a native fork or constrain copied metadata on another row", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const transferHome = transferredToB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome } } })
+    .where(eq(SessionTable.id, session.id)).run().pipe(Effect.orDie)
+
+  const fork = yield* sessions.fork({ sessionID: session.id })
+  expect(fork.metadata?.vibeterm?.transferHome).toBeUndefined()
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome } } })
+    .where(eq(SessionTable.id, fork.id)).run().pipe(Effect.orDie)
+  yield* sessions.recordExecution(fork.id)
+
+  expect((yield* sessions.get(fork.id)).metadata?.vibeterm.lastExecution).toMatchObject({ sessionId: fork.id, machineId: "machine-A" })
+})))
 
 it.instance("preserves creator A through assistant streaming, import and fork on B", () => identity(Effect.gen(function* () {
   const sessions = yield* Session.Service

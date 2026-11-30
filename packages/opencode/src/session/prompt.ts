@@ -82,6 +82,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
+import { MachineProvenance } from "./machine-provenance"
 import { Question } from "@/question"
 import { isRecord } from "@/util/record"
 import { errorMessage } from "@/util/error"
@@ -274,24 +275,22 @@ export interface Interface {
   readonly prompt: (
     input: PromptInput,
     admission?: Deferred.Deferred<void, AdmissionError>,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | SessionArchive.Error | MessageHistoryState.Error>
+  ) => Effect.Effect<SessionV1.WithParts, Image.Error | AdmissionError>
   readonly settleApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["settle"]>>>
   readonly receiptApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["receipt"]>>>
-  readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, MessageHistoryState.Error>
+  readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, FencedRunError>
   readonly shell: (
     input: ShellInput,
-  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | SessionArchive.Error | MessageHistoryState.Error>
-  readonly command: (
-    input: CommandInput,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | SessionArchive.Error | MessageHistoryState.Error>
+  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | SessionArchive.Error | FencedRunError>
+  readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error | AdmissionError>
   readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
   readonly unqueue: (input: {
     sessionID: SessionID
     messageID: MessageID
   }) => Effect.Effect<SessionV1.WithParts, NotQueuedError | NotFoundError | MessageHistoryState.Error>
-  readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | MessageHistoryState.Error>
+  readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, MessageHistoryState.Error>
-  readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | MessageHistoryState.Error>
+  readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
   readonly discard: (
     input: DiscardInput,
   ) => Effect.Effect<DiscardResult, Session.BusyError | SessionPause.ChangedError | MessageHistoryState.Error>
@@ -322,7 +321,9 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
   message: Schema.String,
 }) {}
 
-export type AdmissionError = AdmissionRejected | SessionArchive.Error | MessageHistoryState.Error
+type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
+
+export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
 
 const layer = Layer.effect(
   Service,
@@ -408,7 +409,7 @@ const layer = Layer.effect(
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
-        prompt: (input: PromptInput) => prompt(input).pipe(Effect.catch(Effect.die)),
+        prompt: (input: PromptInput) => prompt(input),
       } satisfies TaskPromptOps
     })
 
@@ -838,6 +839,7 @@ const layer = Layer.effect(
                 stdin: "ignore",
                 forceKillAfter: "3 seconds",
               })
+              yield* sessions.requireExecutionHome(input.sessionID)
               const handle = yield* spawner.spawn(cmd)
               yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
                 Effect.gen(function* () {
@@ -849,7 +851,7 @@ const layer = Layer.effect(
                 }),
               )
               yield* handle.exitCode
-            }).pipe(Effect.scoped, (work) => snapshotWriters.hold(worktree, work), Effect.orDie),
+            }).pipe(Effect.scoped, (work) => snapshotWriters.hold(worktree, work), Effect.catchTag("PlatformError", Effect.die)),
           ).pipe(Effect.exit)
 
           if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause) && !Cause.hasDies(exit.cause)) {
@@ -1398,7 +1400,7 @@ const layer = Layer.effect(
     }
     const runs = new Map<SessionID, Run>()
 
-    const tracked = (sessionID: SessionID, work: Effect.Effect<SessionV1.WithParts>) =>
+    const tracked = (sessionID: SessionID, work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>) =>
       Effect.suspend(() => {
         const run: Run = { started: Date.now(), seen: new Set(), withdrawn: new Set() }
         runs.set(sessionID, run)
@@ -1439,6 +1441,7 @@ const layer = Layer.effect(
     // Starts the turn a waking prompt would have started, over the messages already stored. Nothing is written
     // before the turn's own assistant message, so every queued note keeps its row and ID.
     const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID) {
+      yield* sessions.requireExecutionHome(sessionID)
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
       if (runs.has(sessionID) || (yield* status.get(sessionID)).type !== "idle")
         return yield* new SendNowRefusedError({ sessionID, reason: "busy" })
@@ -1595,6 +1598,7 @@ const layer = Layer.effect(
       const holding = selection && (yield* config.get()).queued_prompts === "turn_end"
       const change = pauses.mutate(input, (current) =>
         Effect.gen(function* () {
+          yield* sessions.requireExecutionHome(input.sessionID)
           if (!current) return []
           if (selection && committed) {
             const run = runs.get(input.sessionID)
@@ -1633,6 +1637,7 @@ const layer = Layer.effect(
             }),
           )).filter((item) => item !== undefined)
           const cleared = [{ sessionID: input.sessionID, pause: current }, ...inherited]
+          for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
           for (const item of cleared) yield* pauses.write(item.sessionID, undefined)
           return cleared
         }),
@@ -2015,11 +2020,7 @@ const layer = Layer.effect(
         if (admission) {
           const outcome = yield* Effect.exit(Deferred.await(pending.admission))
           yield* Deferred.done(admission, outcome)
-          if (Exit.isFailure(outcome)) {
-            const error = Cause.squash(outcome.cause)
-            if (error instanceof MessageHistoryState.Error) return yield* error
-            return yield* Effect.die(error)
-          }
+          if (Exit.isFailure(outcome)) return yield* Effect.failCause(outcome.cause)
         }
         yield* pending.done.await
         return yield* prompt(input, admission)
@@ -2070,7 +2071,7 @@ const layer = Layer.effect(
               yield* Deferred.succeed(accepted, undefined)
               return
             }
-            if (error instanceof SessionArchive.Error) {
+            if (error instanceof SessionArchive.Error || MachineProvenance.isExecutionError(error)) {
               yield* Deferred.fail(accepted, error)
               return
             }
@@ -2109,7 +2110,9 @@ const layer = Layer.effect(
       const paused = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
       // The loop this prompt drives runs the deferred calls before it answers the prompt.
       if (paused && !heldWhilePaused(input))
-        yield* release({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }).pipe(Effect.orDie)
+        yield* release({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }).pipe(
+          Effect.catchTag("PauseChangedError", Effect.die),
+        )
       const { message, held } = yield* createUserMessage(input)
       if (paused && !held && message.info.role === "user" && liftedByRoute(paused, message.info))
         yield* release({
@@ -2145,7 +2148,7 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
-    const runLoop: (sessionID: SessionID) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.run")(
+    const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID) {
         const ctx = yield* InstanceState.context
         let structured: unknown
@@ -2157,6 +2160,7 @@ const layer = Layer.effect(
         let declinedReturn = false
 
         turnLoop: while (true) {
+          yield* sessions.requireExecutionHome(sessionID)
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -3051,7 +3055,7 @@ const layer = Layer.effect(
       },
     )
 
-    const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
+    const loop: Interface["loop"] = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
       // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
@@ -3115,6 +3119,7 @@ const layer = Layer.effect(
                 Effect.catchIf(NotFoundError.isInstance, () => Effect.void),
               )
               if (!session) return { result: ApprovedActionReceiptPart.refuse("session-not-found"), wake: false }
+              yield* MachineProvenance.assertExecutionHome(session)
               if (session.time.archived !== undefined)
                 return { result: ApprovedActionReceiptPart.refuse("archived"), wake: false }
               const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
@@ -3134,8 +3139,10 @@ const layer = Layer.effect(
               const held = yield* hold(sessionID, { info, parts: [part] })
               return { result: { kind: "stored", messageID, partID } as const, wake: !held }
             }).pipe(Effect.provideService(Database.Service, database)),
-          ).pipe(Effect.orDie),
-        )
+          ),
+        ).pipe(Effect.catch((error) => MachineProvenance.isExecutionError(error)
+          ? Effect.succeed({ result: ApprovedActionReceiptPart.refuse("stale-owner"), wake: false })
+          : Effect.die(error)))
 
         if (settled.wake) yield* OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible), scope)
         return settled.result
@@ -3204,6 +3211,7 @@ const layer = Layer.effect(
       if (shellMatches.length > 0) {
         const cfg = yield* config.get()
         const sh = Shell.preferred(cfg.shell)
+        yield* sessions.requireExecutionHome(input.sessionID)
         const results = yield* OwnerQuiescence.promise(() =>
           Promise.all(
             shellMatches.map(async ([, cmd]) => (await Process.text([cmd], { shell: sh, nothrow: true })).text),
@@ -3272,6 +3280,7 @@ const layer = Layer.effect(
 
         const parsed = Command.parseToolCommandArguments(input.arguments ?? "", params)
         const args = parsed.ok ? parsed.args : {}
+        yield* sessions.requireExecutionHome(input.sessionID)
         const output = yield* Effect.gen(function* () {
           if (!parsed.ok) return `error: ${parsed.error}\n\n${Command.toolCommandUsage(input.command, params)}`
           if (def)

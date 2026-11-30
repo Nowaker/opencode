@@ -315,6 +315,118 @@ describe("Session", () => {
     )
   }
 
+  const transfer = {
+    jobId: "fixture-transfer",
+    machineId: "fixture-target",
+    sourceMachineId: "fixture-source",
+  }
+  const targetHome = { ...transfer, at: 1, machine: "target", source: "source" }
+  for (const phase of ["before source flip", "after target commit", "after delete preflight"] as const) {
+    deletion.instance(`remove retains the entire tree when its transfer is held ${phase}`, () =>
+      Effect.gen(function* () {
+        const session = yield* SessionNs.Service
+        const { db } = yield* Database.Service
+        const parent = yield* session.create({})
+        const sibling = yield* session.create({ parentID: parent.id })
+        const branch = yield* session.create({ parentID: parent.id })
+        const leaf = yield* session.create({ parentID: branch.id })
+        const held = phase === "before source flip" ? parent : leaf
+        const message = yield* session.createMessage({
+          id: MessageID.ascending(),
+          sessionID: leaf.id,
+          role: "user",
+          time: { created: 1 },
+          agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") },
+        })
+        const stage = db.update(SessionTable).set({ metadata: { vibeterm: {
+          transferPending: { ...transfer, sessionId: held.id },
+          ...(phase === "after target commit" && { transferHome: { ...targetHome, sessionId: held.id } }),
+        } } }).where(eq(SessionTable.id, held.id)).run().pipe(Effect.asVoid, Effect.orDie)
+        const ids = [parent.id, sibling.id, branch.id, leaf.id]
+
+        if (phase !== "after delete preflight") yield* stage
+        const result = yield* session.remove(parent.id).pipe(
+          Effect.provideService(BeforeRemovalGuard, phase === "after delete preflight" ? stage : undefined),
+          Effect.result,
+        )
+
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "TransferPending", sessionId: held.id, jobId: transfer.jobId },
+        })
+        const remaining = yield* db.select({ id: SessionTable.id }).from(SessionTable)
+          .where(inArray(SessionTable.id, ids)).all()
+        expect(new Set(remaining.map((row) => row.id))).toEqual(new Set(ids))
+        expect((yield* session.messages({ sessionID: leaf.id })).map((item) => item.info.id)).toEqual([message.id])
+      }),
+    )
+  }
+
+  for (const fixture of ["null root", "malformed descendant", "live descendant after preflight"] as const) {
+    deletion.instance(`remove retains the tree with an approved callback claim: ${fixture}`, () =>
+      Effect.gen(function* () {
+        const session = yield* SessionNs.Service
+        const { db } = yield* Database.Service
+        const parent = yield* session.create({})
+        const child = yield* session.create({ parentID: parent.id })
+        const held = fixture === "null root" ? parent : child
+        const claim = {
+          sessionID: held.id,
+          token: crypto.randomUUID(),
+          pid: process.pid,
+          processStartedAt: performance.timeOrigin,
+          claimedAt: Date.now(),
+        }
+        const writeClaim = db.update(SessionTable).set({ metadata: { vibeterm: {
+          approvedCallbackClaim: fixture === "null root" ? null : fixture === "malformed descendant" ? {} : claim,
+        } } }).where(eq(SessionTable.id, held.id)).run().pipe(Effect.asVoid, Effect.orDie)
+        const afterPreflight = fixture === "live descendant after preflight"
+
+        if (!afterPreflight) yield* writeClaim
+        const result = yield* session.remove(parent.id).pipe(
+          Effect.provideService(BeforeRemovalGuard, afterPreflight ? writeClaim : undefined),
+          Effect.result,
+        )
+
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "ApprovedCallbackClaimError", sessionID: held.id },
+        })
+        expect((yield* session.children(parent.id)).map((info) => info.id)).toEqual([child.id])
+        expect((yield* session.get(parent.id)).id).toBe(parent.id)
+        const stored = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+          .where(eq(SessionTable.id, held.id)).get()
+        expect(stored?.metadata?.vibeterm).toEqual({
+          approvedCallbackClaim: fixture === "null root" ? null : fixture === "malformed descendant" ? {} : claim,
+        })
+      }),
+    )
+  }
+
+  it.instance("remove cleans up a released replica tree without requiring execution ownership", () =>
+    Effect.gen(function* () {
+      const session = yield* SessionNs.Service
+      const { db } = yield* Database.Service
+      const root = yield* session.create({})
+      const child = yield* session.create({ parentID: root.id })
+      for (const sessionId of [root.id, child.id]) {
+        yield* db.update(SessionTable).set({ metadata: { vibeterm: {
+          transferReplica: { ...targetHome, sessionId },
+        } } }).where(eq(SessionTable.id, sessionId)).run()
+      }
+      expect(yield* session.requireExecutionHome(root.id).pipe(Effect.result)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "WrongExecutionHome" },
+      })
+
+      yield* session.remove(root.id)
+
+      expect(yield* db.select({ id: SessionTable.id }).from(SessionTable)
+        .where(inArray(SessionTable.id, [root.id, child.id])).all()).toEqual([])
+    }),
+  )
+
   it.instance("persists metadata and copies it on fork by default", () =>
     Effect.gen(function* () {
       const session = yield* SessionNs.Service

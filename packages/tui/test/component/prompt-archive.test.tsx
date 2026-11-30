@@ -115,6 +115,25 @@ test("a copied archive record cannot display another session's note", async () =
   )
 })
 
+test("a transfer conflict restores the prompt and displays the server's refusal", async () => {
+  const draft = "keep this prompt"
+  const message = "This process has no Vibeterm machine identity"
+  await withPrompt(
+    async (rig) => {
+      for (const char of draft) await rig.press(char)
+      await rig.press("\r")
+      await wait(() => rig.frame().includes("no Vibeterm machine identity"))
+      expect(rig.text()).toBe(draft)
+    },
+    {
+      fetch: async (url, request) => {
+        if (!url.pathname.endsWith("/message") || request.method !== "POST") return
+        return json({ _tag: "ConflictError", message, resource: sessionID }, { status: 409 })
+      },
+    },
+  )
+})
+
 test.each([
   { by: { kind: "tui", machine: "desktop" }, label: "you (TUI on desktop)" },
   { by: { kind: "api", client: "portal", instance: "prod", machine: "m4max" }, label: "Portal prod on m4max" },

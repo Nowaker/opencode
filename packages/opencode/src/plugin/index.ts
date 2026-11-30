@@ -168,7 +168,7 @@ const layer = Layer.effect(
         })
         const cfg = yield* config.get()
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })
-        const approvedAction = WorkerApprovedAction.forPlugin({ ctx, bridge, signal: lifetime.signal, sessions, status })
+        const approvedAction = WorkerApprovedAction.forPlugin({ ctx, db, bridge, signal: lifetime.signal, sessions, status })
         const input: PluginInput = {
           promptOrigin: 1,
           ownerQuiescence: OwnerQuiescence.control,

@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs"
 import path from "node:path"
+import type { Database } from "@opencode-ai/core/database/database"
 import { Effect, Option, Schema } from "effect"
 import type {
   ApprovedAction,
@@ -11,7 +12,9 @@ import type { EffectBridge } from "@/effect/bridge"
 import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceActivity } from "@/project/instance-activity"
 import type { InstanceContext } from "@/project/instance-context"
+import { ApprovedCallbackClaim } from "@/session/approved-callback-claim"
 import { AutoSwitch } from "@/session/auto-switch"
+import { MachineProvenance } from "@/session/machine-provenance"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionPause } from "@/session/pause"
 import type { SessionPrompt } from "@/session/prompt"
@@ -29,6 +32,7 @@ type Settings = {
 
 type PluginInstance = {
   readonly ctx: InstanceContext
+  readonly db: Database.Interface["db"]
   readonly bridge: EffectBridge.Shape
   readonly signal: AbortSignal
   readonly sessions: Session.Interface
@@ -55,7 +59,7 @@ export function activity(sessionID: SessionID) {
 
 export function forPlugin(instance: PluginInstance): ApprovedAction | undefined {
   const config = settings
-  const { ctx, bridge, signal, sessions, status } = instance
+  const { ctx, db, bridge, signal, sessions, status } = instance
   const state = InstanceActivity.get(ctx)
   if (!config || ctx.directory !== config.directory || !state?.pinned || state.retired || signal.aborted) return
 
@@ -121,6 +125,8 @@ export function forPlugin(instance: PluginInstance): ApprovedAction | undefined 
         if ("kind" in session) return session
         if (!alive() || OwnerQuiescence.status().sealed) return refused("owner-unavailable")
         if (displayed !== id) return refused("unsupported-owner")
+        const execution = yield* MachineProvenance.assertExecutionHome(session).pipe(Effect.option)
+        if (Option.isNone(execution)) return refused("stale-owner")
         if (session.time.archived !== undefined) return refused("archived")
         if (currentStatus.paused || SessionPause.read(session.metadata)) return refused("paused")
         const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
@@ -148,9 +154,18 @@ export function forPlugin(instance: PluginInstance): ApprovedAction | undefined 
       )
     }).pipe(Effect.catchCause(() => Effect.succeed(refused("owner-unavailable"))))
 
-  const action = createApprovedAction({
+  return createApprovedAction({
     signal,
     check,
+    claim: (sessionID) => bridge.promise(
+      Effect.gen(function* () {
+        const id = Option.getOrUndefined(Schema.decodeUnknownOption(SessionID)(sessionID))
+        if (!id) return refused("invalid-binding")
+        const claim = yield* ApprovedCallbackClaim.acquire(db, id)
+        if (claim.kind === "refused") return claim
+        return { kind: "claimed", release: () => bridge.promise(ApprovedCallbackClaim.release(db, claim)) } as const
+      }).pipe(Effect.catchCause(() => Effect.succeed(refused("owner-unavailable")))),
+    ),
     owner: () => {
       const { ownerID, generation } = OwnerQuiescence.status()
       return { ownerID, generation }
@@ -172,20 +187,6 @@ export function forPlugin(instance: PluginInstance): ApprovedAction | undefined 
     }),
     receipt: (receipt) => bridge.promise(project(receipt.sessionID, (prompt) => prompt.receiptApprovedAction(receipt))),
   })
-
-  return {
-    ...action,
-    admit(input, { run }) {
-      const sessionID = input.sessionID
-      return action.admit(input, {
-        // Admission hands off across a Promise boundary. Check again inside the owner lease.
-        run: async (context) => {
-          if ((await check(sessionID)) || !alive() || displayed !== sessionID) return
-          return run(context)
-        },
-      })
-    },
-  }
 }
 
 async function workspaceTarget(ctx: InstanceContext, id: NonNullable<Session.Info["workspaceID"]>) {

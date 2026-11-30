@@ -834,6 +834,8 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
           sessionID: route.sessionID,
           modelID: selectedModel.modelID,
           providerID: selectedModel.providerID,
+        }, { throwOnError: true }).catch((error: unknown) => {
+          toast.show({ title: "Failed to summarize session", message: errorMessage(error), variant: "error" })
         })
         dialog.clear()
       },

@@ -247,6 +247,53 @@ afterEach(async () => {
 })
 
 describe("session HttpApi", () => {
+  it.instance("DELETE returns a typed conflict for a staged session", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const session = yield* createSession()
+      const { db } = yield* Database.Service
+      yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferPending: {
+        sessionId: session.id,
+        jobId: "fixture-transfer",
+        machineId: "fixture-target",
+        sourceMachineId: "fixture-source",
+      } } } }).where(eq(SessionTable.id, session.id)).run()
+
+      const response = yield* request(pathFor(SessionPaths.remove, { sessionID: session.id }), {
+        headers: { "x-opencode-directory": test.directory },
+        method: "DELETE",
+      })
+
+      expect(response.status).toBe(409)
+      expect(yield* responseJson(response)).toMatchObject({
+        _tag: "SessionTransferPendingError",
+        sessionID: session.id,
+      })
+    }),
+  )
+
+  it.instance("DELETE returns a typed conflict for a session with an approved callback claim", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const session = yield* createSession()
+      const { db } = yield* Database.Service
+      yield* db.update(SessionTable).set({ metadata: { vibeterm: { approvedCallbackClaim: null } } })
+        .where(eq(SessionTable.id, session.id)).run()
+
+      const response = yield* request(pathFor(SessionPaths.remove, { sessionID: session.id }), {
+        headers: { "x-opencode-directory": test.directory },
+        method: "DELETE",
+      })
+
+      expect(response.status).toBe(409)
+      expect(yield* responseJson(response)).toEqual({
+        _tag: "ConflictError",
+        resource: session.id,
+        message: "This session cannot be deleted while an approved callback claim is present.",
+      })
+    }),
+  )
+
   for (const variant of ["xhigh", undefined]) {
     it.instance(`model-only PATCH acknowledges the stored model and preserves activity with variant ${variant}`, () =>
       Effect.gen(function* () {

@@ -21,11 +21,12 @@ import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 import { SessionPause } from "@/session/pause"
 import { SessionArchive } from "@/session/archive"
+import { MachineProvenance } from "@/session/machine-provenance"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { MessageID, SessionID } from "@/session/schema"
 import { NamedError } from "@opencode-ai/core/util/error"
-import { Cause, Deferred, Effect, Option, Schema, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Option, Schema, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -218,7 +219,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const create = Effect.fn("SessionHttpApi.create")(function* (ctx: { payload?: Session.CreateInput }) {
-      return yield* shareSvc.create(ctx.payload)
+      return yield* shareSvc.create(ctx.payload).pipe(Effect.mapError(SessionError.executionConflict))
     })
 
     const createRaw = Effect.fn("SessionHttpApi.createRaw")(function* (ctx: {
@@ -242,8 +243,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const remove = Effect.fn("SessionHttpApi.remove")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* session.remove(ctx.params.sessionID).pipe(
-        Effect.catchTag("NotFoundError", (error) => Effect.fail(notFound(error.message))),
-        SessionError.mapProtectedHistory,
+        Effect.mapError((error) =>
+          error._tag === "NotFoundError" ? notFound(error.message) : SessionError.removalConflict(error),
+        ),
       )
       return true
     })
@@ -300,6 +302,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       }).pipe(
         Effect.catchTag("NotFoundError", (error) => Effect.fail(notFound(error.message))),
         SessionError.mapProtectedHistory,
+        SessionError.mapExecutionHome,
       )
     })
 
@@ -365,7 +368,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof SummarizePayload.Type
     }) {
-      yield* revertSvc.cleanup(yield* requireSession(ctx.params.sessionID))
+      yield* requireSession(ctx.params.sessionID)
+      yield* revertSvc.cleanup(
+        yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict)),
+      )
       const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       const defaultAgent = yield* agentSvc.defaultAgent()
       const currentAgent = messages.findLast((message) => message.info.role === "user")?.info.agent ?? defaultAgent
@@ -378,8 +384,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           modelID: ctx.payload.modelID,
         },
         auto: ctx.payload.auto ?? false,
-      })
-      yield* promptSvc.loop({ sessionID: ctx.params.sessionID })
+      }).pipe(Effect.mapError(SessionError.executionConflict))
+      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(SessionError.mapExecutionHome)
       return true
     })
 
@@ -413,12 +419,18 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const error = Cause.squash(cause)
-            if (error instanceof SessionArchive.Error) return
-            yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
+            if (error instanceof SessionArchive.Error || error instanceof SessionPrompt.AdmissionRejected) return
+            if (MachineProvenance.isExecutionError(error)) {
+              if (Exit.isFailure(yield* Effect.exit(Deferred.await(admission)))) return
+            } else {
+              yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
+            }
             yield* events.publish(Session.Event.Error, {
               sessionID: ctx.params.sessionID,
               error: new NamedError.Unknown({
-                message: SqlErrorMessage.message(error) ?? Cause.pretty(cause),
+                message: MachineProvenance.isExecutionError(error)
+                  ? error.message
+                  : SqlErrorMessage.message(error) ?? Cause.pretty(cause),
               }).toObject(),
             })
           }),
@@ -426,11 +438,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         (work) => OwnerQuiescence.fork(work, scope, true),
       )
       yield* Deferred.await(admission).pipe(
-        Effect.catchTag("PromptAdmissionRejected", (error) =>
-          Effect.fail(new PromptAdmissionError({
-            name: "PromptAdmissionError",
-            data: { message: error.message, possiblyAccepted: false },
-          })),
+        Effect.mapError((error) =>
+          error instanceof SessionArchive.Error || error._tag === "ProtectedMessageHistoryError"
+            ? error
+            : new PromptAdmissionError({
+                name: "PromptAdmissionError",
+                data: { message: error.message, possiblyAccepted: false },
+              }),
         ),
         SessionError.mapArchive,
         SessionError.mapProtectedHistory,
@@ -457,6 +471,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         SessionError.mapBusy,
         SessionError.mapArchive,
         SessionError.mapProtectedHistory,
+        SessionError.mapExecutionHome,
       )
     })
 
@@ -537,6 +552,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const sendNow = Effect.fn("SessionHttpApi.sendNow")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* requireSession(ctx.params.sessionID)
       const messageIDs = yield* promptSvc.sendNow(ctx.params.sessionID).pipe(
+        SessionError.mapExecutionHome,
         Effect.catchTag("SessionSendNowRefusedError", (error) =>
           Effect.fail(
             new SendNowRefusedError({
@@ -584,6 +600,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* promptSvc.unpause({ ...payload, sessionID: ctx.params.sessionID }).pipe(
         SessionError.mapPauseChanged,
         SessionError.mapProtectedHistory,
+        SessionError.mapExecutionHome,
       )
     })
 

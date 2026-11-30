@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { Effect, Latch, Schema, Scope } from "effect"
 import type { PluginInput } from "@opencode-ai/plugin"
 import { InstanceActivity } from "@/project/instance-activity"
+import { SessionTransferFenceVersion } from "./transfer-fence-version"
 
 export const Token = Schema.String.pipe(Schema.brand("QuiescenceToken"))
 export type Token = typeof Token.Type
@@ -99,6 +100,7 @@ export function tryExclusive():
 }
 
 export const control = {
+  sessionTransferFence: SessionTransferFenceVersion,
   status,
   commit(capability) {
     return commit(Schema.decodeUnknownSync(Capability)(capability))

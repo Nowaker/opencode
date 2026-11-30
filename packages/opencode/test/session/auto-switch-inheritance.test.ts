@@ -187,3 +187,30 @@ api.instance("public create and fork-as-child snapshot the declared parent, not 
     expect(rootFork.metadata?.vibeterm?.autoSwitch).toBeUndefined()
   }),
 )
+
+api.instance("public create and fork-as-child report a fenced parent as a conflict", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const parent = yield* sessions.create()
+    const source = yield* sessions.create()
+    yield* db.update(SessionTable).set({ metadata: { vibeterm: { transferHome: {
+      sessionId: parent.id, jobId: "job", at: 1, machineId: "foreign-fixture", machine: "foreign-fixture",
+      sourceMachineId: "fixture", source: "fixture",
+    } } } }).where(eq(SessionTable.id, parent.id)).run()
+
+    for (const route of ["/session", `/session/${source.id}/fork`]) {
+      const response = yield* requestInDirectory(route, directory, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parentID: parent.id }),
+      })
+      expect(response.status, route).toBe(409)
+      expect(yield* response.json).toMatchObject({
+        _tag: "ConflictError", resource: parent.id, message: expect.stringContaining("foreign-fixture"),
+      })
+    }
+    expect(yield* sessions.children(parent.id)).toEqual([])
+  }),
+)

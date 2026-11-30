@@ -72,6 +72,7 @@ async function fixture() {
         OPENCODE_TEST_HOME: tmp.path,
         OPENCODE_TEST_MANAGED_CONFIG_DIR: path.join(tmp.path, "managed"),
         OPENCODE_DISABLE_MODELS_FETCH: "1",
+        VIBETERM_MACHINE_ID: "admission-fixture",
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -107,6 +108,7 @@ async function fixture() {
     const session = await created.json()
     if (typeof session.id !== "string") throw new Error("fixture session was not created")
     return {
+      sessionID: session.id,
       databasePath,
       directory: tmp.path,
       request: (suffix: string, body?: unknown) => request(`/session/${session.id}${suffix}`, body),
@@ -182,6 +184,59 @@ test("async noReply acknowledgement stores the user and all parts", async () => 
   expect(await (await server.request("/message")).json()).toMatchObject([
     { info: { id: messageID, role: "user" }, parts: [{ text: "first" }, { text: "second" }] },
   ])
+}, 60_000)
+
+test("async admission reports a staged transfer as rejected while history is readable", async () => {
+  await using server = await fixture()
+  const original = await server.request("/prompt_async", { parts: [{ type: "text", text: "existing" }], noReply: true })
+  expect(original.status).toBe(204)
+  const before = await (await server.request("/message")).json()
+  using db = new Database(server.databasePath)
+  db.run("PRAGMA busy_timeout = 5000")
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.vibeterm.transferPending', json(?)) WHERE id = ?", [
+    JSON.stringify({ sessionId: server.sessionID, jobId: "job", machineId: "admission-fixture", sourceMachineId: "source" }),
+    server.sessionID,
+  ])
+
+  const response = await server.request("/prompt_async", {
+    messageID: MessageID.ascending(), parts: [{ type: "text", text: "must not persist" }], noReply: true,
+  })
+
+  expect(response.status).toBe(400)
+  expect(await response.json()).toMatchObject({ name: "PromptAdmissionError", data: { possiblyAccepted: false } })
+  expect(await (await server.request("/message")).json()).toEqual(before)
+}, 60_000)
+
+test("session actions return a conflict with the transfer refusal instead of an internal error", async () => {
+  await using server = await fixture()
+  expect((await server.request("/pause", {})).status).toBe(200)
+  using db = new Database(server.databasePath)
+  db.run("PRAGMA busy_timeout = 5000")
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.vibeterm.transferHome', json(?)) WHERE id = ?", [
+    JSON.stringify({
+      sessionId: server.sessionID, jobId: "job", at: 1, machineId: "other-host", machine: "other-host",
+      sourceMachineId: "admission-fixture", source: "fixture",
+    }),
+    server.sessionID,
+  ])
+  const before = await (await server.request("/message")).json()
+
+  for (const [route, body] of [
+    ["/message", { parts: [{ type: "text", text: "must not persist" }], noReply: true }],
+    ["/shell", { agent: "build", command: "true" }],
+    ["/command", { command: "init", arguments: "" }],
+    ["/summarize", { providerID: "test", modelID: "probe" }],
+    ["/send-now", {}],
+    ["/unpause", {}],
+  ] as const) {
+    const response = await server.request(route, body)
+    expect(response.status, route).toBe(409)
+    expect(await response.json(), route).toMatchObject({
+      _tag: "ConflictError", message: expect.stringContaining("can only run on other-host"),
+    })
+  }
+  expect(await (await server.request("/message")).json()).toEqual(before)
+  expect((await (await server.request("")).json()).metadata.pause).toMatchObject({ state: "paused" })
 }, 60_000)
 
 test("async prompt cannot acknowledge while its admission hook is held", async () => {

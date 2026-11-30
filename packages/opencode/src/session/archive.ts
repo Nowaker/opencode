@@ -13,7 +13,7 @@ export const admit = Effect.fn("SessionArchive.admit")(function* (
   input: { sessionID: SessionID; noReply?: boolean; unarchive?: boolean },
 ) {
   // Session.get reads the row each time: external SQLite writers publish no session.updated event.
-  const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+  const session = yield* sessions.requireExecutionHome(input.sessionID)
   if (session.time.archived === undefined) return session
   const metadata = session.metadata ?? {}
   const vibeterm = isRecord(metadata.vibeterm) ? metadata.vibeterm : {}

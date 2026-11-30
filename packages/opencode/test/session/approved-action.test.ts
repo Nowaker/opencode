@@ -1,6 +1,8 @@
 import { expect } from "bun:test"
 import { strict } from "node:assert"
 import { Database } from "@opencode-ai/core/database/database"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { eq } from "drizzle-orm"
 import type { ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -13,7 +15,7 @@ import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { awaitWithTimeout } from "../lib/effect"
 import { reply } from "../lib/llm-server"
-import { admitHuman, FinalReadGate, human, it, observedOrder, ownerIdle, withSession } from "./approved-action-fixture"
+import { admitHuman, FinalReadGate, human, it, observedOrder, ownerIdle, transferFence, withSession } from "./approved-action-fixture"
 
 const stdout = "fixture-receipt-stdout"
 const receipt = (sessionID: SessionID) => ({
@@ -100,6 +102,33 @@ it.live("commits one exact receipt for concurrent retries before the provider ca
     }), { defaultTitle: true },
   ), 30_000,
 )
+
+for (const mode of ["held", "moved"] as const) {
+  it.live(`refuses a new ${mode} receipt but returns the exact stored receipt`, () =>
+    withSession(({ llm, sessionID }) => Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { db } = yield* Database.Service
+      yield* prompt.pause({ sessionID })
+      const input = receipt(sessionID)
+      const stored = yield* prompt.settleApprovedAction(input)
+      strict.equal(stored.kind, "stored", JSON.stringify(stored))
+      const { metadata } = yield* sessions.get(sessionID)
+      yield* db.update(SessionTable)
+        .set({ metadata: { ...metadata, vibeterm: transferFence(sessionID, mode) } })
+        .where(eq(SessionTable.id, sessionID)).run()
+      const fresh = { ...receipt(sessionID), actionID: "qac_FixtureRun02" }
+      const prior = yield* sessions.messages({ sessionID })
+
+      expect(yield* prompt.settleApprovedAction(fresh)).toEqual({ kind: "refused", reason: "stale-owner" })
+      expect(yield* prompt.receiptApprovedAction(fresh)).toEqual({ kind: "missing" })
+      expect(yield* prompt.receiptApprovedAction(input)).toEqual(stored)
+      expect(yield* prompt.settleApprovedAction(input)).toEqual(stored)
+      expect(yield* sessions.messages({ sessionID })).toEqual(prior)
+      expect(yield* llm.calls).toBe(0)
+    })),
+  )
+}
 
 it.live("an ordinary prompt cannot forge an approved action receipt", () =>
   withSession(({ sessionID }) => Effect.gen(function* () {

@@ -6,23 +6,49 @@ import { HttpApiError } from "effect/unstable/httpapi"
 import { SessionArchive } from "@/session/archive"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionPause } from "@/session/pause"
+import { MachineProvenance } from "@/session/machine-provenance"
 import * as ApiError from "../errors"
+
+export function mapExecutionHome<A, E, R>(self: Effect.Effect<A, E | MachineProvenance.ExecutionError, R>) {
+  return self.pipe(
+    Effect.mapError((error): E | ApiError.ConflictError =>
+      MachineProvenance.isExecutionError(error) ? executionConflict(error) : error,
+    ),
+  )
+}
+
+export function executionConflict(error: MachineProvenance.ExecutionError) {
+  return new ApiError.ConflictError({ resource: error.sessionId, message: error.message })
+}
 
 export function mapStorageNotFound<A, R>(self: Effect.Effect<A, NotFoundError, R>) {
   return self.pipe(Effect.mapError((error) => ApiError.notFound(error.message)))
+}
+
+function protectedHistoryConflict(error: MessageHistoryState.Error) {
+  return new ApiError.ProtectedMessageHistoryError({
+    name: "ProtectedMessageHistoryError",
+    data: { code: error.code, message: error.message },
+  })
 }
 
 export function mapProtectedHistory<A, E, R>(self: Effect.Effect<A, MessageHistoryState.Error | E, R>) {
   return Effect.catchIf(
     self,
     (error): error is MessageHistoryState.Error => error instanceof MessageHistoryState.Error,
-    (error) => Effect.fail(
-      new ApiError.ProtectedMessageHistoryError({
-        name: "ProtectedMessageHistoryError",
-        data: { code: error.code, message: error.message },
-      }),
-    ),
+    (error) => Effect.fail(protectedHistoryConflict(error)),
   )
+}
+
+export function removalConflict(error: Session.RemovalError) {
+  switch (error._tag) {
+    case "ProtectedMessageHistoryError":
+      return protectedHistoryConflict(error)
+    case "TransferPending":
+      return new ApiError.SessionTransferPendingError({ sessionID: error.sessionId, message: error.message })
+    case "ApprovedCallbackClaimError":
+      return new ApiError.ConflictError({ resource: error.sessionID, message: error.message })
+  }
 }
 
 export function mapBusy<A, E, R>(self: Effect.Effect<A, Session.BusyError | E, R>) {
@@ -74,7 +100,7 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
     const client = yield* archiveClient
     return yield* self.pipe(
       Effect.provideService(SessionArchive.Client, client),
-      Effect.mapError((error): HttpApiError.BadRequest | ApiError.ProtectedMessageHistoryError | ApiError.SessionArchivedError => {
+      Effect.mapError((error): HttpApiError.BadRequest | ApiError.ProtectedMessageHistoryError | ApiError.SessionArchivedError | ApiError.ConflictError => {
         if (error instanceof SessionArchive.Error)
           return new ApiError.SessionArchivedError({ name: "SessionArchivedError", data: error.data })
         if (error instanceof MessageHistoryState.Error)
@@ -82,6 +108,7 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
             name: "ProtectedMessageHistoryError",
             data: { code: error.code, message: error.message },
           })
+        if (MachineProvenance.isExecutionError(error)) return executionConflict(error)
         return new HttpApiError.BadRequest({})
       }),
     )

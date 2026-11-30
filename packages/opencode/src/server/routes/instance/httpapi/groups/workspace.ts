@@ -3,7 +3,13 @@ import { WorkspaceAdapterEntry } from "@/control-plane/types"
 import { Schema, Struct } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { ApiVcsApplyError } from "./instance"
-import { ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError } from "../errors"
+import {
+  ApiNotFoundError,
+  ConflictError,
+  OwnerSealedError,
+  ProtectedMessageHistoryError,
+  SessionTransferPendingError,
+} from "../errors"
 import { Authorization } from "../middleware/authorization"
 import { InstanceContextMiddleware } from "../middleware/instance-context"
 import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery } from "../middleware/workspace-routing"
@@ -106,7 +112,13 @@ export const WorkspaceApi = HttpApi.make("workspace")
           params: { id: Workspace.Info.fields.id },
           query: WorkspaceRoutingQuery,
           success: described(Schema.UndefinedOr(Workspace.Info), "Workspace removed"),
-          error: [HttpApiError.BadRequest, OwnerSealedError, ProtectedMessageHistoryError],
+          error: [
+            HttpApiError.BadRequest,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            SessionTransferPendingError,
+            ConflictError,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "experimental.workspace.remove",

@@ -80,6 +80,7 @@ export type PluginInput = {
   readonly messageHistory?: MessageHistory
   readonly approvedAction?: ApprovedAction
   readonly ownerQuiescence?: {
+    readonly sessionTransferFence?: 4
     readonly status: () => Readonly<OwnerQuiescenceStatus>
     readonly acquire: () =>
       | { readonly status: "acquired"; readonly lease: Readonly<OwnerQuiescenceCapability> & Disposable }

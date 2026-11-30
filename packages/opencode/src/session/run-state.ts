@@ -12,6 +12,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
 import { AutoSwitch } from "./auto-switch"
+import type { MachineProvenance } from "./machine-provenance"
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
@@ -19,15 +20,15 @@ export interface Interface {
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
-    work: Effect.Effect<SessionV1.WithParts>,
+    work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     again?: () => boolean,
-  ) => Effect.Effect<SessionV1.WithParts>
+  ) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>
   readonly startShell: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
-    work: Effect.Effect<SessionV1.WithParts>,
+    work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ready?: Latch.Latch,
-  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError>
+  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | MachineProvenance.ExecutionError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionRunState") {}
@@ -43,7 +44,10 @@ const layer = Layer.effect(
       Effect.fn("SessionRunState.state")(function* (ctx) {
         const scope = yield* Scope.Scope
         const disposal: SessionAbort.State = {}
-        const runners = new Map<SessionID, { runner: Runner.Runner<SessionV1.WithParts>; abort: SessionAbort.State }>()
+        const runners = new Map<SessionID, {
+          runner: Runner.Runner<SessionV1.WithParts, MachineProvenance.ExecutionError>
+          abort: SessionAbort.State
+        }>()
         const off = observeDisposal((directory, reason) => {
           if (directory !== ctx.directory) return
           disposal.metadata ??= { cause: "dispose", ...(reason ? { dispose: reason } : {}) }
@@ -71,7 +75,7 @@ const layer = Layer.effect(
       const existing = data.runners.get(sessionID)
       if (existing) return existing
       let abort: SessionAbort.State = {}
-      const next = Runner.make<SessionV1.WithParts>(data.scope, {
+      const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
           abort = { metadata: data.disposal.metadata }
           return work.pipe(Effect.provideService(SessionAbort.Current, abort))
@@ -125,9 +129,10 @@ const layer = Layer.effect(
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
-      work: Effect.Effect<SessionV1.WithParts>,
+      work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
       again?: () => boolean,
     ) {
+      yield* sessions.requireExecutionHome(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
       return yield* entry.runner.ensureRunning(Effect.andThen(sessions.recordExecution(sessionID), work), again)
     })
@@ -135,13 +140,15 @@ const layer = Layer.effect(
     const startShell = Effect.fn("SessionRunState.startShell")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
-      work: Effect.Effect<SessionV1.WithParts>,
+      work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
       ready?: Latch.Latch,
     ) {
+      yield* sessions.requireExecutionHome(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
       return yield* entry.runner
         .startShell(sessions.recordExecution(sessionID).pipe(
           Effect.tap(() => Effect.sync(() => AutoSwitch.begin(sessionID))), Effect.andThen(work),
+          Effect.ensuring(ready ? ready.open.pipe(Effect.asVoid) : Effect.void),
         ), ready)
         .pipe(Effect.catchTag("RunnerBusy", () => Effect.fail(busyError(sessionID))))
     })

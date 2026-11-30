@@ -27,6 +27,12 @@ export class ProtectedMessageHistoryError extends Schema.ErrorClass<ProtectedMes
   { httpApiStatus: 409 },
 ) {}
 
+export class SessionTransferPendingError extends Schema.TaggedErrorClass<SessionTransferPendingError>()(
+  "SessionTransferPendingError",
+  { sessionID: Schema.String, message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
 export class PromptAdmissionError extends Schema.ErrorClass<PromptAdmissionError>("PromptAdmissionError")(
   {
     name: Schema.Literal("PromptAdmissionError"),
