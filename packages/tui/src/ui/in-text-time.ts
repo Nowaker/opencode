@@ -1,7 +1,5 @@
-import { CodeRenderable, TextAttributes, TextBufferRenderable, type Renderable, type TextChunk } from "@opentui/core"
-import { createEffect, on } from "solid-js"
+import { TextAttributes, TextBufferRenderable, type Renderable, type TextChunk } from "@opentui/core"
 import { findInTextTimes, type InTextTime } from "../util/in-text-time/index.ts"
-import { localDay } from "../util/day"
 import { Locale, type DateTimeFormat } from "../util/locale"
 import { viewerTimeZone } from "../util/viewer-time-zone"
 import { logicalText } from "./text-click"
@@ -243,64 +241,6 @@ function relative(delta: number) {
     if (Math.abs(delta) >= size) return relativeFormat.format(Math.trunc(delta / size), unit)
   }
   return relativeFormat.format(Math.trunc(delta / 1000), "second")
-}
-
-type Chunks = NonNullable<CodeRenderable["onChunks"]>
-type Input = { createdAt: () => number | undefined; format: () => DateTimeFormat | undefined }
-
-// Converts the times in a markdown `<code>` (reasoning) or every prose block of a `<markdown>`. A
-// `<markdown>` creates and replaces its blocks as it streams, so new ones are found before each frame.
-// Only blocks drawn as markdown prose are converted: they are the ones OpenTUI gives a chunk hook
-// (its link detection), which fenced code never has.
-export function localizeMarkdown(input: Input) {
-  const hooked = new WeakMap<CodeRenderable, number>()
-  const bases = new WeakMap<CodeRenderable, Chunks | undefined>()
-  let generation = 0
-  let root: Renderable | undefined
-  // Chunks are converted outside any computation, so the viewer zone, day and format are watched here.
-  createEffect(on([viewerTimeZone, () => localDay.read(), input.format, input.createdAt], () => refresh(), { defer: true }))
-
-  const hook = (code: CodeRenderable) => {
-    if (hooked.get(code) === generation) return
-    const base = hooked.has(code) ? bases.get(code) : code.onChunks
-    bases.set(code, base)
-    hooked.set(code, generation)
-    code.onChunks = async function (this: CodeRenderable, chunks, context) {
-      const linked = (base ? await base.call(this, chunks, context) : undefined) ?? chunks
-      const result = localizeChunks(linked, context.content, input.createdAt(), input.format())
-      record(this, result.text, result.spans)
-      return result.chunks
-    }
-  }
-  // Redraws every time on the viewer's clock, after the viewer zone, the day or the format changed.
-  function refresh() {
-    generation++
-    if (!root || root.isDestroyed) return
-    if (root instanceof CodeRenderable) hook(root)
-    else walk(root)
-    root.requestRender()
-  }
-  const walk = (renderable: Renderable) => {
-    for (const child of renderable.getChildren()) {
-      if (child instanceof CodeRenderable) {
-        if (child.filetype === "markdown" && (hooked.has(child) || child.onChunks)) hook(child)
-        continue
-      }
-      walk(child)
-    }
-  }
-  return {
-    // Ref for a `<markdown>` or a markdown `<code>`.
-    ref(renderable: Renderable) {
-      root = renderable
-      if (renderable instanceof CodeRenderable) return hook(renderable)
-      renderable.renderBefore = function () {
-        walk(this)
-      }
-      walk(renderable)
-    },
-    refresh,
-  }
 }
 
 export type { InTextTime }

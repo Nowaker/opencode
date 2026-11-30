@@ -3,15 +3,8 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test"
 import { CodeRenderable, SyntaxStyle, type MouseEvent, type Renderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { createSignal } from "solid-js"
-import {
-  describe,
-  locate,
-  localizeMarkdown,
-  localizeText,
-  localizeTitle,
-  timeUnder,
-  type InTextTime,
-} from "../../src/ui/in-text-time"
+import { describe, locate, localizeText, localizeTitle, timeUnder, type InTextTime } from "../../src/ui/in-text-time"
+import { localizeMarkdown } from "../../src/ui/in-text-time-markdown"
 import { LocalizedText } from "../../src/ui/localized-text"
 import { collapseHeadTail } from "../../src/util/collapse-tool-output"
 import * as Selection from "../../src/util/selection"
@@ -286,6 +279,25 @@ test("a collapsed preview converts only the times it shows whole", async () => {
       "(2 more lines)",
       "28 09:45Z",
     ])
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("reasoning reads its body as written, so a first line the trim dedented stays code", async () => {
+  const body = 'console.log("2026-11-29T13:00Z")\nDeployed at 2026-11-29T14:00Z.'
+  function View() {
+    const times = localizeMarkdown({ createdAt: () => createdAt, format: () => format, written: () => `    ${body}` })
+    return (
+      <box width={80}>
+        <code ref={times.ref} filetype="markdown" streaming={true} syntaxStyle={SyntaxStyle.create()} content={body} />
+      </box>
+    )
+  }
+  const app = await testRender(() => <View />, { width: 80, height: 6 })
+  try {
+    const frame = await frameWhen(app, (frame) => frame.includes("Deployed at 08:00 CST."))
+    expect(frame).toContain('console.log("2026-11-29T13:00Z")')
   } finally {
     app.renderer.destroy()
   }

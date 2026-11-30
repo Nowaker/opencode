@@ -169,12 +169,12 @@ import { transcriptClick } from "../../ui/text-click"
 import {
   describe as describeTime,
   localizeChunks,
-  localizeMarkdown,
   localizeTitle,
   record,
   timeUnder,
   type ShownTime,
 } from "../../ui/in-text-time"
+import { localizeMarkdown } from "../../ui/in-text-time-markdown"
 import { LocalizedText } from "../../ui/localized-text"
 import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
@@ -2370,10 +2370,9 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   // layout never shifts. Click to open the full markdown block, click to close.
   const [expanded, setExpanded] = createSignal(false)
 
-  const content = createMemo(() => {
-    // OpenRouter encrypts some reasoning blocks; drop the placeholder.
-    return props.part.text.replace("[REDACTED]", "").trim()
-  })
+  // OpenRouter encrypts some reasoning blocks; drop the placeholder.
+  const written = createMemo(() => props.part.text.replace("[REDACTED]", ""))
+  const content = createMemo(() => written().trim())
   const opaque = createMemo(() => !content() && Boolean(props.part.metadata))
   // Reasoning is finalized when the server sets `time.end` (see processor.ts).
   // Flips independently of the parent message completing.
@@ -2385,7 +2384,12 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
   })
   const summary = createMemo(() => reasoningSummary(content()))
   const syntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
-  const times = localizeMarkdown({ createdAt: () => props.message.time.created, format: () => ctx.tui.datetime_format })
+  // A body under a title is drawn with its own indentation; one without is drawn trimmed.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => (summary().title === null ? written() : undefined),
+  })
 
   const toggle = () => {
     if (!inMinimal() || opaque()) return
@@ -2481,7 +2485,13 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   const ctx = use()
   const { theme, syntax } = useTheme()
   const text = createMemo(() => props.part.text.trim())
-  const times = localizeMarkdown({ createdAt: () => props.message.time.created, format: () => ctx.tui.datetime_format })
+  // Times are read in the text as written: the trim drops indentation that makes a first line code,
+  // and blocks alone cannot tell the whole text is one JSON document.
+  const times = localizeMarkdown({
+    createdAt: () => props.message.time.created,
+    format: () => ctx.tui.datetime_format,
+    written: () => props.part.text,
+  })
   return (
     <Show when={text()}>
       <box
@@ -2497,6 +2507,7 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
             <LocalizedText
               fg={theme.markdownText}
               text={text()}
+              source={props.part.text}
               createdAt={props.message.time.created}
               format={ctx.tui.datetime_format}
             />
@@ -2698,9 +2709,10 @@ function GenericTool(props: ToolProps) {
     return genericOutputModel(output())
   })
   // Prose a tool wrote shows its times on the viewer's clock; data keeps them as written, whatever
-  // `syntax` colors. Read from the whole output, so a collapsed preview is judged as what it previews.
-  // A tool records when the call finished, not when its text was written, so a bare time stays as written.
-  const prose = createMemo(() => (outputShown() && !genericOutputIsData(output()) ? output() : undefined))
+  // `syntax` colors. Times are read in the whole output as written, untrimmed, so a collapsed preview
+  // is judged as what it previews and an indented first line stays code. A tool records when the call
+  // finished, not when its text was written, so a bare time stays as written.
+  const prose = createMemo(() => (outputShown() && !genericOutputIsData(output()) ? props.output : undefined))
   const outputView = () => (
     <Show
       when={yamlOutput()}
