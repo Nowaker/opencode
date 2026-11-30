@@ -1013,8 +1013,11 @@ const layer: Layer.Layer<
       return session
     }, OwnerQuiescence.activity)
 
-    const writeSession = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
-      live.guard(sessionID, DatabaseTransaction.batch(db, work)).pipe(Effect.orDie)
+    const writeSession = <A, E, R>(
+      sessionID: SessionID,
+      work: Effect.Effect<A, E, R>,
+      batch = DatabaseTransaction.batch,
+    ) => live.guard(sessionID, batch(db, work)).pipe(Effect.orDie)
 
     const publishPatch = (sessionID: SessionID, info: Patch, when?: (current: Info) => boolean) =>
       Effect.gen(function* () {
@@ -1037,7 +1040,8 @@ const layer: Layer.Layer<
       writeSession(sessionID, publishPatch(sessionID, info, when))
 
     const touch = Effect.fn("Session.touch")(function* (sessionID: SessionID) {
-      yield* patch(sessionID, { time: { updated: Date.now() } }).pipe(Effect.orDie)
+      const work = publishPatch(sessionID, { time: { updated: Date.now() } })
+      yield* writeSession(sessionID, work, DatabaseTransaction.boundedBatch)
     })
 
     const setTitle: Interface["setTitle"] = Effect.fn("Session.setTitle")(function* (input) {

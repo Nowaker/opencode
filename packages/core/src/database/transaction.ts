@@ -1,5 +1,6 @@
 export * as DatabaseTransaction from "./transaction"
 
+import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { Cause, Clock, Context, Effect, Exit, Option } from "effect"
 import { isSqlError, type SqlError } from "effect/unstable/sql/SqlError"
 import type { Database } from "./database"
@@ -19,13 +20,18 @@ export const afterCommit = (work: Effect.Effect<void>) =>
 
 /** Defer observer effects until the whole batch commits; rollback drops them. */
 export const batch = <A, E, R>(db: Database.Interface["db"], work: Effect.Effect<A, E, R>) =>
+  batchWith(db, work, false)
+
+export const boundedBatch = <A, E, R>(db: Database.Interface["db"], work: Effect.Effect<A, E, R>) =>
+  batchWith(db, work, true)
+
+const batchWith = <A, E, R>(db: Database.Interface["db"], work: Effect.Effect<A, E, R>, preventYield: boolean) =>
   Effect.suspend(() => {
     const pending: Array<Effect.Effect<void>> = []
-    return immediate(
-      db,
-      () => work.pipe(Effect.provideService(PostCommit, pending)),
-      () => Effect.forEach(pending, afterCommit, { discard: true }),
-    )
+    return immediateWith(db, () => work.pipe(Effect.provideService(PostCommit, pending)), {
+      afterCommit: () => Effect.forEach(pending, afterCommit, { discard: true }),
+      preventYield,
+    })
   })
 
 export function immediate<A, E, R, E2 = never, R2 = never>(
@@ -33,6 +39,15 @@ export function immediate<A, E, R, E2 = never, R2 = never>(
   body: () => Effect.Effect<A, E, R>,
   afterCommit?: (value: A) => Effect.Effect<void, E2, R2>,
 ): Effect.Effect<A, E | E2 | SqlError, R | R2> {
+  return immediateWith(db, body, { afterCommit })
+}
+
+function immediateWith<A, E, R, E2 = never, R2 = never>(
+  db: Database.Interface["db"],
+  body: () => Effect.Effect<A, E, R>,
+  options: { readonly afterCommit?: (value: A) => Effect.Effect<void, E2, R2>; readonly preventYield?: boolean },
+): Effect.Effect<A, E | E2 | SqlError, R | R2> {
+  const { afterCommit, preventYield } = options
   return Effect.suspend(() =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -87,6 +102,10 @@ export function immediate<A, E, R, E2 = never, R2 = never>(
                 { behavior: "immediate" },
               )
               .pipe(
+                (transaction) =>
+                  preventYield
+                    ? Effect.provideService(transaction, EffectDrizzleSqlite.PreventTransactionYield, true)
+                    : transaction,
                 Effect.catch((error) => {
                   if (entered || nested || !isSqlError(error) || !SqliteFailure.parse(error)?.retryAcquisition)
                     return Effect.fail(error)
