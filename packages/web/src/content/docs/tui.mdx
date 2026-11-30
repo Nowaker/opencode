@@ -839,9 +839,10 @@ Uppercase `MM` is always the month and lowercase `mm` the minute. Each part acce
 
 A time written with its timezone in what the agent, a tool, a question or a notice wrote, such as `2026-11-29T05:57Z`, `2026-11-28 23:57-06:00` or `05:57Z`, is shown underlined on your clock, in the viewer's timezone described above. A time from today shows the time and the timezone's short name (`11:57 PM CST`); an older or later one shows the date, then the time, both per `datetime_format`. Times update at midnight and when the viewer's timezone changes.
 
-- A time written without a date, such as `05:57Z`, takes the UTC date of the message or tool result it appears in. Where no write time is recorded, such as session titles, it stays as written; a full date and time is still converted.
+- A time written without a date, such as `05:57Z`, takes the UTC date of the message it appears in. Where no write time is recorded, such as session titles and tool output, it stays as written; a full date and time is still converted.
 - Inline code, fenced code, link addresses, paths, URLs and `*_local` provenance fields keep the time as written. So does shell, file and search output, which is data rather than prose.
-- A time whose written copy cannot be matched to exactly one place on screen stays as written rather than guessing.
+- A plugin or MCP tool's output converts only when it is prose. Output that is JSON, a diff, file or search lines, docs with fenced code, or a log whose lines open with a time stays as written, whatever `syntax.tool_output` and `syntax.file_output` say.
+- A time whose written copy cannot be matched to exactly one place on screen stays as written rather than guessing. In a collapsed tool block this includes a time the preview cuts through, and one whose text also appears in the hidden lines; expand the block to see it converted.
 - Copying from the TUI, by dragging, copy on select or `ctrl+c`, gives back the text as written. A time selected only in part is copied whole.
 - Your terminal's own selection, such as `shift`+drag or a selection made while mouse reporting is off, reads the screen and copies the time as shown. OpenCode cannot see or change that copy.
 - Click a time to see what was written. A click on an ID still acts on the ID.

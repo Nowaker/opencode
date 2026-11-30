@@ -176,6 +176,7 @@ import {
   type ShownTime,
 } from "../../ui/in-text-time"
 import { LocalizedText } from "../../ui/localized-text"
+import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
 import { onClick } from "../../ui/click"
@@ -2696,6 +2697,10 @@ function GenericTool(props: ToolProps) {
     if (toolOutputSetting(ctx.tui.syntax?.tool_output, props.tool) === "none") return
     return genericOutputModel(output())
   })
+  // Prose a tool wrote shows its times on the viewer's clock; data keeps them as written, whatever
+  // `syntax` colors. Read from the whole output, so a collapsed preview is judged as what it previews.
+  // A tool records when the call finished, not when its text was written, so a bare time stays as written.
+  const prose = createMemo(() => (outputShown() && !genericOutputIsData(output()) ? output() : undefined))
   const outputView = () => (
     <Show
       when={yamlOutput()}
@@ -2703,12 +2708,7 @@ function GenericTool(props: ToolProps) {
         <Show
           when={language()}
           fallback={
-            <FileOutput
-              model={fileModel()}
-              shown={limited()}
-              localize={true}
-              createdAt={props.part.state.status === "completed" ? props.part.state.time.end : undefined}
-            />
+            <FileOutput model={fileModel()} shown={limited()} prose={prose()} />
           }
         >
           {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} />}
@@ -2917,22 +2917,19 @@ function shiftHighlights(highlights: SimpleHighlight[], start: number, end: numb
   })
 }
 
-// `shown` colored by `model` when there is one, else plain. Plain output that `localize`s shows the
-// times in it on the viewer's clock; `createdAt`, when it was written, dates a bare time.
-function FileOutput(props: { model: FileOutputModel | undefined; shown: string; localize?: boolean; createdAt?: number }) {
+// `shown` colored by `model` when there is one, else plain. Plain output given as `prose`, the whole
+// output `shown` previews, shows the times written with a date in it on the viewer's clock.
+function FileOutput(props: { model: FileOutputModel | undefined; shown: string; prose?: string }) {
   const { theme } = useTheme()
   const ctx = use()
   return (
     <Show
       when={props.model}
       fallback={
-        <Show when={props.localize} fallback={<text fg={theme.text}>{props.shown}</text>}>
-          <LocalizedText
-            fg={theme.text}
-            text={props.shown}
-            createdAt={props.createdAt}
-            format={ctx.tui.datetime_format}
-          />
+        <Show when={props.prose} fallback={<text fg={theme.text}>{props.shown}</text>}>
+          {(prose) => (
+            <LocalizedText fg={theme.text} text={props.shown} source={prose()} format={ctx.tui.datetime_format} />
+          )}
         </Show>
       }
     >

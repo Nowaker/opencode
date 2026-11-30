@@ -83,6 +83,8 @@ export async function withApp(
     cybersecPreservation?: () => Response
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
+    /** tui.json settings the scenario runs under, beside the defaults. */
+    config?: Parameters<typeof createTuiResolvedConfig>[0]
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -178,7 +180,7 @@ export async function withApp(
       run({
         url: "http://test",
         directory,
-        config: createTuiResolvedConfig({ plugin_enabled: {} }),
+        config: createTuiResolvedConfig({ plugin_enabled: {}, ...options.config }),
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
