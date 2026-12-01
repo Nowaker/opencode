@@ -421,12 +421,13 @@ Theme install behavior:
 
 - `api.prompt` is present on every plugin api: the per-plugin projection
   forwards the host control unchanged, so a plugin never distinguishes an
-  absent capability from an unavailable composer. Unavailability is a
-  snapshot `reason`, never a missing field.
+  absent prompt API from an unavailable composer. Composer unavailability is
+  reported in the snapshot `reason`.
 - `api.prompt.snapshot()` reports the active host-registered composer without
   replacing a slot: mount generation, SHA-256 of the UTF-8 input, SHA-256 of
   the parts, byte count, part count, mode, session ID, focus and readiness
   flags, plus an advisory edit revision.
+- Snapshot `busy` reports the same outstanding work that `seal()` checks, without acquiring a seal or changing input. It is absent on older hosts or when the mounted handoff or host activity tracker cannot report busy state. Only `busy === false` is evidence of no outstanding composer work; readiness, dialogs and draft contents are separate checks.
 - `api.prompt.read()` returns the composer's `input`, `parts` and `mode` with
   the generation, advisory revision, readiness, `reason` and session ID, and
   hashes nothing. An `unmounted` reason means there is no composer to read,

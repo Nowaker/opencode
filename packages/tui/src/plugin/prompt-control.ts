@@ -71,6 +71,7 @@ export function createPromptControl(
 
   function snapshot(): TuiComposerSnapshot {
     const { ref, current, handoff, flags, reason } = observe()
+    const busy = handoff?.busy
     return {
       generation, revision: handoff?.revision ?? 0, ready: reason === "ready", reason,
       focused: ref?.focused ?? false, visible: handoff?.visible ?? false,
@@ -79,6 +80,7 @@ export function createPromptControl(
       partsSha256: createHash("sha256").update(JSON.stringify(current?.parts ?? [])).digest("hex"),
       inputBytes: Buffer.byteLength(current?.input ?? ""), parts: current?.parts.length ?? 0,
       mode: current?.mode ?? "normal",
+      ...(composerSeal && typeof busy === "boolean" ? { busy: busy || composerSeal.busy() } : {}),
     }
   }
 

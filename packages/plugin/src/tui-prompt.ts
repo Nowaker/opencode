@@ -16,6 +16,8 @@ export type TuiComposerSnapshot = {
   inputBytes: number
   parts: number
   mode: "normal" | "shell"
+  /** Whether composer work is still outstanding. Absent when the host cannot prove either state. */
+  readonly busy?: boolean
 }
 
 export type TuiComposerGuard = {

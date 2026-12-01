@@ -65,6 +65,37 @@ async function fixture() {
   return { control, seal, flags, handoff, ref, typed, pasted, press, renderer: setup.renderer, revision: () => revision }
 }
 
+describe("composer snapshot busy evidence", () => {
+  test("reports idle without acquiring a seal or blocking normal input", async () => {
+    const f = await fixture()
+    f.renderer.useMouse = true
+
+    expect(f.control.snapshot().busy).toBe(false)
+    expect(f.renderer.useMouse).toBe(true)
+    f.press("a")
+    f.renderer.keyInput.processPaste(Buffer.from("fresh paste"))
+    expect(f.typed).toEqual(["a"])
+    expect(f.pasted).toEqual(["fresh paste"])
+
+    const result = f.control.seal()
+    if (result.status !== "sealed") throw new Error(`refused: ${result.reason}`)
+    using seal = result.seal
+    expect(seal.generation).toBe(1)
+  })
+
+  test("reports busy for native handoff work without tracked activity", async () => {
+    const f = await fixture()
+    f.handoff.busy = true
+    expect(f.control.snapshot().busy).toBe(true)
+  })
+
+  test("omits busy evidence when the mounted handoff cannot report it", async () => {
+    const f = await fixture()
+    f.handoff.busy = undefined
+    expect(f.control.snapshot()).not.toHaveProperty("busy")
+  })
+})
+
 describe("composer seal", () => {
   test("mounted hidden and unsynced composers can retire when no accepted work is outstanding", async () => {
     const f = await fixture()
@@ -165,7 +196,7 @@ describe("composer seal", () => {
     expect(f.renderer.useMouse).toBe(true)
   })
 
-  test("refuses to seal until accepted async composer work has finished", async () => {
+  test("reports busy and refuses to seal until accepted async composer work has finished", async () => {
     const f = await fixture()
     const pending = Promise.withResolvers<void>()
     const work = f.seal.track(async () => {
@@ -173,9 +204,14 @@ describe("composer seal", () => {
       f.ref.set({ input: "accepted before seal", parts: [] })
     })
 
-    expect(f.control.seal()).toEqual({ status: "refused", reason: "busy" })
-    pending.resolve()
-    await work
+    try {
+      expect(f.control.snapshot().busy).toBe(true)
+      expect(f.control.seal()).toEqual({ status: "refused", reason: "busy" })
+    } finally {
+      pending.resolve()
+      await work
+    }
+    expect(f.control.snapshot().busy).toBe(false)
     const result = f.control.seal()
 
     if (result.status !== "sealed") throw new Error(`refused: ${result.reason}`)

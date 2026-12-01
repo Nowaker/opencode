@@ -101,6 +101,12 @@ describe("prompt compare and set", () => {
     expect(f.control.replace({ ...before, correlationId: "one", text: "incoming" }).status).toBe("not-ready")
   })
 
+  test("omits busy evidence when the host has no composer seal", () => {
+    const f = fixture()
+    f.bind({ ...f.ref, handoff: { ...f.handoff, revision: 0, busy: true } })
+    expect(f.control.snapshot()).not.toHaveProperty("busy")
+  })
+
   test.each(["dialog", "disabled", "hidden", "shell", "syncing"] as const)("refuses mutation while %s", (reason) => {
     const f = fixture()
     if (reason === "dialog") f.flags.dialog = true
