@@ -1,8 +1,9 @@
 import { describe, expect } from "bun:test"
+import { readFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Deferred, Effect, Exit, Stream } from "effect"
+import { Deferred, Effect, Exit, Fiber, Option, Scope, Stream } from "effect"
 import type * as PlatformError from "effect/PlatformError"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -226,14 +227,16 @@ describe("cross-spawn spawner", () => {
             }),
           )
           expect(outputs).toEqual(["out", "err"])
-          const all = yield* Effect.scoped(
+          const drained = yield* Effect.scoped(
             Effect.gen(function* () {
               const handle = yield* ChildProcess.make("echo", ["all"])
               yield* handle.exitCode
-              return yield* decodeByteStream(handle.all)
+              const output = yield* decodeByteStream(handle.all)
+              return { handle, output }
             }),
           )
-          expect(all).toBe("all")
+          expect(drained.output).toBe("all")
+          expect(CrossSpawnSpawner.wasOutputCut(drained.handle)).toBe(false)
         }
       }),
     )
@@ -332,6 +335,195 @@ describe("cross-spawn spawner", () => {
         expect(Date.now() - started).toBeLessThan(1_000)
         expect(Exit.isFailure(exit) ? true : exit.value !== ChildProcessSpawner.ExitCode(0)).toBe(true)
       }),
+    )
+
+    // /proc distinguishes a live pipe holder from one the kernel is already tearing down.
+    const linuxOnly = process.platform === "linux" ? fx.live : fx.live.skip
+    linuxOnly(
+      "forceKillAfter kills the inherited stdout holder before returning with native exit enabled",
+      Effect.gen(function* () {
+        const script = String.raw`trap 'exit 42' TERM; sh -c 'trap "" TERM; printf "%s\n" "$$" >&2; exec sleep 60' & wait`
+        const handle = yield* ChildProcess.make("sh", ["-c", script], { detached: true }).pipe(
+          Effect.provideService(CrossSpawnSpawner.ExitBeforeStdioClose, Effect.succeed(true)),
+        )
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(-handle.pid, "SIGKILL")
+            } catch (error) {
+              if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+            }
+          }),
+        )
+
+        // Read readiness from stderr so stopping that reader does not close the held stdout pipe.
+        const ready = yield* handle.stderr.pipe(Stream.decodeText, Stream.splitLines, Stream.runHead)
+        const holder = Number(Option.getOrThrow(ready))
+        expect(Number.isSafeInteger(holder) && holder > 0).toBe(true)
+        const holderStatus = () => {
+          try {
+            const stat = readFileSync(`/proc/${holder}/stat`, "utf8")
+            const [state, , group, , , , flags] = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+            // Linux closes the FDs before it publishes the final zombie state.
+            const exiting = (Number(flags) & 0x4) !== 0 // PF_EXITING
+            return { state, group, exiting }
+          } catch (error) {
+            if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")) return
+            throw error
+          }
+        }
+        expect(holderStatus()?.group).toBe(String(handle.pid))
+
+        yield* handle.kill({ forceKillAfter: 100 })
+        const statusAtReturn = holderStatus()
+        expect(yield* handle.exitCode).toBe(ChildProcessSpawner.ExitCode(42))
+        expect(
+          statusAtReturn === undefined || statusAtReturn.exiting || statusAtReturn.state === "Z" || statusAtReturn.state === "X",
+          `stdout holder ${holder} is still alive (state ${statusAtReturn?.state}) when kill returns`,
+        ).toBe(true)
+      }).pipe(Effect.timeout("4 seconds")),
+    )
+
+    for (const action of ["explicit kill", "scope release"]) {
+      linuxOnly(
+        `${action} closes inherited stdout even while a setsid holder lives`,
+        Effect.gen(function* () {
+          const tmp = yield* Effect.acquireRelease(
+            Effect.promise(() => tmpdir()),
+            (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+          )
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer((exit) => Scope.close(scope, exit))
+          const script = String.raw`
+            trap '' TERM
+            sleep 60 & helper=$!
+            setsid sh -c 'printf "%s %s\n" "$$" "$1" >holder.tmp; mv holder.tmp holder.pid; exec sleep 60' sh "$helper" &
+            exit 42
+          `
+          const handle = yield* ChildProcess.make("sh", ["-c", script], {
+            cwd: tmp.path,
+            detached: true,
+            forceKillAfter: 100,
+          }).pipe(Scope.provide(scope))
+          const ready = yield* Effect.gen(function* () {
+            while (true) {
+              const text = yield* Effect.promise(() =>
+                fs.readFile(path.join(tmp.path, "holder.pid"), "utf8").catch((error: unknown) => {
+                  if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined
+                  throw error
+                }),
+              )
+              if (text !== undefined) return text
+              yield* Effect.sleep("10 millis")
+            }
+          })
+          const [holder, helper] = ready.split(" ").map(Number)
+          if (!Number.isSafeInteger(holder) || holder <= 0 || !Number.isSafeInteger(helper) || helper <= 0)
+            throw new Error("Expected two owned process IDs from the shell fixture")
+
+          yield* Effect.gen(function* () {
+            while (yield* handle.isRunning) yield* Effect.sleep("10 millis")
+            const group = (pid: number) => {
+              const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+              return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2])
+            }
+            expect(group(holder)).toBe(holder)
+            expect(group(helper)).toBe(Number(handle.pid))
+            const stdout = `/proc/${holder}/fd/1`
+            const inherited = yield* Effect.promise(() => fs.readlink(stdout))
+            expect(inherited).toMatch(/^(pipe|socket):/)
+            expect(CrossSpawnSpawner.wasOutputCut(handle)).toBe(false)
+
+            // Time out the join, not the scope finalizer: teardown must be able to unblock it on failure.
+            const cancel = yield* (action === "explicit kill"
+              ? handle.kill({ forceKillAfter: 100 })
+              : Scope.close(scope, Exit.void)
+            ).pipe(Effect.forkScoped)
+            const result = yield* Fiber.join(cancel).pipe(Effect.timeoutOption("2 seconds"))
+            expect(yield* Effect.promise(() => fs.readlink(stdout))).toBe(inherited)
+            expect(result._tag, `${action} timed out while the escaped stdout holder was still alive`).toBe("Some")
+            expect(CrossSpawnSpawner.wasOutputCut(handle)).toBe(true)
+            expect(yield* handle.exitCode.pipe(Effect.timeout("1 second"))).toBe(ChildProcessSpawner.ExitCode(42))
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                for (const pid of [holder, helper]) {
+                  try {
+                    process.kill(pid, "SIGKILL")
+                  } catch (error) {
+                    if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+                  }
+                }
+              }),
+            ),
+          )
+        }).pipe(Effect.timeout("4 seconds")),
+      )
+    }
+
+    linuxOnly(
+      "closes unread stdout and stderr on scope exit after native exit",
+      Effect.gen(function* () {
+        const tmp = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+        )
+        const outer = yield* Effect.scope
+        const receipt = (name: string) =>
+          Effect.gen(function* () {
+            const file = path.join(tmp.path, name)
+            while (true) {
+              const result = yield* Effect.promise(() =>
+                fs.readFile(file, "utf8").catch((error: unknown) => {
+                  if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined
+                  throw error
+                }),
+              )
+              if (result !== undefined) return result
+              yield* Effect.sleep("10 millis")
+            }
+          })
+        const writer = `
+          const fs = require("node:fs")
+          const dir = process.argv[1]
+          const report = (name) => {
+            const result = [1, 2].map((fd) => {
+              try { fs.writeSync(fd, "x"); return "open" } catch (err) { return err.code }
+            })
+            fs.writeFileSync(dir + "/pending", result.join(" "))
+            fs.renameSync(dir + "/pending", dir + "/" + name)
+          }
+          report("ready")
+          const timer = setInterval(() => {
+            if (!fs.existsSync(dir + "/probe")) return
+            clearInterval(timer)
+            report("result")
+          }, 10)
+        `
+        const handle = yield* Effect.gen(function* () {
+          const cmd = ChildProcess.make("sh", ["-c", 'node -e "$1" "$2" & exit 0', "sh", writer, tmp.path])
+          const handle = yield* cmd.pipe(
+            Effect.provideService(CrossSpawnSpawner.ExitBeforeStdioClose, Effect.succeed(true)),
+          )
+          yield* Scope.addFinalizer(
+            outer,
+            Effect.sync(() => {
+              try {
+                process.kill(-handle.pid, "SIGKILL")
+              } catch (error) {
+                if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+              }
+            }),
+          )
+          expect(yield* handle.exitCode).toBe(ChildProcessSpawner.ExitCode(0))
+          expect(yield* receipt("ready")).toBe("open open")
+          expect(CrossSpawnSpawner.wasOutputCut(handle)).toBe(false)
+          return handle
+        }).pipe(Effect.scoped)
+        yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "probe"), ""))
+        expect(yield* receipt("result")).toBe("EPIPE EPIPE")
+        expect(CrossSpawnSpawner.wasOutputCut(handle)).toBe(true)
+      }).pipe(Effect.timeout("4 seconds")),
     )
 
     fx.effect(

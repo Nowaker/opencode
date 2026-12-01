@@ -30,10 +30,10 @@ import { MessageID, SessionID } from "../../src/session/schema"
 import { ShellTool } from "../../src/tool/shell"
 import { ShellHandoff } from "../../src/tool/shell/handoff"
 import { InstanceState } from "@/effect/instance-state"
-import { writeFile } from "node:fs/promises"
+import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
-import { awaitWithTimeout, testEffectShared } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffectShared } from "../lib/effect"
 
 const it = testEffectShared(
   Layer.mergeAll(
@@ -199,6 +199,168 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
         }),
       ),
     20_000,
+  )
+
+  it.live(
+    "keeps descendant output when Bash exits during an accepted user handoff",
+    () =>
+      inProject(
+        { shell: "/bin/bash" },
+        Effect.gen(function* () {
+          const dir = yield* InstanceState.directory
+          const lease = path.join(dir, "handoff-lease")
+          const touch = (name: string) => Effect.promise(() => Bun.write(path.join(dir, name), ""))
+          const receipt = (name: string) =>
+            readFile(path.join(dir, name), "utf8").catch((error: unknown) => {
+              if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined
+              throw error
+            })
+          const alive = (pid: number) =>
+            Effect.sync(() => {
+              try {
+                return process.kill(pid, 0)
+              } catch (error) {
+                if (error instanceof Error && "code" in error && error.code === "ESRCH") return false
+                throw error
+              }
+            })
+          yield* Effect.promise(() =>
+            Bun.write(
+              path.join(dir, "handoff.sh"),
+              `exec 3>&1
+read -r < <(
+  : >handoff-holder-started
+  if [[ ! -e handoff-lease ]]; then printf 'none\\n' >handoff-reaped; exit 1; fi
+  (
+    while [[ -e handoff-lease && ! -e write-late ]]; do sleep 0.02 3>&-; done
+    # A broken foreground cutoff can close fd 3. The log assertion, not cleanup, catches that.
+    trap '' PIPE
+    if [[ -e handoff-lease ]]; then printf 'after handoff\\n' >&3; fi
+    exit 0
+  ) </dev/null >/dev/null 2>&1 &
+  holder=$!
+  exec 3>&- 2>/dev/null
+  printf '%s\\n' "$holder" >handoff-holder
+  printf 'ready\\n'
+  wait "$holder"
+  printf '%s %s\\n' "$holder" "$?" >handoff-reaped
+) || exit 1
+exec 3>&-
+printf 'before handoff\\n'
+while [[ -e handoff-lease && ! -e exit-shell ]]; do sleep 0.02; done`,
+            ),
+          )
+          const spawner = yield* ChildProcessSpawner
+          const spawned = yield* Deferred.make<ChildProcessHandle>()
+          const observe = makeSpawner((command) =>
+            spawner.spawn(command).pipe(Effect.tap((handle) => Deferred.succeed(spawned, handle))),
+          )
+          const trunc = yield* Truncate.Service
+          const preparing = yield* Deferred.make<void>()
+          const release = yield* Deferred.make<void>()
+          const ready = yield* Deferred.make<string>()
+          const seen = yield* watch()
+
+          const saved = yield* Effect.acquireUseRelease(
+            touch("handoff-lease"),
+            () =>
+              Effect.gen(function* () {
+                const call = yield* runShell(
+                  { command: "exec /bin/bash handoff.sh", timeout: 10_000 },
+                  {
+                    ...ctx,
+                    metadata: ({ metadata }) => {
+                      const id = metadata?.foregroundJobID
+                      return typeof id === "string" && metadata?.output === "before handoff\n"
+                        ? Deferred.succeed(ready, id).pipe(Effect.asVoid)
+                        : Effect.void
+                    },
+                  },
+                ).pipe(
+                  Effect.provide(
+                    Layer.mock(Plugin.Service, { trigger: (_name, _input, output) => Effect.succeed(output) }),
+                  ),
+                  Effect.provideService(ChildProcessSpawner, observe),
+                  Effect.provideService(Truncate.Service, {
+                    ...trunc,
+                    write: (text) =>
+                      (text === "before handoff\n"
+                        ? Deferred.succeed(preparing, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                        : Effect.void
+                      ).pipe(Effect.andThen(trunc.write(text))),
+                  }),
+                  Effect.forkScoped({ startImmediately: true }),
+                )
+                const jobID = yield* awaitWithTimeout(
+                  Effect.raceFirst(
+                    Deferred.await(ready),
+                    Fiber.join(call).pipe(
+                      Effect.flatMap((result) => Effect.fail(new Error(`Bash returned before handoff: ${result.output}`))),
+                    ),
+                  ),
+                  "no foreground Bash preview",
+                  "5 seconds",
+                )
+                const pid = yield* Effect.promise(() => receipt("handoff-holder"))
+                if (!pid || !/^[1-9]\d*\n$/.test(pid)) throw new Error("missing descendant process receipt")
+                const holder = Number(pid)
+                const control = yield* ShellHandoff.find({
+                  sessionID: ctx.sessionID,
+                  messageID: ctx.messageID,
+                  callID: "call_test",
+                  jobID,
+                })
+                if (!control) throw new Error("running Bash call did not offer handoff")
+                const move = yield* control.move().pipe(Effect.forkScoped)
+                yield* awaitWithTimeout(Deferred.await(preparing), "handoff did not enter output-file preparation")
+                const handle = yield* awaitWithTimeout(Deferred.await(spawned), "no Bash handle")
+                yield* touch("exit-shell")
+                yield* pollWithTimeout(
+                  handle.isRunning.pipe(Effect.map((running) => (running ? undefined : true))),
+                  "Bash did not exit while handoff preparation was held",
+                )
+                // The native exit is known; cross the one-second foreground drain window before promotion.
+                yield* Effect.sleep("1500 millis")
+                yield* Deferred.succeed(release, undefined)
+
+                expect(yield* awaitWithTimeout(Fiber.join(move), "handoff was not confirmed")).toBe(jobID)
+                const started = yield* seen.started
+                expect(started).toMatchObject({ id: jobID, reason: "user" })
+                const result = yield* awaitWithTimeout(Fiber.join(call), "Bash did not return the handoff")
+                expect(result.metadata).toMatchObject({ background: true, jobId: jobID, outputPath: started.outputPath })
+                expect(yield* alive(holder)).toBe(true)
+                yield* touch("write-late")
+                expect(yield* awaitWithTimeout(seen.exited, "background Bash did not report exit")).toMatchObject({
+                  id: jobID,
+                  exitCode: 0,
+                })
+                return yield* Effect.promise(() => Bun.file(started.outputPath).text())
+              }),
+            () =>
+              Effect.gen(function* () {
+                yield* Effect.promise(() => unlink(lease))
+                yield* Deferred.succeed(release, undefined)
+                // A supervisor that has not started yet will see the missing lease before it forks.
+                if (!(yield* Effect.promise(() => Bun.file(path.join(dir, "handoff-holder-started")).exists()))) return
+                const reaped = yield* pollWithTimeout(
+                  Effect.promise(async () => {
+                    const value = await receipt("handoff-reaped")
+                    if (value === "none\n") return { holder: undefined }
+                    const [, holder, status] = /^([1-9]\d*) (\d+)\n$/.exec(value ?? "") ?? []
+                    if (holder && status) return { holder: Number(holder), status: Number(status) }
+                  }),
+                  "supervisor did not reap the inherited output holder",
+                  "2 seconds",
+                )
+                if (reaped.holder === undefined) return
+                expect(reaped.status).toBe(0)
+                expect(yield* alive(reaped.holder)).toBe(false)
+              }).pipe(Effect.orDie),
+          )
+          expect(saved).toBe("before handoff\nafter handoff\n")
+        }),
+      ),
+    10_000,
   )
 
   it.live(
@@ -574,6 +736,110 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
         }),
       ),
     10_000,
+  )
+
+  it.live(
+    "returns exit 0 and final output while a Bash descendant still holds stdout and stderr open",
+    () =>
+      inProject(
+        { shell: "/bin/bash" },
+        Effect.gen(function* () {
+          const dir = yield* InstanceState.directory
+          const lease = path.join(dir, "pipe-holder-lease")
+          const pids = path.join(dir, "pipe-holder-pids")
+          const reaped = path.join(dir, "pipe-holder-reaped")
+          const readReceipt = (file: string) =>
+            readFile(file, "utf8").catch((error: unknown) => {
+              if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined
+              throw error
+            })
+          const alive = (pid: number) => {
+            try {
+              return process.kill(pid, 0)
+            } catch (error) {
+              if (error instanceof Error && "code" in error && error.code === "ESRCH") return false
+              throw error
+            }
+          }
+          const ready = Effect.promise(async () => {
+            const [, shell, holder] = /^([1-9]\d*) ([1-9]\d*)\n$/.exec((await readReceipt(pids)) ?? "") ?? []
+            if (shell && holder && !alive(Number(shell)) && alive(Number(holder))) {
+              return { shell: Number(shell), holder: Number(holder) }
+            }
+          })
+          const tool = yield* ShellTool.pipe(Effect.flatMap((info) => info.init()))
+          const plugins = yield* Plugin.Service
+          yield* plugins.init()
+
+          // Release the file lease before the scoped tool fiber can join on pipe EOF.
+          yield* Effect.acquireUseRelease(
+            Effect.promise(() => writeFile(lease, "")),
+            () =>
+              Effect.gen(function* () {
+                const call = yield* tool
+                  .execute(
+                    {
+                      command: `exec 3>&1
+read -r < <(
+  : >pipe-holder-pids
+  if [[ ! -e pipe-holder-lease ]]; then : >pipe-holder-reaped; exit 1; fi
+  # The holder inherits Bash's stdout via fd 3, not the process substitution's ready pipe.
+  sleep 300 >&3 3>&- &
+  holder=$!
+  reap() { kill -KILL "$holder" && { wait "$holder"; [[ $? == 137 ]]; } && : >pipe-holder-reaped; }
+  trap 'reap; exit 1' TERM
+  exec 3>&- 2>/dev/null
+  printf '%s %s\\n' "$$" "$holder" >pipe-holder-pids
+  printf 'ready\\n'
+  while [[ -e pipe-holder-lease ]]; do sleep 0.02; done
+  reap
+) || exit 1
+printf 'final stdout\\n'
+printf 'final stderr\\n' >&2
+exit 0`,
+                      timeout: 20_000,
+                    },
+                    ctx,
+                  )
+                  .pipe(Effect.forkScoped({ startImmediately: true }))
+
+                const witness = yield* Effect.raceFirst(
+                  pollWithTimeout(ready, "did not observe Bash exit while its pipe holder was alive", "2 seconds"),
+                  Fiber.join(call).pipe(
+                    Effect.flatMap((result) =>
+                      ready.pipe(
+                        Effect.filterOrFail(
+                          (witness) => witness !== undefined,
+                          () =>
+                            new Error(
+                              `Bash returned before fixture readiness (exit ${result.metadata.exit}): ${result.output}`,
+                            ),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+                const result = yield* awaitWithTimeout(
+                  Fiber.join(call),
+                  `foreground Bash did not return while its descendant held stdout and stderr open (Bash PID ${witness.shell} exited, holder PID ${witness.holder} live)`,
+                )
+                expect(alive(witness.holder)).toBe(true)
+                expect(result.metadata.exit).toBe(0)
+                expect(result.output.trimEnd().split("\n").sort()).toEqual(["final stderr", "final stdout"])
+              }),
+            () =>
+              Effect.gen(function* () {
+                yield* Effect.promise(() => unlink(lease))
+                if ((yield* Effect.promise(() => readReceipt(pids))) === undefined) return
+                yield* pollWithTimeout(
+                  Effect.promise(() => readReceipt(reaped)),
+                  "pipe-holder supervisor did not kill and reap its child",
+                  "1 second",
+                )
+              }),
+          )
+        }),
+      ),
   )
 
   it.live(

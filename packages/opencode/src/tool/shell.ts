@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Semaphore, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Semaphore, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -12,6 +12,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { fileURLToPath } from "url"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "./shell/id"
 
@@ -464,6 +465,9 @@ export const ShellTool = Tool.define(
       const startedAt = Date.now()
       const readinessStartedAt = performance.now()
       const handoff = !input.runInBackground && ctx.callID ? ShellHandoff.make(id, ctx.abort) : undefined
+      let isBackground = input.runInBackground
+      let foregroundExitChosen = false
+      let timeoutPromotion: Deferred.Deferred<void> | undefined
       const observed = input.observation && ShellBackgroundOutput.observe(input.observation)
       const spawned = Deferred.makeUnsafe<void>()
       const outputDrained = Deferred.makeUnsafe<void>()
@@ -480,6 +484,10 @@ export const ShellTool = Tool.define(
       let sink: ReturnType<typeof createWriteStream> | undefined
       let sinkClosed = false
       let cut = false
+      let outputIncomplete = false
+      let readerFinished = false
+      let outputWasCut = () => false
+      const incompleteOutput = () => outputIncomplete || outputWasCut()
       let expired = false
       let aborted = false
       let capped = false
@@ -507,12 +515,10 @@ export const ShellTool = Tool.define(
         )
       })
 
-      const preview_ = (output: string) =>
-        ownsJob
-          ? ctx.metadata({
-              metadata: { output, ...(handoff?.available() ? { foregroundJobID: id } : {}) },
-            })
-          : Effect.void
+      const previewPending = Latch.makeUnsafe(true)
+      const notifyPreview = Effect.sync(() => {
+        if (ownsJob) previewPending.openUnsafe()
+      })
 
       const closeSink = () =>
         outputLock.withPermits(1)(
@@ -586,7 +592,7 @@ export const ShellTool = Tool.define(
               full = ""
             }),
           )
-          .pipe(Effect.andThen(() => preview_(last)))
+          .pipe(Effect.andThen(notifyPreview))
 
       const backgroundCap = Effect.gen(function* () {
         yield* background.waitForPromotion(id)
@@ -636,70 +642,113 @@ export const ShellTool = Tool.define(
       const runProcess = Effect.scoped(
         Effect.gen(function* () {
           yield* Effect.addFinalizer(closeSink)
+          // This policy belongs to the tool, regardless of the configured shell.
+          const foregroundAtExit = Effect.gen(function* () {
+            handoff?.close()
+            if (handoff?.accepted()) yield* handoff.decision
+            if (timeoutPromotion) yield* Deferred.await(timeoutPromotion)
+            if (!isBackground) foregroundExitChosen = true
+            return !isBackground
+          })
           const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env)).pipe(
+            Effect.provideService(
+              CrossSpawnSpawner.ExitBeforeStdioClose,
+              input.runInBackground ? undefined : foregroundAtExit,
+            ),
             Effect.tapError((error) =>
               Effect.sync(() => {
                 spawnError = spawnFailureDetail(error)
               }),
             ),
           )
-          isProcessRunning = handle.isRunning.pipe(Effect.orDie)
-          exited.spawnedAt = Date.now()
-          yield* Deferred.succeed(spawned, undefined)
-          const reader = yield* Effect.forkScoped(Stream.runForEach(Stream.decodeText(handle.all), onChunk))
-          if (observed && input.observation?.notify.length) {
-            yield* Deferred.await(announced).pipe(
-              Effect.andThen(
-                observed.drain((batch) =>
-                  events
-                    .publish(ShellBackgroundEvent.Lines, {
-                      sessionID: ctx.sessionID,
-                      id,
-                      outputPath: file,
-                      ...batch,
-                    })
-                    .pipe(
-                      Effect.asVoid,
-                      Effect.catchCause((cause) =>
-                        Effect.logError("shell background lines event failed", { id, cause }),
-                      ),
-                    ),
-                ),
-              ),
+          outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
+          const kill = Effect.suspend(() => handle.kill({ forceKillAfter: "3 seconds" }))
+          return yield* Effect.gen(function* () {
+            isProcessRunning = handle.isRunning.pipe(Effect.orDie)
+            exited.spawnedAt = Date.now()
+            yield* Deferred.succeed(spawned, undefined)
+            const reader = yield* Stream.runForEach(Stream.decodeText(handle.all), onChunk).pipe(
+              Effect.tap(() => Effect.sync(() => {
+                readerFinished = true
+              })),
+              Effect.exit,
               Effect.forkScoped,
             )
-          }
-          handoff?.open(isProcessRunning)
-          if (handoff?.available()) {
-            yield* Effect.forkScoped(Effect.suspend(() => preview_(last)), { startImmediately: true })
-          }
-          const ended = yield* Effect.raceFirst(
-            handle.exitCode.pipe(
-              Effect.onExit((exit) =>
-                Effect.sync(() => {
-                  if (Exit.isSuccess(exit)) exitReceipt = exit.value
-                  else if (Cause.hasFails(exit.cause)) exitReceipt = null
+            if (observed && input.observation?.notify.length) {
+              yield* Deferred.await(announced).pipe(
+                Effect.andThen(
+                  observed.drain((batch) =>
+                    events
+                      .publish(ShellBackgroundEvent.Lines, {
+                        sessionID: ctx.sessionID,
+                        id,
+                        outputPath: file,
+                        ...batch,
+                      })
+                      .pipe(
+                        Effect.asVoid,
+                        Effect.catchCause((cause) =>
+                          Effect.logError("shell background lines event failed", { id, cause }),
+                        ),
+                      ),
+                  ),
+                ),
+                Effect.forkScoped,
+              )
+            }
+            handoff?.open(isProcessRunning)
+            if (handoff?.available()) yield* notifyPreview
+
+            const ended = yield* Effect.raceFirst(
+              handle.exitCode.pipe(
+                Effect.onExit((exit) =>
+                  Effect.sync(() => {
+                    if (Exit.isSuccess(exit)) exitReceipt = exit.value
+                    else if (Cause.hasFails(exit.cause)) exitReceipt = null
+                  }),
+                ),
+                Effect.map((exitCode) => {
+                  handoff?.close()
+                  return { kind: "exit" as const, code: exitCode }
                 }),
               ),
-              Effect.map((exitCode) => {
-                handoff?.close()
-                return { kind: "exit" as const, code: exitCode }
-              }),
-            ),
-            backgroundCap.pipe(Effect.map(() => ({ kind: "capped" as const, code: null }))),
-          ).pipe(
-            Effect.onInterrupt(() =>
-              finishDrain.pipe(Effect.andThen(handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.ignore))),
-            ),
+              backgroundCap.pipe(Effect.map(() => ({ kind: "capped" as const, code: null }))),
+            )
+            if (ended.kind === "capped") {
+              capped = true
+              yield* kill.pipe(Effect.uninterruptible, Effect.orDie)
+            }
+            exited.code = ended.code
+            exited.at = Date.now()
+
+            const join = Fiber.join(reader)
+            if (isBackground) {
+              outputIncomplete = Exit.isFailure(yield* join)
+              return ""
+            }
+            const drained = yield* join.pipe(Effect.timeoutOption("1 second"))
+            if (drained._tag === "Some") {
+              outputIncomplete = Exit.isFailure(drained.value)
+              return ""
+            }
+            if (!isBackground) {
+              // Stop new pipe input, not the reader: the taps may still hold captured bytes.
+              const stopOutput = CrossSpawnSpawner.stopOutput(handle)
+              if (!stopOutput) {
+                outputIncomplete = true
+                yield* Fiber.interrupt(reader)
+                return ""
+              }
+              outputIncomplete = yield* stopOutput
+            }
+            if (Exit.isFailure(yield* join)) outputIncomplete = true
+            return ""
+          }).pipe(
+            Effect.onInterrupt(() => (capped ? Effect.void : kill.pipe(Effect.ignore))),
+            Effect.onExit((exit) => Effect.sync(() => {
+              if (Exit.isFailure(exit) && !readerFinished) outputIncomplete = true
+            })),
           )
-          if (ended.kind === "capped") {
-            capped = true
-            yield* handle.kill({ forceKillAfter: "3 seconds" }).pipe(Effect.orDie)
-          }
-          exited.code = ended.code
-          exited.at = Date.now()
-          yield* Fiber.join(reader).pipe(Effect.timeoutOption("1 second"), Effect.ignore)
-          return ""
         }).pipe(Effect.ensuring(finishDrain)),
       ).pipe(
         (work) => snapshotWriters.hold(snapshotWorktree(instance), work),
@@ -709,11 +758,25 @@ export const ShellTool = Tool.define(
         }),
       )
 
-      yield* ctx.metadata({
-        metadata: {
-          output: "",
-        },
-      })
+      // Preview persistence is best-effort. On scope exit interrupt it without
+      // joining: a blocked write must not delay the tool result or lose output.
+      yield* Effect.acquireRelease(
+        Effect.forever(
+          previewPending.await.pipe(
+            Effect.andThen(
+              Effect.suspend(() => {
+                previewPending.closeUnsafe()
+                if (!ownsJob) return Effect.void
+                return ctx.metadata({
+                  metadata: { output: last, ...(handoff?.available() ? { foregroundJobID: id } : {}) },
+                })
+              }),
+            ),
+          ),
+          { disableYield: true },
+        ).pipe(Effect.forkDetach({ startImmediately: true })),
+        (worker) => Effect.sync(() => worker.interruptUnsafe()),
+      )
 
       const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user") {
         const outputPath = yield* outputFile()
@@ -749,6 +812,9 @@ export const ShellTool = Tool.define(
           ...(input.runInBackground ? { background: true } : {}),
         },
         foreground: handoff,
+        onPromote: Effect.sync(() => {
+          isBackground = true
+        }),
         canReportCancellation: Effect.suspend(() =>
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,
         ),
@@ -777,16 +843,17 @@ export const ShellTool = Tool.define(
               ]).pipe(Effect.ensuring(Effect.sync(observed.stopWaiting)))
             : undefined
         const exitCode = ready === "exited" ? exited.code : null
+        const truncated = ready === "exited" && (incompleteOutput() || !readerFinished)
         const outcome =
           ready === "exited"
-            ? `Command exited before readiness${exitCode !== null ? ` (exit code ${exitCode})` : ""}; background ID: ${id}. Full output: ${outputPath}.`
+            ? `Command exited before readiness${exitCode !== null ? ` (exit code ${exitCode})` : ""}; background ID: ${id}. ${truncated ? "Captured" : "Full"} output: ${outputPath}.`
             : `Command running in background with ID: ${id}.${ready === "ready" ? " Readiness matched." : ready === "timeout" ? ` Readiness was not reached within ${timeout} ms; the readiness timeout does not stop the job.` : ready === "aborted" ? " Stopped waiting for readiness; the job continues." : ""} ${notice(outputPath)}`
         return {
           title: input.command,
           metadata: {
             output: "",
             exit: exitCode,
-            truncated: false,
+            truncated,
             background: true,
             jobId: id,
             outputPath,
@@ -808,7 +875,7 @@ export const ShellTool = Tool.define(
       const deadline = performance.now() + input.timeout + 100
       const wait = (control?: typeof handoff) =>
         Effect.raceAll([
-          background.wait({ id }).pipe(Effect.map(({ info }) => ({ kind: "exit", info }) as const)),
+          background.wait({ id }).pipe(Effect.map(({ info }) => ({ kind: "settled", info }) as const)),
           abort.pipe(Effect.as({ kind: "abort" } as const)),
           Effect.sleep(Math.max(0, deadline - performance.now())).pipe(
             Effect.map(() => {
@@ -849,8 +916,15 @@ export const ShellTool = Tool.define(
         aborted = true
         yield* background.cancel(id)
       }
-      let receipt = outcome.kind === "exit" ? outcome.info : undefined
-      let drainedSnapshot: string | undefined
+      let receipt = outcome.kind === "settled" ? outcome.info : undefined
+      const snapshotOutput = () => ({
+        text: bufferedOutput(),
+        preview: last,
+        path: file,
+        trimmed: cut,
+        partial: incompleteOutput() || ((receipt?.status === "cancelled" || aborted || expired) && !readerFinished),
+      })
+      let drainedSnapshot: ReturnType<typeof snapshotOutput> | undefined
       if (outcome.kind === "timeout") {
         const hasSpawned = yield* Deferred.isDone(spawned)
         const running = hasSpawned && exitReceipt === undefined && (yield* isProcessRunning)
@@ -861,7 +935,7 @@ export const ShellTool = Tool.define(
             exited.code = exitReceipt
             releaseJob()
             // Native teardown can hold outputLock; the in-memory snapshot does not need to join it.
-            drainedSnapshot = yield* Deferred.await(outputDrained).pipe(Effect.map(bufferedOutput))
+            drainedSnapshot = yield* Deferred.await(outputDrained).pipe(Effect.map(snapshotOutput))
           } else if (!running) {
             receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
             if (receipt?.status === "cancelled") {
@@ -874,8 +948,25 @@ export const ShellTool = Tool.define(
               )
             }
           } else if (input.onTimeout === "background" && !BARE_SLEEP.test(input.command.trim())) {
-            if (yield* background.promote(id)) movedTo = yield* started("timeout")
-            else receipt = yield* background.get(id)
+            const choice = yield* Effect.gen(function* () {
+              // Reserve promotion before yielding to the registry. Once native exit chooses foreground,
+              // its background cap race is over and the job must not be promoted.
+              if (foregroundExitChosen) return "foreground"
+              const decision = Deferred.makeUnsafe<void>()
+              timeoutPromotion = decision
+              const promoted = yield* background.promote(id).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    timeoutPromotion = undefined
+                    Deferred.doneUnsafe(decision, Effect.void)
+                  }),
+                ),
+              )
+              return promoted ? "background" : "settled"
+            }).pipe(Effect.uninterruptible)
+            if (choice === "background") movedTo = yield* started("timeout")
+            if (choice === "foreground") receipt = (yield* background.wait({ id })).info
+            if (choice === "settled") receipt = yield* background.get(id)
           } else {
             if (yield* background.cancel(id)) expired = true
             else receipt = yield* background.get(id)
@@ -905,18 +996,16 @@ export const ShellTool = Tool.define(
             : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
         )
       }
-      const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(bufferedOutput)))
-      const end = tail(snapshot, limits.maxLines, limits.maxBytes)
-      if (end.cut) cut = true
-      if (!file && end.cut) {
-        file = yield* trunc.write(snapshot)
-      }
+      const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(snapshotOutput)))
+      const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
+      const truncated = snapshot.trimmed || end.cut || snapshot.partial
+      const outputPath = snapshot.path || (end.cut ? yield* trunc.write(snapshot.text) : undefined)
 
       let output = end.text
       if (!output) output = "(no output)"
 
-      if (cut && file && !movedTo) {
-        output = `...output truncated...\n\nFull output saved to: ${file}\n\n` + output
+      if (truncated && outputPath && !movedTo) {
+        output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
       }
 
       if (meta.length > 0) {
@@ -925,10 +1014,10 @@ export const ShellTool = Tool.define(
       return {
         title: input.command,
         metadata: {
-          output: last || preview(output),
+          output: snapshot.preview || preview(output),
           exit: movedTo ? null : exited.code,
-          truncated: cut,
-          ...(movedTo ? { background: true, jobId: id, outputPath: movedTo } : cut && file ? { outputPath: file } : {}),
+          truncated,
+          ...(movedTo ? { background: true, jobId: id, outputPath: movedTo } : truncated && outputPath ? { outputPath } : {}),
         },
         output,
       }

@@ -1,6 +1,7 @@
 import type * as Arr from "effect/Array"
 import { NodeFileSystem, NodeSink, NodeStream } from "@effect/platform-node"
 import * as NodePath from "@effect/platform-node/NodePath"
+import { Context } from "effect"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -22,10 +23,35 @@ import {
   ProcessId,
 } from "effect/unstable/process/ChildProcessSpawner"
 import * as NodeChildProcess from "node:child_process"
-import { PassThrough, type Readable } from "node:stream"
+import { PassThrough } from "node:stream"
 import launch from "cross-spawn"
 import { makeGlobalNode } from "./effect/app-node"
 import { filesystem, path } from "./effect/app-node-platform"
+
+export const ExitBeforeStdioClose = Context.Reference<Effect.Effect<boolean> | undefined>(
+  "@opencode/CrossSpawnSpawner/ExitBeforeStdioClose",
+  { defaultValue: () => undefined },
+)
+
+const OutputCapture = Symbol("CrossSpawnSpawner.outputCapture")
+type OutputCapture = {
+  readonly stop: Effect.Effect<boolean>
+  readonly wasCut: () => boolean
+}
+
+function hasOutputCapture(handle: ChildProcessHandle): handle is ChildProcessHandle & {
+  readonly [OutputCapture]: OutputCapture
+} {
+  return OutputCapture in handle
+}
+
+export function stopOutput(handle: ChildProcessHandle): Effect.Effect<boolean> | undefined {
+  return hasOutputCapture(handle) ? handle[OutputCapture].stop : undefined
+}
+
+export function wasOutputCut(handle: ChildProcessHandle): boolean {
+  return hasOutputCapture(handle) && handle[OutputCapture].wasCut()
+}
 
 const toError = (err: unknown): Error => (err instanceof globalThis.Error ? err : new globalThis.Error(String(err)))
 
@@ -94,8 +120,17 @@ const toPlatformError = (
   })
 }
 
-type ExitSignal = Deferred.Deferred<readonly [code: number | null, signal: NodeJS.Signals | null]>
+type ExitReceipt = readonly [code: number | null, signal: NodeJS.Signals | null]
 type Outputs = ReadonlyMap<number, PassThrough>
+type Spawned = {
+  readonly proc: NodeChildProcess.ChildProcess
+  readonly nativeExit: Deferred.Deferred<ExitReceipt | undefined>
+  readonly closed: Deferred.Deferred<ExitReceipt>
+  readonly outputs: Outputs
+  readonly outputCapture: OutputCapture
+  readonly closeOutput: Effect.Effect<void>
+  readonly dispose: Effect.Effect<void>
+}
 
 export const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -276,58 +311,111 @@ export const make = Effect.gen(function* () {
   // a fast command finished used to see no output at all. Each output pipe is therefore drained into a buffer from the
   // spawn on, before any event of the child can fire. While the child runs, a full buffer pauses the pipe, so a stream
   // nobody reads applies backpressure as the bare pipe did. Once the child exits the rest is buffered without limit:
-  // the exit is reported on close, which waits for every pipe to end. A reader that stops early destroys its buffer,
-  // and with it the pipe, so the child sees the closed pipe as before.
+  // by default the exit receipt waits for close, when every pipe has ended. Opt-in callers receive it at native exit
+  // and drain the output themselves. A reader that stops early destroys its buffer and with it the source pipe.
   const spawn = (
     command: ChildProcess.StandardCommand,
     opts: NodeChildProcess.SpawnOptions,
     outputFds: ReadonlyArray<number>,
   ) =>
-    Effect.callback<readonly [NodeChildProcess.ChildProcess, ExitSignal, Outputs], PlatformError.PlatformError>(
-      (resume) => {
-        const signal = Deferred.makeUnsafe<readonly [code: number | null, signal: NodeJS.Signals | null]>()
-        const proc = launch(command.command, command.args, opts)
-        let end = false
-        let exited = false
-        let exit: readonly [code: number | null, signal: NodeJS.Signals | null] | undefined
-        const sources: Array<Readable> = []
-        const outputs = new Map(
-          outputFds.flatMap((fd) => {
-            const source = proc.stdio[fd]
-            if (!source || !("read" in source)) return []
-            sources.push(source)
-            const tap = new PassThrough()
-            source.on("data", (chunk) => {
-              if (!tap.write(chunk) && !exited) source.pause()
-            })
-            source.on("end", () => tap.end())
-            source.on("error", (err) => tap.destroy(toError(err)))
-            tap.on("drain", () => source.resume())
-            tap.on("close", () => source.destroy())
-            return [[fd, tap] as const]
-          }),
-        )
-        proc.on("error", (err) => {
-          resume(Effect.fail(toPlatformError("spawn", err, command)))
-        })
-        proc.on("exit", (...args) => {
-          exit = args
-          exited = true
-          for (const source of sources) source.resume()
-        })
-        proc.on("close", (...args) => {
-          if (end) return
-          end = true
-          Deferred.doneUnsafe(signal, Exit.succeed(exit ?? args))
-        })
-        proc.on("spawn", () => {
-          resume(Effect.succeed([proc, signal, outputs]))
-        })
-        return Effect.sync(() => {
-          proc.kill("SIGTERM")
-        })
-      },
-    )
+    Effect.callback<Spawned, PlatformError.PlatformError>((resume) => {
+      const nativeExit = Deferred.makeUnsafe<ExitReceipt | undefined>()
+      const closed = Deferred.makeUnsafe<ExitReceipt>()
+      const proc = launch(command.command, command.args, opts)
+      let spawned = false
+      let exit: ExitReceipt | undefined
+      let outputCut = false
+      const pipes = outputFds.flatMap((fd) => {
+        const source = proc.stdio[fd]
+        if (!source || !("read" in source)) return []
+        const tap = new PassThrough()
+        let capturing = true
+        const onData = (chunk: Uint8Array) => {
+          if (!tap.write(chunk) && !exit) source.pause()
+        }
+        const onEnd = () => tap.end()
+        const onError = (err: unknown) => {
+          if (capturing) tap.destroy(toError(err))
+        }
+        const onDrain = () => source.resume()
+        const onTapClose = () => {
+          if (!tap.readableEnded) outputCut = true
+          source.destroy()
+        }
+        source.on("data", onData).once("end", onEnd).on("error", onError)
+        source.once("close", () => source.off("error", onError))
+        tap.on("drain", onDrain).once("close", onTapClose)
+
+        const detach = () => {
+          capturing = false
+          source.pause().off("data", onData).off("end", onEnd)
+          tap.off("drain", onDrain).off("close", onTapClose)
+        }
+        return [
+          {
+            fd,
+            source,
+            tap,
+            stop: () => {
+              if (!capturing || source.readableEnded || source.destroyed || tap.destroyed) return false
+              detach()
+              while (source.readableLength > 0) {
+                const chunk: Uint8Array | null = source.read()
+                if (chunk === null) break
+                tap.write(chunk)
+              }
+              tap.end()
+              // Discard later bytes without closing the source: a concurrent kill must still observe real EOF.
+              source.resume()
+              return true
+            },
+            dispose: () => {
+              if (tap.readableLength > 0 || (capturing && !source.readableEnded)) outputCut = true
+              detach()
+              tap.destroy()
+              source.destroy()
+            },
+          },
+        ]
+      })
+      const outputs = new Map(pipes.map(({ fd, tap }) => [fd, tap]))
+      const dispose = () => {
+        for (const pipe of pipes) pipe.dispose()
+      }
+      const stopOutput = Effect.sync(() => {
+        let cut = false
+        for (const pipe of pipes) if (pipe.stop()) cut = true
+        if (cut) outputCut = true
+        return cut
+      })
+      const outputCapture = { stop: stopOutput, wasCut: () => outputCut }
+      const closeOutput = stopOutput.pipe(
+        Effect.andThen(Effect.sync(() => {
+          for (const pipe of pipes) pipe.source.destroy()
+        })),
+      )
+      proc.on("error", (err) => {
+        if (!spawned) dispose()
+        resume(Effect.fail(toPlatformError("spawn", err, command)))
+      })
+      proc.on("exit", (...args) => {
+        exit = args
+        for (const pipe of pipes) pipe.source.resume()
+        Deferred.doneUnsafe(nativeExit, Exit.succeed(args))
+      })
+      proc.on("close", (...args) => {
+        Deferred.doneUnsafe(closed, Exit.succeed(exit ?? args))
+        if (!exit) Deferred.doneUnsafe(nativeExit, Exit.succeed(undefined))
+      })
+      proc.on("spawn", () => {
+        spawned = true
+        resume(Effect.succeed({ proc, nativeExit, closed, outputs, outputCapture, closeOutput, dispose: Effect.sync(dispose) }))
+      })
+      return Effect.sync(() => {
+        proc.kill("SIGTERM")
+        dispose()
+      })
+    })
 
   const killGroup = (
     command: ChildProcess.StandardCommand,
@@ -360,6 +448,40 @@ export const make = Effect.gen(function* () {
       if (proc.kill(signal)) return Effect.void
       return Effect.fail(toPlatformError("kill", new Error("Failed to kill child process"), command))
     })
+
+  const terminate = (command: ChildProcess.StandardCommand, spawned: Spawned, opts?: ChildProcess.KillOptions) => {
+    const { proc, closed, closeOutput } = spawned
+    const signal = opts?.killSignal ?? "SIGTERM"
+    const grace = opts?.forceKillAfter
+    const bounded = signal === "SIGKILL" || Predicate.isNotUndefined(grace)
+    const send = (signal: NodeJS.Signals) =>
+      Effect.catch(killGroup(command, proc, signal), (error) => {
+        const cause = error.reason.cause
+        if (
+          bounded &&
+          (proc.exitCode !== null || proc.signalCode !== null) &&
+          cause instanceof Error &&
+          "code" in cause &&
+          cause.code === "ESRCH"
+        )
+          return Effect.void
+        return killOne(command, proc, signal)
+      })
+    const waitForClose = Deferred.await(closed).pipe(Effect.asVoid)
+    // SIGKILL cannot close a writer outside the group. On expiry close our reads without fabricating a close receipt.
+    const force = send("SIGKILL").pipe(
+      Effect.andThen(Effect.timeoutOrElse(waitForClose, {
+        duration: "1 second",
+        orElse: () => closeOutput,
+      })),
+    )
+    if (signal === "SIGKILL") return force
+    const attempt = send(signal).pipe(Effect.andThen(waitForClose))
+    if (Predicate.isUndefined(grace)) return attempt
+    return Effect.timeoutOption(attempt, grace).pipe(
+      Effect.flatMap((result) => result._tag === "Some" ? Effect.void : force),
+    )
+  }
 
   const timeout =
     (
@@ -409,8 +531,10 @@ export const make = Effect.gen(function* () {
           const serr = stdio(command.options, "stderr")
           const extra = fds(command.options)
           const dir = yield* cwd(command.options)
+          const exitBeforeStdioClose = yield* ExitBeforeStdioClose
+          let acceptedNativeExit: ExitReceipt | undefined
 
-          const [proc, signal, outputs] = yield* Effect.acquireRelease(
+          const spawned = yield* Effect.acquireRelease(
             spawn(
               command,
               {
@@ -423,33 +547,38 @@ export const make = Effect.gen(function* () {
               },
               [1, 2, ...extra.flatMap((x) => (x.config.type === "output" ? [x.fd] : []))],
             ),
-            Effect.fnUntraced(function* ([proc, signal]) {
-              const done = yield* Deferred.isDone(signal)
-              const kill = timeout(proc, command, command.options)
-              if (done) {
-                const [code] = yield* Deferred.await(signal)
-                if (process.platform === "win32") return yield* Effect.void
-                if (code !== 0 && Predicate.isNotNull(code)) return yield* Effect.ignore(kill(killGroup))
-                return yield* Effect.void
-              }
-              const send = (s: NodeJS.Signals) =>
-                Effect.catch(killGroup(command, proc, s), () => killOne(command, proc, s))
-              const sig = command.options.killSignal ?? "SIGTERM"
-              const attempt = send(sig).pipe(Effect.andThen(Deferred.await(signal)), Effect.asVoid)
-              const escalated = command.options.forceKillAfter
-                ? Effect.timeoutOrElse(attempt, {
-                    duration: command.options.forceKillAfter,
-                    orElse: () => send("SIGKILL").pipe(Effect.andThen(Deferred.await(signal)), Effect.asVoid),
-                  })
-                : attempt
-              return yield* Effect.ignore(escalated)
-            }),
+            (spawned, result) =>
+              Effect.gen(function* () {
+                const { proc, closed } = spawned
+                const settled = (yield* Deferred.isDone(closed))
+                  ? yield* Deferred.await(closed)
+                  : Exit.isSuccess(result)
+                    ? acceptedNativeExit
+                    : undefined
+                if (settled) {
+                  const [code] = settled
+                  if (process.platform === "win32") return
+                  if (code !== 0 && Predicate.isNotNull(code))
+                    yield* Effect.ignore(timeout(proc, command, command.options)(killGroup))
+                  return
+                }
+                yield* Effect.ignore(terminate(command, spawned, command.options))
+              }).pipe(Effect.ensuring(spawned.dispose)),
           )
 
+          const { proc, nativeExit, closed, outputs, outputCapture } = spawned
           const fd = yield* setupFds(command, proc, outputs, extra)
           const out = setupOutput(command, outputs, sout, serr)
+          const receipt = exitBeforeStdioClose
+            ? Effect.gen(function* () {
+                const exited = yield* Deferred.await(nativeExit)
+                if (!exited || !(yield* exitBeforeStdioClose)) return yield* Deferred.await(closed)
+                acceptedNativeExit = exited
+                return exited
+              })
+            : Deferred.await(closed)
           let ref = true
-          return makeHandle({
+          const handle = makeHandle({
             pid: ProcessId(proc.pid!),
             stdin: yield* setupStdin(command, proc, sin),
             stdout: out.stdout,
@@ -458,7 +587,7 @@ export const make = Effect.gen(function* () {
             getInputFd: fd.getInputFd,
             getOutputFd: fd.getOutputFd,
             isRunning: Effect.sync(() => proc.exitCode === null && proc.signalCode === null),
-            exitCode: Effect.flatMap(Deferred.await(signal), ([code, signal]) => {
+            exitCode: Effect.flatMap(receipt, ([code, signal]) => {
               if (Predicate.isNotNull(code)) return Effect.succeed(ExitCode(code))
               return Effect.fail(
                 toPlatformError(
@@ -468,17 +597,7 @@ export const make = Effect.gen(function* () {
                 ),
               )
             }),
-            kill: (opts?: ChildProcess.KillOptions) => {
-              const sig = opts?.killSignal ?? "SIGTERM"
-              const send = (s: NodeJS.Signals) =>
-                Effect.catch(killGroup(command, proc, s), () => killOne(command, proc, s))
-              const attempt = send(sig).pipe(Effect.andThen(Deferred.await(signal)), Effect.asVoid)
-              if (!opts?.forceKillAfter) return attempt
-              return Effect.timeoutOrElse(attempt, {
-                duration: opts.forceKillAfter,
-                orElse: () => send("SIGKILL").pipe(Effect.andThen(Deferred.await(signal)), Effect.asVoid),
-              })
-            },
+            kill: (opts) => terminate(command, spawned, opts),
             unref: Effect.sync(() => {
               if (ref) {
                 proc.unref()
@@ -492,6 +611,7 @@ export const make = Effect.gen(function* () {
               })
             }),
           })
+          return Object.assign(handle, { [OutputCapture]: outputCapture })
         }
         case "PipedCommand": {
           const flat = flatten(command)
