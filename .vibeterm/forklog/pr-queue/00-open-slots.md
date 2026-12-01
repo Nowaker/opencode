@@ -2,13 +2,15 @@
 
 The daily PR drain keeps this file current. At most three Nowaker PRs are open on `anomalyco/opencode` at once; a new entry is filed only when one of them closes. Entry files keep their own filing records; this file holds the live slot list and every nudge.
 
-## Open slots (checked 2026-11-28T09:07:52Z)
+## Open slots (checked 2026-12-01T07:56:09Z)
 
 | PR | Head | Opened from | Checks | Last maintainer activity | Next nudge |
 |---|---|---|---|---|---|
-| [#63062](https://github.com/anomalyco/opencode/pull/63062) snapshot cleanup | `snapshot-gc-repair` `c67b4f3a07` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-01T06:54:34Z, only if still quiet and green |
-| [#63063](https://github.com/anomalyco/opencode/pull/63063) serverUrl | `serverurl-honest` `c333ffb3cc` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-01T06:54:50Z, only if still quiet and green |
+| [#63062](https://github.com/anomalyco/opencode/pull/63062) snapshot cleanup | `snapshot-gc-repair` `c67b4f3a07` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-08T07:01:44Z, only if still quiet and green |
+| [#63063](https://github.com/anomalyco/opencode/pull/63063) serverUrl | `serverurl-honest` `c333ffb3cc` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-08T07:01:46Z, only if still quiet and green |
 | [#63897](https://github.com/anomalyco/opencode/pull/63897) nested unborn repositories | `snapshot-unborn-upstream` `d8087e0352` (base `v1`) | [entry 06](06-snapshot-unborn.md), filed 2026-11-14T06:03:52Z | 3/3 green | none since filing; no reviews; only the two weekly nudges | no earlier than 2026-12-05T07:08:31Z, only if still quiet and green |
+
+On 2026-12-01 the coordinator, authenticated as Nowaker, found #63062 and #63063 still quiet a week after their Nov 24 nudges (open, mergeable, 3/3 checks green, no reviews) and posted one weekly nudge on each (logged below); #63897 was not yet due. A public API read at 07:56:09Z confirmed both new comments by Nowaker, all three PRs open, non-draft and unmerged on `v1` base `acc8c26da4` with unchanged heads, comment counts of 3, 3 and 2, and no review comments. The coordinator reported both comment times as 07:01:42Z; the API's `created_at` values are 07:01:44Z and 07:01:46Z, which this file uses. The cap stays full, so nothing was filed or reopened.
 
 On 2026-11-28 the coordinator found #63897 still quiet (head `d8087e0352`, base `v1` `acc8c26da4`, 3/3 checks green, no reviews) a week after its first nudge and posted its second weekly nudge (logged below); #63062 and #63063 were unchanged and quiet, not yet due. A public API read at 09:07:52Z confirmed the new comment by Nowaker, all three PRs open, non-draft and unmerged on `v1` base `acc8c26da4` with unchanged heads, comment counts of 2 each and no review comments. The coordinator reported the comment time as 07:08:32Z; the API's `created_at` is 07:08:31Z, which this file uses. The cap stays full, so nothing was filed or reopened.
 
@@ -24,5 +26,7 @@ Freed slot: [#54578](https://github.com/anomalyco/opencode/pull/54578) closed un
 - 2026-11-24T06:54:34Z - [#63062 comment](https://github.com/anomalyco/opencode/pull/63062#issuecomment-7124414702), by the same coordinator: second weekly nudge after a further quiet week, CI 3/3 green.
 - 2026-11-24T06:54:50Z - [#63063 comment](https://github.com/anomalyco/opencode/pull/63063#issuecomment-7124419194), same coordinator and reason.
 - 2026-11-28T07:08:31Z - [#63897 comment](https://github.com/anomalyco/opencode/pull/63897#issuecomment-7235742744), by the same coordinator: second weekly nudge after a further quiet week, CI 3/3 green.
+- 2026-12-01T07:01:44Z - [#63062 comment](https://github.com/anomalyco/opencode/pull/63062#issuecomment-7303560691), by the same coordinator: third weekly nudge after a further quiet week, CI 3/3 green.
+- 2026-12-01T07:01:46Z - [#63063 comment](https://github.com/anomalyco/opencode/pull/63063#issuecomment-7303561518), same coordinator and reason.
 
 Comment times and authors were read back from the public GitHub API.
