@@ -3,6 +3,8 @@ import { onCleanup } from "solid-js"
 import { createSimpleContext } from "../context/helper"
 import { useSDK } from "../context/sdk"
 import { useEvent } from "../context/event"
+import { useSync } from "../context/sync"
+import type { Message, Part } from "@opencode-ai/sdk/v2"
 import { errorMessage } from "../util/error"
 import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
@@ -20,7 +22,8 @@ import type { TuiComposerAdmissionRequest } from "@opencode-ai/plugin/tui"
  * by ID, so sending the same submission twice stores it once. Admission is
  * acknowledged by the message's text part arriving over the event stream, or
  * by finding it with a lookup by ID; the prompt request itself only returns
- * when the whole turn ends.
+ * when the whole turn ends. A lookup that finds it enters the stored message
+ * into the transcript, in case its events were missed.
  *
  * When the request fails, the message is looked up by ID before anything else:
  *  - found with its text part: it was stored, so the error is not a send
@@ -198,12 +201,49 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
   init: () => {
     const sdk = useSDK()
     const event = useEvent()
+    const sync = useSync()
     type Body = Parameters<typeof sdk.client.session.prompt>[0]
+    const composerTextPart = (sessionID: string, messageID: string) =>
+      admission.entries(sessionID).find((entry) => !entry.delivery && entry.messageID === messageID)?.textPartID
+
+    async function lookup(sessionID: string, messageID: string): Promise<AdmissionLookup> {
+      const result = await sdk.client.session
+        .message({ sessionID, messageID })
+        .catch((error: unknown) => ({ thrown: error }))
+      if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
+      if (result.data) {
+        adopt(sessionID, messageID, result.data)
+        return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
+      }
+      if (result.response?.status === 404) return { type: "missing" }
+      return { type: "error", message: errorMessage(result.error) }
+    }
+
+    // A submission found stored enters the transcript as the server stored it, so a missed event leaves no gap
+    // between its preview and its row. Only the exact message, with the text part it was sent with, is taken.
+    function adopt(sessionID: string, messageID: string, message: { info: Message; parts: Part[] }) {
+      const textPartID = composerTextPart(sessionID, messageID)
+      if (message.info.role !== "user" || message.info.sessionID !== sessionID || message.info.id !== messageID) return
+      if (!message.parts.some((part) => part.id === textPartID && part.type === "text" && !part.synthetic)) return
+      sync.session.adopt(message)
+    }
+
     const admission = createPromptAdmission<Body>({
       async send(body) {
         const result = await sdk.client.session.prompt(body).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
-        if (!result.error) return { type: "ok" }
+        if (!result.error) {
+          // The request returns only when the turn ends. A stream that missed the prompt's own events never drew
+          // it, so it is read back once; a failed read changes nothing, since the prompt was received.
+          const messageID = body.messageID
+          const textPartID = messageID ? composerTextPart(body.sessionID, messageID) : undefined
+          if (!messageID || !textPartID) return { type: "ok" }
+          const drawn =
+            sync.data.message[body.sessionID]?.some((message) => message.id === messageID) &&
+            (sync.data.part[messageID] ?? []).some((part) => part.id === textPartID)
+          if (!drawn) await lookup(body.sessionID, messageID)
+          return { type: "ok" }
+        }
         const message = errorMessage(result.error)
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, archive }
@@ -215,20 +255,19 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
         return { type: "rejected", message }
       },
-      async lookup(sessionID, messageID) {
-        const result = await sdk.client.session
-          .message({ sessionID, messageID })
-          .catch((error: unknown) => ({ thrown: error }))
-        if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
-        if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
-        if (result.response?.status === 404) return { type: "missing" }
-        return { type: "error", message: errorMessage(result.error) }
-      },
+      lookup,
     })
     onCleanup(
-      event.on("message.part.updated", (evt) =>
-        admission.acknowledge(evt.properties.part.messageID, evt.properties.part.id),
-      ),
+      event.on("message.part.updated", (evt) => {
+        const part = evt.properties.part
+        // A late subscription may have missed message.updated before seeing its part. Keep the preview
+        // tracked so the existing exact lookup can supply the missing persisted row.
+        if (
+          composerTextPart(part.sessionID, part.messageID) === part.id &&
+          !sync.data.message[part.sessionID]?.some((message) => message.id === part.messageID)
+        ) return
+        admission.acknowledge(part.messageID, part.id)
+      }),
     )
     return admission
   },

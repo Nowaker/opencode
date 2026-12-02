@@ -186,6 +186,7 @@ import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
+import { usePromptAdmission } from "../../prompt/admission"
 
 addDefaultParsers(parsers.parsers)
 
@@ -382,6 +383,20 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       inbox: (messageID) => inboxWake(sync.data.part[messageID] ?? []),
     })
   })
+
+  // A prompt the composer submitted shows at the end of the transcript until its stored row can draw it, which
+  // takes the message and its submitted text part both synced: a bare message event draws nothing yet. A delivery
+  // is its sender's, and a rejected prompt goes back to the composer.
+  const admission = usePromptAdmission()
+  const submitting = createMemo(() =>
+    admission.entries(route.sessionID).filter((entry) => {
+      if (entry.delivery || entry.state === "rejected") return false
+      const stored = (sync.data.part[entry.messageID] ?? []).some(
+        (part) => part.id === entry.textPartID && part.type === "text" && part.text,
+      )
+      return !stored || !messages().some((message) => message.id === entry.messageID)
+    }),
+  )
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
@@ -1917,6 +1932,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                 <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
                   {(activity) => <ApprovedActionRow activity={activity()} />}
                 </Show>
+                <For each={submitting()}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
               </scrollbox>
               <box flexShrink={0}>
                 <Show when={permissions().length > 0}>
@@ -2029,6 +2045,56 @@ function ApprovedActionRow(props: { activity: ApprovedActionActivity }) {
             </text>
           )}
         </For>
+      </box>
+    </box>
+  )
+}
+
+// Drawn like the stored row it becomes, from what was sent rather than the composer's current text. It has no id
+// and no click action, so navigation, message actions and exports never see it.
+function SubmittingPrompt(props: { entry: ReturnType<ReturnType<typeof usePromptAdmission>["entries"]>[number] }) {
+  const ctx = use()
+  const local = useLocal()
+  const { theme } = useTheme()
+  const parts = () => props.entry.body.parts ?? []
+  const text = createMemo(() =>
+    parts()
+      .flatMap((part) => (part.type === "text" && part.id === props.entry.textPartID ? [part.text] : []))
+      .join(""),
+  )
+  const files = createMemo(() => parts().flatMap((part) => (part.type === "file" ? [part] : [])))
+  const color = createMemo(() => local.agent.color(props.entry.body.agent ?? ""))
+  return (
+    <box
+      visible={ctx.filter().prompts.shown}
+      ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+      marginTop={1}
+      flexShrink={0}
+    >
+      <box border={["left"]} borderColor={color()} customBorderChars={SplitBorder.customBorderChars}>
+        <box paddingTop={1} paddingBottom={1} paddingLeft={2} backgroundColor={theme.backgroundPanel} flexShrink={0}>
+          <UserText text={text()} />
+          <Show when={files().length}>
+            <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
+              <For each={files()}>
+                {(file) => (
+                  <text fg={theme.text}>
+                    <span style={{ bg: theme.secondary, fg: theme.background }}>
+                      {file.mime === "application/x-directory" ? " Directory " : " File "}
+                    </span>
+                    <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename ?? ""} </span>
+                  </text>
+                )}
+              </For>
+            </box>
+          </Show>
+          <text marginTop={1} fg={theme.textMuted}>
+            <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
+              {" "}
+              {props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
+            </span>
+          </text>
+        </box>
       </box>
     </box>
   )

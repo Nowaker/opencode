@@ -1340,7 +1340,7 @@ export function Prompt(props: PromptProps) {
       <Match when={admissionBusy()}>
         {(entry) => (
           <Spinner color={theme.accent}>
-            {entry().state === "checking" ? "Checking whether the prompt was received" : "Sending prompt"}
+            {entry().state === "checking" ? "Checking whether the prompt was received" : "Submitting prompt"}
           </Spinner>
         )}
       </Match>
