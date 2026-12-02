@@ -33,15 +33,21 @@ const block = [
   "  at: first",
   "[/vibeterm_metadata]",
 ].join("\n")
-const compact = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\n[/vibeterm_metadata]\n\n---\n\nbody"
+const compactBlock = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\n[/vibeterm_metadata]"
+const compact = `${compactBlock}\n\n---\n\nbody`
 
 function textPart(id: string, text: string, metadata?: unknown) {
   return { id, sessionID: "ses_x", messageID: "msg_x", type: "text", text, metadata } as Part
 }
-const record = (modelText = compact, displayText?: string) => ({
+const record = (modelText = compact, displayText?: string, full = block) => ({
   vibeterm: {
     schema: 1,
-    provenance: { block, entries: parseProvenanceBlock(block), modelText, ...(displayText ? { displayText } : {}) },
+    provenance: {
+      block: full,
+      entries: parseProvenanceBlock(full),
+      modelText,
+      ...(displayText ? { displayText } : {}),
+    },
   },
 })
 
@@ -105,6 +111,9 @@ test("vibetermHead folds several leading blocks into one section and keeps later
 test("vibetermHead keeps the full body a record carries when it differs from what the model saw", () => {
   const found = vibetermHead([textPart("prt_a", compact, record(compact, `${block}\n\n---\n\nthe whole question`))])
   expect(found?.full?.body).toBe("the whole question")
+  const crlf = compact.replaceAll("\n", "\r\n") + "\r\nsecond line"
+  const same = vibetermHead([textPart("prt_b", crlf, record(crlf, `${block}\n\n---\n\nbody\nsecond line`))])
+  expect(same?.full).toMatchObject({ head: block, body: undefined })
 })
 
 async function render(root: string, head: VibetermHead) {
@@ -203,6 +212,94 @@ test("a section without a stored record shows the compact fields and does not ex
     await view.app.renderOnce()
     expect(await view.frame("call:")).toEqual(before)
     expect(view.below()).toBe(0)
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test("a stored record that shows nothing more offers no expander, yet a right click copies its blocks", async () => {
+  const profileBlock = "[vibeterm_metadata]\nprofile_override: p\n[/vibeterm_metadata]"
+  const stacked = `${profileBlock}\n\n${compact}`
+  const cases = [
+    {
+      head: vibetermHead([textPart("prt_same", compact, record(compact, undefined, compactBlock))])!,
+      lines: ["┃", "┃  call: vibeterm_prompt_session", "┃", "agent section"],
+      copied: compactBlock,
+    },
+    {
+      head: vibetermHead([textPart("prt_stacked", stacked, record(stacked, undefined, profileBlock))])!,
+      lines: ["┃", "┃  profile_override: p", "┃  call: vibeterm_prompt_session", "┃", "agent section"],
+      copied: `${profileBlock}\n\n${compactBlock}`,
+    },
+  ]
+  for (const item of cases) {
+    expect(item.head.full).toBeDefined()
+    await using tmp = await tmpdir()
+    const view = await render(tmp.path, item.head)
+    try {
+      expect(await view.frame("call:")).toEqual(item.lines)
+      await view.app.mockMouse.click(10, 1)
+      await view.app.renderOnce()
+      expect(await view.frame("call:")).toEqual(item.lines)
+      toggleAllProvenance()
+      await view.app.renderOnce()
+      expect(await view.frame("call:")).toEqual(item.lines)
+      expect(view.below()).toBe(0)
+      await view.app.mockMouse.click(5, 1, MouseButton.RIGHT)
+      expect(view.copied).toEqual([item.copied])
+    } finally {
+      toggleAllProvenance()
+      view.app.renderer.destroy()
+    }
+  }
+})
+
+test("a record that adds nested detail under the same fields still expands", async () => {
+  const short = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nrecords:\n- id: one\n[/vibeterm_metadata]"
+  const long = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nrecords:\n- id: one\n  at: first\n[/vibeterm_metadata]"
+  const text = `${short}\n\n---\n\nbody`
+  await using tmp = await tmpdir()
+  const view = await render(tmp.path, vibetermHead([textPart("prt_nested", text, record(text, undefined, long))])!)
+  try {
+    expect(await view.frame("Click to expand")).toEqual([
+      "┃",
+      "┃  call: vibeterm_prompt_session",
+      "┃  records:",
+      "┃  - id: one",
+      "┃  ▸ 2 fields in the full record · Click to expand",
+      "┃",
+      "agent section",
+    ])
+    await view.app.mockMouse.click(30, 0)
+    expect(await view.frame("Click to collapse")).toEqual([
+      "┃",
+      "┃  call: vibeterm_prompt_session",
+      "┃  records:",
+      "┃  - id: one",
+      "┃    at: first",
+      "┃  ▾ Click to collapse",
+      "┃",
+      "agent section",
+    ])
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test("a record whose only difference is the delivered body still expands to show it", async () => {
+  await using tmp = await tmpdir()
+  const head = vibetermHead([
+    textPart("prt_body", compact, record(compact, `${compactBlock}\n\n---\n\nthe whole question`, compactBlock)),
+  ])!
+  const view = await render(tmp.path, head)
+  try {
+    expect(await view.frame("Click to expand")).toContain("┃  ▸ 1 field in the full record · Click to expand")
+    await view.app.mockMouse.click(30, 0)
+    const open = await view.frame("Click to collapse")
+    expect(open).toContain("┃  Full message as delivered")
+    expect(open).toContain("┃  the whole question")
+    await view.app.mockMouse.click(5, 1, MouseButton.RIGHT)
+    expect(view.copied).toEqual([compactBlock])
   } finally {
     view.app.renderer.destroy()
   }
