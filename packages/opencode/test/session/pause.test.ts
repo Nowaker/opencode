@@ -9,6 +9,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
+import os from "os"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
@@ -56,6 +57,8 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { AutoSwitch } from "@/session/auto-switch"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { OwnerQuiescence } from "@/owner/quiescence"
+import { BackgroundTask } from "@/session/background-task"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -263,7 +266,7 @@ const it = testEffect(
     [SessionSummary.node, summary],
     [LSP.node, lsp],
     [MCP.node, mcp],
-    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
+    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
     [SessionProcessor.node, heldSettle],
     [Plugin.node, flakyPlugin],
     [Session.node, heldTouch],
@@ -1632,4 +1635,183 @@ it.instance(
     }),
   { git: true },
   60_000,
+)
+
+// Which session a request is for: a subagent's first user message is its task prompt.
+const firstUser = (needle: string) => (hit: { body: Record<string, unknown> }) => {
+  const messages = Array.isArray(hit.body.messages) ? hit.body.messages : []
+  return JSON.stringify(messages.find((msg) => msg?.role === "user") ?? "").includes(needle)
+}
+
+const resultParts = (messages: SessionV1.WithParts[]) =>
+  messages.flatMap((msg) =>
+    msg.parts.filter((part) => part.type === "text" && part.metadata?.[BackgroundTask.RESULT_KEY] !== undefined),
+  )
+
+// The test instance itself holds admissions; work started by the test is over once only those remain.
+const ownerSettled = (baseline: number) =>
+  pollWithTimeout(
+    Effect.sync(() => (OwnerQuiescence.status().active <= baseline ? OwnerQuiescence.status() : undefined)),
+    "the owner never settled",
+    "10 seconds",
+  )
+
+it.instance(
+  "a background subagent waiting for its parent's unpause is parked, so the owner can be sealed meanwhile",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
+      const marker = path.join(ctx.directory, "release")
+      const child = firstUser("CHILDPROMPT")
+      const parent = firstUser("delegate")
+      yield* ctx.llm.toolMatch(parent, "task", {
+        description: "child work",
+        prompt: "CHILDPROMPT",
+        subagent_type: "general",
+        background: true,
+      })
+      yield* ctx.llm.toolMatch(child, "bash", {
+        command: `while [ ! -f '${marker}' ]; do sleep 0.01; done; echo child-tool-done`,
+        description: "wait",
+      })
+      yield* ctx.llm.textMatch(parent, "parent waiting")
+      yield* ctx.prompt.prompt(text(ctx.chat.id, "delegate"))
+      const childID = (yield* ctx.sessions.children(ctx.chat.id))[0].id
+      expect(BackgroundTask.read((yield* ctx.sessions.get(childID)).metadata)?.parentSessionID).toBe(ctx.chat.id)
+
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      yield* (yield* FSUtil.Service).writeWithDirs(marker, "")
+      const parked = yield* pollWithTimeout(
+        Effect.sync(() => {
+          const status = OwnerQuiescence.status()
+          return status.active <= baseline && status.parked > 0 ? status : undefined
+        }),
+        "the waiting subagent never counted as parked",
+        "10 seconds",
+      )
+      expect(parked.parked).toBeGreaterThan(0)
+      expect((yield* ctx.pauses.get(childID))?.waiter?.pid).toBe(process.pid)
+
+      const lease = OwnerQuiescence.acquire()
+      expect(OwnerQuiescence.status().sealed).toBe(true)
+      OwnerQuiescence.release(lease)
+
+      yield* ctx.llm.textMatch(child, "child done")
+      yield* ctx.llm.textMatch(parent, "parent ack")
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      const delivered = yield* pollWithTimeout(
+        ctx.sessions.messages({ sessionID: ctx.chat.id }).pipe(
+          Effect.map((messages) => (resultParts(messages).length ? resultParts(messages) : undefined)),
+        ),
+        "the parent never received the background result",
+        "10 seconds",
+      )
+      yield* idle(ctx.chat.id)
+      yield* ownerSettled(baseline)
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0].type === "text" && delivered[0].text).toContain("child done")
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance(
+  "an engine that never saw the launch resumes a subagent stopped by a pause and reports it to the parent once",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+      yield* BackgroundTask.write(ctx.sessions, (yield* Database.Service).db, child.id, {
+        parentSessionID: ctx.chat.id,
+        callID: "call_launch",
+        description: "child work",
+      })
+      yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      const inherited = yield* ctx.pauses.get(child.id)
+      // What a replaced engine left: its loop stopped at the step boundary, and nobody here waits in the pause.
+      yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now() })
+
+      yield* ctx.llm.textMatch(firstUser("CHILDPROMPT"), "child done")
+      yield* ctx.llm.textMatch(firstUser("Background task completed"), "parent ack")
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* pollWithTimeout(
+        ctx.sessions.messages({ sessionID: ctx.chat.id }).pipe(
+          Effect.map((messages) => (resultParts(messages).length ? true : undefined)),
+        ),
+        "the parent never received the resumed subagent's result",
+        "10 seconds",
+      )
+      yield* idle(ctx.chat.id)
+      yield* ownerSettled(baseline)
+      const delivered = resultParts(yield* ctx.sessions.messages({ sessionID: ctx.chat.id }))
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0].type === "text" && delivered[0].text).toContain("child done")
+
+      // The same state again, with the result already delivered: the child's turn is over and nothing is repeated.
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      const again = yield* ctx.pauses.get(child.id)
+      yield* ctx.pauses.write(child.id, { ...again!, state: "paused", stoppedAt: Date.now() })
+      const calls = yield* ctx.llm.calls
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* ownerSettled(baseline)
+      yield* idle(child.id)
+      expect(resultParts(yield* ctx.sessions.messages({ sessionID: ctx.chat.id }))).toHaveLength(1)
+      expect(yield* ctx.llm.calls).toBe(calls)
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a subagent another living engine waits for is left to that engine", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const baseline = OwnerQuiescence.status().active
+    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+    yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+    const inherited = yield* ctx.pauses.get(child.id)
+    const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
+    yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
+    const calls = yield* ctx.llm.calls
+    yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+    yield* ownerSettled(baseline)
+    expect(yield* ctx.llm.calls).toBe(calls)
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+  }),
+  { git: true },
+  60_000,
+)
+
+it.effect("a tool part of the parent describes the background child it launched", () =>
+  Effect.sync(() => {
+    const part = (metadata: Record<string, unknown>) =>
+      ({
+        id: "prt_1",
+        sessionID: "ses_parent",
+        messageID: "msg_1",
+        type: "tool",
+        callID: "call_1",
+        tool: "task",
+        state: {
+          status: "completed",
+          input: { description: "child work" },
+          output: "",
+          title: "",
+          metadata,
+          time: { start: 1, end: 2 },
+        },
+      }) as unknown as SessionV1.Part
+    expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_child", run_in_background: true, backgroundTaskId: "bg_1" }))).toEqual({
+      parentSessionID: "ses_parent",
+      callID: "call_1",
+      jobID: "bg_1",
+      description: "child work",
+    })
+    expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_child", background: true }))?.callID).toBe("call_1")
+    expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_child" }))).toBeUndefined()
+    expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_other", background: true }))).toBeUndefined()
+  }),
 )

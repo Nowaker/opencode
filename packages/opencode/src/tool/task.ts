@@ -11,11 +11,12 @@ import { deriveSubagentSessionPermission } from "../agent/subagent-permissions"
 import type { SessionPrompt } from "../session/prompt"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Config } from "@/config/config"
-import { Effect, Exit, Schema, Scope } from "effect"
+import { Effect, Exit, Option, Schema, Scope } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Database } from "@opencode-ai/core/database/database"
 import { MachineProvenance } from "@/session/machine-provenance"
+import { BackgroundTask } from "@/session/background-task"
 
 export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
@@ -62,23 +63,6 @@ export const Parameters = Schema.Struct({
       "Run the agent in the background. You will be notified when it completes. DO NOT sleep, poll, or proactively check on its progress",
   }),
 })
-
-function renderOutput(input: {
-  sessionID: SessionID
-  state: "running" | "completed" | "error"
-  summary?: string
-  text: string
-}) {
-  const tag = input.state === "error" ? "task_error" : "task_result"
-  return [
-    `<task id="${input.sessionID}" state="${input.state}">`,
-    ...(input.summary ? [`<summary>${input.summary}</summary>`] : []),
-    `<${tag}>`,
-    input.text,
-    `</${tag}>`,
-    "</task>",
-  ].join("\n")
-}
 
 export const TaskTool = Tool.define(
   id,
@@ -212,18 +196,10 @@ export const TaskTool = Tool.define(
           agent: next.name,
           parts,
         })
-        if (result.info.role === "assistant" && result.info.error) {
-          const message =
-            "message" in result.info.error.data && typeof result.info.error.data.message === "string"
-              ? result.info.error.data.message
-              : result.info.error.name
-          return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${message}`))
-        }
-        const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
-        if (failed?.type === "tool" && failed.state.status === "error") {
-          return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${failed.state.error}`))
-        }
-        return result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        const outcome = BackgroundTask.outcome(result)
+        if (outcome.state === "error")
+          return yield* Effect.fail(new Error(`Subagent failed (task_id: ${nextSession.id}): ${outcome.text}`))
+        return outcome.text
       })
 
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
@@ -231,6 +207,10 @@ export const TaskTool = Tool.define(
         text: string,
       ) {
         const currentParent = yield* sessions.get(ctx.sessionID)
+        // The child message reported, so its delivery to the parent is recognised by any engine.
+        const reported = yield* sessions
+          .findMessage(nextSession.id, (msg) => msg.info.role === "assistant")
+          .pipe(Effect.orDie, Effect.map(Option.getOrUndefined))
         yield* ops
           .prompt({
             sessionID: ctx.sessionID,
@@ -240,7 +220,12 @@ export const TaskTool = Tool.define(
               {
                 type: "text",
                 synthetic: true,
-                text: renderOutput({
+                ...(reported && {
+                  metadata: {
+                    [BackgroundTask.RESULT_KEY]: { sessionID: nextSession.id, messageID: reported.info.id },
+                  },
+                }),
+                text: BackgroundTask.renderOutput({
                   sessionID: nextSession.id,
                   state,
                   summary:
@@ -252,7 +237,7 @@ export const TaskTool = Tool.define(
               },
             ],
           })
-          .pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope, true))
+          .pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(ctx.sessionID))
       })
 
       const notify = Effect.fn("TaskTool.notifyBackgroundResult")(function* (jobID: string) {
@@ -262,11 +247,20 @@ export const TaskTool = Tool.define(
             if (result.info?.status === "error") return inject("error", result.info.error ?? "")
             return Effect.void
           }),
-          (work) => OwnerQuiescence.fork(work, scope, true),
+          (work) => OwnerQuiescence.fork(work, scope, true, true),
+          // Waiting for the child is the child's work: it is parked while the child waits for an unpause.
+          OwnerQuiescence.subject(nextSession.id),
         )
       })
 
-      if (yield* background.extend({ id: nextSession.id, run: runTask() })) {
+      const record = BackgroundTask.write(sessions, database.db, nextSession.id, {
+        parentSessionID: ctx.sessionID,
+        ...(ctx.callID && { callID: ctx.callID }),
+        jobID: nextSession.id,
+        description: params.description,
+      })
+
+      if (yield* background.extend({ id: nextSession.id, run: runTask() }).pipe(OwnerQuiescence.subject(nextSession.id))) {
         return {
           title: params.description,
           metadata: {
@@ -274,7 +268,7 @@ export const TaskTool = Tool.define(
             background: true,
             jobId: nextSession.id,
           },
-          output: renderOutput({
+          output: BackgroundTask.renderOutput({
             sessionID: nextSession.id,
             state: "running",
             summary: "Background task updated",
@@ -283,6 +277,7 @@ export const TaskTool = Tool.define(
         }
       }
 
+      if (runInBackground) yield* record
       const info = yield* background.start({
         id: nextSession.id,
         type: id,
@@ -293,10 +288,11 @@ export const TaskTool = Tool.define(
             title: params.description,
             metadata: { ...metadata, background: true, jobId: nextSession.id },
           }),
+          record,
           notify(nextSession.id),
         ]),
         run: runTask().pipe(Effect.onInterrupt(() => ops.cancel(nextSession.id))),
-      })
+      }).pipe(OwnerQuiescence.subject(nextSession.id))
 
       function backgroundResult() {
         return {
@@ -306,7 +302,7 @@ export const TaskTool = Tool.define(
             background: true,
             jobId: info.id,
           },
-          output: renderOutput({
+          output: BackgroundTask.renderOutput({
             sessionID: nextSession.id,
             state: "running",
             summary: "Background task started",
@@ -343,7 +339,7 @@ export const TaskTool = Tool.define(
             return {
               title: params.description,
               metadata,
-              output: renderOutput({ sessionID: nextSession.id, state: "completed", text: result?.output ?? "" }),
+              output: BackgroundTask.renderOutput({ sessionID: nextSession.id, state: "completed", text: result?.output ?? "" }),
             }
           }),
         (_, exit) =>

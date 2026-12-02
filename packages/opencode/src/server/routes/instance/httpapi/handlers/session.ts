@@ -435,7 +435,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             })
           }),
         ),
-        (work) => OwnerQuiescence.fork(work, scope, true),
+        (work) => OwnerQuiescence.fork(work, scope, true, true),
+        OwnerQuiescence.subject(ctx.params.sessionID),
       )
       yield* Deferred.await(admission).pipe(
         Effect.mapError((error) =>

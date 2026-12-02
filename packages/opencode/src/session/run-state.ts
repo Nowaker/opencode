@@ -156,8 +156,8 @@ const layer = Layer.effect(
     return Service.of({
       assertNotBusy,
       cancel,
-      ensureRunning: (...args) => OwnerQuiescence.activity(ensureRunning(...args)),
-      startShell: (...args) => OwnerQuiescence.activity(startShell(...args)),
+      ensureRunning: (...args) => OwnerQuiescence.activity(ensureRunning(...args)).pipe(OwnerQuiescence.subject(args[0])),
+      startShell: (...args) => OwnerQuiescence.activity(startShell(...args)).pipe(OwnerQuiescence.subject(args[0])),
     })
   }),
 )

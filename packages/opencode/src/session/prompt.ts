@@ -79,6 +79,7 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
@@ -370,7 +371,9 @@ const layer = Layer.effect(
       yield* MessageHistoryState.assertWritable({ id: sessionID, metadata: row?.metadata ?? undefined })
     })
     const withWritableHistory = <A, E, R>(sessionID: SessionID, work: Effect.Effect<A, E, R>) =>
-      OwnerQuiescence.activity(assertHistoryWritable(sessionID).pipe(Effect.andThen(work)))
+      OwnerQuiescence.activity(assertHistoryWritable(sessionID).pipe(Effect.andThen(work))).pipe(
+        OwnerQuiescence.subject(sessionID),
+      )
 
     // The v1 projector upserts globally unique IDs without changing their stored owner.
     const assertReferencedHistoryWritable = Effect.fnUntraced(function* (input: {
@@ -1652,10 +1655,12 @@ const layer = Layer.effect(
           )
         : change
       // Wake readers only after the transaction committed, outside its inherited connection context.
-      for (const { sessionID, pause } of cleared) {
+      const orphans: SessionID[] = []
+      for (const [index, { sessionID, pause }] of cleared.entries()) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
+        else if (yield* orphaned(sessionID, pause, index > 0)) orphans.push(sessionID)
       }
       const current = cleared[0]?.pause
       if (!current) return
@@ -1666,12 +1671,88 @@ const layer = Layer.effect(
         source,
         at,
       })
-      return current
+      return { pause: current, orphans }
+    })
+
+    /*
+     * A subagent stopped mid-turn by a pause whose loop no engine still holds: the engine that ran it was replaced
+     * while it waited for this unpause. Its turn is resumed from the database, and its result goes to the parent as
+     * the task that launched it would have delivered it.
+     */
+    const orphaned = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, inherited: boolean) {
+      if (pause.stoppedAt === undefined || runs.has(sessionID) || waiterElsewhere(pause.waiter)) return false
+      if (inherited) return true
+      return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
+    })
+
+    const resumeOrphan = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const record = yield* backgroundRecord(sessionID)
+      const exit = yield* drive(sessionID, undefined, () => true).pipe(Effect.exit)
+      if (!record || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) return
+      const outcome = Exit.isSuccess(exit)
+        ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
+        : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
+      const parentID = SessionID.make(record.parentSessionID)
+      if (outcome.messageID && (yield* BackgroundTask.delivered(db, parentID, outcome.messageID))) return
+      const parent = yield* sessions.get(parentID).pipe(Effect.orDie)
+      const description = record.description ?? sessionID
+      yield* prompt({
+        sessionID: parentID,
+        ...(parent.agent && { agent: parent.agent }),
+        parts: [
+          {
+            type: "text",
+            synthetic: true,
+            ...(outcome.messageID && {
+              metadata: { [BackgroundTask.RESULT_KEY]: { sessionID, messageID: outcome.messageID } },
+            }),
+            text: BackgroundTask.renderOutput({
+              sessionID,
+              state: outcome.state,
+              summary:
+                outcome.state === "completed"
+                  ? `Background task completed: ${description}`
+                  : `Background task failed: ${description}`,
+              text: outcome.text,
+            }),
+          },
+        ],
+      }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope, true, true), OwnerQuiescence.subject(parentID))
+    })
+
+    const resumeOrphans = Effect.fnUntraced(function* (orphans: readonly SessionID[]) {
+      for (const sessionID of orphans)
+        yield* resumeOrphan(sessionID).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
+          ),
+          (work) => OwnerQuiescence.fork(work, scope, false, true),
+          OwnerQuiescence.subject(sessionID),
+        )
+    })
+
+    // The child's durable launch record, or the one its parent's launching tool part describes (kept on the child).
+    const backgroundRecord = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const child = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const stored = BackgroundTask.read(child.metadata)
+      if (stored || !child.parentID) return stored
+      const parentID = child.parentID
+      const history = yield* MessageV2.filterCompactedEffect(parentID).pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      const record = history
+        .flatMap((msg) => msg.parts)
+        .findLast((part) => BackgroundTask.fromToolPart(sessionID, part) !== undefined)
+      const derived = record && BackgroundTask.fromToolPart(sessionID, record)
+      if (derived) yield* BackgroundTask.write(sessions, db, sessionID, derived)
+      return derived
     })
 
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
-      const current = yield* release(input)
-      if (!current) return { sessionID: input.sessionID, changed: false, deferred: 0 }
+      const released = yield* release(input)
+      if (!released) return { sessionID: input.sessionID, changed: false, deferred: 0 }
+      const current = released.pause
+      const orphans = released.orphans
       const deferred = (yield* deferredParts(input.sessionID)).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
@@ -1679,10 +1760,15 @@ const layer = Layer.effect(
       // read history for the last time, so it is joined and told to go again as it ends rather than left to end.
       const work = deferred > 0 || (current.held?.length ?? 0) > 0 || current.stoppedAt !== undefined
       const run = runs.get(input.sessionID)
-      if (work && (current.stoppedAt !== undefined || !run || (input.selection && run.drained)))
+      if (
+        work &&
+        !orphans.includes(input.sessionID) &&
+        (current.stoppedAt !== undefined || !run || (input.selection && run.drained))
+      )
         yield* drive(input.sessionID, undefined, () => true).pipe(Effect.ignore, (run) =>
           OwnerQuiescence.fork(run, scope),
         )
+      yield* resumeOrphans(orphans)
       return { sessionID: input.sessionID, changed: true, deferred }
     })
 
@@ -1835,17 +1921,31 @@ const layer = Layer.effect(
       if (!(yield* stopForPause(sessionID, pause))) return
       const signal = yield* Deferred.make<void>()
       waiting.set(sessionID, signal)
+      yield* claimWaiter(sessionID, pause)
       // An unpause served by another process cannot reach the signal; it shows in the database.
       const cleared = Effect.gen(function* () {
         while (yield* pauses.get(sessionID)) yield* Effect.sleep("2 seconds")
       })
-      yield* Effect.raceFirst(Deferred.await(signal), cleared).pipe(
+      // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
+      yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
         Effect.ensuring(
           Effect.sync(() => {
             if (waiting.get(sessionID) === signal) waiting.delete(sessionID)
           }),
         ),
       )
+    })
+
+    // Names this engine in the pause as the one whose loop waits in it.
+    const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+      const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+      yield* pauses
+        .mutate({ sessionID, expectedPauseAt: pause.at }, (current) =>
+          current && current.waiter?.owner !== waiter.owner
+            ? pauses.write(sessionID, { ...current, waiter })
+            : Effect.void,
+        )
+        .pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
     })
 
     /*
@@ -2091,7 +2191,7 @@ const layer = Layer.effect(
           }),
         ),
       )
-    }, OwnerQuiescence.activity)
+    }, (work, input) => OwnerQuiescence.activity(work).pipe(OwnerQuiescence.subject(input.sessionID)))
 
     const reply = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
       const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
@@ -2109,17 +2209,23 @@ const layer = Layer.effect(
       yield* revert.cleanup(session)
       const paused = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
       // The loop this prompt drives runs the deferred calls before it answers the prompt.
-      if (paused && !heldWhilePaused(input))
-        yield* release({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }).pipe(
+      if (paused && !heldWhilePaused(input)) {
+        const released = yield* release({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }).pipe(
           Effect.catchTag("PauseChangedError", Effect.die),
         )
+        // This prompt drives the session itself; only its descendants left without a loop are resumed here.
+        yield* resumeOrphans(released?.orphans.filter((id) => id !== input.sessionID) ?? [])
+      }
       const { message, held } = yield* createUserMessage(input)
       if (paused && !held && message.info.role === "user" && liftedByRoute(paused, message.info))
         yield* release({
           sessionID: input.sessionID,
           expectedPauseAt: paused.at,
           source: { kind: "api", client: "prompt" },
-        }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+        }).pipe(
+          Effect.catchTag("PauseChangedError", () => Effect.succeed(undefined)),
+          Effect.flatMap((released) => resumeOrphans(released?.orphans.filter((id) => id !== input.sessionID) ?? [])),
+        )
       yield* Deferred.succeed(admission, undefined)
       yield* sessions.touch(input.sessionID)
 
@@ -3664,3 +3770,18 @@ export const node = LayerNode.make({
 })
 
 export * as SessionPrompt from "./prompt"
+
+/*
+ * Whether another living engine on this host waits in the pause: it resumes the turn itself once it sees the pause
+ * cleared, so it must not be driven here too.
+ */
+function waiterElsewhere(waiter: SessionPause.Info["waiter"]) {
+  if (!waiter || waiter.owner === OwnerQuiescence.status().ownerID) return false
+  if (waiter.host !== os.hostname() || waiter.pid === process.pid) return false
+  try {
+    process.kill(waiter.pid, 0)
+    return true
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM"
+  }
+}

@@ -66,6 +66,11 @@ export const Info = Schema.Struct({
   held: optional(Schema.Array(Held)),
   /** The refusal that parked the session: its step is dropped and runs again on unpause. */
   error: optional(Refusal),
+  /**
+   * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
+   * that engine while it lives, and resumes it itself once that engine is gone.
+   */
+  waiter: optional(Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })),
 }).annotate({ identifier: "SessionPause" })
 
 export const Updated = define({

@@ -110,7 +110,7 @@ export const make = <A, E = never>(
       const id = next()
       const fiber = yield* (opts?.prepare?.(work) ?? work).pipe(
         Effect.onExit((exit) => finishRun(id, done, work, exit)),
-        (work) => OwnerQuiescence.fork(work, scope),
+        (work) => OwnerQuiescence.fork(work, scope, false, true),
       )
       return { id, done, fiber, again: [] } satisfies RunHandle<A, E>
     })
@@ -179,7 +179,7 @@ export const make = <A, E = never>(
         const id = next()
         const cancelled = yield* Deferred.make<void>()
         const fiber = yield* (opts?.prepare?.(work) ?? work).pipe(Effect.ensuring(finishShell(id)), (work) =>
-          OwnerQuiescence.fork(work),
+          OwnerQuiescence.fork(work, undefined, false, true),
         )
         const shell = { id, cancelled, ready, fiber } satisfies ShellHandle<A, E>
         return [

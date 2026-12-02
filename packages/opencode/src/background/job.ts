@@ -20,7 +20,8 @@ const layer = Layer.effect(
   CoreBackgroundJob.Service,
   Effect.gen(function* () {
     const state = yield* InstanceState.make(() =>
-      CoreBackgroundJob.makeWithFork((work, scope) => OwnerQuiescence.fork(work, scope, true).pipe(Effect.asVoid)),
+      // A job is the work of the session it was started for (see OwnerQuiescence.subject at the caller).
+      CoreBackgroundJob.makeWithFork((work, scope) => OwnerQuiescence.fork(work, scope, true, true).pipe(Effect.asVoid)),
     )
     return CoreBackgroundJob.Service.of({
       list: () => InstanceState.useEffect(state, (jobs) => jobs.list()),

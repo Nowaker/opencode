@@ -22,6 +22,7 @@ import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { ShellPrompt, type Parameters } from "./shell/prompt"
 import { BashArity } from "@/permission/arity"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -819,7 +820,8 @@ export const ShellTool = Tool.define(
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,
         ),
         run: runProcess,
-      })
+        // A running command is real work even while its session waits for an unpause.
+      }).pipe(OwnerQuiescence.subject(undefined))
 
       const abort = Effect.callback<void>((resume) => {
         if (ctx.abort.aborted) return resume(Effect.void)

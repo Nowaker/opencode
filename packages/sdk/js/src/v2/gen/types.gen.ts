@@ -161,6 +161,7 @@ export type OwnerQuiescenceStatus = {
   sealed: boolean
   committed: boolean
   active: number
+  parked: number
 }
 
 export type OwnerQuiescenceCapability = {
@@ -755,6 +756,11 @@ export type SessionPause = {
   root?: string
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
+  waiter?: {
+    owner: string
+    pid: number
+    host: string
+  }
 }
 
 export type SessionStatus =
