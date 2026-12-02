@@ -188,6 +188,90 @@ export const {
       hydratingSessions.get(sessionID)?.parts.add(partID)
     }
 
+    function upsertMessage(info: Message) {
+      touchMessage(info.sessionID, info.id)
+      const messages = store.message[info.sessionID]
+      if (!messages) {
+        setStore("message", info.sessionID, [info])
+        return
+      }
+      const found = search(messages, messageKey(info), messageKey)
+      if (found.found) {
+        setStore("message", info.sessionID, found.index, reconcile(info))
+        return
+      }
+      const sessionID = info.sessionID
+      // A prompt sent again with the same message ID is stored again with a new creation time, so it moves
+      // instead of appearing twice.
+      const stale = messages.findIndex((message) => message.id === info.id)
+      if (stale !== -1)
+        batch(() => {
+          setStore(
+            "message",
+            sessionID,
+            produce((draft) => {
+              draft.splice(stale, 1)
+            }),
+          )
+          const gap = store.hidden[sessionID]
+          if (gap && stale < gap.head) setStore("hidden", sessionID, "head", gap.head - 1)
+        })
+      const result = stale === -1 ? found : search(store.message[sessionID], messageKey(info), messageKey)
+      const hidden = hiddenOf(sessionID)
+      // An update to a message inside the gap must not pull it back into view.
+      if (hidden.count > 0 && result.index === hidden.head) return
+      setStore(
+        "message",
+        sessionID,
+        produce((draft) => {
+          draft.splice(result.index, 0, info)
+        }),
+      )
+      const updated = store.message[sessionID]
+      const head =
+        hidden.count === 0 && hidden.head === 0 && keepFirstPrompt() && updated[0]?.role === "user" ? 1 : hidden.head
+      if (updated.length - head > hidden.limit) {
+        const oldest = updated[head]
+        batch(() => {
+          setStore(
+            "message",
+            sessionID,
+            produce((draft) => {
+              draft.splice(head, 1)
+            }),
+          )
+          setStore(
+            "part",
+            produce((draft) => {
+              delete draft[oldest.id]
+            }),
+          )
+          setStore("hidden", sessionID, { head, count: hidden.count + 1, limit: hidden.limit })
+        })
+      }
+    }
+
+    function upsertPart(part: Part) {
+      touchPart(part.sessionID, part.id)
+      const parts = store.part[part.messageID]
+      if (!parts) {
+        setStore("part", part.messageID, [part])
+        return
+      }
+      const result = search(parts, part.id, (item) => item.id)
+      if (result.found) {
+        setStore("part", part.messageID, result.index, reconcile(part))
+        return
+      }
+      setStore(
+        "part",
+        part.messageID,
+        produce((draft) => {
+          draft.splice(result.index, 0, part)
+        }),
+      )
+    }
+
     function sessionListQuery(): { scope?: "project"; path?: string } {
       if (!kv.get("session_directory_filter_enabled", true)) return { scope: "project" }
       if (!project.data.instance.path.worktree || !project.data.instance.path.directory) return { scope: "project" }
@@ -351,69 +435,7 @@ export const {
         }
 
         case "message.updated": {
-          touchMessage(event.properties.info.sessionID, event.properties.info.id)
-          const messages = store.message[event.properties.info.sessionID]
-          if (!messages) {
-            setStore("message", event.properties.info.sessionID, [event.properties.info])
-            break
-          }
-          const found = search(messages, messageKey(event.properties.info), messageKey)
-          if (found.found) {
-            setStore("message", event.properties.info.sessionID, found.index, reconcile(event.properties.info))
-            break
-          }
-          const sessionID = event.properties.info.sessionID
-          // A prompt sent again with the same message ID is stored again with a new creation time, so it moves
-          // instead of appearing twice.
-          const stale = messages.findIndex((message) => message.id === event.properties.info.id)
-          if (stale !== -1)
-            batch(() => {
-              setStore(
-                "message",
-                sessionID,
-                produce((draft) => {
-                  draft.splice(stale, 1)
-                }),
-              )
-              const gap = store.hidden[sessionID]
-              if (gap && stale < gap.head) setStore("hidden", sessionID, "head", gap.head - 1)
-            })
-          const result =
-            stale === -1 ? found : search(store.message[sessionID], messageKey(event.properties.info), messageKey)
-          const hidden = hiddenOf(sessionID)
-          // An update to a message inside the gap must not pull it back into view.
-          if (hidden.count > 0 && result.index === hidden.head) break
-          setStore(
-            "message",
-            sessionID,
-            produce((draft) => {
-              draft.splice(result.index, 0, event.properties.info)
-            }),
-          )
-          const updated = store.message[sessionID]
-          const head =
-            hidden.count === 0 && hidden.head === 0 && keepFirstPrompt() && updated[0]?.role === "user"
-              ? 1
-              : hidden.head
-          if (updated.length - head > hidden.limit) {
-            const oldest = updated[head]
-            batch(() => {
-              setStore(
-                "message",
-                sessionID,
-                produce((draft) => {
-                  draft.splice(head, 1)
-                }),
-              )
-              setStore(
-                "part",
-                produce((draft) => {
-                  delete draft[oldest.id]
-                }),
-              )
-              setStore("hidden", sessionID, { head, count: hidden.count + 1, limit: hidden.limit })
-            })
-          }
+          upsertMessage(event.properties.info)
           break
         }
         case "message.removed": {
@@ -442,25 +464,8 @@ export const {
         }
         case "message.part.updated": {
           const part = event.properties.part
-          touchPart(part.sessionID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
-          const parts = store.part[event.properties.part.messageID]
-          if (!parts) {
-            setStore("part", event.properties.part.messageID, [event.properties.part])
-            break
-          }
-          const result = search(parts, event.properties.part.id, (part) => part.id)
-          if (result.found) {
-            setStore("part", event.properties.part.messageID, result.index, reconcile(event.properties.part))
-            break
-          }
-          setStore(
-            "part",
-            event.properties.part.messageID,
-            produce((draft) => {
-              draft.splice(result.index, 0, event.properties.part)
-            }),
-          )
+          upsertPart(part)
           break
         }
 
@@ -762,6 +767,15 @@ export const {
           })
           syncingSessions.set(sessionID, task)
           return task
+        },
+        // A message read back by ID enters as its events would have; what the stream already delivered stays.
+        adopt(message: { info: Message; parts: Part[] }) {
+          batch(() => {
+            if (!store.message[message.info.sessionID]?.some((item) => item.id === message.info.id))
+              upsertMessage(message.info)
+            const known = store.part[message.info.id] ?? []
+            message.parts.filter((part) => !known.some((item) => item.id === part.id)).forEach(upsertPart)
+          })
         },
         hidden(sessionID: string) {
           return store.hidden[sessionID]
