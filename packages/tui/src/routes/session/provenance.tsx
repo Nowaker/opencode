@@ -47,7 +47,7 @@ export type VibetermHead = NonNullable<ReturnType<typeof vibetermHead>>
 // The Vibeterm blocks a user message starts with, apart from the prompt they wrap. They come from
 // the first text part the user sees; `body` is everything else that message shows. `full` is the
 // stored delivery record, present only while it still describes the part: its fields, and the full
-// message body when the record's text differs from what the model was sent.
+// message body when the record's text differs from what the model was sent by more than line endings.
 export function vibetermHead(parts: Part[]) {
   const texts = parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part] : []))
   const first = texts[0]
@@ -65,7 +65,7 @@ export function vibetermHead(parts: Part[]) {
       head: full.head,
       fields: full.fields,
       count: view.provenance.entries.length,
-      body: full.body === split.body ? undefined : full.body,
+      body: full.body.replace(/\r\n/g, "\n") === split.body.replace(/\r\n/g, "\n") ? undefined : full.body,
     },
   }
 }
@@ -99,21 +99,27 @@ export function machineDelivery(head: VibetermHead) {
 
 // The top of a delivered message: its Vibeterm fields with the tag lines hidden, under a bar in the
 // Vibeterm color. It hovers and takes clicks apart from the prompt below it, so a click here never
-// opens the message's actions. A click opens the full record when one is stored, an ID still takes
-// its own click, and a right click copies the blocks.
+// opens the message's actions. A click opens the full record when it shows more than the section
+// already does, an ID still takes its own click, and a right click copies the blocks.
 export function VibetermSection(props: { head: VibetermHead; children?: JSX.Element }) {
   const { theme, vibeterm } = useTheme()
   const renderer = useRenderer()
   const clipboard = useClipboard()
   const toast = useToast()
   const [hover, setHover] = createSignal(false)
-  const expanded = () => props.head.full !== undefined && provenanceExpanded(props.head.id)
-  const fields = createMemo(() => yamlSegments(expanded() ? props.head.full!.fields : props.head.fields))
+  // A stored record that renders the same field lines and carries no other body has nothing to
+  // reveal, so it offers no expander; it still supplies the blocks a right click copies.
+  const expansion = createMemo(() => {
+    const full = props.head.full
+    if (full && (full.fields !== props.head.fields || full.body !== undefined)) return full
+  })
+  const expanded = () => provenanceExpanded(props.head.id) ? expansion() : undefined
+  const fields = createMemo(() => yamlSegments(expanded()?.fields ?? props.head.fields))
   const colors = createMemo(() => toolInputColors(theme))
   const click = onClick((event: MouseEvent) => {
     if (idUnder(renderer.currentRenderBuffer, event)) return
     event.stopPropagation()
-    if (props.head.full) setProvenance([props.head.id], !expanded())
+    if (expansion()) setProvenance([props.head.id], !expanded())
   })
   return (
     <box border={["left"]} borderColor={vibeterm()} customBorderChars={SplitBorder.customBorderChars}>
@@ -137,13 +143,13 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
         <text fg={theme.text}>
           <For each={fields()}>{(segment) => <span style={{ fg: colors()[segment.kind] }}>{segment.text}</span>}</For>
         </text>
-        <Show when={expanded() && props.head.full?.body !== undefined}>
+        <Show when={expanded()?.body !== undefined}>
           <text fg={theme.textMuted} marginTop={1}>
             Full message as delivered
           </text>
           {props.children}
         </Show>
-        <Show when={props.head.full}>
+        <Show when={expansion()}>
           {(full) => (
             <text fg={theme.textMuted}>
               {expanded()
