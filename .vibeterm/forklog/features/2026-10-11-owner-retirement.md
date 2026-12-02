@@ -27,6 +27,7 @@
 | `bd2840ad04` | Process-wide admission through preparation, native promises, detached work and cleanup; irreversible owner commitment | `packages/opencode/src/owner/quiescence.ts`, plugin `ownerQuiescence`, `/global/quiescence` |
 | `6deb4c2570` | Native composer seal, visible rejection of new input, exact-original-seal cooperative exit | `packages/plugin/src/tui-prompt.ts`, `api.lifecycle.retire`, `packages/tui/src/context/composer-seal.tsx` |
 | `0cc042bb1c` | Read-only composer busy evidence for foreground parking without suppressing input | `api.prompt.snapshot().busy`, `packages/tui/src/plugin/prompt-control.ts` |
+| `1fd7d0c7bd` | Seal over an open dialog without closing it; `replace()` restores a draft's mode; `syncing` reported before `dialog`/`shell` | `api.prompt.sealsOverDialog`, `api.prompt.replacesMode`, `packages/tui/src/plugin/prompt-control.ts` |
 
 The engine seal counts reservations, not unique sessions. Promise admissions
 remain owned until underlying settlement even after fiber interruption. A
@@ -34,7 +35,9 @@ temporary seal defers plugin events; release starts them with reserved admission
 Commitment discards deferred starts and cannot be undone by release or disposal.
 Explicit shutdown cleanup remains available without reopening ordinary work.
 
-The composer refuses busy work and open dialogs. While sealed, input is visibly
+The composer refuses busy work. An open dialog is sealed over and left open: the
+seal blocks every input that could act in it and never runs its `onClose`, so
+nothing the dialog was doing is committed. While sealed, input is visibly
 paused; new keys and pastes are rejected rather than buffered. Its captured draft
 is detached from mutable state. Retirement requires the original seal object,
 commits it synchronously, and initiates the existing renderer/worker exit chain.
@@ -59,6 +62,7 @@ An accepted retirement response is not proof of OS process death.
   source implementation, independent safety review, isolated acceptance and
   fast-forward integration; host install evidence is in the session record.
 - 2026-11-30 [Foreground idle parking](../sessions/2026-11-30-foreground-idle-parking.md): expose both busy sources without taking a seal; the old retirement behavior remains unchanged.
+- 2026-12-01 [Retire through an open dialog and shell mode](../sessions/2026-12-01-retire-through-dialog.md): seal over an open dialog, restore shell-mode drafts, report `syncing` first; vt-743 on both hosts.
 
 ## Maintenance
 
