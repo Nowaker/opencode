@@ -358,6 +358,28 @@ Levels: `debug`, `info`, `warn`, `error`. See [SDK documentation](https://openco
 
 ---
 
+### Extend a built-in tool's arguments
+
+`tool.definition` runs for every tool when the tool list is built, with `toolID` and an output holding `description`, `parameters` and `jsonSchema`. For a built-in tool `jsonSchema` is a copy derived from its parameters, so a plugin can add an argument the model sees and consume it in `tool.execute.before` before the tool validates its arguments:
+
+```ts title=".opencode/plugins/bash-host.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+
+export const BashHost: Plugin = async () => ({
+  "tool.definition": async (input, output) => {
+    if (input.toolID !== "bash" || !output.jsonSchema?.properties) return
+    output.jsonSchema.properties.host = { type: "string", description: "Run the command on this ssh host." }
+  },
+  "tool.execute.before": async (input, output) => {
+    if (input.tool !== "bash" || typeof output.args.host !== "string") return
+    output.args.command = `ssh -n ${output.args.host} ${JSON.stringify(output.args.command)}`
+    delete output.args.host
+  },
+})
+```
+
+Leave `parameters` unchanged when you extend `jsonSchema`: a changed `parameters` with an unchanged `jsonSchema` makes opencode derive the schema from the new parameters instead.
+
 ### Tool deferral
 
 Keep a tool's schema out of each request until the model looks it up with the provider's tool search:

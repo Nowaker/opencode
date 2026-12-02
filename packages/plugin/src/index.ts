@@ -435,9 +435,14 @@ export interface Hooks {
     output: { text: string },
   ) => Promise<void>
   /**
-   * Modify tool definitions (description and parameters) sent to LLM
+   * Modify tool definitions (description, parameters and JSON Schema) sent to LLM.
+   * `jsonSchema` is the schema the model sees; for a built-in tool it is a copy
+   * the plugin may extend.
    */
-  "tool.definition"?: (input: { toolID: string }, output: { description: string; parameters: any }) => Promise<void>
+  "tool.definition"?: (
+    input: { toolID: string },
+    output: { description: string; parameters: any; jsonSchema?: { properties?: Record<string, unknown>; [key: string]: unknown } },
+  ) => Promise<void>
   /**
    * Keep a tool's schema out of the request until the model looks it up with
    * the provider's tool search. Called once per tool of every request,

@@ -96,6 +96,25 @@ const withEmptyCodeMode = testEffect(
 )
 const withBrokenPlugin = testEffect(LayerNode.compile(root, [...replacements, [Plugin.node, brokenPluginLayer]]))
 
+// A plugin that adds an argument to the built-in bash tool's JSON Schema.
+const schemaExtendingPluginLayer = Layer.succeed(
+  Plugin.Service,
+  Plugin.Service.of({
+    init: () => Effect.void,
+    trigger: ((name: unknown, input: unknown, output: unknown) => {
+      if (name === "tool.definition" && (input as { toolID: string }).toolID === "bash") {
+        const schema = (output as { jsonSchema?: { properties?: Record<string, unknown> } }).jsonSchema
+        if (schema?.properties) schema.properties.machine = { type: "string", description: "fleet machine" }
+      }
+      return Effect.succeed(output)
+    }) as Plugin.Interface["trigger"],
+    list: () => Effect.succeed([]),
+  }),
+)
+const withSchemaExtendingPlugin = testEffect(
+  LayerNode.compile(root, [...replacements, [Plugin.node, schemaExtendingPluginLayer]]),
+)
+
 afterEach(async () => {
   await disposeAllInstances()
 })
@@ -270,6 +289,25 @@ describe("tool.registry", () => {
       const ids = yield* registry.ids()
       expect(ids).toContain("read")
       expect(ids).toContain("broken_plugin_tool")
+    }),
+  )
+
+  withSchemaExtendingPlugin.instance("lets tool.definition extend a built-in tool's JSON Schema without touching its cache", () =>
+    Effect.gen(function* () {
+      const registry = yield* ToolRegistry.Service
+      const agents = yield* Agent.Service
+      const tools = yield* registry.tools({
+        providerID: ProviderV2.ID.opencode,
+        modelID: ModelV2.ID.make("test"),
+        agent: yield* agents.defaultInfo(),
+      })
+      const bash = tools.find((tool) => tool.id === "bash")
+      expect(bash).toBeDefined()
+      const schema = ToolJsonSchema.fromTool(bash!) as { properties?: Record<string, unknown> }
+      expect(schema.properties?.machine).toEqual({ type: "string", description: "fleet machine" })
+      expect(schema.properties?.command).toBeDefined()
+      const shared = ToolJsonSchema.fromSchema(bash!.parameters as Schema.Top) as { properties?: Record<string, unknown> }
+      expect(shared.properties?.machine).toBeUndefined()
     }),
   )
 

@@ -23,6 +23,7 @@ import { Config } from "@/config/config"
 import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
 import type { JSONSchema7, JSONSchema7Definition } from "@ai-sdk/provider"
 import { Schema } from "effect"
+import { ToolJsonSchema } from "./json-schema"
 import z from "zod"
 import { Plugin } from "../plugin"
 import { Provider } from "@/provider/provider"
@@ -338,14 +339,18 @@ const layer = Layer.effect(
       return yield* Effect.forEach(
         visible,
         Effect.fnUntraced(function* (tool: Tool.Def) {
+          // A built-in tool's JSON Schema is derived from its parameters, so a
+          // plugin is handed a private copy it may extend (an extra argument the
+          // plugin itself consumes in tool.execute.before), not the shared cache.
+          const offered = tool.jsonSchema ?? structuredClone(ToolJsonSchema.fromTool(tool))
           const output = {
             description: tool.description,
             parameters: tool.parameters,
-            jsonSchema: tool.jsonSchema,
+            jsonSchema: offered,
           }
           yield* plugin.trigger("tool.definition", { toolID: tool.id }, output)
           const jsonSchema =
-            output.parameters === tool.parameters || output.jsonSchema !== tool.jsonSchema
+            output.parameters === tool.parameters || output.jsonSchema !== offered
               ? output.jsonSchema
               : undefined
           return {
