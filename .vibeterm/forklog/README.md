@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [tool.definition can extend a built-in tool's JSON Schema](./features/2026-12-01-tool-definition-json-schema.md)
 - [MCP OAuth callbacks shared by every process on the machine](./features/2026-11-25-mcp-oauth-shared-callback.md)
 - [Native v2 engine stop: seal admission for idle stop and restart](./features/2026-11-18-v2-engine-stop.md)
 - [Shift+arrow in the prompt selects only the crossed cells](./features/2026-11-18-prompt-keyboard-selection.md)
