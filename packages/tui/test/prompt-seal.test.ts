@@ -246,10 +246,22 @@ describe("composer seal", () => {
     expect(f.seal.sealed()).toBe(true)
   })
 
-  test.each(["busy", "dialog", "unsupported"] as const)("refuses while %s and changes nothing", async (reason) => {
+  test("seals with a dialog open, capturing the composer's draft and its shell mode", async () => {
+    const f = await fixture()
+    f.flags.dialog = true
+    f.ref.set({ input: "ls -la", parts: [], mode: "shell" })
+    expect(f.control.sealsOverDialog).toBe(true)
+    const result = f.control.seal()
+    if (result.status !== "sealed") throw new Error(`refused: ${result.reason}`)
+    expect(result.draft).toMatchObject({ input: "ls -la", mode: "shell" })
+    f.press("escape")
+    expect(f.typed).toEqual([])
+    result.seal.release()
+  })
+
+  test.each(["busy", "unsupported"] as const)("refuses while %s and changes nothing", async (reason) => {
     const f = await fixture()
     if (reason === "busy") f.handoff.busy = true
-    if (reason === "dialog") f.flags.dialog = true
     if (reason === "unsupported") f.handoff.busy = undefined
     expect(f.control.seal()).toEqual({ status: "refused", reason })
     expect(f.seal.sealed()).toBe(false)

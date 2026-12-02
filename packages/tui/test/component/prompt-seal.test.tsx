@@ -52,3 +52,34 @@ test("a seal is refused while autocomplete is open, and changes nothing", async 
     await rig.press("\x03")
   })
 })
+
+test("a seal over an open dialog leaves it open and never runs its close, then a fresh escape closes it", async () => {
+  await withPrompt(async (rig) => {
+    // Given: shell mode with typed text, and a dialog open over it.
+    await rig.press("!")
+    for (const char of "ls") await rig.press(char)
+    await wait(() => rig.api.prompt.read().mode === "shell")
+    let closed = 0
+    rig.api.ui.dialog.replace(() => <text>a dialog mid-action</text>, () => closed++)
+    await wait(() => rig.api.ui.dialog.open && rig.frame().includes("a dialog mid-action"))
+
+    // When: it is sealed and escape is pressed.
+    const result = rig.api.prompt.seal()
+    if (result.status !== "sealed") throw new Error(`refused: ${result.reason}`)
+    expect(result.draft).toMatchObject({ input: "ls", mode: "shell" })
+    await rig.press("\x1b")
+    await Bun.sleep(50)
+
+    // Then: the dialog is still open and its close never ran.
+    expect(rig.api.ui.dialog.open).toBe(true)
+    expect(closed).toBe(0)
+    expect(rig.text()).toBe("ls")
+
+    // When: the seal is released, a fresh escape closes it as usual.
+    expect(result.seal.release()).toBe(true)
+    await rig.press("\x1b")
+    await wait(() => !rig.api.ui.dialog.open)
+    expect(closed).toBe(1)
+    expect(rig.api.prompt.read()).toMatchObject({ input: "ls", mode: "shell" })
+  })
+})

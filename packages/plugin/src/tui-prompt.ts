@@ -151,6 +151,7 @@ export type TuiComposerAdmissionGuard = {
  * composer: a paste or the external editor still running, a prompt not yet admitted by the server, open
  * autocomplete, workspace or directory work, or a queued startup submit.
  */
+/** `dialog` is refused only by hosts without `TuiComposerApi.sealsOverDialog`. */
 export type TuiComposerSealRefusal = "unmounted" | "unsupported" | "sealed" | "dialog" | "busy"
 
 export type TuiComposerSeal = Disposable & {
@@ -234,8 +235,16 @@ export type TuiComposerApi = {
   /**
    * `promptParts` defaults to none; given, they must describe ranges of `text`.
    * `caret` defaults to the end of `text`; offsets past it are clamped.
+   * `mode` puts the composer in that mode with the text, and is part of the exact readback; omitted, the mode stays
+   * `normal`. Only a host whose `replacesMode` is `true` applies it; an older host ignores it.
    */
-  replace(request: TuiComposerGuard & { text: string; promptParts?: TuiPromptInfo["parts"]; caret?: TuiComposerCaret; draftID?: string }): TuiComposerResult
+  replace(request: TuiComposerGuard & {
+    text: string
+    promptParts?: TuiPromptInfo["parts"]
+    caret?: TuiComposerCaret
+    draftID?: string
+    mode?: "normal" | "shell"
+  }): TuiComposerResult
   /** A submitted receipt acknowledges invocation, not server admission. */
   submit(request: TuiComposerGuard): TuiComposerResult
   /**
@@ -251,4 +260,11 @@ export type TuiComposerApi = {
   deliver(request: TuiComposerDeliverRequest): TuiComposerDeliverResult
   /** `true` when `deliver()` stores `request.metadata` on the delivered text part. Absent on hosts that drop it. */
   readonly deliveryMetadata?: true
+  /**
+   * `true` when `seal()` seals with a dialog open instead of refusing `dialog`. The dialog stays open and is never
+   * closed by the seal, so nothing its close would commit happens; the seal blocks every input that could act in it.
+   */
+  readonly sealsOverDialog?: true
+  /** `true` when `replace()` applies `request.mode`. */
+  readonly replacesMode?: true
 }

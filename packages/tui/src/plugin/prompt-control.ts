@@ -51,11 +51,13 @@ export function createPromptControl(
     const current = ref?.current
     const handoff = ref?.handoff
     const flags = state()
+    // A dialog or shell mode is reported only once nothing else stands in the way, so neither hides syncing.
     const reason: TuiComposerSnapshot["reason"] = !ref ? "unmounted" : !handoff ? "unsupported"
-      : composerSeal?.sealed() ? "disabled" : flags.dialog ? "dialog"
+      : composerSeal?.sealed() ? "disabled"
       : !handoff.visible ? "hidden" : handoff.disabled ? "disabled"
-      : current?.mode === "shell" ? "shell"
-      : !flags.ready || !handoff.ready ? "syncing" : "ready"
+      : !flags.ready || !handoff.ready ? "syncing"
+      : flags.dialog ? "dialog"
+      : current?.mode === "shell" ? "shell" : "ready"
     return { ref, current, handoff, flags, reason }
   }
 
@@ -96,11 +98,12 @@ export function createPromptControl(
   }
 
   function seal(): TuiComposerSealResult {
-    const { ref, handoff, flags } = observe()
+    const { ref, handoff } = observe()
     if (!ref) return { status: "refused", reason: "unmounted" }
     if (!composerSeal || handoff?.busy === undefined) return { status: "refused", reason: "unsupported" }
     if (composerSeal.sealed()) return { status: "refused", reason: "sealed" }
-    if (flags.dialog) return { status: "refused", reason: "dialog" }
+    /* An open dialog is left open, not closed: the seal blocks every key, paste and click that could act in it,
+       and closing it would run its onClose, which may commit what it was doing. */
     if (handoff.busy || composerSeal.busy()) return { status: "refused", reason: "busy" }
     const held = composerSeal.acquire()
     const captured = draft()
@@ -153,6 +156,8 @@ export function createPromptControl(
     read: draft,
     deliver,
     deliveryMetadata: true,
+    sealsOverDialog: true,
+    replacesMode: true,
     replace(request) {
       const current = snapshot()
       const parts = request.promptParts ?? []
@@ -162,6 +167,7 @@ export function createPromptControl(
         createHash("sha256").update(JSON.stringify(parts)).digest("hex"),
         request.caret ?? null,
         request.draftID ?? null,
+        request.mode ?? "normal",
       ])
       const replacement = replacements.get(request.correlationId)
       if (replacement) {
@@ -170,12 +176,18 @@ export function createPromptControl(
       }
       if (!matches(request, current)) return { status: "conflict", snapshot: current }
       if (!current.ready || !active) return { status: "not-ready", snapshot: current }
-      active.set({ input: request.text, parts: structuredClone(parts), ...(request.draftID === undefined ? {} : { draftID: request.draftID }) })
+      active.set({
+        input: request.text,
+        parts: structuredClone(parts),
+        // A guard spread from a snapshot carries its `mode`; only a change of mode is written.
+        ...(request.mode === undefined || request.mode === current.mode ? {} : { mode: request.mode }),
+        ...(request.draftID === undefined ? {} : { draftID: request.draftID }),
+      })
       if (request.caret) active.handoff?.place?.(request.caret)
       const accepted = snapshot()
       const exact = active?.current.input === request.text
         && JSON.stringify(active.current.parts) === JSON.stringify(parts)
-        && accepted.generation === current.generation && accepted.mode === "normal"
+        && accepted.generation === current.generation && accepted.mode === (request.mode ?? "normal")
         && (request.draftID === undefined || active.current.draftID === request.draftID)
       const receipt: TuiComposerResult = { status: exact ? "accepted" : "mismatch", snapshot: accepted }
       replacements.set(request.correlationId, { key: requestKey, receipt })

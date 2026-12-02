@@ -119,6 +119,29 @@ describe("prompt compare and set", () => {
     expect(f.control.replace({ ...before, correlationId: "one", text: "incoming" }).status).toBe("not-ready")
   })
 
+  test("reports syncing rather than a dialog or shell mode that would hide it", () => {
+    const f = fixture()
+    f.flags.dialog = true
+    f.ref.set({ input: "", parts: [], mode: "shell" })
+    expect(f.control.snapshot().reason).toBe("dialog")
+    f.flags.ready = false
+    expect(f.control.snapshot().reason).toBe("syncing")
+    f.flags.dialog = false
+    expect(f.control.snapshot().reason).toBe("syncing")
+  })
+
+  test("restores text in shell mode and accepts only a shell readback", () => {
+    const f = fixture()
+    expect(f.control.replacesMode).toBe(true)
+    const result = f.control.replace({ ...f.control.snapshot(), correlationId: "one", text: "ls -la", mode: "shell" })
+    expect(result.status).toBe("accepted")
+    expect(result.snapshot.mode).toBe("shell")
+    expect(f.ref.current).toEqual({ input: "ls -la", parts: [], mode: "shell" })
+    const normal = fixture()
+    normal.bind({ ...normal.ref, set: (prompt) => normal.ref.set({ ...prompt, mode: "normal" }) })
+    expect(normal.control.replace({ ...normal.control.snapshot(), correlationId: "one", text: "ls", mode: "shell" }).status).toBe("mismatch")
+  })
+
   test("leaves a shell composer in shell mode rather than converting it", () => {
     const f = fixture()
     f.ref.set({ input: "rm -rf build", parts: [], mode: "shell" })
