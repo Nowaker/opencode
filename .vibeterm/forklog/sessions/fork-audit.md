@@ -15,6 +15,13 @@
 - Upstream baseline: `907b3bc518`; fetched `github/dev`: `4ac0d9c3d1`
 - Forklog commit: this file's introducing commit
 
+## December 2 weekly audit
+
+- The [anonymous census](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-live-census) verified 96 pull records: 74 authors (3 open, 70 closed unmerged, 1 merged) and 22 references. Only prior reference #60452 changed disposition, closing unmerged. The author slots remain #63062/#63063/#63897. All three new nudge comments matched the daily queue, without an upstream write. Private evidence: `upstream-pr-census/run-20261202T/`.
+- The frozen `dev-nowaker` range `906d1d1caa..2ef919ec85` contains 146 commits; the `v2-nowaker` range `2c000ae41b..de18d15df7` contains six. Both live mirrors matched both frozen tips. The [canonical audit](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-fork-history) lists the 11 record gaps; all retain source-session trailers. Private `weekly-audit-dec02/history.json` records each source and integration row, owner, and matching record or gap.
+- All 25 November 25 gaps have matching published records: `1737d7ac79`, `feeafe6273`, `ee29f9f5c9`, `4055fc2237`, `28f725123d`, `52290284c0` and `681c8aa047`. The bounded Markdown attribution still comes from archived receipts, not rewritten trailers. The original and rebased snapshot gitlink pairs have equal zero-context patch IDs, share ownership and are covered by the snapshot record; the duplicate history is one effort, not four independent fixes.
+- [Upstream source check](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-upstream-source-comparison): v1 was unchanged and dev advanced 464 commits. Dev's route-change scroll-anchor restoration overlaps the carried behavior but does not establish the same pruning or first-visible-row handling. The overlap was reported to the coordinator; no equivalent was demonstrated for the carried retry cap, inotify preflight or hydration cache. No patch was removed, and no builds or live runtime changes were made.
+
 ## November 25 weekly audit
 
 - Published baselines: tools `90b51b9120` plus closure `e18ae76`; fork `af93419c51` plus closure `54129679f9`. The owner record `2aebb30032` closed the earlier `4cd4357861` cache-sharing record gap; its follow-up documents `60078d97c0` as well. Read the [daily slot/nudge record](../pr-queue/00-open-slots.md) and queue before capture. The weekly audit does not write upstream objects or change the queue.
