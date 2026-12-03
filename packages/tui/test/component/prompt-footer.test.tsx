@@ -305,18 +305,17 @@ test("a rejected prompt leaves the transcript and comes back to the composer abo
     rig.submit(text)
     await rig.until(() => rig.frame().includes("SUBMITTING") && occurrences(rig.frame(), text) === 1)
     const snapshot = rig.api.prompt.snapshot()
-    rig.api.prompt.replace({
+    const newer = rig.api.prompt.replace({
       generation: snapshot.generation,
-      correlationId: "prompt-footer",
+      correlationId: "newer-draft",
       sha256: snapshot.sha256,
       partsSha256: snapshot.partsSha256,
       text: "newer words",
     })
+    expect(newer.status).toBe("accepted")
     held.resolve(json({ name: "UnknownError", data: { message: "database is locked" } }, { status: 500 }))
-    await rig.until(() => rig.api.prompt.read().input.includes(text) && !rig.frame().includes("SUBMITTING"))
-    const input = rig.api.prompt.read().input
-    expect(input.indexOf(text)).toBeLessThan(input.indexOf("newer words"))
-    expect(rig.frame()).toContain("Not sent (database is locked)")
+    await rig.until(() => rig.frame().includes("Not sent (database is locked)") && !rig.frame().includes("SUBMITTING"))
+    expect(rig.api.prompt.read().input).toBe(`${text}\n\n--\n\nnewer words`)
     // Only the composer holds it now.
     expect(occurrences(rig.frame(), text)).toBe(1)
     expect(rig.prompts).toHaveLength(1)
