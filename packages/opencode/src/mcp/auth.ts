@@ -31,6 +31,12 @@ export const Entry = Schema.Struct({
 })
 export type Entry = Schema.Schema.Type<typeof Entry>
 
+/** The client registration and access token a caller sent with the request the server refused. */
+export interface Used {
+  clientId?: string
+  accessToken?: string
+}
+
 const decodeAuthData = Schema.decodeUnknownOption(Schema.Record(Schema.String, Entry))
 type AuthData = Record<string, Entry>
 
@@ -43,6 +49,12 @@ export interface Interface {
   readonly getForUrl: (mcpName: string, serverUrl: string) => Effect.Effect<Entry | undefined>
   readonly set: (mcpName: string, entry: Entry, serverUrl?: string) => Effect.Effect<void>
   readonly remove: (mcpName: string) => Effect.Effect<void>
+  readonly invalidate: (
+    mcpName: string,
+    serverUrl: string,
+    kind: "all" | "client" | "tokens",
+    used: Used,
+  ) => Effect.Effect<void>
   readonly updateTokens: (mcpName: string, tokens: Tokens, serverUrl?: string) => Effect.Effect<void>
   readonly updateClientInfo: (mcpName: string, clientInfo: ClientInfo, serverUrl?: string) => Effect.Effect<void>
   readonly updateCodeVerifier: (mcpName: string, codeVerifier: string) => Effect.Effect<void>
@@ -109,15 +121,63 @@ const layer = Layer.effect(
       })
     })
 
+    // Tokens and client registrations belong to the URL they were saved for, so a write for another URL drops
+    // them and keeps only the name's pending sign-in state. Tokens for that URL are a sign-in and replace them,
+    // but a bare client registration never displaces another URL's tokens: a process configured with another URL
+    // under the same name would otherwise take those tokens over, refresh them with its own registration and,
+    // refused, delete the sign-in every other process uses.
     const updateField = <K extends keyof Entry>(field: K, spanName: string) =>
       Effect.fn(`McpAuth.${spanName}`)(function* (mcpName: string, value: NonNullable<Entry[K]>, serverUrl?: string) {
+        const kept: { signedInUrl?: string } = {}
         yield* mutate((data) => {
-          const entry = data[mcpName] ?? {}
+          const entry = { ...data[mcpName] }
+          if (serverUrl && entry.serverUrl && entry.serverUrl !== serverUrl) {
+            if (field === "clientInfo" && entry.tokens) {
+              kept.signedInUrl = entry.serverUrl
+              return undefined
+            }
+            delete entry.tokens
+            delete entry.clientInfo
+          }
           entry[field] = value
           if (serverUrl) entry.serverUrl = serverUrl
           return { ...data, [mcpName]: entry }
         })
+        if (kept.signedInUrl)
+          yield* Effect.logWarning("kept another URL's MCP sign-in", {
+            mcpName,
+            field,
+            serverUrl,
+            signedInUrl: kept.signedInUrl,
+          })
       })
+
+    // Removes only credentials still equal to the ones the caller used. Every process refreshes the same entry,
+    // and a refresh token is single-use: the process that loses a refresh race must not delete the tokens the
+    // winner just saved, nor may a process remove a registration someone else has replaced since.
+    const invalidate = Effect.fn("McpAuth.invalidate")(function* (
+      mcpName: string,
+      serverUrl: string,
+      kind: "all" | "client" | "tokens",
+      used: Used,
+    ) {
+      yield* mutate((data) => {
+        const entry = data[mcpName]
+        if (!entry || entry.serverUrl !== serverUrl) return undefined
+        const sameClient = entry.clientInfo?.clientId === used.clientId
+        const sameTokens = entry.tokens?.accessToken === used.accessToken
+        if (kind === "all") {
+          if (!sameClient || !sameTokens) return undefined
+          const next = { ...data }
+          delete next[mcpName]
+          return next
+        }
+        if (!(kind === "client" ? sameClient : sameTokens)) return undefined
+        const next = { ...entry }
+        delete next[kind === "client" ? "clientInfo" : "tokens"]
+        return { ...data, [mcpName]: next }
+      })
+    })
 
     const clearField = (field: keyof Entry, spanName: string) =>
       Effect.fn(`McpAuth.${spanName}`)(function* (mcpName: string) {
@@ -147,6 +207,7 @@ const layer = Layer.effect(
       getForUrl,
       set,
       remove,
+      invalidate,
       updateTokens,
       updateClientInfo,
       updateCodeVerifier,
