@@ -40,9 +40,7 @@ export function parseManagedPlist(json: string): string {
   return JSON.stringify(raw)
 }
 
-export async function readManagedPreferences() {
-  if (process.platform !== "darwin") return
-
+function systemManagedPreferencePaths() {
   const user = (() => {
     try {
       return os.userInfo().username || "user"
@@ -50,10 +48,17 @@ export async function readManagedPreferences() {
       return "user"
     }
   })()
-  const paths = [
+  return [
     path.join("/Library/Managed Preferences", user, `${MANAGED_PLIST_DOMAIN}.plist`),
     path.join("/Library/Managed Preferences", `${MANAGED_PLIST_DOMAIN}.plist`),
   ]
+}
+
+export async function readManagedPreferences() {
+  if (process.platform !== "darwin") return
+
+  const override = process.env.OPENCODE_TEST_MANAGED_PREFERENCES_PATH
+  const paths = override ? [path.resolve(override)] : systemManagedPreferencePaths()
 
   for (const plist of paths) {
     if (!existsSync(plist)) continue
