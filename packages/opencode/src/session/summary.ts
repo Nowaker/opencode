@@ -80,6 +80,8 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionSummary") {}
 
+type SummaryTarget = { sessionID: SessionID; messageID: MessageID }
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -91,33 +93,44 @@ const layer = Layer.effect(
     const live = yield* LiveEvents.Service
 
     const messageRole = sql<string>`json_extract(${MessageTable.data}, '$.role')`
-    const readUserDiffs = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+    const userMessage = (input: SummaryTarget) =>
+      and(eq(MessageTable.session_id, input.sessionID), eq(MessageTable.id, input.messageID), eq(messageRole, "user"))
+
+    const findUserDiffs = Effect.fnUntraced(function* (input: SummaryTarget) {
       const row = yield* database.db
         .select({ data: MessageTable.data })
         .from(MessageTable)
-        .where(
-          and(eq(MessageTable.session_id, input.sessionID), eq(MessageTable.id, input.messageID), eq(messageRole, "user")),
-        )
+        .where(userMessage(input))
         .get()
         .pipe(Effect.orDie)
       if (row) return { diffs: typeof row.data.summary === "object" ? row.data.summary?.diffs : undefined }
+    })
 
+    const requireSession = Effect.fnUntraced(function* (sessionID: SessionID) {
       const session = yield* database.db
         .select({ id: SessionTable.id })
         .from(SessionTable)
-        .where(eq(SessionTable.id, input.sessionID))
+        .where(eq(SessionTable.id, sessionID))
         .get()
         .pipe(Effect.orDie)
-      if (!session) return yield* Effect.die(new NotFoundError({ message: `Session not found: ${input.sessionID}` }))
+      if (!session) return yield* Effect.die(new NotFoundError({ message: `Session not found: ${sessionID}` }))
+    })
+
+    const readUserDiffs = Effect.fnUntraced(function* (input: SummaryTarget) {
+      const target = yield* findUserDiffs(input)
+      if (target) return target
+      yield* requireSession(input.sessionID)
     })
 
     const diffSnapshots = Effect.fnUntraced(function* (from: string | null | undefined, to: string | null | undefined) {
       if (!from || !to) return []
-      return yield* snapshot.diffFull(from, to).pipe(
-        Effect.catchTag("SnapshotDiffTimeout", (error) =>
-          Effect.logWarning("snapshot diff timed out", { from: error.from, to: error.to }).pipe(Effect.as(undefined)),
-        ),
-      )
+      return yield* snapshot
+        .diffFull(from, to)
+        .pipe(
+          Effect.catchTag("SnapshotDiffTimeout", (error) =>
+            Effect.logWarning("snapshot diff timed out", { from: error.from, to: error.to }).pipe(Effect.as(undefined)),
+          ),
+        )
     })
 
     const computeDiff = Effect.fn("SessionSummary.computeDiff")(function* (input: { messages: SessionV1.WithParts[] }) {
@@ -133,10 +146,36 @@ const layer = Layer.effect(
       return yield* diffSnapshots(from, to)
     })
 
-    const summarize = Effect.fn("SessionSummary.summarize")(function* (input: {
-      sessionID: SessionID
-      messageID: MessageID
-    }) {
+    const readSnapshotRange = Effect.fnUntraced(function* (input: SummaryTarget) {
+      const partType = sql<string>`json_extract(${PartTable.data}, '$.type')`
+      const skipped = eq(sql`json_extract(${PartTable.data}, '$.state.metadata.engine.snapshot')`, "skipped")
+      const parts = yield* database.db
+        .select({ type: partType, snapshot: sql<string | null>`json_extract(${PartTable.data}, '$.snapshot')` })
+        .from(MessageTable)
+        .innerJoin(PartTable, eq(PartTable.message_id, MessageTable.id))
+        .where(
+          and(
+            eq(MessageTable.session_id, input.sessionID),
+            or(
+              eq(MessageTable.id, input.messageID),
+              and(
+                eq(messageRole, "assistant"),
+                eq(sql`json_extract(${MessageTable.data}, '$.parentID')`, input.messageID),
+              ),
+            ),
+            or(inArray(partType, ["step-start", "step-finish"]), and(eq(partType, "tool"), skipped)),
+          ),
+        )
+        .orderBy(MessageTable.time_created, MessageTable.id, PartTable.id)
+        .all()
+        .pipe(Effect.orDie)
+      if (parts.some((part) => part.type === "tool")) return
+      const from = parts.find((part) => part.type === "step-start" && part.snapshot)?.snapshot
+      const to = parts.findLast((part) => part.type === "step-finish" && part.snapshot)?.snapshot
+      if (from && to) return { from, to }
+    })
+
+    const summarize = Effect.fn("SessionSummary.summarize")(function* (input: SummaryTarget) {
       const resetSessionDiff = Effect.gen(function* () {
         yield* sessions.setSummary({
           sessionID: input.sessionID,
@@ -149,58 +188,47 @@ const layer = Layer.effect(
         yield* events.publish(Session.Event.Diff, { sessionID: input.sessionID, diff: [] })
       })
       if ((yield* config.get()).snapshot === false) return yield* resetSessionDiff
-      const target = yield* readUserDiffs(input)
-      if (!target) return yield* resetSessionDiff
-
-      const partType = sql<string>`json_extract(${PartTable.data}, '$.type')`
-      const skipped = eq(sql`json_extract(${PartTable.data}, '$.state.metadata.engine.snapshot')`, "skipped")
-      const parts = yield* database.db
-        .select({ type: partType, snapshot: sql<string | null>`json_extract(${PartTable.data}, '$.snapshot')` })
+      const target = yield* database.db
+        .select({ id: MessageTable.id })
         .from(MessageTable)
-        .innerJoin(PartTable, eq(PartTable.message_id, MessageTable.id))
-        .where(
-          and(
-            eq(MessageTable.session_id, input.sessionID),
-            or(
-              eq(MessageTable.id, input.messageID),
-              and(eq(messageRole, "assistant"), eq(sql`json_extract(${MessageTable.data}, '$.parentID')`, input.messageID)),
-            ),
-            or(inArray(partType, ["step-start", "step-finish"]), and(eq(partType, "tool"), skipped)),
-          ),
-        )
-        .orderBy(MessageTable.time_created, MessageTable.id, PartTable.id)
-        .all()
+        .where(userMessage(input))
+        .get()
         .pipe(Effect.orDie)
-      const msgDiffs = parts.some((part) => part.type === "tool")
-        ? []
-        : yield* diffSnapshots(
-            parts.find((part) => part.type === "step-start" && part.snapshot)?.snapshot,
-            parts.findLast((part) => part.type === "step-finish" && part.snapshot)?.snapshot,
-          )
+      if (!target) {
+        yield* requireSession(input.sessionID)
+        return yield* resetSessionDiff
+      }
+
+      const range = yield* readSnapshotRange(input)
+      const msgDiffs = yield* diffSnapshots(range?.from, range?.to)
       if (msgDiffs === undefined) return
       yield* resetSessionDiff
-      if (isDeepStrictEqual(target.diffs, msgDiffs)) return
-      yield* live.guard(
-        input.sessionID,
-        DatabaseTransaction.batch(
-          database.db,
-          Effect.gen(function* () {
-            // Computing a diff can outlast an unpause that changes the same user row.
-            const current = yield* MessageV2.get(input).pipe(
-              Effect.provideService(Database.Service, database),
-              Effect.option,
-            )
-            if (Option.isNone(current) || current.value.info.role !== "user") return
-            const info = current.value.info
-            if (isDeepStrictEqual(info.summary?.diffs, msgDiffs)) return
-            yield* sessions.updateMessage({
-              ...info,
-              promptOrigin: MessageV2.storedPromptOrigin(info),
-              summary: { ...info.summary, diffs: msgDiffs },
-            })
-          }),
-        ),
-      ).pipe(Effect.orDie)
+      const persisted = yield* findUserDiffs(input)
+      if (!persisted || isDeepStrictEqual(persisted.diffs, msgDiffs)) return
+      yield* live
+        .guard(
+          input.sessionID,
+          DatabaseTransaction.batch(
+            database.db,
+            Effect.gen(function* () {
+              const currentRange = yield* readSnapshotRange(input)
+              if (currentRange?.from !== range?.from || currentRange?.to !== range?.to) return
+              const current = yield* MessageV2.get(input).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.option,
+              )
+              if (Option.isNone(current) || current.value.info.role !== "user") return
+              const info = current.value.info
+              if (isDeepStrictEqual(info.summary?.diffs, msgDiffs)) return
+              yield* sessions.updateMessage({
+                ...info,
+                promptOrigin: MessageV2.storedPromptOrigin(info),
+                summary: { ...info.summary, diffs: msgDiffs },
+              })
+            }),
+          ),
+        )
+        .pipe(Effect.orDie)
     })
 
     const diff = Effect.fn("SessionSummary.diff")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {
