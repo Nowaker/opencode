@@ -59,6 +59,7 @@ import { AutoSwitch } from "@/session/auto-switch"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { BackgroundTask } from "@/session/background-task"
+import { AppProcess } from "@opencode-ai/core/process"
 
 const summary = Layer.succeed(
   SessionSummary.Service,
@@ -122,6 +123,8 @@ const lsp = Layer.succeed(
 const settleHold: {
   current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
 } = {}
+// Completed when the loop waits for a session's snapshots while its pause is still pending.
+const settleWatch: { pending?: Deferred.Deferred<void> } = {}
 const realProcessor = SessionProcessor.node.implementation as Layer.Layer<SessionProcessor.Service>
 const heldSettle = LayerNode.make({
   service: SessionProcessor.Service,
@@ -134,8 +137,11 @@ const heldSettle = LayerNode.make({
         ...real,
         settle: (sessionID) =>
           Effect.gen(function* () {
+            const watch = settleWatch.pending
             const hold = settleHold.current
-            if (hold && (yield* pauses.get(sessionID))?.stoppedAt !== undefined) {
+            const pause = watch || hold ? yield* pauses.get(sessionID) : undefined
+            if (watch && pause?.state === "pending") yield* Deferred.succeed(watch, undefined)
+            if (hold && pause?.stoppedAt !== undefined) {
               settleHold.current = undefined
               yield* Deferred.succeed(hold.reached, undefined)
               yield* Deferred.await(hold.release)
@@ -161,6 +167,40 @@ const heldSettle = LayerNode.make({
     LiveEvents.node,
     SessionPause.node,
   ],
+})
+
+/*
+ * Holds every snapshot taken while `current` is set, so a test can keep a step's closing snapshot (and the
+ * step-finish hash and patch it writes) unfinished. `completed` counts the snapshots that finished.
+ */
+const snapshotGate: {
+  completed: number
+  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+} = { completed: 0 }
+const realSnapshot = Snapshot.node.implementation as Layer.Layer<Snapshot.Service>
+const gatedSnapshot = LayerNode.make({
+  service: Snapshot.Service,
+  layer: Layer.effect(
+    Snapshot.Service,
+    Effect.gen(function* () {
+      const real = yield* Snapshot.Service
+      return Snapshot.Service.of({
+        ...real,
+        track: (sessionID) =>
+          Effect.gen(function* () {
+            const gate = snapshotGate.current
+            if (gate) {
+              yield* Deferred.succeed(gate.reached, undefined)
+              yield* Deferred.await(gate.release)
+            }
+            const hash = yield* real.track(sessionID)
+            snapshotGate.completed++
+            return hash
+          }),
+      })
+    }),
+  ).pipe(Layer.provide(realSnapshot)),
+  deps: [FSUtil.node, AppProcess.node, Config.node],
 })
 
 /*
@@ -268,6 +308,7 @@ const it = testEffect(
     [MCP.node, mcp],
     [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
     [SessionProcessor.node, heldSettle],
+    [Snapshot.node, gatedSnapshot],
     [Plugin.node, flakyPlugin],
     [Session.node, heldTouch],
   ]),
@@ -663,6 +704,74 @@ it.instance(
   { git: true },
   60_000,
 )
+
+/*
+ * A session transfer or move that waits for `paused` reads the step whole: the step-finish snapshot and the patch
+ * are written by background snapshot work after the step ends (job_253ac30e3001dQd6XK7AfcqbPH failed verify on a
+ * patch that landed after the pause), so the pause is reported only once that work has settled.
+ */
+for (const ending of ["step boundary", "turn end"] as const) {
+  it.instance(
+    `a pause is reported at the ${ending} only after the step's snapshot parts are written`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const llmGate = yield* Deferred.make<void>()
+        const step = reply().wait(Effect.runPromise(Deferred.await(llmGate))).text("working")
+        yield* ctx.llm.push(
+          ending === "step boundary" ? step.tool("bash", { command: "printf done", description: "done" }) : step,
+        )
+        snapshotGate.completed = 0
+        const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
+        yield* ctx.llm.wait(1)
+        yield* pollWithTimeout(
+          Effect.sync(() => (snapshotGate.completed > 0 ? true : undefined)),
+          "the step's starting snapshot never finished",
+        )
+        // Taken after the starting snapshot, the file is the step's change, recorded by its closing patch.
+        yield* (yield* FSUtil.Service).writeWithDirs(path.join(ctx.directory, "changed.txt"), "the step's change")
+        const gate = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+        const settling = yield* Deferred.make<void>()
+        snapshotGate.current = gate
+        settleWatch.pending = settling
+
+        const paused = yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+        expect(paused.pause.state).toBe("pending")
+        yield* Deferred.succeed(llmGate, undefined)
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "10 seconds")
+        const seen = yield* pollWithTimeout(
+          Effect.gen(function* () {
+            if (yield* Deferred.isDone(settling)) return "waits for the snapshot" as const
+            return (yield* ctx.pauses.get(ctx.chat.id))?.state === "paused" ? ("paused without it" as const) : undefined
+          }),
+          "the loop never reached the pause",
+        )
+        expect(seen).toBe("waits for the snapshot")
+        expect((yield* ctx.pauses.get(ctx.chat.id))?.state).toBe("pending")
+
+        snapshotGate.current = undefined
+        yield* Deferred.succeed(gate.release, undefined)
+        yield* Fiber.join(turn)
+        expect((yield* ctx.pauses.get(ctx.chat.id))?.state).toBe("paused")
+        const parts = (yield* ctx.sessions.messages({ sessionID: ctx.chat.id })).flatMap((msg) => msg.parts)
+        const finish = parts.findLast((part) => part.type === "step-finish")
+        expect(finish?.type === "step-finish" && finish.snapshot).toBeString()
+        const patch = parts.findLast((part) => part.type === "patch")
+        expect(patch?.type === "patch" && patch.files.some((file) => file.endsWith("changed.txt"))).toBe(true)
+      }).pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            const gate = snapshotGate.current
+            snapshotGate.current = undefined
+            settleWatch.pending = undefined
+            if (gate) yield* Deferred.succeed(gate.release, undefined)
+          }),
+        ),
+      ),
+    { git: true },
+    60_000,
+  )
+}
 
 it.instance(
   "an unpause whose notice cannot be written still resumes the turn and runs its deferred calls",
