@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `session-pause`
 - First local commit: `d634b67a9be`
-- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`
+- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`, `cae7051a7d`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Upstream: not filed; see [pr-queue entry 09](../pr-queue/09-session-pause.md). Answers [#27511](https://github.com/anomalyco/opencode/issues/27511); the v2 shape is [#63875](https://github.com/anomalyco/opencode/issues/63875) `soft`.
@@ -52,6 +52,7 @@ The user approved "build all, as recommended", and coordinator [`ses_ef8235798ff
 | `05d3e55825c` | 2026-11-14 | Drop the `@ts-expect-error` that `ToolStatePending.metadata` made unused | `packages/session-ui/src/components/message-part.tsx` `partMetadata` |
 | `3cdb14afd61` | 2026-11-14 | A cleared pause is stored as `pause: null` instead of a deleted key, so session sync's add-missing-key merge cannot bring back a peer's stale pause; the TUI reconciles `session.status` so an unpause clears the footer | `SessionPause.write` in `pause.ts`; `session.status` case in `packages/tui/src/context/sync.tsx` |
 | `f2c0ed3b578` | 2026-11-16 | Optional expected timestamp and exact source on v1 unpause/discard; identity check and durable mutation share an immediate SQLite transaction; changed or missing pause returns 409 without side effects | `SessionPause.mutate` in `pause.ts`; `SessionPrompt.release`/`discard`; `PauseChangedError` route mapping; generated legacy SDK and `server.mdx` |
+| `cae7051a7d` | 2026-12-08 | A pause is marked `paused` only after the step's background snapshot work has written the step-finish snapshot and the patch part, at the step boundary, at a turn's own end (which now reads the pause after that wait) and when an idle session is paused; the wait is bounded by the tool preflight's 2-minute snapshot limit | `settleForPause`, `stopForPause`, the turn-end block of `runLoop` and `SessionPrompt.pause` in `prompt.ts`; `SessionTools.SNAPSHOT_WAIT_LIMIT` in `tools.ts`; `processor.settle` |
 
 The wire contract (paths, bodies, events, field names) is in the [session record](../sessions/2026-11-14-session-pause.md#contract-draft-2-fixed-2026-11-14).
 
@@ -65,6 +66,7 @@ Session [`ses_e26c25ca4ffeYUicqdusaViOJa`](../sessions/2026-11-14-session-pause.
 
 ## Timeline
 
+- 2026-12-08 [Pause reported before its step's snapshot parts](../sessions/2026-12-08-pause-after-step-parts.md) - [`ses_dabb83922ffe7YZsKOQIzcMY2Q`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_dabb83922ffe7YZsKOQIzcMY2Q): a session transfer waiting for `paused` read the step before its step-finish snapshot and patch landed; `markPaused` now waits for the step's snapshot work, bounded at 2 minutes. Evidence: `cae7051a7d`, red/green `pause.test.ts`, vt-755 live check on m4max.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - rewrite only the resuming prompt, with no extra turn or prompt. An omitted selection preserves automated behavior. The owning v1 engine advertises support via `sessionUnpauseSelection: true` on `/global/health`.
 - 2026-11-18 [Atomic prompt admission and pause handoff](../sessions/2026-11-18-atomic-prompt-admission.md) - commit the hold with the prompt before acknowledging it. The regression runs unpause at acknowledgement while the admitting fiber is still blocked on its activity update.
 - 2026-11-14 [`ses_e26c25ca4ffeYUicqdusaViOJa`](../sessions/2026-11-14-session-pause.md) - initial build of P1 and P2; installed on m4max as vt-486 together with the title fix.

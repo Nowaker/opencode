@@ -178,6 +178,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-08 pause reported before its step's snapshot parts](./sessions/2026-12-08-pause-after-step-parts.md) - `markPaused` ran before the step's background snapshot work wrote the step-finish snapshot and patch, so a session transfer waiting for `paused` failed verify on a late patch; `cae7051a7d` waits for that work first (bounded at 2 minutes) at the step boundary, a turn's own end and an idle pause; vt-755 on m4max with a live `opencode.db` check.
 - [2026-12-03 MCP sign-in deleted a second after it was made](./sessions/2026-12-03-mcp-auth-url-binding.md) - a tab whose project config still used the retired `/sse` URL re-registered on every Portal sign-in, refreshed the `/mcp` tokens with its new client and deleted them on `invalid_grant`; `802b8798910` binds credentials to their URL and invalidates only what was used; vt-752 on Mark's Mac.
 - [2026-12-02 v1 Meridian inference-purpose audit readback](./sessions/2026-12-02-meridian-inference-purpose.md) - `3dd5a598e5` labels v1 inference at the exact opt-in Meridian endpoint; retains the loopback and cleartext proxy verification with its limits.
 - [2026-12-01 retire through an open dialog and shell mode](./sessions/2026-12-01-retire-through-dialog.md) - `seal()` seals over an open dialog without closing it, `replace()` restores a shell-mode draft, and `syncing` is reported before `dialog`/`shell`, so neither holds a Vibeterm restart; source `1fd7d0c7bd`, opencode-tools `c112684`; vt-743 on both hosts.
