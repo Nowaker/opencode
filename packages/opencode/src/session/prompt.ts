@@ -1534,6 +1534,8 @@ const layer = Layer.effect(
     })
 
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
+      // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
+      if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
       const existing = yield* pauses.get(input.sessionID)
       if (existing) return { sessionID: input.sessionID, pause: existing, changed: false }
       const at = Date.now()
@@ -1907,9 +1909,28 @@ const layer = Layer.effect(
       })
     })
 
+    /*
+     * A pause is reported only once the step's background snapshot work has written its closing parts (the
+     * step-finish snapshot and the patch): a session transfer or move that waits for `paused` must read the step
+     * whole. A hung snapshot must not hold the pause forever, so the wait has the tool preflight's snapshot limit;
+     * past it the pause is reported and those parts may still land after it.
+     */
+    const settleForPause = (sessionID: SessionID) =>
+      processor.settle(sessionID).pipe(
+        Effect.timeoutOrElse({
+          duration: SessionTools.SNAPSHOT_WAIT_LIMIT,
+          orElse: () =>
+            Effect.logWarning("pause reported before its step's snapshots settled", {
+              "session.id": sessionID,
+              limit: SessionTools.SNAPSHOT_WAIT_LIMIT,
+            }),
+        }),
+      )
+
     // The loop reached a step boundary while paused: the turn stops there instead of calling the model again.
     const stopForPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
       if (pause.state === "paused" && pause.stoppedAt !== undefined) return true
+      yield* settleForPause(sessionID)
       return yield* markPaused(sessionID, pause, Date.now())
     })
 
@@ -3141,7 +3162,9 @@ const layer = Layer.effect(
         }
 
         if (run) run.drained = true
-        // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut.
+        // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
+        // pause is read after the snapshots settle, so one taken while they ran is marked too.
+        yield* settleForPause(sessionID)
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         yield* processor.settle(sessionID)

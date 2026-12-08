@@ -35,7 +35,7 @@ const MCP_RESOURCE_TOOLS = {
   read: "read_mcp_resource",
 } as const
 const MAX_MCP_RESOURCE_BLOB_BYTES = 10 * 1024 * 1024
-const SNAPSHOT_WAIT_LIMIT = "2 minutes"
+export const SNAPSHOT_WAIT_LIMIT = "2 minutes"
 const SNAPSHOT_WAIT_LIMIT_MS = Duration.toMillis(SNAPSHOT_WAIT_LIMIT)
 const SUPPORTED_MCP_RESOURCE_ATTACHMENT_MIMES = new Set([
   "application/pdf",
