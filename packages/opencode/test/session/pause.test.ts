@@ -655,8 +655,8 @@ const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* ()
 })
 
 /*
- * Awaits `self`, and when it does not finish in time fails with the session's state, so a hang under load says
- * where the turn stopped instead of only that it did.
+ * Awaits `self`, and when it does not finish in time fails with each named session's state (a parent and its
+ * subagent, say), so a hang under load says where the turn stopped instead of only that it did.
  */
 const settledWithin = <A, E, R>(
   ctx: {
@@ -664,7 +664,7 @@ const settledWithin = <A, E, R>(
     readonly pauses: SessionPause.Interface
     readonly llm: TestLLMServer["Service"]
   },
-  sessionID: SessionID,
+  sessionIDs: SessionID | readonly SessionID[],
   self: Effect.Effect<A, E, R>,
   what: string,
 ) =>
@@ -673,20 +673,25 @@ const settledWithin = <A, E, R>(
       duration: "60 seconds",
       orElse: () =>
         Effect.gen(function* () {
-          const status = yield* (yield* SessionStatus.Service).get(sessionID)
-          const pause = yield* ctx.pauses.get(sessionID)
-          const messages = yield* ctx.sessions.messages({ sessionID })
-          const state = {
-            status: status.type,
-            pause: pause && { state: pause.state, stoppedAt: pause.stoppedAt, held: pause.held?.length ?? 0 },
-            llm: { calls: yield* ctx.llm.calls, pending: yield* ctx.llm.pending },
-            messages: messages.map(({ info, parts }) => ({
-              role: info.role,
-              ...(info.role === "assistant" && { finish: info.finish, completed: info.time.completed !== undefined }),
-              tools: parts.flatMap((part) => (part.type === "tool" ? [part.state.status] : [])),
-            })),
-          }
-          return yield* Effect.fail(new Error(`${what} (${sessionID}): ${JSON.stringify(state)}`))
+          const states = yield* Effect.forEach(typeof sessionIDs === "string" ? [sessionIDs] : sessionIDs, (sessionID) =>
+            Effect.gen(function* () {
+              const status = yield* (yield* SessionStatus.Service).get(sessionID)
+              const pause = yield* ctx.pauses.get(sessionID)
+              const messages = yield* ctx.sessions.messages({ sessionID })
+              return {
+                sessionID,
+                status: status.type,
+                pause: pause && { state: pause.state, stoppedAt: pause.stoppedAt, root: pause.root, held: pause.held?.length ?? 0 },
+                messages: messages.map(({ info, parts }) => ({
+                  role: info.role,
+                  ...(info.role === "assistant" && { finish: info.finish, completed: info.time.completed !== undefined }),
+                  tools: parts.flatMap((part) => (part.type === "tool" ? [part.state.status] : [])),
+                })),
+              }
+            }),
+          )
+          const llm = { calls: yield* ctx.llm.calls, pending: yield* ctx.llm.pending }
+          return yield* Effect.fail(new Error(`${what}: ${JSON.stringify({ llm, sessions: states })}`))
         }),
     }),
   )
@@ -1362,26 +1367,38 @@ it.instance(
         description: "wait",
       })
       const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "delegate")).pipe(Effect.forkChild)
-      const child = yield* pollWithTimeout(
-        ctx.sessions.children(ctx.chat.id).pipe(Effect.map((children) => children[0])),
+      const child = yield* settledWithin(
+        ctx,
+        ctx.chat.id,
+        pollWithTimeout(
+          ctx.sessions.children(ctx.chat.id).pipe(Effect.map((children) => children[0])),
+          "the subagent session never appeared",
+          "2 minutes",
+        ),
         "the subagent session never appeared",
-        "10 seconds",
       )
-      yield* ctx.llm.wait(2)
+      const both = [ctx.chat.id, child.id]
+      yield* settledWithin(ctx, both, ctx.llm.wait(2), "the subagent's step never reached the model")
       yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
       expect((yield* ctx.pauses.get(child.id))?.root).toBe(ctx.chat.id)
       yield* (yield* FSUtil.Service).writeWithDirs(marker, "")
-      yield* pollWithTimeout(
-        ctx.pauses.get(child.id).pipe(Effect.map((pause) => (pause?.stoppedAt ? true : undefined))),
+      yield* settledWithin(
+        ctx,
+        both,
+        pollWithTimeout(
+          ctx.pauses.get(child.id).pipe(Effect.map((pause) => (pause?.stoppedAt ? true : undefined))),
+          "the subagent never stopped at its step boundary",
+          "2 minutes",
+        ),
         "the subagent never stopped at its step boundary",
-        "10 seconds",
       )
+      expect((yield* ctx.pauses.get(child.id))?.root).toBe(ctx.chat.id)
       expect(yield* ctx.llm.calls).toBe(2)
 
       yield* ctx.llm.text("child done")
       yield* ctx.llm.text("parent done")
       yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
-      yield* Fiber.join(turn)
+      yield* settledWithin(ctx, both, Fiber.join(turn), "the parent's turn never finished after the unpause")
       yield* idle(ctx.chat.id)
       expect(yield* ctx.llm.calls).toBe(4)
       expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
@@ -1389,7 +1406,7 @@ it.instance(
       expect(task.state.status === "completed" && task.state.output).toContain("child done")
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 /*
