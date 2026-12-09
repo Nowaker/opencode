@@ -148,16 +148,35 @@ const layer = Layer.effect(
               def.timeout === false || (typeof def.timeout === "number" && def.timeout > 0) ? def.timeout : undefined,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
-                // Bridge the host's Effect-based `ask` into a Promise-returning
-                // function for the plugin to make sure context persists
                 const bridge = yield* EffectBridge.make()
+                let acceptingMetadata = true
+                let updates = Promise.resolve()
                 const pluginCtx: PluginToolContext = {
                   ...toolCtx,
                   ask: (req) => bridge.promise(toolCtx.ask(req)),
+                  // The SDK callback returns void. Run the effects in call order
+                  // without making the plugin wait for each persistence round trip.
+                  metadata: (update) => {
+                    if (!acceptingMetadata || toolCtx.abort.aborted) return
+                    updates = updates.then(() => {
+                      if (toolCtx.abort.aborted) return
+                      return bridge.promise(toolCtx.metadata(update).pipe(
+                        Effect.asVoid,
+                        Effect.catchCause((cause) => Effect.logWarning("plugin tool metadata update failed", { tool: id, cause })),
+                      ))
+                    })
+                  },
                   directory: ctx.directory,
                   worktree: ctx.worktree,
                 }
-                const execute = () => def.execute(args as any, pluginCtx)
+                const execute = async () => {
+                  try {
+                    return await def.execute(args as any, pluginCtx)
+                  } finally {
+                    acceptingMetadata = false
+                    await updates
+                  }
+                }
                 const worktree = snapshotWorktree(ctx)
                 const result = yield* OwnerQuiescence.promise(
                   worktree === undefined ? execute : () => snapshotWriters.runPromise(worktree, execute),
