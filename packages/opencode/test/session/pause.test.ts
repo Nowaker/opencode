@@ -643,14 +643,63 @@ const pausedWithThreeCalls = Effect.fn("test.pausedWithThreeCalls")(function* ()
       .tool("bash", { command: "printf '%s-%s' three output", description: "three" }),
   )
   const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
-  yield* ctx.llm.wait(1)
+  yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
   const paused = yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" }, reason: "testing" })
   expect(paused.changed).toBe(true)
   expect(paused.pause.state).toBe("pending")
   yield* Deferred.succeed(gate, undefined)
-  yield* Fiber.join(turn)
+  yield* settledWithin(ctx, ctx.chat.id, Fiber.join(turn), "the paused turn never ended")
+  yield* stoppedAtBoundary(ctx.pauses, ctx.chat.id)
+  yield* idle(ctx.chat.id)
   return { ...ctx, file }
 })
+
+/*
+ * Awaits `self`, and when it does not finish in time fails with the session's state, so a hang under load says
+ * where the turn stopped instead of only that it did.
+ */
+const settledWithin = <A, E, R>(
+  ctx: {
+    readonly sessions: Session.Interface
+    readonly pauses: SessionPause.Interface
+    readonly llm: TestLLMServer["Service"]
+  },
+  sessionID: SessionID,
+  self: Effect.Effect<A, E, R>,
+  what: string,
+) =>
+  self.pipe(
+    Effect.timeoutOrElse({
+      duration: "60 seconds",
+      orElse: () =>
+        Effect.gen(function* () {
+          const status = yield* (yield* SessionStatus.Service).get(sessionID)
+          const pause = yield* ctx.pauses.get(sessionID)
+          const messages = yield* ctx.sessions.messages({ sessionID })
+          const state = {
+            status: status.type,
+            pause: pause && { state: pause.state, stoppedAt: pause.stoppedAt, held: pause.held?.length ?? 0 },
+            llm: { calls: yield* ctx.llm.calls, pending: yield* ctx.llm.pending },
+            messages: messages.map(({ info, parts }) => ({
+              role: info.role,
+              ...(info.role === "assistant" && { finish: info.finish, completed: info.time.completed !== undefined }),
+              tools: parts.flatMap((part) => (part.type === "tool" ? [part.state.status] : [])),
+            })),
+          }
+          return yield* Effect.fail(new Error(`${what} (${sessionID}): ${JSON.stringify(state)}`))
+        }),
+    }),
+  )
+
+/** The loop recorded its stop at the step boundary: what an unpause resumes from. */
+const stoppedAtBoundary = (pauses: SessionPause.Interface, sessionID: SessionID) =>
+  pollWithTimeout(
+    pauses
+      .get(sessionID)
+      .pipe(Effect.map((pause) => (pause?.state === "paused" && pause.stoppedAt !== undefined ? true : undefined))),
+    `session ${sessionID} never stopped at its step boundary`,
+    "60 seconds",
+  )
 
 it.instance(
   "a pause while the response streams defers its tool calls and stops at the step boundary; unpause runs them in order",
@@ -1059,10 +1108,11 @@ it.instance(
       )
       const active = text(sessionID, "active question")
       const turn = yield* ctx.prompt.prompt(active).pipe(Effect.forkChild)
-      yield* ctx.llm.wait(1)
+      yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
       expect((yield* ctx.prompt.pause({ sessionID })).pause.state).toBe("pending")
       const queued = text(sessionID, "later question")
-      yield* ctx.prompt.prompt(queued)
+      yield* awaitWithTimeout(ctx.prompt.prompt(queued), "the later prompt was not held by the pause", "60 seconds")
+      expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([queued.messageID])
       yield* ctx.llm.text("continued")
       yield* ctx.llm.text("answered the later prompt")
 
@@ -1070,8 +1120,8 @@ it.instance(
       const input = { sessionID, selection: { agent: "plan", model } }
       yield* ctx.prompt.unpause(input)
       yield* Deferred.succeed(gate, undefined)
-      yield* Fiber.join(turn)
-      yield* ctx.llm.wait(3)
+      yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the resumed turn never ended")
+      yield* settledWithin(ctx, sessionID, ctx.llm.wait(3), "the later prompt was never answered")
       yield* idle(sessionID)
 
       const history = yield* ctx.sessions.messages({ sessionID })
@@ -1090,6 +1140,7 @@ it.instance(
       expect(JSON.stringify(requests[1].messages)).not.toContain("later question")
     }),
   { git: true },
+  120_000,
 )
 
 it.instance(
@@ -1107,7 +1158,7 @@ it.instance(
       )
       const user = text(sessionID, "finish in one step", { variant: "low" })
       const turn = yield* ctx.prompt.prompt(user).pipe(Effect.forkChild)
-      yield* ctx.llm.wait(1)
+      yield* awaitWithTimeout(ctx.llm.wait(1), "the step never reached the model", "60 seconds")
       expect((yield* ctx.prompt.pause({ sessionID })).pause.state).toBe("pending")
 
       yield* ctx.prompt.unpause({
@@ -1115,7 +1166,7 @@ it.instance(
         selection: { agent: "plan", model: other },
       })
       yield* Deferred.succeed(gate, undefined)
-      yield* Fiber.join(turn)
+      yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the turn never ended")
       yield* idle(sessionID)
 
       const messages = yield* ctx.sessions.messages({ sessionID })
@@ -1126,6 +1177,7 @@ it.instance(
       expect(yield* ctx.llm.calls).toBe(1)
     }),
   { git: true },
+  120_000,
 )
 
 it.instance(
@@ -1176,7 +1228,12 @@ it.instance(
     Effect.gen(function* () {
       const ctx = yield* pausedWithThreeCalls()
       yield* ctx.llm.text("answer to the new message")
-      yield* ctx.prompt.prompt(text(ctx.chat.id, "new words", { unpause: true }))
+      yield* settledWithin(
+        ctx,
+        ctx.chat.id,
+        ctx.prompt.prompt(text(ctx.chat.id, "new words", { unpause: true })),
+        "the unpausing message never finished its turn",
+      )
       expect(yield* ctx.llm.calls).toBe(2)
       expect(
         toolParts(yield* ctx.sessions.messages({ sessionID: ctx.chat.id })).map((part) => part.state.status),
@@ -1187,7 +1244,7 @@ it.instance(
       expect(yield* ctx.pauses.get(ctx.chat.id)).toBeUndefined()
     }),
   { git: true },
-  60_000,
+  120_000,
 )
 
 it.instance(
