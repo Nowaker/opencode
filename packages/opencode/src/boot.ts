@@ -1,3 +1,5 @@
+// First: selects the SQLite library before any database opens (macOS).
+import "@opencode-ai/core/database/sqlite-library"
 import { SessionTransferFenceVersion } from "./owner/transfer-fence-version"
 
 if (process.argv.length === 3 && process.argv[2] === "--session-transfer-fence") {

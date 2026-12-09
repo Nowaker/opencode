@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite"
+import "./sqlite-library"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -176,6 +177,8 @@ const nativeLayer = (config: Config) =>
         create: config.create ?? true,
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      // Apple's SQLite syncs checkpoints with F_FULLFSYNC by default; Homebrew's (./sqlite-library) does not.
+      native.run("PRAGMA checkpoint_fullfsync = ON;")
       if (config.disableWAL !== true) native.run("PRAGMA journal_mode = WAL;")
       return native
     }),
