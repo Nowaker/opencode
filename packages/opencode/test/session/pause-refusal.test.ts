@@ -32,7 +32,7 @@ describe("SessionPause.refusal", () => {
       request_id: "req_abc",
       reset_at: "2026-11-16T23:00:00.000Z",
       profiles: [{ id: "work", reason: "spent", resets_at: null }],
-      api_error: error,
+      api_error: { name: "APIError", statusCode: 429 },
     })
   })
 
@@ -52,7 +52,7 @@ describe("SessionPause.refusal", () => {
       code: "no_routable_account",
       message,
       incident_id: "inc_1763330000000_7",
-      api_error: error,
+      api_error: { name: "APIError", statusCode: 500 },
     })
   })
 
@@ -67,8 +67,35 @@ describe("SessionPause.refusal", () => {
     expect(SessionPause.refusal(error)).toEqual({
       code: "no_routable_account",
       message: "No routable Claude account: all spent",
-      api_error: error,
+      api_error: { name: "APIError" },
     })
+  })
+
+  test("profiles keep only their id, reason and reset, and a profile without an id is left out", () => {
+    const error = {
+      name: "APIError",
+      data: {
+        message,
+        statusCode: 429,
+        responseBody: JSON.stringify({
+          type: "error",
+          error: {
+            ...inner,
+            profiles: [{ id: "work", reason: "spent", resets_at: "2026-11-17T00:00:00.000Z", usage: { five_hour: 100 } }, { reason: "spent" }, "work"],
+          },
+        }),
+      },
+    }
+    expect(SessionPause.refusal(error)?.profiles).toEqual([
+      { id: "work", reason: "spent", resets_at: "2026-11-17T00:00:00.000Z" },
+    ])
+  })
+
+  test("a pause an older build wrote with the whole provider error still decodes", () => {
+    const api_error = { name: "APIError", data: { message, statusCode: 429, responseBody: JSON.stringify({ error: inner }) } }
+    const refusal = { code: "no_routable_account", message, profiles: [{ id: "work", reason: "spent", resets_at: null, extra: 1 }], api_error }
+    const pause = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: message, error: refusal }
+    expect(Option.getOrUndefined(Schema.decodeUnknownOption(SessionPause.Info)(pause))?.error?.api_error).toEqual(api_error)
   })
 
   test("other errors are not refusals", () => {

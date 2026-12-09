@@ -45,7 +45,10 @@ export const Refusal = Schema.Struct({
    * older build wrote.
    */
   model: optional(Schema.Struct({ providerID: Schema.String, modelID: Schema.String })),
-  /** The provider error opencode recorded for the failed step, before the step was dropped. */
+  /**
+   * The provider error opencode recorded for the failed step, before the step was dropped: its name and HTTP status.
+   * A park an older build wrote holds the whole error, response body and headers included.
+   */
   api_error: Schema.Unknown,
 }).annotate({ identifier: "SessionPauseRefusal" })
 

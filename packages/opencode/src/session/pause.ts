@@ -106,9 +106,28 @@ export function refusal(error: { name: string; data?: unknown }): Refusal | unde
     ...(incident !== undefined && { incident_id: incident }),
     ...(string(found.request_id) !== undefined && { request_id: string(found.request_id) }),
     ...(string(found.reset_at) !== undefined && { reset_at: string(found.reset_at) }),
-    ...(Array.isArray(found.profiles) && { profiles: found.profiles }),
-    api_error: error,
+    ...(Array.isArray(found.profiles) && { profiles: found.profiles.flatMap(profileSummary) }),
+    api_error: errorSummary(error, data),
   }
+}
+
+/*
+ * The pause is read on every change of its session row, so it keeps only what resume and the UI read: the
+ * response body, headers and message of the provider error repeat the refusal itself.
+ */
+function errorSummary(error: { name: string }, data: Record<string, unknown>) {
+  return { name: error.name, ...(typeof data.statusCode === "number" && { statusCode: data.statusCode }) }
+}
+
+function profileSummary(profile: unknown) {
+  if (!isRecord(profile) || typeof profile.id !== "string") return []
+  return [
+    {
+      id: profile.id,
+      ...(typeof profile.reason === "string" && { reason: profile.reason }),
+      ...((typeof profile.resets_at === "string" || profile.resets_at === null) && { resets_at: profile.resets_at }),
+    },
+  ]
 }
 
 function parseObject(value: string) {
