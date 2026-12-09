@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Homebrew's SQLite on macOS](./features/2026-12-08-homebrew-sqlite.md)
 - [MCP sign-ins stay bound to their server URL](./features/2026-12-03-mcp-auth-url-binding.md)
 - [tool.definition can extend a built-in tool's JSON Schema](./features/2026-12-01-tool-definition-json-schema.md)
 - [MCP OAuth callbacks shared by every process on the machine](./features/2026-11-25-mcp-oauth-shared-callback.md)
