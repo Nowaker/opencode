@@ -3,8 +3,20 @@
 import os from "os"
 import path from "path"
 import fs from "fs/promises"
+import { existsSync } from "fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll, mock } from "bun:test"
+
+// A TMPDIR inside a repository (Vibeterm gives agent shells <project>/.vibeterm/tmp) puts every test instance
+// in that project, whose config and instructions then load into the tests.
+const insideRepository = (start: string) => {
+  for (let at = path.resolve(start); ; at = path.dirname(at)) {
+    if (existsSync(path.join(at, ".git"))) return true
+    if (path.dirname(at) === at) return false
+  }
+}
+if (process.platform !== "win32" && insideRepository(os.tmpdir()))
+  process.env["TMPDIR"] = existsSync("/var/tmp") ? "/var/tmp" : "/tmp"
 
 // Set XDG env vars FIRST, before any src/ imports
 const dir = path.join(os.tmpdir(), "opencode-test-data-" + process.pid)
