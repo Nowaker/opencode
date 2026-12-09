@@ -179,6 +179,7 @@ import { LocalizedText } from "../../ui/localized-text"
 import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
+import { RunningToolProgress } from "./tool-live-progress"
 import { onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
@@ -2750,6 +2751,7 @@ function GenericTool(props: ToolProps) {
             <Show when={block().rows.length > 0}>
               <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} />
             </Show>
+            <RunningToolProgress state={props.part.state} />
             <Show when={outputShown() && outputVisible()}>{outputView()}</Show>
           </BlockTool>
         )}
@@ -2762,6 +2764,7 @@ function GenericTool(props: ToolProps) {
           part={props.part}
           footerBelow={input(props.input).includes("\n")}
           onClick={heldOutput() ? () => setExpanded(true) : undefined}
+          details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
         >
           {props.tool} {input(props.input)}
         </InlineTool>
@@ -3073,6 +3076,7 @@ function InlineTool(props: {
   separate?: boolean
   footerBelow?: boolean
   children: JSX.Element
+  details?: JSX.Element
   part: ToolPart
   onClick?: () => void
 }) {
@@ -3129,6 +3133,7 @@ function InlineTool(props: {
       separate={props.separate}
       footerBelow={props.footerBelow}
       timestamp={timestamp()}
+      details={props.details}
       timestampColor={theme.textMuted}
       onMouseOver={() => clickable() && setHover(true)}
       onMouseOut={() => setHover(false)}
@@ -3167,6 +3172,7 @@ export function InlineToolRow(props: {
   timestamp?: string
   timestampColor?: RGBA
   children: JSX.Element
+  details?: JSX.Element
   onMouseOver?: () => void
   onMouseOut?: () => void
   onMouseUp?: (event: MouseEvent) => void
@@ -3242,6 +3248,7 @@ export function InlineToolRow(props: {
           </Show>
         </Match>
       </Switch>
+      {props.details}
       <Show when={props.failed && props.errorExpanded}>
         <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
           <text fg={props.errorColor}>{props.error}</text>
