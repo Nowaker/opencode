@@ -59,6 +59,7 @@ import {
   type ExecuteCall,
 } from "../../util/tool-display"
 import { DialogExecute } from "./dialog-execute"
+import { RunningToolProgress } from "./tool-live-progress"
 import { RetryProvider } from "../../component/retry-provider"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useClient } from "../../context/client"
@@ -2793,6 +2794,7 @@ function GenericTool(props: ToolProps) {
       >
         {genericToolSummary(props.tool, props.input)}
       </InlineTool>
+      <RunningToolProgress state={props.part.state} color={theme.text.muted} indent={3 + INLINE_TOOL_ICON_WIDTH} />
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
           <For each={input()}>

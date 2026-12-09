@@ -16,6 +16,7 @@ import { TuiAppProvider } from "../../../src/context/runtime"
 import { StorageProvider } from "../../../src/context/storage"
 import { ThemeProvider } from "../../../src/context/theme"
 import { Composer } from "../../../src/routes/session/composer"
+import { RunningToolProgress } from "../../../src/routes/session/tool-live-progress"
 import { DialogProvider } from "../../../src/ui/dialog"
 import { ToastProvider } from "../../../src/ui/toast"
 import { createSessionRows, type SessionRow } from "../../../src/routes/session/rows"
@@ -2843,10 +2844,26 @@ test("settles pending tools when a live failure arrives", async () => {
     ready = resolve
   })
 
+  const firstPhase = Promise.withResolvers<void>()
+  const secondPhase = Promise.withResolvers<void>()
+  const currentTool = () => {
+    const assistant = sync.session.message.get("session-1", "msg_explicit_assistant_9")
+    const part = assistant?.type === "assistant" ? assistant.content[0] : undefined
+    return part?.type === "tool" ? part : undefined
+  }
   function Probe() {
     sync = useData()
     onMount(ready)
-    return <box />
+    createEffect(() => {
+      const state = currentTool()?.state
+      if (state?.status !== "running") return
+      if (state.metadata.title === "First phase") firstPhase.resolve()
+      if (state.metadata.title === "Second phase") secondPhase.resolve()
+    })
+    return <box>{(() => {
+      const state = currentTool()?.state
+      return state ? <RunningToolProgress state={state} /> : null
+    })()}</box>
   }
 
   const app = await testRender(() => (
@@ -2927,19 +2944,30 @@ test("settles pending tools when a live failure arrives", async () => {
         sessionID: "session-1",
         assistantMessageID: "msg_explicit_assistant_9",
         id: "call-1",
-        metadata: { sessionID: "session-child", status: "running" },
+        metadata: { title: "First phase", metadata: { vibetermProgress: {
+          current: { label: "First phase", startedAt: Date.now() }, tail: ["first detail"],
+        } } },
       },
     })
 
-    await wait(() => {
-      const assistant = sync.session.message.get("session-1", "msg_explicit_assistant_9")
-      return (
-        assistant?.type === "assistant" &&
-        assistant.content[0]?.type === "tool" &&
-        assistant.content[0].state.status === "running" &&
-        assistant.content[0].state.metadata.sessionID === "session-child"
-      )
+    await firstPhase.promise
+    await app.renderOnce()
+    expect(app.captureCharFrame()).toContain("First phase")
+    expect(app.captureCharFrame()).toContain("first detail")
+    emitEvent(events, {
+      id: "evt_progress_2", created: 0, type: "session.tool.progress",
+      data: { sessionID: "session-1", assistantMessageID: "msg_explicit_assistant_9", id: "call-1",
+        metadata: { title: "Second phase", metadata: { vibetermProgress: {
+          current: { label: "Second phase", startedAt: Date.now() }, tail: ["second detail"],
+        } } },
+      },
     })
+    await secondPhase.promise
+    await app.renderOnce()
+    expect(currentTool()?.state.status).toBe("running")
+    expect(app.captureCharFrame()).toContain("Second phase")
+    expect(app.captureCharFrame()).toContain("second detail")
+    expect(app.captureCharFrame()).not.toContain("First phase")
 
     emitEvent(events, {
       id: "evt_failed_1",
