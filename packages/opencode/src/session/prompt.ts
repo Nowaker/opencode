@@ -1601,10 +1601,27 @@ const layer = Layer.effect(
       const selection = input.selection
       const committed = selection ? yield* Deferred.make<boolean>() : undefined
       const holding = selection && (yield* config.get()).queued_prompts === "turn_end"
+      const inheritedFrom = Effect.fnUntraced(function* (sessionID: SessionID) {
+        return (yield* Effect.forEach(yield* descendants(sessionID), (child) =>
+          Effect.gen(function* () {
+            const pause = yield* pauses.get(child.id)
+            if (pause?.root !== sessionID || !(yield* canInheritPauseChange(child))) return
+            return { sessionID: child.id, pause }
+          }),
+        )).filter((item) => item !== undefined)
+      })
       const change = pauses.mutate(input, (current) =>
         Effect.gen(function* () {
           yield* sessions.requireExecutionHome(input.sessionID)
-          if (!current) return []
+          if (!current) {
+            // A root whose pause went away without this unpause (mirrored in by session sync, taken off by a move)
+            // left its subagents holding the pause they inherited, with nothing that would ever clear them. Its
+            // unpause releases them as it would have with its own.
+            const orphaned = yield* inheritedFrom(input.sessionID)
+            for (const item of orphaned) yield* sessions.requireExecutionHome(item.sessionID)
+            for (const item of orphaned) yield* pauses.write(item.sessionID, undefined)
+            return orphaned
+          }
           if (selection && committed) {
             const run = runs.get(input.sessionID)
             const history = (yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
@@ -1634,13 +1651,7 @@ const layer = Layer.effect(
               }
             }
           }
-          const inherited = (yield* Effect.forEach(yield* descendants(input.sessionID), (child) =>
-            Effect.gen(function* () {
-              const pause = yield* pauses.get(child.id)
-              if (pause?.root !== input.sessionID || !(yield* canInheritPauseChange(child))) return
-              return { sessionID: child.id, pause }
-            }),
-          )).filter((item) => item !== undefined)
+          const inherited = yield* inheritedFrom(input.sessionID)
           const cleared = [{ sessionID: input.sessionID, pause: current }, ...inherited]
           for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
           for (const item of cleared) yield* pauses.write(item.sessionID, undefined)
@@ -1658,14 +1669,15 @@ const layer = Layer.effect(
         : change
       // Wake readers only after the transaction committed, outside its inherited connection context.
       const orphans: SessionID[] = []
-      for (const [index, { sessionID, pause }] of cleared.entries()) {
+      for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
-        else if (yield* orphaned(sessionID, pause, index > 0)) orphans.push(sessionID)
+        else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
       }
-      const current = cleared[0]?.pause
-      if (!current) return
+      if (cleared.length === 0) return
+      const current = cleared.find((item) => item.sessionID === input.sessionID)?.pause
+      if (!current) return { pause: undefined, orphans }
       const at = Date.now()
       const source = sourceOf(input.source)
       yield* notice(input.sessionID, input.notice ?? SessionPause.noticeText({ action: "unpause", source, at }), {
@@ -1755,6 +1767,10 @@ const layer = Layer.effect(
       if (!released) return { sessionID: input.sessionID, changed: false, deferred: 0 }
       const current = released.pause
       const orphans = released.orphans
+      if (!current) {
+        yield* resumeOrphans(orphans)
+        return { sessionID: input.sessionID, changed: true, deferred: 0 }
+      }
       const deferred = (yield* deferredParts(input.sessionID)).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that

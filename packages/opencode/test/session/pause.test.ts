@@ -1270,6 +1270,29 @@ it.instance("a pause covers the session's subagent sessions until the same unpau
   }),
 )
 
+it.instance("unpausing a root whose own pause is already gone releases the subagents still inheriting it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child" })
+    const grandchild = yield* ctx.sessions.create({ parentID: child.id, title: "Grandchild" })
+    const other = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Paused on its own" })
+    yield* ctx.prompt.pause({ sessionID: other.id, source: { kind: "tui" } })
+    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "api", client: "portal" }, reason: "restart" })
+    expect((yield* ctx.pauses.get(grandchild.id))?.root).toBe(ctx.chat.id)
+    // The root's pause disappears without its unpause, as a pause mirrored from another machine's copy does.
+    yield* ctx.pauses.write(ctx.chat.id, undefined)
+    expect((yield* ctx.pauses.get(child.id))?.root).toBe(ctx.chat.id)
+
+    expect((yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).changed).toBe(true)
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    expect(yield* ctx.pauses.get(grandchild.id)).toBeUndefined()
+    expect((yield* ctx.pauses.get(other.id))?.root).toBeUndefined()
+    expect(yield* ctx.pauses.get(other.id)).toBeDefined()
+    expect(yield* ctx.llm.calls).toBe(0)
+    expect((yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).changed).toBe(false)
+  }),
+)
+
 it.instance(
   "a subagent paused through its parent waits at its step boundary, and the parent's unpause finishes both",
   () =>
