@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `park-no-routable`
 - First local commit: `54423dac1b`
-- Current local commit(s): `54423dac1b`, `02caa6450b`
+- Current local commit(s): `54423dac1b`, `02caa6450b`, `e1590604d9`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 
@@ -75,6 +75,7 @@ The record carries `sessionID`, `step`, `gate`, and public `reason`, not request
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `e1590604d9` | 2026-12-09 | The park keeps the provider error's name and HTTP status instead of the whole error (response body, headers, message), and each profile's id, reason and resets_at; about 4.8 KB per park on m4max, read by nothing but re-parsed on every change of the row. Older pauses still decode | `errorSummary`, `profileSummary` in `SessionPause.refusal` (`pause.ts`); `Refusal.api_error` description in `session-pause-event.ts`; `pause-refusal.test.ts` |
 | `02caa6450b` | 2026-11-19 | A refusal park holds only its own route | `liftedByRoute`, `promptOnAnotherRoute`, `dropRefused`, `park({route})` in `prompt.ts`; `Refusal.model` in `session-pause-event.ts`; `SessionPauseRefusal.model` in the SDK; two route tests in `test/session/pause.test.ts` |
 | `54423dac1b` | 2026-11-16 | Detect the refusal, skip retry, drop the step, pause with reason and refusal, show reason in the footer | `SessionPause.refusal`, `REFUSAL_CODE`, `REFUSAL_PREFIX`, `noticeText({parked})` in `packages/opencode/src/session/pause.ts`; `Handle.refusal` and the `Effect.retry({ while })` guard in `processor.ts`; `park` and the `"park"` outcome in `runLoop` in `prompt.ts`; `SessionPauseEvent.Refusal` and `Info.error` in `packages/schema/src/session-pause-event.ts`; `SessionPauseRefusal` in `packages/sdk/js/src/v2/gen/types.gen.ts`; paused footer in `packages/tui/src/component/prompt/index.tsx`; `test/session/pause-refusal.test.ts`, refusal cases in `test/session/pause.test.ts` |
 
@@ -90,6 +91,7 @@ Session [`ses_e19b13eecffe6sjiKlzQOQXiNl`](../sessions/2026-11-16-park-no-routab
 
 ## Timeline
 
+- 2026-12-09 [Slim refusal record](../sessions/2026-12-09-pause-orphans-slim-refusal.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): `e1590604d9`; only `error.code` and `error.model` have readers (fork `liftedByRoute`, opencode-tools `delivery-inbox/v1-parked-start.ts`, `session-pause/record.ts`).
 - 2026-11-22 [Phase 2 and follow-ups](../sessions/2026-11-25-cross-provider-switch-phase-two.md) - GPT-origin same-step continuation and exact idle return landed at `936fbe45d2`, with the reverse-family routing matrix and guarded installs on both hosts.
 - 2026-11-20 [Phase 1 switch and guarded rollout](../sessions/2026-11-20-cross-provider-switch.md) - exact Claude-origin phase only; three independent safe-gate reproductions, historical Junior attribution unproven, coordinator-approved rollout.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - explicitly retry the waiting prompt on another route, including when the old route's refusal arrives as a pending step drains.
