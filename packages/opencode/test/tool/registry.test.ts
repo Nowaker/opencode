@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
-import { Effect, Layer, Result, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Result, Schema } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ToolRegistry } from "@/tool/registry"
 import { Tool } from "@/tool/tool"
@@ -535,6 +535,63 @@ describe("tool.registry", () => {
       expect(result.attachments).toEqual([
         { type: "file", mime: "image/png", filename: "picture.png", url: "data:image/png;base64,AAAA" },
       ])
+    }),
+  )
+
+  it.instance("runs the plugin's void metadata callback while blocked and drains it before returning", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const tools = path.join(test.directory, ".opencode", "tools")
+      yield* Effect.promise(() => fs.mkdir(tools, { recursive: true }))
+      yield* Effect.promise(() => Bun.write(path.join(tools, "progress.ts"), `
+        export default {
+          description: "blocked progress fixture", args: {},
+          async execute(_input, context) {
+            context.metadata({ title: "one" })
+            await context.ask({ patterns: ["advance"] })
+            context.metadata({ title: "two" })
+            await context.ask({ patterns: ["finish"] })
+            context.metadata({ title: "three" })
+            context.metadata({ title: "four" })
+            return "done"
+          },
+        }
+      `))
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "progress")
+      if (!loaded) throw new Error("custom progress tool was not loaded")
+      const agents = yield* Agent.Service
+      const advance = yield* Deferred.make<void>()
+      const finish = yield* Deferred.make<void>()
+      const one = yield* Deferred.make<void>()
+      const two = yield* Deferred.make<void>()
+      const seen: (string | undefined)[] = []
+      const fiber = yield* Effect.forkScoped(loaded.execute({}, {
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        agent: (yield* agents.defaultInfo()).name,
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: ({ title }) => Effect.gen(function* () {
+          seen.push(title)
+          if (title === "one") yield* Deferred.succeed(one, undefined)
+          if (title === "two") yield* Deferred.succeed(two, undefined)
+        }),
+        ask: ({ patterns }) => Deferred.await(patterns[0] === "advance" ? advance : finish),
+      } satisfies Tool.Context))
+      try {
+        yield* Deferred.await(one).pipe(Effect.timeout("2 seconds"))
+        expect(seen).toEqual(["one"])
+        yield* Deferred.succeed(advance, undefined)
+        yield* Deferred.await(two).pipe(Effect.timeout("2 seconds"))
+        expect(seen).toEqual(["one", "two"])
+        yield* Deferred.succeed(finish, undefined)
+        expect((yield* Fiber.join(fiber)).output).toBe("done")
+        expect(seen).toEqual(["one", "two", "three", "four"])
+      } finally {
+        yield* Deferred.succeed(advance, undefined)
+        yield* Deferred.succeed(finish, undefined)
+      }
     }),
   )
 
