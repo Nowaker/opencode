@@ -6,9 +6,11 @@ import * as AnthropicMessages from "@opencode-ai/llm/protocols/anthropic-message
 import * as OpenAICompatibleChat from "@opencode-ai/llm/protocols/openai-compatible-chat"
 import * as OpenAIResponses from "@opencode-ai/llm/protocols/openai-responses"
 import { Auth, type AnyRoute } from "@opencode-ai/llm/route"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Option, Schema } from "effect"
 import { produce } from "immer"
 import { Catalog } from "../../catalog"
+import { Config } from "../../config"
+import { isSecretReference } from "../../config/secret"
 import { Credential } from "../../credential"
 import { Integration } from "../../integration"
 import { ModelV2 } from "../../model"
@@ -184,6 +186,7 @@ export const locationLayer = Layer.effect(
   Effect.gen(function* () {
     const catalog = yield* Catalog.Service
     const integrations = yield* Integration.Service
+    const config = Option.getOrUndefined(yield* Effect.serviceOption(Config.Service))
     return Service.of({
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session) {
         // Location plugins populate and filter the catalog asynchronously during layer startup.
@@ -205,14 +208,50 @@ export const locationLayer = Layer.effect(
         const connection = yield* integrations.connection.active(
           provider?.integrationID ?? Integration.ID.make(selected.providerID),
         )
-        return yield* resolve(
-          session,
-          selected,
-          connection ? yield* integrations.connection.resolve(connection) : undefined,
+        const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
+        const model = yield* withVariant(selected, session.model?.variant)
+        // `{secret:}` references stay raw in the catalog; only trusted ones resolve here, and any other
+        // reference is dropped so its spelling never reaches the provider.
+        const resolveSecret = Effect.fnUntraced(function* (
+          group: "headers" | "body" | "settings",
+          key: string,
+          value: unknown,
+        ) {
+          if (typeof value !== "string") return value
+          if (!isSecretReference(group === "headers" && value.startsWith("Bearer ") ? value.slice(7) : value))
+            return value
+          if (!config?.providerSecret) return undefined
+          return yield* config
+            .providerSecret({ id: model.providerID, group, key, value })
+            .pipe(Effect.mapError((cause) => new Integration.AuthorizationError({ cause })))
+        })
+        const headers = yield* Effect.forEach(Object.entries(model.request.headers), ([key, value]) =>
+          resolveSecret("headers", key, value).pipe(
+            Effect.map((resolved) => (typeof resolved === "string" ? [[key, resolved] as const] : [])),
+          ),
         )
+        const bodyKey = credential ? undefined : yield* resolveSecret("body", "apiKey", model.request.body.apiKey)
+        const settingsKey =
+          credential || bodyKey !== undefined
+            ? undefined
+            : yield* resolveSecret("settings", "apiKey", model.api.settings?.apiKey)
+        const runtime = produce(model, (draft) => {
+          draft.request.headers = Object.fromEntries(headers.flat())
+          if (typeof bodyKey === "string") draft.request.body.apiKey = bodyKey
+          else delete draft.request.body.apiKey
+          if (draft.api.settings !== undefined) {
+            if (settingsKey === undefined) delete draft.api.settings.apiKey
+            else draft.api.settings.apiKey = settingsKey
+          }
+        })
+        return yield* fromCatalogModel(runtime, credential)
       }),
     })
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer: locationLayer, deps: [Catalog.node, Integration.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer: locationLayer,
+  deps: [Catalog.node, Integration.node, Config.node],
+})
