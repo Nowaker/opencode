@@ -39,6 +39,12 @@ const chatgptUnavailable = Schema.fromJsonString(
     }),
   }),
 )
+const quotaEcho = Schema.Struct({
+  code: errorFields.code,
+  request_id: errorFields.request_id,
+  route_refusal: Schema.optionalKey(Schema.Unknown),
+})
+const chatgptQuotaEcho = Schema.fromJsonString(Schema.Union([Schema.Struct({ error: quotaEcho }), quotaEcho]))
 
 export const header = "x-meridian-route-refusal"
 type Route =
@@ -81,6 +87,27 @@ export function proofOf(error: unknown) {
 
 export function chatgptParkOf(error: unknown) {
   return error instanceof AttestedError ? error.park : undefined
+}
+
+class UnverifiedChatgptQuota extends APICallError {
+  constructor(url: string) {
+    super({ message: "Unverified ChatGPT route refusal", url, statusCode: 429, requestBodyValues: undefined, isRetryable: false })
+  }
+}
+
+export function isUnverifiedChatgptQuota(error: unknown) {
+  return error instanceof UnverifiedChatgptQuota
+}
+
+// The SDK drops the sent headers. An exact echo of the opt-in ID is enough to deny legacy parking, never to grant proof.
+export async function unmarkedChatgptQuota(response: Response, requestID: string) {
+  const text = await response.clone().text().catch(() => undefined)
+  const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(chatgptQuotaEcho)(text))
+  if (!decoded) return
+  const inner = "error" in decoded ? decoded.error : decoded
+  if (inner.request_id === requestID && !Object.hasOwn(inner, "route_refusal")) {
+    return new UnverifiedChatgptQuota(response.url)
+  }
 }
 
 export async function attest(response: Response, request: Route & { readonly requestID: string }, managedProxy: boolean) {

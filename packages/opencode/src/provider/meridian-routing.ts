@@ -222,6 +222,12 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
         })
       }
       const status = response.status
+      if (transport.type === "chatgpt" && status === 429 && requestID && !response.headers.has(MeridianRefusal.header)) {
+        const error = await MeridianRefusal.unmarkedChatgptQuota(response, requestID)
+        if (!error || init?.signal?.aborted) return response
+        await response.body?.cancel()
+        throw error
+      }
       const proxy = managedProxy ? response.headers.get("x-meridian-proxy") : undefined
       if (
         !requestID || requests !== 1 || body?.model !== transport.wireModel ||

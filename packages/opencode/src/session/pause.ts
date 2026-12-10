@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
-import type { MeridianRefusal } from "@/provider/meridian-refusal"
+import { MeridianRefusal } from "@/provider/meridian-refusal"
 import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
@@ -126,11 +126,10 @@ export function refusal(error: RefusalError, options?: RefusalOptions): Refusal 
   })
   if (options?.chatgpt && !attested) {
     if (data.statusCode === 503) {
-      return parsed.some(({ inner }) => inner?.type === "overloaded_error" && inner.code === "chatgpt_route_unavailable")
-        ? "unverified"
-        : undefined
+      return parsed.some(({ inner }) => inner?.code === "chatgpt_route_unavailable") ? "unverified" : undefined
     }
-    // No structured GPT refusal can fall back to the legacy code-only park after failed attestation.
+    const marked = isRecord(data.responseHeaders) && Object.hasOwn(data.responseHeaders, MeridianRefusal.header)
+    if (marked && parsed.some(({ inner }) => inner?.code === REFUSAL_CODE)) return "unverified"
     const structured = parsed.filter(({ inner }) => inner && Object.hasOwn(inner, "route_refusal"))
     if (structured.length) return structured.some(({ inner }) => inner?.code === REFUSAL_CODE) ? "unverified" : undefined
   }

@@ -216,9 +216,14 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
   )
 }
 
-for (const reply of ["503 refusal", "429 refusal", "generic 503", "missing envelope", "mismatched request", "mismatched effort", "missing marker", "untrusted path", "after retry", "manual pause"] as const) {
+for (const reply of [
+  "503 refusal", "429 refusal", "generic 503", "missing envelope", "mismatched request", "mismatched effort",
+  "missing marker", "untrusted path", "after retry", "manual pause", "503 missing error type", "503 wrong error type",
+  "429 marked without envelope", "429 marked with malformed envelope", "429 stripped marker and envelope",
+] as const) {
   owner.live(`the owning prompt loop parks only on a bound ChatGPT refusal: ${reply}`, () =>
     Effect.gen(function* () {
+      const status = reply.startsWith("429 ") ? 429 : 503
       const requests: { readonly id: string | null; readonly marker: string | null; readonly body: unknown }[] = []
       const detail = "the requested effort is overloaded"
       const dispatched = Promise.withResolvers<void>()
@@ -227,6 +232,7 @@ for (const reply of ["503 refusal", "429 refusal", "generic 503", "missing envel
         if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
         const id = request.headers.get("x-request-id")
         requests.push({ id, marker: request.headers.get("x-meridian-route-refusal"), body: await request.json() })
+        expect([request.method, new URL(request.url).pathname]).toEqual(["POST", "/v1/responses"])
         if (reply === "manual pause") {
           dispatched.resolve()
           await respond.promise
@@ -235,19 +241,28 @@ for (const reply of ["503 refusal", "429 refusal", "generic 503", "missing envel
         if (reply === "generic 503" || (reply === "after retry" && requests.length === 1)) {
           return Response.json({ error: { type: "overloaded_error", code: null, message: "Service unavailable" } }, { status: 503, headers })
         }
-        if (reply !== "missing marker") headers.set("x-meridian-route-refusal", "1")
-        const quota = reply === "429 refusal"
+        if (reply !== "missing marker" && reply !== "429 stripped marker and envelope") {
+          headers.set("X-Meridian-Route-Refusal", "1")
+        }
+        const quota = status === 429
+        const route = {
+          version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model: wireChatgpt,
+          variant: reply === "mismatched effort" ? "high" : "medium",
+          reason: quota ? "quota_exhausted" : "pool_unavailable",
+        }
         return Response.json({ error: {
-          type: quota ? "rate_limit_error" : "overloaded_error",
+          ...(reply !== "503 missing error type" && {
+            type: quota ? "rate_limit_error" : reply === "503 wrong error type" ? "invalid_request_error" : "overloaded_error",
+          }),
           code: quota ? "no_routable_account" : "chatgpt_route_unavailable",
           message: detail,
-          request_id: reply === "mismatched request" ? "stale-id" : id,
-          ...(reply !== "missing envelope" && { route_refusal: {
-            version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model: wireChatgpt,
-            variant: reply === "mismatched effort" ? "high" : "medium",
-            reason: quota ? "quota_exhausted" : "pool_unavailable",
-          } }),
-        } }, { status: quota ? 429 : 503, headers })
+          ...(reply !== "429 marked without envelope" && reply !== "429 marked with malformed envelope" && {
+            request_id: reply === "mismatched request" ? "stale-id" : id,
+          }),
+          ...(reply !== "missing envelope" && reply !== "429 marked without envelope" && reply !== "429 stripped marker and envelope" && {
+            route_refusal: reply === "429 marked with malformed envelope" ? null : route,
+          }),
+        } }, { status, headers })
       })
       const endpoint = new URL("/v1/responses", server.url).href
       const options = fixture(server.url, chatgpt, "medium")
@@ -287,7 +302,7 @@ for (const reply of ["503 refusal", "429 refusal", "generic 503", "missing envel
             } } })
             return
           }
-          const error = { name: "UnknownError", data: { message: "ChatGPT refusal (HTTP 503) could not be verified; retry manually." } } as const
+          const error = { name: "UnknownError", data: { message: `ChatGPT refusal (HTTP ${status}) could not be verified; retry manually.` } } as const
           expect(result.info).toMatchObject({ role: "assistant", error })
           const stored = (yield* sessions.messages({ sessionID: session.id })).find((message) => message.info.id === result.info.id)
           expect(stored?.info.role === "assistant" && stored.info.error).toEqual(error)

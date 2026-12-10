@@ -1247,11 +1247,14 @@ const layer = Layer.effect(
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
-      const refusalFor = (e: unknown, parsed: ReturnType<typeof parse>) => SessionPause.refusal(parsed, {
-        chatgpt: MeridianRouting.routeProvider(input.model.providerID) === "chatgpt",
-        // The SDK wrapper counts HTTP calls within a stream; the processor also retries whole streams.
-        attested: attempts === 1 ? MeridianRefusal.chatgptParkOf(e) : undefined,
-      })
+      const refusalFor = (e: unknown, parsed: ReturnType<typeof parse>) => {
+        if (MeridianRefusal.isUnverifiedChatgptQuota(e)) return "unverified" as const
+        return SessionPause.refusal(parsed, {
+          chatgpt: MeridianRouting.routeProvider(input.model.providerID) === "chatgpt",
+          // The SDK wrapper counts HTTP calls within a stream; the processor also retries whole streams.
+          attested: attempts === 1 ? MeridianRefusal.chatgptParkOf(e) : undefined,
+        })
+      }
       let failedAttempt: { readonly cause: unknown; readonly error: ReturnType<typeof parse>; readonly refusal: ReturnType<typeof refusalFor> } | undefined
       const failureFor = (cause: unknown) => {
         if (failedAttempt && Object.is(failedAttempt.cause, cause)) return failedAttempt
