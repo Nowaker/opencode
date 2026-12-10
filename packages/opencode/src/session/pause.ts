@@ -118,6 +118,8 @@ export function refusal(error: RefusalError, options?: RefusalOptions): Refusal 
   const data = isRecord(error.data) ? error.data : {}
   const attested = options?.attested
   if (options?.chatgpt && !attested && data.statusCode !== 429 && data.statusCode !== 503) return
+  const marker = isRecord(data.responseHeaders) ? data.responseHeaders[MeridianRefusal.header] : undefined
+  if (options?.chatgpt && !attested && marker === "1") return "unverified"
   const parsed = [data.responseBody, data.message].flatMap((value) => {
     if (typeof value !== "string") return []
     const body = parseObject(value)
@@ -128,8 +130,7 @@ export function refusal(error: RefusalError, options?: RefusalOptions): Refusal 
     if (data.statusCode === 503) {
       return parsed.some(({ inner }) => inner?.code === "chatgpt_route_unavailable") ? "unverified" : undefined
     }
-    const marked = isRecord(data.responseHeaders) && Object.hasOwn(data.responseHeaders, MeridianRefusal.header)
-    if (marked && parsed.some(({ inner }) => inner?.code === REFUSAL_CODE)) return "unverified"
+    if (marker !== undefined && parsed.some(({ inner }) => inner?.code === REFUSAL_CODE)) return "unverified"
     const structured = parsed.filter(({ inner }) => inner && Object.hasOwn(inner, "route_refusal"))
     if (structured.length) return structured.some(({ inner }) => inner?.code === REFUSAL_CODE) ? "unverified" : undefined
   }

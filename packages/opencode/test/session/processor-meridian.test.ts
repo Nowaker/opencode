@@ -219,7 +219,7 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
 for (const reply of [
   "503 refusal", "429 refusal", "generic 503", "missing envelope", "mismatched request", "mismatched effort",
   "missing marker", "untrusted path", "after retry", "manual pause", "503 missing error type", "503 wrong error type",
-  "429 marked without envelope", "429 marked with malformed envelope", "429 stripped marker and envelope",
+  "429 marked without envelope", "429 marked with malformed envelope", "429 marked with broken JSON", "429 stripped marker and envelope",
 ] as const) {
   owner.live(`the owning prompt loop parks only on a bound ChatGPT refusal: ${reply}`, () =>
     Effect.gen(function* () {
@@ -243,6 +243,10 @@ for (const reply of [
         }
         if (reply !== "missing marker" && reply !== "429 stripped marker and envelope") {
           headers.set("X-Meridian-Route-Refusal", "1")
+        }
+        if (reply === "429 marked with broken JSON") {
+          headers.set("content-type", "application/json")
+          return new Response('{"error":{"type":"rate_limit_error","code":"no_routable_account",', { status, headers })
         }
         const quota = status === 429
         const route = {
