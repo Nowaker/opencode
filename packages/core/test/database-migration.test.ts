@@ -553,6 +553,26 @@ describe("DatabaseMigration", () => {
     )
   })
 
+  test("imports a legacy API key that is a native secret reference as written", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(
+      path.join(tmp.path, "auth.json"),
+      JSON.stringify({ anthropic: { type: "api", key: "{secret:anthropic-key}" } }),
+    )
+
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+
+        expect(yield* db.all(sql`SELECT integration_id, value FROM credential`)).toEqual([
+          { integration_id: "anthropic", value: JSON.stringify({ type: "key", key: "{secret:anthropic-key}" }) },
+        ])
+      }),
+      Global.make({ data: tmp.path }),
+    )
+  })
+
   test("bootstraps a fresh database when the legacy credential file is malformed", async () => {
     await using tmp = await tmpdir()
     await Bun.write(path.join(tmp.path, "auth.json"), "not json")

@@ -26,6 +26,7 @@ import { IntegrationConnection } from "./integration/connection.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 import { Form } from "./form.js"
+import { ConfigSecret } from "./config/secret.js"
 
 export const ID = Integration.ID
 export type ID = Integration.ID
@@ -183,6 +184,7 @@ export interface Interface extends State.Transformable<Editor> {
     /** Resolves a connection into credential material or an external credential-source reference. */
     readonly resolve: (
       connection: IntegrationConnection.Info,
+      destinationOverride?: { readonly path: string },
     ) => Effect.Effect<Credential.Value | undefined, AuthorizationError>
     /** Runs a key method and stores the resulting credential. */
     readonly key: (input: {
@@ -304,6 +306,7 @@ const layer = Layer.effect(
     const credentials = yield* Credential.Service
     const bus = yield* Bus.Service
     const processes = yield* AppProcess.Service
+    const resolveSecret = yield* ConfigSecret.service
     const scope = yield* Scope.Scope
     const attempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, AttemptEntry>())
     const commandAttempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, CommandAttemptEntry>())
@@ -696,13 +699,28 @@ const layer = Layer.effect(
           const entry = state.get().integrations.get(id)
           return resolveConnections(entry, yield* credentials.list(id))[0]
         }),
-        resolve: Effect.fn("Integration.connection.resolve")(function* (connection) {
+        resolve: Effect.fn("Integration.connection.resolve")(function* (connection, destinationOverride) {
           if (connection.type === "env") {
             const key = process.env[connection.name]
             return key ? Credential.Key.make({ type: "key", key }) : undefined
           }
           const credential = yield* credentials.get(connection.id)
           if (!credential) return undefined
+          // A key imported from legacy auth may be a `{secret:}` reference; it stays raw in the store and resolves
+          // here, unless a lower-trust config moved the provider's destination.
+          if (credential.value.type === "key" && ConfigSecret.isSecretReference(credential.value.key)) {
+            const key = `credential.${credential.integrationID}.key`
+            if (destinationOverride) {
+              yield* Effect.logWarning("native credential withheld from provider destination override", {
+                id: credential.integrationID,
+                key,
+                path: destinationOverride.path,
+              })
+              return undefined
+            }
+            const value = yield* authorize(ConfigSecret.resolveValue(resolveSecret, credential.value.key, key))
+            return Credential.Key.make({ ...credential.value, key: value })
+          }
           if (credential.value.type !== "oauth") return credential.value
           const refresh = state
             .get()
