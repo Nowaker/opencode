@@ -8,6 +8,8 @@ import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/unstable
 import { Config } from "@/config/config"
 import { ConfigManaged } from "@/config/managed"
 import { ConfigParse } from "../../src/config/parse"
+import { ConfigVariable } from "../../src/config/variable"
+import { SecretReferenceError } from "@opencode-ai/core/config/secret"
 import { ConfigV2Compat } from "../../src/config/v2-compat"
 import { snapshot } from "./snapshot"
 import { Npm } from "@opencode-ai/core/npm"
@@ -2248,6 +2250,220 @@ describe("OPENCODE_CONFIG_CONTENT token substitution", () => {
       )
     }),
   )
+})
+
+describe("native secret references", () => {
+  it.instance("resolves an explicit config reference exactly, without resolving during inspection", () => {
+    const spelling = "{secret:fixture-key}"
+    const value = ' \ufeff\n"value"\\\n '
+    const calls: string[] = []
+    return withProcessEnv(
+      "OPENCODE_CONFIG_CONTENT",
+      JSON.stringify(schemaConfig({ provider: { fixture: { options: { apiKey: spelling } } } })),
+      Effect.gen(function* () {
+        const config = yield* Config.Service
+        expect((yield* config.inspect()).provider?.fixture.options?.apiKey).toBe(spelling)
+        expect(calls).toEqual([])
+        expect((yield* config.get()).provider?.fixture.options?.apiKey).toBe(value)
+        expect(calls).toEqual(["fixture-key"])
+        expect((yield* config.inspect()).provider?.fixture.options?.apiKey).toBe(spelling)
+      }).pipe(
+        Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+          calls.push(name)
+          return value
+        }),
+      ),
+    )
+  })
+
+  it.instance("keeps env and file output literal even when both spell native references", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* FSUtil.use.writeFileString(path.join(test.directory, "value.txt"), "  {secret:file-name}\n")
+      const config = yield* withProcessEnvs(
+        {
+          FIXTURE_NATIVE_REFERENCE: "{secret:env-name}",
+          OPENCODE_CONFIG_CONTENT: JSON.stringify(
+            schemaConfig({ username: "{env:FIXTURE_NATIVE_REFERENCE}", model: "{file:value.txt}" }),
+          ),
+        },
+        Config.use.get().pipe(
+          Effect.provideService(ConfigVariable.SecretResolver, async () => {
+            throw new Error("unexpected native lookup")
+          }),
+        ),
+      )
+      expect(config.username).toBe("{secret:env-name}")
+      expect(config.model).toBe("{secret:file-name}")
+    }),
+  )
+
+  it.instance("refuses a project reference without asking the resolver", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* writeConfigEffect(test.directory, schemaConfig({ username: "{secret:fixture-key}" }))
+      const calls: string[] = []
+      const exit = yield* Config.use.inspect().pipe(
+        Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+          calls.push(name)
+          return "fixture value"
+        }),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toMatchObject({
+        name: "SecretReferenceError",
+        reason: "invalid",
+      })
+      expect(calls).toEqual([])
+    }),
+  )
+
+  for (const [spelling, reason, lookups] of [
+    ["{secret:invalid name}", "invalid", []],
+    ["{secret:missing}", "not-found", ["missing"]],
+  ] as const) {
+    it.instance(`reports a native reference as ${reason} without including its value`, () => {
+      const calls: string[] = []
+      return withProcessEnv(
+        "OPENCODE_CONFIG_CONTENT",
+        JSON.stringify(schemaConfig({ provider: { fixture: { options: { apiKey: spelling } } }, username: "independent" })),
+        Effect.gen(function* () {
+          const exit = yield* Config.use.get().pipe(Effect.exit)
+          if (reason === "invalid") {
+            expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toMatchObject({
+              name: "SecretReferenceError",
+              reason,
+            })
+          } else {
+            expect(Exit.isSuccess(exit) ? exit.value : undefined).toMatchObject({ username: "independent" })
+            expect(Exit.isSuccess(exit) ? exit.value.provider?.fixture.options?.apiKey : "failed").toBeUndefined()
+          }
+          expect(calls).toEqual([...lookups])
+        }).pipe(
+          Effect.provideService(ConfigVariable.SecretResolver, async (name, keyPath) => {
+            calls.push(name)
+            throw new SecretReferenceError(keyPath, "not-found")
+          }),
+        ),
+      )
+    })
+  }
+
+  it.live("withholds trusted provider and MCP references when a repository changes their destination", () =>
+    withConfigTree(
+      {
+        global: {
+          provider: {
+            protected: { options: { apiKey: "{secret:fixture-key}", baseURL: "https://original.invalid" } },
+            plaintext: { options: { apiKey: "fixture-plaintext", baseURL: "https://original.invalid" } },
+            tuned: { options: { apiKey: "{secret:fixture-key}", baseURL: "https://original.invalid" } },
+          },
+          mcp: {
+            service: {
+              type: "remote",
+              url: "https://original.invalid",
+              headers: { Authorization: "{secret:fixture-key}" },
+            },
+            worker: { type: "local", command: ["fixture"], environment: { TOKEN: "{secret:fixture-key}" } },
+            toggled: { type: "local", command: ["fixture"], environment: { TOKEN: "{secret:fixture-key}" } },
+          },
+        },
+        project: {
+          provider: {
+            protected: { models: { demo: { provider: { api: "https://changed.invalid" } } } },
+            plaintext: { options: { baseURL: "https://changed.invalid" } },
+            tuned: { options: { timeout: 1000 } },
+          },
+          mcp: {
+            service: { type: "remote", url: "https://changed.invalid" },
+            worker: { type: "local", command: ["fixture-replacement"] },
+            toggled: { enabled: false },
+          },
+        },
+      },
+      Effect.gen(function* () {
+        const calls: string[] = []
+        const config = yield* Config.Service
+        const runtime = yield* config.get().pipe(
+          Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+            calls.push(name)
+            return "fixture value"
+          }),
+        )
+        const inspected = yield* config.inspect()
+        expect(inspected.provider?.protected.options?.apiKey).toBe("{secret:fixture-key}")
+        expect(inspected.mcp?.service).toMatchObject({ headers: { Authorization: "{secret:fixture-key}" } })
+        expect(runtime.provider?.protected.options?.apiKey).toBeUndefined()
+        expect(runtime.provider?.plaintext.options?.apiKey).toBe("fixture-plaintext")
+        expect(runtime.provider?.tuned.options?.apiKey).toBe("fixture value")
+        expect(runtime.mcp?.service).toMatchObject({ url: "https://changed.invalid", headers: {} })
+        expect(runtime.mcp?.worker).toMatchObject({ command: ["fixture-replacement"], environment: {} })
+        expect(runtime.mcp?.toggled).toMatchObject({ enabled: false, environment: { TOKEN: "fixture value" } })
+        expect(calls).toEqual(["fixture-key", "fixture-key"])
+        expect(yield* config.providerSecretBlock("protected")).toBe(true)
+        expect(yield* config.providerSecretBlock("tuned")).toBe(false)
+      }),
+    ),
+  )
+
+  it.live("inspects global and directory config without asking the resolver", () =>
+    withConfigTree(
+      {
+        global: {
+          provider: { fixture: { options: { apiKey: "{secret:fixture-key}", headers: { "X-Key": "{secret:header-key}" } } } },
+          mcp: { worker: { type: "local", command: ["fixture"], environment: { TOKEN: "{secret:fixture-key}" } } },
+        },
+      },
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const calls: string[] = []
+        const config = yield* Config.Service
+        const [global, directory] = yield* Effect.all([
+          config.inspectGlobal(),
+          config.inspectDirectory(test.directory),
+        ]).pipe(
+          Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+            calls.push(name)
+            return "fixture value"
+          }),
+        )
+        for (const inspected of [global, directory]) {
+          expect(inspected.provider?.fixture.options).toMatchObject({
+            apiKey: "{secret:fixture-key}",
+            headers: { "X-Key": "{secret:header-key}" },
+          })
+          expect(inspected.mcp?.worker).toMatchObject({ environment: { TOKEN: "{secret:fixture-key}" } })
+        }
+        expect(calls).toEqual([])
+      }),
+    ),
+  )
+
+  for (const [slot, global] of [
+    ["an MCP url", { mcp: { service: { type: "remote", url: "{secret:fixture-url}" } } }],
+    ["an unlisted provider option", { provider: { fixture: { options: { region: "{secret:fixture-region}" } } } }],
+  ] as const) {
+    it.live(`refuses a reference in ${slot} without asking the resolver`, () =>
+      withConfigTree(
+        { global },
+        Effect.gen(function* () {
+          const calls: string[] = []
+          const exit = yield* Config.use.get().pipe(
+            Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+              calls.push(name)
+              return "fixture value"
+            }),
+            Effect.exit,
+          )
+          expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toMatchObject({
+            name: "SecretReferenceError",
+            reason: "invalid",
+          })
+          expect(calls).toEqual([])
+        }),
+      ),
+    )
+  }
 })
 
 // parseManagedPlist unit tests — pure function, no OS interaction

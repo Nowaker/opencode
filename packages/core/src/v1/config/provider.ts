@@ -106,8 +106,14 @@ export const Info = Schema.Struct({
   options: Schema.optional(
     Schema.StructWithRest(
       Schema.Struct({
-        apiKey: Schema.optional(Schema.String),
-        baseURL: Schema.optional(Schema.String),
+        apiKey: Schema.optional(Schema.String).annotate({
+          description:
+            "API key for this provider. In trusted user-global or operator-selected config it can be a whole `{secret:<name>}` reference, resolved through the local secret helper when used.",
+        }),
+        baseURL: Schema.optional(Schema.String).annotate({
+          description:
+            "Base URL for this provider's API. Accepts a whole `{secret:<name>}` reference in trusted config. A project config that changes it withholds any credential that came from a secret reference.",
+        }),
         enterpriseUrl: Schema.optional(Schema.String).annotate({
           description: "GitHub Enterprise URL for copilot authentication",
         }),

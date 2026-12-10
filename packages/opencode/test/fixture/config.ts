@@ -6,6 +6,12 @@ export function make(overrides: Partial<Config.Interface> = {}) {
   return Config.Service.of({
     get: () => Effect.succeed({}),
     getGlobal: () => Effect.succeed({}),
+    inspect: () => Effect.succeed({}),
+    inspectDirectory: () => Effect.succeed({}),
+    inspectGlobal: () => Effect.succeed({}),
+    providerSecretBlock: () => Effect.succeed(false),
+    providerSecretReferences: () => Effect.succeed([]),
+    mcpHasSecret: () => Effect.succeed(false),
     getConsoleState: () => Effect.succeed(emptyConsoleState),
     update: () => Effect.void,
     updateGlobal: (config) => Effect.succeed({ info: config, changed: false }),

@@ -34,7 +34,7 @@ export const ConfigApi = HttpApi.make("config")
             summary: "Update configuration",
             description: "Update OpenCode configuration settings and preferences.",
           }),
-        ),
+        ).middleware(InstanceContextMiddleware),
         HttpApiEndpoint.get("providers", `${root}/providers`, {
           query: WorkspaceRoutingQuery,
           success: described(Provider.ConfigProvidersResult, "List of providers"),
@@ -44,7 +44,7 @@ export const ConfigApi = HttpApi.make("config")
             summary: "List config providers",
             description: "Get a list of all configured AI providers and their default models.",
           }),
-        ),
+        ).middleware(InstanceContextMiddleware),
       )
       .annotateMerge(
         OpenApi.annotations({
@@ -52,7 +52,6 @@ export const ConfigApi = HttpApi.make("config")
           description: "Experimental HttpApi config routes.",
         }),
       )
-      .middleware(InstanceContextMiddleware)
       .middleware(WorkspaceRoutingMiddleware)
       .middleware(Authorization),
   )

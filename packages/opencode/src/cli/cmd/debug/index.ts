@@ -49,10 +49,11 @@ const WaitCommand = effectCmd({
 const InfoCommand = effectCmd({
   command: "info",
   describe: "show debug information",
+  instance: false,
   handler: Effect.fn("Cli.debug.info")(function* () {
     const { Config } = yield* Effect.promise(() => import("@/config/config"))
     const { ConfigPlugin } = yield* Effect.promise(() => import("@/config/plugin"))
-    const config = yield* Config.Service.use((cfg) => cfg.get())
+    const config = yield* Config.Service.use((cfg) => cfg.inspectDirectory(process.cwd()))
     const termProgram = process.env.TERM_PROGRAM
       ? `${process.env.TERM_PROGRAM}${process.env.TERM_PROGRAM_VERSION ? ` ${process.env.TERM_PROGRAM_VERSION}` : ""}`
       : undefined

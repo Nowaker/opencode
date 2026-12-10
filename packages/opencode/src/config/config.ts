@@ -18,10 +18,11 @@ import { isRecord } from "@/util/record"
 import type { ConsoleState } from "@opencode-ai/core/v1/config/console-state"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { InstanceState } from "@/effect/instance-state"
+import type { SecretReferenceError } from "@opencode-ai/core/config/secret"
 import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
 import { HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
-import { containsPath, type InstanceContext } from "../project/instance-context"
+import type { InstanceContext } from "../project/instance-context"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { RemoteAuthError } from "@opencode-ai/core/v1/config/error"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
@@ -32,6 +33,7 @@ import { ConfigManaged } from "./managed"
 import { ConfigParse } from "./parse"
 import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
+import { ConfigSecrets } from "./secret"
 import { ConfigVariable } from "./variable"
 import { ConfigV2Compat } from "./v2-compat"
 import { Npm } from "@opencode-ai/core/npm"
@@ -69,6 +71,8 @@ async function substituteWellKnownRemoteConfig(input: {
   env: Record<string, string>
 }) {
   if (!isRecord(input.value) || typeof input.value.url !== "string") return undefined
+
+  ConfigSecrets.prepare(JSON.stringify(input.value), input.source, "untrusted")
 
   const url = await ConfigVariable.substitute({
     text: input.value.url,
@@ -116,7 +120,12 @@ type Info = ConfigV1.Info & {
 }
 
 type State = {
-  config: Info
+  inspect: Info
+  runtime: Effect.Effect<Info>
+  providerOverrides: ReadonlyMap<string, ConfigSecrets.Override>
+  providerReferences: ReadonlyMap<string, readonly ConfigSecrets.ProviderReference[]>
+  loggedProviderBlocks: Set<string>
+  mcpSecretIDs: ReadonlySet<string>
   directories: string[]
   deps: Fiber.Fiber<void>[]
   consoleState: ConsoleState
@@ -125,6 +134,12 @@ type State = {
 export interface Interface {
   readonly get: () => Effect.Effect<Info>
   readonly getGlobal: () => Effect.Effect<Info>
+  readonly inspect: () => Effect.Effect<Info>
+  readonly inspectDirectory: (directory: string) => Effect.Effect<Info>
+  readonly inspectGlobal: () => Effect.Effect<Info>
+  readonly providerSecretBlock: (providerID: string) => Effect.Effect<boolean>
+  readonly providerSecretReferences: (providerID: string) => Effect.Effect<readonly ConfigSecrets.ProviderReference[]>
+  readonly mcpHasSecret: (id: string) => Effect.Effect<boolean>
   readonly getConsoleState: () => Effect.Effect<ConsoleState>
   readonly update: (config: Info) => Effect.Effect<void>
   readonly updateGlobal: (config: Info) => Effect.Effect<{ info: Info; changed: boolean }>
@@ -172,6 +187,34 @@ function writableGlobal(info: Info) {
   if ("shell" in next && next.shell === "") return { ...next, shell: undefined }
   return next
 }
+
+type Loaded = { readonly config: Info; readonly references: ConfigSecrets.References }
+
+function warnBlockedSecret(kind: "provider" | "mcp", id: string, override: ConfigSecrets.Override) {
+  return Effect.logWarning("withholding config secret after an untrusted destination override", {
+    kind,
+    id,
+    overlay: override.source,
+    key: override.key,
+  })
+}
+
+const materialize = Effect.fnUntraced(function* (runtime: Info, refs: ConfigSecrets.References) {
+  const resolve = yield* ConfigVariable.SecretResolver
+  const failures: { readonly error: SecretReferenceError; readonly ref: ConfigSecrets.Reference }[] = []
+  const result = yield* Effect.promise((signal) => ConfigSecrets.materialize(runtime, refs, {
+    resolve,
+    signal,
+    onFailure: (error, ref) => failures.push({ error, ref }),
+  }))
+  for (const { error } of failures) {
+    yield* Effect.logWarning("could not resolve config secret", { path: error.path, reason: error.reason })
+  }
+  const disabled = failures.flatMap(({ ref }) =>
+    ref.path[0] === "provider" && ref.path[2] === "options" && ref.path[3] === "baseURL" ? [String(ref.path[1])] : [],
+  )
+  return disabled.length ? { ...result, disabled_providers: [...new Set([...(result.disabled_providers ?? []), ...disabled])] } : result
+})
 
 const layer = Layer.effect(
   Service,
@@ -227,41 +270,46 @@ const layer = Layer.effect(
     const loadConfig = Effect.fnUntraced(function* (
       text: string,
       options: { path: string } | { dir: string; source: string },
-      env?: Record<string, string>,
+      input?: { readonly trusted?: boolean; readonly env?: Record<string, string>; readonly readOnly?: boolean },
     ) {
       const source = "path" in options ? options.path : options.source
+      const marked = ConfigSecrets.prepare(text, source, input?.trusted ? "operator" : "untrusted")
       const expanded = yield* Effect.promise(() =>
         ConfigVariable.substitute(
           "path" in options
-            ? { text, type: "path", path: options.path, env }
-            : { text, type: "virtual", ...options, env },
+            ? { text: marked.text, type: "path", path: options.path, env: input?.env }
+            : { text: marked.text, type: "virtual", ...options, env: input?.env },
         ),
       )
       const parsed = ConfigParse.jsonc(expanded, source)
       const data = yield* decodeConfig(parsed, source)
-      if (!("path" in options)) return data
+      ConfigSecrets.checkPaths(data, marked.references)
+      if (!("path" in options)) return { config: data, references: marked.references }
 
       yield* Effect.promise(() => resolveLoadedPlugins(data, options.path))
       if (!data.$schema) {
         data.$schema = "https://opencode.ai/config.json"
-        const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://opencode.ai/config.json",')
-        yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+        if (!input?.readOnly) {
+          const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://opencode.ai/config.json",')
+          yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+        }
       }
-      return data
+      return { config: data, references: marked.references }
     })
 
-    const loadFile = Effect.fnUntraced(function* (filepath: string, env?: Record<string, string>) {
+    const loadFile = Effect.fnUntraced(function* (filepath: string, input?: Parameters<typeof loadConfig>[2]) {
       yield* Effect.logInfo("loading", { path: filepath })
       const text = yield* readConfigFile(filepath)
-      if (!text) return {} as Info
-      return yield* loadConfig(text, { path: filepath }, env)
+      if (!text) return { config: {}, references: new Map() } satisfies Loaded
+      return yield* loadConfig(text, { path: filepath }, input)
     })
 
-    const loadGlobal = Effect.fnUntraced(function* (env?: Record<string, string>) {
+    const loadGlobal = Effect.fnUntraced(function* (env?: Record<string, string>, readOnly = false) {
       let result: Info = {}
+      const references = new Map<string, ConfigSecrets.Reference>()
       // Seed the default global config with the schema for editor completion, but avoid writing when the user
       // explicitly routes config through env-provided paths or content.
-      if (!Flag.OPENCODE_CONFIG && !Flag.OPENCODE_CONFIG_DIR && !Flag.OPENCODE_CONFIG_CONTENT) {
+      if (!readOnly && !Flag.OPENCODE_CONFIG && !Flag.OPENCODE_CONFIG_DIR && !Flag.OPENCODE_CONFIG_CONTENT) {
         const file = globalConfigFile()
         if (!existsSync(file)) {
           yield* fs
@@ -269,9 +317,11 @@ const layer = Layer.effect(
             .pipe(Effect.catch(() => Effect.void))
         }
       }
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "config.json"), env))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.json"), env))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.jsonc"), env))
+      for (const file of ["config.json", "opencode.json", "opencode.jsonc"]) {
+        const next = yield* loadFile(path.join(Global.Path.config, file), { env, trusted: true, readOnly })
+        result = mergeConfig(result, next.config)
+        for (const [key, reference] of next.references) references.set(key, reference)
+      }
 
       const legacy = path.join(Global.Path.config, "config")
       if (existsSync(legacy)) {
@@ -282,14 +332,17 @@ const layer = Layer.effect(
               if (provider && model) result.model = `${provider}/${model}`
               result["$schema"] = "https://opencode.ai/config.json"
               result = mergeConfig(result, rest)
-              await fsNode.writeFile(path.join(Global.Path.config, "config.json"), JSON.stringify(result, null, 2))
-              await fsNode.unlink(legacy)
+              if (!readOnly) {
+                const raw = ConfigSecrets.inspect(result, references)
+                await fsNode.writeFile(path.join(Global.Path.config, "config.json"), JSON.stringify(raw, null, 2))
+                await fsNode.unlink(legacy)
+              }
             })
             .catch(() => {}),
         )
       }
 
-      return result
+      return { config: result, references } satisfies Loaded
     })
 
     const [cachedGlobal, invalidateGlobal] = yield* Effect.cachedInvalidateWithTTL(
@@ -297,13 +350,27 @@ const layer = Layer.effect(
         Effect.tapError((error) =>
           Effect.logError("failed to load global config, using defaults", { error: String(error) }),
         ),
-        Effect.orElseSucceed((): Info => ({})),
+        Effect.orElseSucceed((): Loaded => ({ config: {}, references: new Map() })),
       ),
       Duration.infinity,
     )
 
+    const [runtimeGlobal, invalidateRuntimeGlobal] = yield* Effect.cachedInvalidateWithTTL(
+      Effect.gen(function* () {
+        const global = yield* cachedGlobal
+        const plan = ConfigSecrets.plan(global.config, global.references)
+        return yield* materialize(plan.runtime, plan.live)
+      }),
+      Duration.infinity,
+    )
+
     const getGlobal = Effect.fn("Config.getGlobal")(function* () {
-      return yield* cachedGlobal
+      return yield* runtimeGlobal
+    })
+
+    const inspectGlobal = Effect.fn("Config.inspectGlobal")(function* () {
+      const global = yield* loadGlobal(undefined, true)
+      return ConfigSecrets.inspect(global.config, global.references)
     })
 
     const ensureGitignore = Effect.fn("Config.ensureGitignore")(function* (dir: string) {
@@ -326,10 +393,13 @@ const layer = Layer.effect(
     })
 
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
-      function* (ctx: InstanceContext) {
+      function* (ctx: Pick<InstanceContext, "directory" | "worktree">, readOnly = false) {
         const auth = yield* authSvc.all().pipe(Effect.orDie)
 
         let result: Info = {}
+        let trusted: Info = {}
+        const overlays: { source: string; config: Info }[] = []
+        const references = new Map<string, ConfigSecrets.Reference>()
         const authEnv: Record<string, string> = {}
         const consoleManagedProviders = new Set<string>()
         let activeOrgName: string | undefined
@@ -337,7 +407,8 @@ const layer = Layer.effect(
         const pluginScopeForSource = Effect.fnUntraced(function* (source: string) {
           if (source.startsWith("http://") || source.startsWith("https://")) return "global"
           if (source === "OPENCODE_CONFIG_CONTENT") return "local"
-          if (containsPath(source, ctx)) return "local"
+          if (FSUtil.contains(ctx.directory, source) || (ctx.worktree !== "/" && FSUtil.contains(ctx.worktree, source)))
+            return "local"
           return "global"
         })
 
@@ -362,9 +433,16 @@ const layer = Layer.effect(
           result.plugin_origins = plugins
         })
 
-        const merge = (source: string, next: Info, kind?: ConfigPlugin.Scope) => {
-          result = mergeConfigConcatArrays(result, next)
-          return mergePluginOrigins(source, next.plugin, kind)
+        const merge = (source: string, next: Loaded, options?: {
+          readonly scope?: ConfigPlugin.Scope
+          readonly trusted?: boolean
+          readonly plugins?: boolean
+        }) => {
+          result = mergeConfigConcatArrays(result, next.config)
+          if (options?.trusted) trusted = mergeConfig(trusted, next.config)
+          else if (next.config.provider || next.config.mcp) overlays.push({ config: next.config, source })
+          for (const [key, reference] of next.references) references.set(key, reference)
+          return options?.plugins === false ? Effect.void : mergePluginOrigins(source, next.config.plugin, options?.scope)
         }
 
         for (const [key, value] of Object.entries(auth)) {
@@ -402,24 +480,26 @@ const layer = Layer.effect(
                 dir: path.dirname(source),
                 source,
               },
-              authEnv,
+              { env: authEnv },
             )
-            yield* merge(source, next, "global")
+            yield* merge(source, next, { scope: "global" })
             yield* Effect.logDebug("loaded remote config from well-known", { url })
           }
         }
 
-        const global = Object.keys(authEnv).length ? yield* loadGlobal(authEnv) : yield* getGlobal()
-        yield* merge(Global.Path.config, global, "global")
+        const global = readOnly || Object.keys(authEnv).length ? yield* loadGlobal(authEnv, readOnly) : yield* cachedGlobal
+        yield* merge(Global.Path.config, global, { scope: "global", trusted: true })
 
-        if (Flag.OPENCODE_CONFIG) {
-          yield* merge(Flag.OPENCODE_CONFIG, yield* loadFile(Flag.OPENCODE_CONFIG, authEnv))
-          yield* Effect.logDebug("loaded custom config", { path: Flag.OPENCODE_CONFIG })
+        const explicitFile = Flag.OPENCODE_CONFIG
+        if (explicitFile) {
+          yield* merge(explicitFile, yield* loadFile(explicitFile, { env: authEnv, trusted: true, readOnly }), { trusted: true })
+          yield* Effect.logDebug("loaded custom config", { path: explicitFile })
         }
 
         if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
           for (const file of yield* ConfigPaths.files("opencode", ctx.directory).pipe(Effect.orDie)) {
-            yield* merge(file, yield* loadFile(file, authEnv), "local")
+            const selected = explicitFile !== undefined && path.resolve(file) === path.resolve(explicitFile)
+            yield* merge(file, yield* loadFile(file, { env: authEnv, trusted: selected, readOnly }), { scope: "local", trusted: selected })
           }
         }
 
@@ -439,17 +519,20 @@ const layer = Layer.effect(
           if (dir.endsWith(".opencode") || dir === Flag.OPENCODE_CONFIG_DIR) {
             for (const file of ["opencode.json", "opencode.jsonc"]) {
               const source = path.join(dir, file)
+              const selected = dir === Global.Path.config || dir === path.join(Global.Path.home, ".opencode") ||
+                dir === Flag.OPENCODE_CONFIG_DIR || (explicitFile !== undefined && path.resolve(source) === path.resolve(explicitFile))
               yield* Effect.logDebug(`loading config from ${source}`)
-              yield* merge(source, yield* loadFile(source, authEnv))
+              yield* merge(source, yield* loadFile(source, { env: authEnv, trusted: selected, readOnly }), { trusted: selected })
               result.agent ??= {}
               result.mode ??= {}
               result.plugin ??= []
             }
           }
 
-          yield* ensureGitignore(dir).pipe(Effect.orDie)
+          if (!readOnly) {
+            yield* ensureGitignore(dir).pipe(Effect.orDie)
 
-          const dep = yield* npmSvc
+            const dep = yield* npmSvc
             .install(dir, {
               add: [
                 {
@@ -468,7 +551,8 @@ const layer = Layer.effect(
               Effect.asVoid,
               Effect.forkDetach,
             )
-          deps.push(dep)
+            deps.push(dep)
+          }
 
           result.command = mergeDeep(result.command ?? {}, yield* Effect.promise(() => ConfigCommand.load(dir)))
           result.agent = mergeDeep(result.agent ?? {}, yield* Effect.promise(() => ConfigAgent.load(dir)))
@@ -484,8 +568,8 @@ const layer = Layer.effect(
           const next = yield* loadConfig(process.env.OPENCODE_CONFIG_CONTENT, {
             dir: ctx.directory,
             source,
-          })
-          yield* merge(source, next, "local")
+          }, { trusted: true })
+          yield* merge(source, next, { scope: "local", trusted: true })
           yield* Effect.logDebug("loaded custom config from OPENCODE_CONFIG_CONTENT")
         }
 
@@ -501,7 +585,7 @@ const layer = Layer.effect(
               [accountSvc.config(accountID, orgID), accountSvc.token(accountID)],
               { concurrency: 2 },
             )
-            if (Option.isSome(tokenOpt)) {
+            if (!readOnly && Option.isSome(tokenOpt)) {
               process.env["OPENCODE_CONSOLE_TOKEN"] = tokenOpt.value
               yield* env.set("OPENCODE_CONSOLE_TOKEN", tokenOpt.value)
             }
@@ -512,10 +596,10 @@ const layer = Layer.effect(
                 dir: path.dirname(source),
                 source,
               })
-              for (const providerID of Object.keys(next.provider ?? {})) {
+              for (const providerID of Object.keys(next.config.provider ?? {})) {
                 consoleManagedProviders.add(providerID)
               }
-              yield* merge(source, next, "global")
+              yield* merge(source, next, { scope: "global" })
             }
           }).pipe(
             Effect.withSpan("Config.loadActiveOrgConfig"),
@@ -531,19 +615,20 @@ const layer = Layer.effect(
         if (existsSync(managedDir)) {
           for (const file of ["opencode.json", "opencode.jsonc"]) {
             const source = path.join(managedDir, file)
-            yield* merge(source, yield* loadFile(source), "global")
+            yield* merge(source, yield* loadFile(source, { readOnly }), { scope: "global" })
           }
         }
 
         // macOS managed preferences (.mobileconfig deployed via MDM) override everything
         const managed = yield* Effect.promise(() => ConfigManaged.readManagedPreferences())
         if (managed) {
-          result = mergeConfigConcatArrays(
-            result,
+          yield* merge(
+            managed.source,
             yield* loadConfig(managed.text, {
               dir: path.dirname(managed.source),
               source: managed.source,
             }),
+            { plugins: false },
           )
         }
 
@@ -597,8 +682,37 @@ const layer = Layer.effect(
           result.compaction = { ...result.compaction, prune: false }
         }
 
+        const inspect = ConfigSecrets.inspect(result, references)
+        const overrides = ConfigSecrets.routeOverrides(trusted, result, overlays)
+        const blocked = new Map<string, { kind: "provider" | "mcp"; id: string; override: ConfigSecrets.Override }>()
+        const plan = ConfigSecrets.plan(result, references, (parts) => {
+          const kind = parts[0]
+          const id = parts[1]
+          if ((kind !== "provider" && kind !== "mcp") || typeof id !== "string") return false
+          const override = overrides[kind].get(id)
+          if (!override) return false
+          blocked.set(JSON.stringify([kind, id]), { kind, id, override })
+          return true
+        })
+        const loggedProviderBlocks = new Set<string>()
+        const mcpSecretIDs = new Set([...plan.live.values()].flatMap((ref) =>
+          ref.path[0] === "mcp" && typeof ref.path[1] === "string" ? [ref.path[1]] : [],
+        ))
+        const runtime = yield* Effect.cached(Effect.gen(function* () {
+          for (const entry of blocked.values()) {
+            yield* warnBlockedSecret(entry.kind, entry.id, entry.override)
+            if (entry.kind === "provider") loggedProviderBlocks.add(entry.id)
+          }
+          return yield* materialize(plan.runtime, plan.live)
+        }))
+
         return {
-          config: result,
+          inspect,
+          runtime,
+          providerOverrides: overrides.provider,
+          providerReferences: plan.providers,
+          loggedProviderBlocks,
+          mcpSecretIDs,
           directories,
           deps,
           consoleState: {
@@ -618,8 +732,34 @@ const layer = Layer.effect(
     )
 
     const get = Effect.fn("Config.get")(function* () {
-      return yield* InstanceState.use(state, (s) => s.config)
+      return yield* InstanceState.useEffect(state, (s) => s.runtime)
     })
+
+    const inspect = Effect.fn("Config.inspect")(() => InstanceState.use(state, (s) => s.inspect))
+
+    const inspectDirectory = Effect.fn("Config.inspectDirectory")(function* (directory: string) {
+      const normalized = FSUtil.resolve(directory)
+      return (yield* loadInstanceState({ directory: normalized, worktree: "/" }, true).pipe(Effect.orDie)).inspect
+    })
+
+    const providerSecretBlock = Effect.fn("Config.providerSecretBlock")(function* (providerID: string) {
+      const current = yield* InstanceState.get(state)
+      const override = current.providerOverrides.get(providerID)
+      if (!override) return false
+      if (!current.loggedProviderBlocks.has(providerID)) {
+        current.loggedProviderBlocks.add(providerID)
+        yield* warnBlockedSecret("provider", providerID, override)
+      }
+      return true
+    })
+
+    const providerSecretReferences = Effect.fn("Config.providerSecretReferences")((providerID: string) =>
+      InstanceState.use(state, (s) => s.providerReferences.get(providerID) ?? []),
+    )
+
+    const mcpHasSecret = Effect.fn("Config.mcpHasSecret")((id: string) =>
+      InstanceState.use(state, (s) => s.mcpSecretIDs.has(id)),
+    )
 
     const directories = Effect.fn("Config.directories")(function* () {
       return yield* InstanceState.use(state, (s) => s.directories)
@@ -640,17 +780,20 @@ const layer = Layer.effect(
       const file = path.join(dir, "config.json")
       const existing = yield* loadFile(file)
       const text = yield* readConfigFile(file)
-      const original = text ? ConfigParse.jsonc(text, file) : writable(existing)
-      yield* fs
-        .writeFileString(
-          file,
-          JSON.stringify(mergeDeep(isRecord(original) ? original : writable(existing), writable(config)), null, 2),
-        )
-        .pipe(Effect.orDie)
+      const original = text ? ConfigParse.jsonc(text, file) : writable(existing.config)
+      const serialized = JSON.stringify(
+        mergeDeep(isRecord(original) ? original : writable(existing.config), writable(config)),
+        null,
+        2,
+      )
+      // A project file never resolves references, so refuse to write one there.
+      ConfigSecrets.prepare(serialized, file, "untrusted")
+      yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
     })
 
     const invalidate = Effect.fn("Config.invalidate")(function* () {
       yield* invalidateGlobal
+      yield* invalidateRuntimeGlobal
     })
 
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
@@ -665,11 +808,13 @@ const layer = Layer.effect(
         ConfigParse.schema(ConfigV1.Info, ConfigV2Compat.lower(normalizeLoadedConfig(existing), file).value, file)
         const merged = mergeDeep(isRecord(existing) ? existing : {}, patch)
         const serialized = JSON.stringify(merged, null, 2)
+        ConfigSecrets.prepare(serialized, file, "operator")
         next = yield* decodeConfig(merged, file)
         changed = serialized !== before
         if (changed) yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
       } else {
         const updated = patchJsonc(before, patch)
+        ConfigSecrets.prepare(updated, file, "operator")
         next = yield* decodeConfig(ConfigParse.jsonc(updated, file), file)
         changed = updated !== before
         if (changed) yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
@@ -682,6 +827,12 @@ const layer = Layer.effect(
     return Service.of({
       get,
       getGlobal,
+      inspect,
+      inspectGlobal,
+      inspectDirectory,
+      providerSecretBlock,
+      providerSecretReferences,
+      mcpHasSecret,
       getConsoleState,
       update,
       updateGlobal,

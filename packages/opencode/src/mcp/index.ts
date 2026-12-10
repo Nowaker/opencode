@@ -399,16 +399,22 @@ const layer = Layer.effect(
       )
     })
 
+    const cfgSvc = yield* Config.Service
     const create = Effect.fn("MCP.create")(
       function* (key: string, mcp: ConfigMCPV1.Info) {
         if (mcp.enabled === false) {
           return DISABLED_RESULT
         }
 
-        const { client: mcpClient, status } =
+        const sensitive = yield* cfgSvc.mcpHasSecret(key)
+        const connected =
           mcp.type === "remote"
             ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" })
             : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" })
+        const mcpClient = connected.client
+        const status = sensitive && connected.status.status === "failed"
+          ? { status: "failed" as const, error: "MCP connection failed for a server using a config secret" }
+          : connected.status
 
         if (!mcpClient) {
           if (status.status !== "connected" && status.status !== "disabled") {
@@ -435,15 +441,19 @@ const layer = Layer.effect(
         )
       },
       Effect.map((result): CreateResult => result),
-      Effect.catchCause((cause) => {
+      (effect, key) => effect.pipe(Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
         const error = Cause.squash(cause)
-        return Effect.succeed<CreateResult>({
-          status: { status: "failed", error: error instanceof Error ? error.message : String(error) },
-        })
-      }),
+        return Effect.map(cfgSvc.mcpHasSecret(key), (sensitive): CreateResult => ({
+          status: {
+            status: "failed",
+            error: sensitive
+              ? "MCP connection failed for a server using a config secret"
+              : error instanceof Error ? error.message : String(error),
+          },
+        }))
+      })),
     )
-    const cfgSvc = yield* Config.Service
 
     const descendants = Effect.fnUntraced(
       function* (pid: number) {
@@ -849,6 +859,7 @@ const layer = Layer.effect(
 
     const startAuth = Effect.fn("MCP.startAuth")(function* (mcpName: string, options?: AuthStartOptions) {
       const mcpConfig = yield* requireMcpConfig(mcpName)
+      const sensitive = yield* cfgSvc.mcpHasSecret(mcpName)
       if (startingOAuth.has(mcpName)) return yield* new AuthFlowError({ message: "OAuth flow already starting" })
       startingOAuth.add(mcpName)
       return yield* Effect.gen(function* () {
@@ -943,7 +954,7 @@ const layer = Layer.effect(
               pendingOAuthTransports.set(mcpName, { directory, transport, provider: authProvider })
               return Effect.succeed({ authorizationUrl: capturedUrl.toString(), oauthState } satisfies AuthResult)
             }
-            return flow ? Effect.fail(new AuthFlowError({ message: "OAuth start failed" })) : Effect.die(error)
+            return flow || sensitive ? Effect.fail(new AuthFlowError({ message: "OAuth start failed" })) : Effect.die(error)
           }),
           Effect.flatMap((result) =>
             Effect.gen(function* () {
@@ -1111,14 +1122,15 @@ const layer = Layer.effect(
       if (!pending) return yield* new AuthFlowError({ message: "No pending manual OAuth flow" })
       if (pending.directory !== directory) return yield* new AuthFlowError({ message: "Invalid OAuth callback owner" })
       if (!authorizationCode) return yield* new AuthFlowError({ message: "OAuth callback requires code" })
+      const sensitive = yield* cfgSvc.mcpHasSecret(mcpName)
 
       const error = yield* Effect.promise(() =>
         InstanceActivity.runPromise(async () => {
           const error = await pending.transport.finishAuth(authorizationCode).then(
             () => undefined,
-            (error: unknown) => (error instanceof Error ? error.message : String(error)),
+            (error: unknown) => (sensitive ? "" : error instanceof Error ? error.message : String(error)),
           )
-          if (error) return error
+          if (error !== undefined) return error
           await pending.provider?.commit()
           // The sign-in is over once committed, even when this request was interrupted meanwhile, so it stops
           // waiting for a browser callback - unless a newer start has replaced it.
@@ -1127,7 +1139,9 @@ const layer = Layer.effect(
         }),
       )
 
-      if (error) return { status: "failed", error: `OAuth completion failed: ${error}` } satisfies Status
+      if (error !== undefined) {
+        return { status: "failed", error: sensitive ? "OAuth completion failed" : `OAuth completion failed: ${error}` } satisfies Status
+      }
 
       yield* auth.clearCodeVerifier(mcpName)
       pendingOAuthTransports.delete(mcpName)

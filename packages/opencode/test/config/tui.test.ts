@@ -8,6 +8,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { Config } from "@/config/config"
 import { ConfigPlugin } from "@/config/plugin"
+import { ConfigVariable } from "@/config/variable"
 import { CurrentWorkingDirectory } from "@/config/tui-cwd"
 import { TuiConfig } from "../../src/config/tui"
 import { TestInstance } from "../fixture/fixture"
@@ -726,6 +727,37 @@ it.instance("applies env and file substitutions in tui.json", () =>
         expect(config.keybinds.get("app.exit")?.[0]?.key).toBe("ctrl+q")
       }),
     ),
+  ),
+)
+
+it.instance("resolves native plugin options in explicit TUI config but skips a repository reference", () =>
+  withCleanState(
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const explicit = path.join(test.directory, "operator-tui.jsonc")
+      const calls: string[] = []
+      yield* FSUtil.use.writeFileString(
+        explicit,
+        '/* "{secret:ignored}" */\n{"plugin":[["operator-plugin",{"token":"{secret:trusted-option}"}]]}',
+      )
+      yield* FSUtil.use.writeJson(path.join(test.directory, "tui.json"), {
+        plugin: [["repository-plugin", { token: "{secret:untrusted-option}" }]],
+      })
+
+      const config = yield* withEnv(
+        "OPENCODE_TUI_CONFIG",
+        explicit,
+        getTuiConfig(test.directory).pipe(
+          Effect.provideService(ConfigVariable.SecretResolver, async (name) => {
+            calls.push(name)
+            return "  fixture-theme\n"
+          }),
+        ),
+      )
+
+      expect(config.plugin).toEqual([["operator-plugin", { token: "  fixture-theme\n" }]])
+      expect(calls).toEqual(["trusted-option"])
+    }),
   ),
 )
 

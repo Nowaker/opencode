@@ -976,7 +976,7 @@ Experimental options are not stable. They may change or be removed without notic
 
 ## Variables
 
-You can use variable substitution in your config files to reference environment variables and file contents.
+You can use variable substitution in your config files to reference environment variables, file contents, and secrets.
 
 ---
 
@@ -1031,3 +1031,49 @@ These are useful for:
 - Keeping sensitive data like API keys in separate files.
 - Including large instruction files without cluttering your config.
 - Sharing common configuration snippets across multiple config files.
+
+---
+
+### Secret references
+
+:::note
+Secret references are specific to this fork of OpenCode. Upstream OpenCode doesn't support them.
+:::
+
+Use `{secret:name}` to pull a value from your local secret store, so the key itself never sits in a config file:
+
+```json title="~/.config/opencode/opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "openai": {
+      "options": {
+        "apiKey": "{secret:openai-api-key}"
+      }
+    }
+  }
+}
+```
+
+A reference must be the whole value of the field. These fields accept one:
+
+| Config | Fields |
+| --- | --- |
+| `opencode.json` | `provider.<id>.options.baseURL`, `apiKey`, `authToken`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `apiToken` |
+| `opencode.json` | `provider.<id>.options.headers.<name>`, `provider.<id>.models.<model>.headers.<name>` |
+| `opencode.json` | `mcp.<id>.headers.<name>`, `mcp.<id>.environment.<name>`, `mcp.<id>.oauth.clientSecret` |
+| `tui.json` | the options of a plugin entry, `plugin[<n>][1]` |
+
+A reference in any other field, including an MCP `url`, is an invalid config. OpenCode doesn't look it up.
+
+OpenCode resolves secret references only in config you trust: your global config (`config.json`, `opencode.json`, `opencode.jsonc` and `tui.json` in `~/.config/opencode/`), `~/.opencode`, and config you selected explicitly with `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT` or `OPENCODE_TUI_CONFIG`. It doesn't resolve them in project config from a repository, [remote config](#remote), account or organization config, or managed config. Provider API keys in your local `auth.json` can use them too, see [Providers](/docs/providers#credentials).
+
+How a reference resolves:
+
+- OpenCode asks the helper at `~/.local/bin/vibeterm-config-secret-resolve` for the value. The helper is installed separately from OpenCode.
+- The helper reads from the secret backend selected on this machine. It falls back to a file only when you've explicitly configured a file fallback.
+- If a reference can't be resolved (`not-found` or `unavailable`), OpenCode logs the config key path, such as `provider.openai.options.apiKey`, and the reason, and drops only that value: the provider or MCP server it belongs to runs without it. Messages never include secret values.
+- Inspecting your config shows the reference as written, such as `{secret:openai-api-key}`. Inspection doesn't look up the secret.
+- A project config that changes where a provider or MCP server sends requests, for example by setting its `baseURL`, doesn't inherit a credential that came from a secret reference. OpenCode logs the id, the project file and the changed key, and the provider runs unauthenticated. Changing only `enabled` or a timeout doesn't count as a destination change.
+
+`{file:...}` substitution works the same as before.

@@ -20,6 +20,7 @@ import { InstallationBaseVersion, InstallationLocal } from "@opencode-ai/core/in
 import { makeRuntime } from "@opencode-ai/core/effect/runtime"
 import { Filesystem } from "@/util/filesystem"
 import { ConfigVariable } from "@/config/variable"
+import { ConfigSecrets } from "@/config/secret"
 import { Npm } from "@opencode-ai/core/npm"
 import { FormatError, FormatUnknownError } from "@/cli/error"
 import { TuiConfig } from "@opencode-ai/tui/config"
@@ -96,10 +97,11 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
       }
     })
 
-  const load = (text: string, configFilepath: string): Effect.Effect<Info> =>
+  const load = (text: string, configFilepath: string, trusted: boolean): Effect.Effect<Info> =>
     Effect.gen(function* () {
+      const marked = ConfigSecrets.prepare(text, configFilepath, trusted ? "tui" : "untrusted")
       const expanded = yield* Effect.promise(() =>
-        ConfigVariable.substitute({ text, type: "path", path: configFilepath, missing: "empty" }),
+        ConfigVariable.substitute({ text: marked.text, type: "path", path: configFilepath, missing: "empty" }),
       )
       const data = ConfigParse.jsonc(expanded, configFilepath)
       if (!isRecord(data)) return {} as Info
@@ -107,6 +109,7 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
       // (mirroring the old opencode.json shape) still get their settings applied.
       const normalized = dropUnknownKeybinds(normalize(data))
       const parsed = ConfigParse.schema(Info, normalized, configFilepath)
+      ConfigSecrets.checkPaths(parsed, marked.references)
       const validated = parsed.attention?.sounds
         ? {
             ...parsed,
@@ -116,7 +119,10 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
             },
           }
         : parsed
-      return yield* resolvePlugins(validated, configFilepath)
+      const plan = ConfigSecrets.plan(validated, marked.references)
+      const resolve = yield* ConfigVariable.SecretResolver
+      const runtime = yield* Effect.promise((signal) => ConfigSecrets.materialize(plan.runtime, plan.live, { resolve, signal }))
+      return yield* resolvePlugins(runtime, configFilepath)
     }).pipe(
       // catchCause (not tapErrorCause + orElseSucceed) because JSONC parsing and validation
       // can sync-throw — those become defects, which orElseSucceed wouldn't catch.
@@ -128,7 +134,7 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
       ),
     )
 
-  const loadFile = (filepath: string): Effect.Effect<Info> =>
+  const loadFile = (filepath: string, trusted: boolean): Effect.Effect<Info> =>
     Effect.gen(function* () {
       // Silent-swallow non-NotFound read errors (perms, EISDIR, IO) → log + skip.
       // Matches how parse/schema/plugin failures in load() are handled — every
@@ -143,12 +149,14 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
       )
       if (!text) return {} as Info
       yield* Effect.logInfo("loading tui config", { path: filepath })
-      return yield* load(text, filepath)
+      return yield* load(text, filepath, trusted)
     })
 
-  const mergeFile = (acc: Acc, file: string) =>
+  const explicit = Flag.OPENCODE_TUI_CONFIG
+  const mergeFile = (acc: Acc, file: string, trusted = false) =>
     Effect.gen(function* () {
-      const data = yield* loadFile(file)
+      const selected = trusted || (explicit !== undefined && path.resolve(file) === path.resolve(explicit))
+      const data = yield* loadFile(file, selected)
       if (Object.keys(data).length) {
         appliedOrder += 1
         yield* Effect.logInfo("applying tui config", { path: file, order: appliedOrder })
@@ -182,14 +190,13 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
 
   // 1. Global tui config (lowest precedence).
   for (const file of ConfigPaths.fileInDirectory(Global.Path.config, "tui")) {
-    yield* mergeFile(acc, file)
+    yield* mergeFile(acc, file, true)
   }
 
   // 2. Explicit OPENCODE_TUI_CONFIG override, if set.
-  if (Flag.OPENCODE_TUI_CONFIG) {
-    const configFile = Flag.OPENCODE_TUI_CONFIG
-    yield* mergeFile(acc, configFile)
-    yield* Effect.logDebug("loaded custom tui config", { path: configFile })
+  if (explicit) {
+    yield* mergeFile(acc, explicit, true)
+    yield* Effect.logDebug("loaded custom tui config", { path: explicit })
   }
 
   // 3. Project tui files, applied root-first so the closest file wins.
@@ -205,7 +212,7 @@ const loadState = Effect.fn("TuiConfig.loadState")(function* (ctx: { directory: 
   for (const dir of dirs) {
     if (!dir.endsWith(".opencode") && dir !== Flag.OPENCODE_CONFIG_DIR) continue
     for (const file of ConfigPaths.fileInDirectory(dir, "tui")) {
-      yield* mergeFile(acc, file)
+      yield* mergeFile(acc, file, dir === Flag.OPENCODE_CONFIG_DIR || dir === path.join(Global.Path.home, ".opencode"))
     }
   }
 

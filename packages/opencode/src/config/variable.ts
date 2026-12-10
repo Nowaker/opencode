@@ -4,6 +4,12 @@ import path from "path"
 import os from "os"
 import { Filesystem } from "@/util/filesystem"
 import { InvalidError } from "@opencode-ai/core/v1/config/error"
+import { resolveSecret } from "@opencode-ai/core/config/secret"
+import { Context } from "effect"
+
+export const SecretResolver = Context.Reference<typeof resolveSecret>("@opencode/ConfigVariable/SecretResolver", {
+  defaultValue: () => resolveSecret,
+})
 
 type ParseSource =
   | {
