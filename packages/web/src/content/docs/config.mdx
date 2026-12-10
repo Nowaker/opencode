@@ -871,7 +871,7 @@ Experimental options are not stable. They may change or be removed without notic
 
 ## Variables
 
-You can use variable substitution in your config files to reference environment variables and file contents.
+You can use variable substitution in your config files to reference environment variables, file contents, and secrets.
 
 ---
 
@@ -926,3 +926,70 @@ These are useful for:
 - Keeping sensitive data like API keys in separate files.
 - Including large instruction files without cluttering your config.
 - Sharing common configuration snippets across multiple config files.
+
+---
+
+### Secret references
+
+:::note
+Secret references are specific to this fork of OpenCode. Upstream OpenCode doesn't support them.
+:::
+
+Use `{secret:name}` as the whole value of a credential field to pull it from your local secret store, so the key itself never sits in a config file:
+
+```json title="~/.config/opencode/opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "openai": {
+      "settings": {
+        "apiKey": "{secret:openai-api-key}"
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "docs": {
+        "type": "remote",
+        "url": "https://mcp.example.com",
+        "headers": {
+          "Authorization": "{secret:docs-mcp-token}"
+        }
+      }
+    }
+  }
+}
+```
+
+A name is 1 to 128 letters, digits, `.`, `_` or `-`, and starts with a letter or digit. The reference must be the entire string: `Bearer {secret:name}` and `prefix-{secret:name}` are kept as written and never resolved.
+
+Supported fields, as key paths after OpenCode reads the config (v1-style `provider.<id>.options.apiKey` becomes `providers.<id>.settings.apiKey`):
+
+| Key path | Sent as |
+| --- | --- |
+| `providers.<id>.headers.<name>` | Request header to the provider |
+| `providers.<id>.settings.apiKey` | Provider API key |
+| `providers.<id>.settings.gatewayApiKey` | Gateway API key |
+| `providers.<id>.settings.authToken` | Provider auth token |
+| `providers.<id>.settings.accessToken` | Provider access token |
+| `mcp.servers.<id>.headers.<name>` | Request header to a remote MCP server |
+| `mcp.servers.<id>.environment.<name>` | Environment variable of a local MCP server |
+| `mcp.servers.<id>.oauth.client_secret` | OAuth client secret of a remote MCP server |
+
+A reference in any other field, such as a prompt, a model or package name, a URL, or a model-level setting, is kept as written and never resolved.
+
+Which config can resolve references:
+
+- Only your global config (`~/.config/opencode/opencode.json` and `opencode.jsonc`) and a file you selected with `OPENCODE_CONFIG` resolve references. References in project config, [remote config](#remote), managed settings, `OPENCODE_CONFIG_CONTENT`, or text produced by `{env:...}` or `{file:...}` are kept as written and never resolved.
+- TUI config has no credential fields, so the TUI never resolves references. Migrating `tui.json` into `cli.json` copies a reference in plugin options exactly as written.
+- A provider API key imported from a legacy `auth.json` may itself be a `{secret:name}` reference. It is stored as written and resolved when the provider is used.
+- A value resolves only while it wins: a project config that sets the same field to something else replaces it.
+- A project config that changes where a provider or MCP server sends requests withholds the secret, and OpenCode logs the provider or server, the config file and the key path. For a provider that is a different package, a `baseURL` or other routing setting, a `Host`-style header, or any model-level package, routing setting or `Host`-style header. For an MCP server it is a different type, URL, OAuth metadata URL, command or working directory. Changing a name, `disabled`, a timeout or another non-routing field keeps the secret.
+
+How a reference resolves:
+
+- OpenCode resolves a reference when it makes a request or connects, not when it loads config. Config inspection, the model catalog, events and stored credentials show the reference as written.
+- OpenCode asks the helper at `~/.local/bin/vibeterm-config-secret-resolve` for the value. The helper is installed separately from OpenCode.
+- If a reference can't be resolved, only that provider's request or that MCP server fails, and the log names the key path and the reason, never the value. The rest of your config still loads.
+
+`{file:...}` substitution works the same as before.

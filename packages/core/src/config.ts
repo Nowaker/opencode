@@ -3,7 +3,7 @@ export * as Config from "./config.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
 import { isDeepStrictEqual } from "node:util"
-import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
+import { applyEdits, modify, type Node, type ParseError, parse, parseTree } from "jsonc-parser"
 import { Context, Effect, FiberMap, Layer, Option, PubSub, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
 import { Credential } from "./credential.js"
@@ -25,6 +25,8 @@ import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 import { ConfigSnapshot } from "./config/snapshot.js"
+import { ConfigSecret } from "./config/secret.js"
+import { SecretSites } from "./config/secret-sites.js"
 
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
@@ -34,6 +36,16 @@ export function latest<K extends keyof Info>(entries: readonly Entry[], key: K):
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
   readonly entries: () => Effect.Effect<Entry[]>
+  /**
+   * `{secret:<name>}` references stay as written in entries. Consumers resolve one at request or connect time only
+   * when its binding lists it: written in the global or explicitly selected config, in a supported slot, winning
+   * over every other document, and with no lower-trust document moving its destination.
+   */
+  readonly secrets?: {
+    readonly provider: (id: string) => Effect.Effect<SecretSites.Binding>
+    readonly mcp: (entries: readonly Entry[], id: string) => SecretSites.Binding
+    readonly resolve: typeof ConfigSecret.resolveSecret
+  }
   /** Internal source/commit boundary owned by serialized plugin activation. */
   readonly configuration?: ConfigSnapshot.Configuration
   /** Compatibility roots consumed by internal compatibility plugins. */
@@ -134,6 +146,7 @@ export const layer = (options?: Options) =>
       const globalService = yield* Global.Service
       const wellknown = yield* WellKnown.Service
       const processes = yield* AppProcess.Service
+      const resolve = yield* ConfigSecret.service
       const integrations = new Map<string, ConfigIntegration.Document>()
       // Integrations set their documents from outside this layer, so their reloads run with its services.
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
@@ -176,19 +189,63 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string) {
+      // Trusted documents (global and explicitly selected files), each with the supported slots its own
+      // `{secret:}` references landed in after normalization.
+      const trustedSites = new WeakMap<Document, readonly SecretSites.Site[]>()
+      const sitesOf = (document: Document) => trustedSites.get(SecretSites.original(document))
+      const warnUnresolved = (source: string, info: Info, sites: readonly SecretSites.Site[]) => {
+        const keys = SecretSites.find(info)
+          .filter((site) => !sites.some((item) => isDeepStrictEqual(item.keys, site.keys)))
+          .map((site) => site.keys.join("."))
+        if (!keys.length) return Effect.void
+        return Effect.logWarning("native secret reference is kept as written and never resolved", { source, keys })
+      }
+      const loadFile = Effect.fnUntraced(function* (filepath: string, trusted = false) {
         const text = yield* fs.readFileStringSafe(filepath)
         if (text === undefined) return
-        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text })
+        // Only references written in the file itself may resolve, never text an `{env:}` or `{file:}` expansion
+        // produced, so each one is swapped for a unique marker before substitution and restored after normalization.
+        const marked = trusted ? markReferences(text) : { text, references: new Map<string, string>() }
+        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text: marked.text })
         const info = yield* parseInfo(substituted, filepath)
         if (!info) return
-        return new Document({ type: "document", path: AbsolutePath.make(filepath), info })
+        const sites: SecretSites.Site[] = []
+        const restored = marked.references.size
+          ? Option.getOrUndefined(
+              decodeInfo(
+                SecretSites.mapStrings(info, (value, keys) => {
+                  const reference = marked.references.get(value)
+                  if (reference === undefined) return value
+                  if (SecretSites.supported(keys)) sites.push({ keys, value: reference })
+                  return reference
+                }),
+              ),
+            )
+          : info
+        if (!restored) return
+        yield* warnUnresolved(filepath, restored, sites)
+        const document = new Document({ type: "document", path: AbsolutePath.make(filepath), info: restored })
+        if (trusted) trustedSites.set(document, sites)
+        return document
+      })
+
+      const loadVirtual = Effect.fnUntraced(function* (
+        input: Parameters<typeof ConfigVariable.substitute>[0] & { type: "virtual" },
+      ) {
+        const info = yield* ConfigVariable.substitute(input).pipe(
+          Effect.flatMap((text) => parseInfo(text, input.source)),
+        )
+        if (info) yield* warnUnresolved(input.source, info, [])
+        return info
       })
 
       const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry) {
         const auth = entry.manifest.auth
         const credential = (yield* credentials.list(entry.integrationID)).at(-1)
-        const variables = auth && credential?.value.type === "key" ? { [auth.env]: credential.value.key } : undefined
+        const key = credential?.value.type === "key" ? credential.value.key : undefined
+        const variables = auth && key !== undefined && !ConfigSecret.isSecretReference(key)
+          ? { [auth.env]: key }
+          : undefined
         // Logging out drops the saved remote config, so the source supplies nothing until a fresh fetch succeeds.
         if (!variables) return yield* wellknown.clearCached(entry.origin).pipe(Effect.as([]))
         // A failed refresh keeps the last resolved config so remote providers and allowlists do not disappear.
@@ -200,14 +257,13 @@ export const layer = (options?: Options) =>
           ),
         )
         return yield* Effect.forEach(configs, (config) =>
-          ConfigVariable.substitute({
+          loadVirtual({
             type: "virtual",
             source: entry.origin,
             dir: entry.origin,
             text: JSON.stringify(config),
             env: variables,
           }).pipe(
-            Effect.flatMap((text) => parseInfo(text, entry.origin)),
             Effect.map((info) =>
               info
                 ? new ConfigIntegration.WellKnownDocument({
@@ -263,46 +319,48 @@ export const layer = (options?: Options) =>
           yield* Effect.logWarning("failed to convert managed preferences", { source: plist })
           return []
         }
-        const text = yield* ConfigVariable.substitute({
+        const info = yield* loadVirtual({
           type: "virtual",
           source: plist,
           dir: path.dirname(plist),
           text: ConfigDiscovery.stripPreferenceMetadata(result.value.stdout.toString()),
         })
-        const info = yield* parseInfo(text, plist)
         return info ? [new Document({ type: "document", path: plist, info })] : []
       })
 
-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath) {
+      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, trusted = false) {
         return [
-          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) => loadFile(path.join(directory, file))).pipe(
-            Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)),
-          )),
+          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
+            loadFile(path.join(directory, file), trusted),
+          ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
           new Directory({ type: "directory", path: directory }),
         ]
       })
 
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath)).pipe(
+        // An explicitly selected file loads once, trusted, even when discovery also finds it.
+        const direct = yield* Effect.forEach(
+          sources.direct.filter((file) => file !== sources.explicit),
+          (filepath) => loadFile(filepath),
+        ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
 
         const explicit = sources.explicit
-          ? yield* loadFile(sources.explicit).pipe(
+          ? yield* loadFile(sources.explicit, true).pipe(
               Effect.map((config) => (config ? [config] : [])),
               Effect.orDie,
             )
           : []
         const content =
           options?.content !== undefined
-            ? yield* ConfigVariable.substitute({
+            ? yield* loadVirtual({
                 type: "virtual",
                 source: "OPENCODE_CONFIG_CONTENT",
                 dir: location.directory,
                 text: options.content,
               }).pipe(
-                Effect.flatMap((text) => parseInfo(text, "OPENCODE_CONFIG_CONTENT")),
                 Effect.map((info) => (info ? [new Document({ type: "document", info })] : [])),
                 Effect.orDie,
               )
@@ -337,7 +395,7 @@ export const layer = (options?: Options) =>
         // Integration documents load right after managed policies: every remote, user, and project layer overrides
         // their settings, and since policies evaluate earliest-loaded first, only managed policies outrank theirs.
         // Global entries sit below explicit and direct files; project directories rank above them.
-        const globalSupplementary = sources.global ? yield* loadDirectory(sources.global).pipe(Effect.orDie) : []
+        const globalSupplementary = sources.global ? yield* loadDirectory(sources.global, true).pipe(Effect.orDie) : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
           (root) => loadDirectory(root.path),
@@ -498,6 +556,12 @@ export const layer = (options?: Options) =>
 
       return Service.of({
         entries: snapshot.entries,
+        secrets: {
+          provider: (id) =>
+            snapshot.entries().pipe(Effect.map((entries) => SecretSites.provider(entries, id, sitesOf))),
+          mcp: (entries, id) => SecretSites.mcp(entries, id, sitesOf),
+          resolve,
+        },
         configuration: snapshot.configuration,
         compatibility: () =>
           Effect.all({
@@ -537,3 +601,29 @@ export function configured(options?: Options) {
 }
 
 export const node = configured()
+
+function markReferences(text: string) {
+  const references = new Map<string, string>()
+  const errors: ParseError[] = []
+  const tree = parseTree(text, errors, { allowTrailingComma: true })
+  if (!tree || errors.length) return { text, references }
+  const edits: { offset: number; length: number; content: string }[] = []
+  // Property names are string nodes too; only values are visited.
+  const visit = (node: Node): void => {
+    if (node.type === "property") {
+      const value = node.children?.[1]
+      if (value) visit(value)
+      return
+    }
+    if (node.type !== "string") {
+      node.children?.forEach(visit)
+      return
+    }
+    if (typeof node.value !== "string" || !ConfigSecret.isSecretReference(node.value)) return
+    const marker = `opencode-secret-${crypto.randomUUID()}`
+    references.set(marker, node.value)
+    edits.push({ offset: node.offset, length: node.length, content: JSON.stringify(marker) })
+  }
+  visit(tree)
+  return { text: applyEdits(text, edits), references }
+}

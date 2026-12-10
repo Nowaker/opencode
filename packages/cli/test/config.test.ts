@@ -223,6 +223,26 @@ test("migrates tui and kv config into cli.json", async () => {
   expect(await Bun.file(path.join(directory.path, "kv.json")).exists()).toBe(true)
 })
 
+test("copies native secret references in tui.json plugin options into cli.json as written", async () => {
+  await using directory = await tmpdir()
+  await Bun.write(
+    path.join(directory.path, "tui.json"),
+    JSON.stringify({ plugin: [["tui-plugin", { token: "{secret:tui-token}", label: "plain" }]] }),
+  )
+
+  const config = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      return yield* service.get()
+    }),
+  )
+
+  const plugins = [{ package: "tui-plugin", options: { token: "{secret:tui-token}", label: "plain" } }]
+  expect(config.plugins).toEqual(plugins)
+  expect((await Bun.file(path.join(directory.path, "cli.json")).json()).plugins).toEqual(plugins)
+})
+
 test("migrates before the first update and does not remigrate afterward", async () => {
   await using directory = await tmpdir()
   await Bun.write(path.join(directory.path, "tui.json"), JSON.stringify({ theme: "legacy" }))

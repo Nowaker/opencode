@@ -12,7 +12,7 @@ import {
   type ProviderPackage,
 } from "@opencode/ai/effect"
 import { Auth, mergeTransport } from "@opencode/ai/route"
-import { Context, Effect, Layer, Schema, Struct } from "effect"
+import { Context, Effect, Layer, Option, Schema, Struct } from "effect"
 import { AISDK } from "./aisdk.js"
 import { Credential } from "./credential.js"
 import { Integration } from "./integration.js"
@@ -20,6 +20,8 @@ import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./
 import type { RuntimeInfo } from "./model.js"
 import { Npm } from "@opencode/util/npm"
 import { Provider } from "./provider.js"
+import { Config } from "./config.js"
+import { ConfigSecret } from "./config/secret.js"
 
 export class VariantUnavailableError extends Schema.TaggedError<VariantUnavailableError>()(
   "SessionRunnerModel.VariantUnavailableError",
@@ -465,6 +467,7 @@ export const layer = Layer.effect(
     const integrations = yield* Integration.Service
     const npm = yield* Npm.Service
     const aisdk = yield* AISDK.Service
+    const config = Option.getOrUndefined(yield* Effect.serviceOption(Config.Service))?.secrets
     const dependencies: Dependencies = {
       loadPackage: (specifier) => Provider.loadPackage(specifier, npm),
       loadAISDK: (model) => aisdk.model(model),
@@ -474,11 +477,52 @@ export const layer = Layer.effect(
       const connection = yield* integrations.connection.active(
         provider?.integrationID ?? Integration.ID.make(selected.providerID),
       )
-      const credential = connection ? yield* integrations.connection.resolve(connection) : undefined
       const selectedVariant = yield* withVariant(selected, variant)
-      const runtimeInfo: RuntimeInfo = {
+      const binding = yield* config?.provider(selected.providerID) ?? Effect.succeed(undefined)
+      const credential = connection ? yield* integrations.connection.resolve(connection, binding?.conflict) : undefined
+      const raw: RuntimeInfo = {
         ...selectedVariant,
         settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),
+      }
+      // `{secret:}` references stay raw in the catalog. Only the ones the binding allows resolve here; any other is
+      // left out of the request rather than sent as written.
+      const resolve = Effect.fnUntraced(function* (group: "settings" | "headers", key: string, value: string) {
+        if (!ConfigSecret.isSecretReference(value)) return value
+        const site = binding?.sites.find(
+          (item) =>
+            item.keys[2] === group &&
+            item.value === value &&
+            (group === "headers" ? item.keys[3]?.toLowerCase() === key.toLowerCase() : item.keys[3] === key),
+        )
+        if (!site || !config) return undefined
+        if (binding?.conflict) {
+          yield* Effect.logWarning("native config credential withheld from provider destination override", {
+            id: selected.providerID,
+            key: site.keys.join("."),
+            path: binding.conflict.path,
+          })
+          return undefined
+        }
+        return yield* ConfigSecret.resolveValue(config.resolve, value, site.keys.join(".")).pipe(
+          Effect.mapError((cause) => new Integration.AuthorizationError({ cause })),
+        )
+      })
+      const materialize = Effect.fnUntraced(function* <A>(
+        group: "settings" | "headers",
+        values: Readonly<Record<string, A>>,
+      ) {
+        const records = yield* Effect.forEach(Object.entries(values), ([key, value]) =>
+          Effect.gen(function* () {
+            const resolved = typeof value === "string" ? yield* resolve(group, key, value) : value
+            return resolved === undefined ? [] : [[key, resolved] as const]
+          }),
+        )
+        return Object.fromEntries(records.flat())
+      })
+      const runtimeInfo: RuntimeInfo = {
+        ...raw,
+        settings: raw.settings && (yield* materialize("settings", raw.settings)),
+        headers: raw.headers && (yield* materialize("headers", raw.headers)),
       }
       return { provider, credential, runtimeInfo }
     })
@@ -600,5 +644,5 @@ function usesAPIKeyAuth(packageName: string | undefined) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Provider.node, Model.node, Integration.node, Npm.node, AISDK.node],
+  deps: [Provider.node, Model.node, Integration.node, Npm.node, AISDK.node, Config.node],
 })
