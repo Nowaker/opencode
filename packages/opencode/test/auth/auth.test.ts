@@ -7,6 +7,28 @@ import { testEffect } from "../lib/effect"
 const it = testEffect(LayerNode.compile(Auth.node))
 
 describe("Auth", () => {
+  it.instance("OAuth writes and removal preserve a neighboring API key reference verbatim", () =>
+    Effect.gen(function* () {
+      const auth = yield* Auth.Service
+      const api = { type: "api", key: "{secret:gateway-key}", metadata: { account: "fixture" } } as const
+      const oauth = { type: "oauth", refresh: "fixture-refresh", access: "fixture-access", expires: 10 } as const
+
+      yield* auth.set("fixture-gateway", api)
+      yield* auth.set("fixture-oauth", oauth)
+      expect(yield* auth.get("fixture-gateway")).toEqual(api)
+
+      const refreshed = { ...oauth, access: "fixture-next-access", expires: 20 }
+      yield* auth.set("fixture-oauth", refreshed)
+      expect(yield* auth.get("fixture-oauth")).toEqual(refreshed)
+      expect((yield* auth.all())["fixture-gateway"]).toEqual(api)
+
+      yield* auth.remove("fixture-oauth")
+      expect(yield* auth.get("fixture-oauth")).toBeUndefined()
+      expect(yield* auth.get("fixture-gateway")).toEqual(api)
+      yield* auth.remove("fixture-gateway")
+    }),
+  )
+
   it.instance("set normalizes trailing slashes in keys", () =>
     Effect.gen(function* () {
       const auth = yield* Auth.Service

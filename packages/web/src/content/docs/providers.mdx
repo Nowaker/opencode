@@ -20,6 +20,23 @@ To add a provider you need to:
 When you add a provider's API keys with the `/connect` command, they are stored
 in `~/.local/share/opencode/auth.json`.
 
+In this fork, an API key entry in your local `auth.json` can hold a [secret reference](/docs/config#secret-references) instead of the key itself:
+
+```json title="~/.local/share/opencode/auth.json"
+{
+  "openai": {
+    "type": "api",
+    "key": "{secret:openai-api-key}"
+  }
+}
+```
+
+- The reference resolves through the same helper and rules as secret references in config.
+- OpenCode never resolves a reference into `auth.json`. A tool that copies `auth.json` entries between machines, such as Vibeterm's provider sync, copies the `{secret:...}` text only, never the secret.
+- On a machine whose secret store doesn't hold that name, the entry stays a reference and the provider fails with the reason `not-found` or `unavailable`. OpenCode doesn't send the reference text as a key and doesn't write a value back.
+- Existing OAuth entries and their token refresh work as before.
+- An `apiKey` set in your config still takes precedence over the `auth.json` entry when OpenCode looks up provider credentials.
+
 ---
 
 ### Config

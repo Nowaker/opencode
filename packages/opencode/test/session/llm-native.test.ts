@@ -455,6 +455,17 @@ describe("session.llm-native.request", () => {
     ).toEqual({ type: "unsupported", reason: "API key is not configured" })
   })
 
+  test("falls back for an API key reference without reporting its spelling", () => {
+    const reference = "{secret:fixture-key}"
+    expect(
+      LLMNativeRuntime.status({
+        model: baseModel,
+        provider: { ...providerInfo, key: reference, options: {} },
+        auth: { type: "api", key: reference },
+      }),
+    ).toEqual({ type: "unsupported", reason: "Secret references require the AI SDK runtime" })
+  })
+
   test("enables native runtime for Anthropic API-key models", () => {
     expect(
       LLMNativeRuntime.status({

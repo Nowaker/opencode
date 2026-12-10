@@ -1,4 +1,5 @@
 import type { Auth } from "@/auth"
+import { isSecretReference } from "@opencode-ai/core/config/secret"
 import type { Provider } from "@/provider/provider"
 import { MeridianAttribution } from "@/provider/meridian-attribution"
 import { ProviderTransform } from "@/provider/transform"
@@ -66,6 +67,11 @@ function statusWithFetch(
 
   const apiKey = typeof input.provider.options.apiKey === "string" ? input.provider.options.apiKey : input.provider.key
   if (!apiKey) return { type: "unsupported", reason: "API key is not configured" }
+  if (
+    [apiKey, input.provider.options.baseURL].some((value) => typeof value === "string" && isSecretReference(value)) ||
+    Object.values(providerHeaders(input.provider.options.headers) ?? {}).some(isSecretReference) ||
+    Object.values(input.model.headers).some(isSecretReference)
+  ) return { type: "unsupported", reason: "Secret references require the AI SDK runtime" }
 
   return {
     type: "supported",

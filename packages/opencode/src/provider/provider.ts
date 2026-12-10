@@ -3,6 +3,9 @@ import os from "os"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import fuzzysort from "fuzzysort"
 import { Config } from "@/config/config"
+import { ConfigSecrets } from "@/config/secret"
+import { ConfigVariable } from "@/config/variable"
+import { ConfigSecret } from "@opencode-ai/core/config/secret"
 import { mapValues, mergeDeep, omit, pickBy, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Npm } from "@opencode-ai/core/npm"
@@ -202,6 +205,7 @@ type CustomLoader = (provider: Info) => Effect.Effect<{
 
 type CustomDep = {
   auth: (id: string) => Effect.Effect<Auth.Info | undefined>
+  authKey: (id: string, key: string) => Promise<string>
   config: () => Effect.Effect<ConfigV1.Info>
   env: () => Effect.Effect<Record<string, string | undefined>>
   get: (key: string) => Effect.Effect<string | undefined>
@@ -270,12 +274,14 @@ type ServedModel = { id: string; name?: string; context?: number }
 // Reads the OpenAI-family models a gateway lists at `<baseURL>/models`.
 // Anything but a non-empty list of them is a failed read, returned as the
 // reason, so the caller falls back instead of offering nothing.
-async function fetchServedModels(baseURL: string, apiKey: unknown): Promise<ServedModel[] | string> {
-  const url = `${baseURL.replace(/\/+$/, "")}/models`
-  const response = await fetch(url, {
-    headers: typeof apiKey === "string" && apiKey ? { authorization: `Bearer ${apiKey}` } : {},
-    signal: AbortSignal.timeout(SERVED_MODELS_TIMEOUT_MS),
-  }).catch((error: unknown) => (error instanceof Error ? error.message : String(error)))
+async function fetchServedModels(baseURL: string, apiKey: unknown, sensitive: boolean): Promise<ServedModel[] | string> {
+  const response = await Promise.resolve()
+    .then(() => fetch(`${baseURL.replace(/\/+$/, "")}/models`, {
+      headers: typeof apiKey === "string" && apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+      redirect: sensitive ? "error" : "follow",
+      signal: AbortSignal.timeout(SERVED_MODELS_TIMEOUT_MS),
+    }))
+    .catch((error: unknown) => (sensitive ? "request failed" : error instanceof Error ? error.message : String(error)))
   if (typeof response === "string") return response
   if (!response.ok) return `HTTP ${response.status}`
   const body: unknown = await response.json().catch(() => undefined)
@@ -487,7 +493,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         const envToken = process.env.AWS_BEARER_TOKEN_BEDROCK
         if (envToken) return envToken
         if (auth?.type === "api") {
-          process.env.AWS_BEARER_TOKEN_BEDROCK = auth.key
+          if (!ConfigSecret.isSecretReference(auth.key)) process.env.AWS_BEARER_TOKEN_BEDROCK = auth.key
           return auth.key
         }
         return undefined
@@ -750,7 +756,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         const envAICoreServiceKey = process.env.AICORE_SERVICE_KEY
         if (envAICoreServiceKey) return envAICoreServiceKey
         if (auth?.type === "api") {
-          process.env.AICORE_SERVICE_KEY = auth.key
+          if (!ConfigSecret.isSecretReference(auth.key)) process.env.AICORE_SERVICE_KEY = auth.key
           return auth.key
         }
         return undefined
@@ -839,7 +845,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           }
 
           try {
-            const token = apiKey
+            const token = auth?.type === "api" ? await dep.authKey(input.id, apiKey) : apiKey
             const getHeaders = (): Record<string, string> =>
               auth?.type === "api" ? { "PRIVATE-TOKEN": token } : { Authorization: `Bearer ${token}` }
 
@@ -1003,6 +1009,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       return {
         autoload: true,
         async getModel(_sdk: any, modelID: string, options?: Record<string, any>) {
+          const token = await dep.authKey(input.id, apiToken)
           // This loader builds its own clients instead of using the SDK from resolveSDK, so the
           // timeout options have to be applied to the requests it makes explicitly.
           const gatewayFetch = timeoutFetch(options ?? {})
@@ -1014,7 +1021,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
               run(body, init) {
                 const headers = parseAiGatewayOptions(opts)
                 headers.set("Content-Type", "application/json")
-                headers.set("cf-aig-authorization", `Bearer ${apiToken}`)
+                headers.set("cf-aig-authorization", `Bearer ${token}`)
                 return gatewayFetch(`https://gateway.ai.cloudflare.com/v1/${accountId}/${gateway}`, {
                   body: JSON.stringify(body),
                   headers,
@@ -1044,7 +1051,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           // Workers AI is Cloudflare's own upstream, so it rides the unified compat route with the
           // Cloudflare token as its upstream Authorization header.
           const isWorkersAi = modelID.startsWith("workers-ai/") || modelID.startsWith("@cf/")
-          if (isWorkersAi) return aigateway(createUnified({ apiKey: apiToken })(modelID))
+          if (isWorkersAi) return aigateway(createUnified({ apiKey: token })(modelID))
 
           // Every other third-party provider (google, xai, alibaba, deepseek, moonshotai, …) is only
           // served by Cloudflare's catalog-aware REST API. The universal/compat gateway route rejects
@@ -1055,7 +1062,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           return createOpenAICompatible({
             name: "cloudflare-ai-gateway",
             baseURL: `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1`,
-            apiKey: apiToken,
+            apiKey: token,
             headers: { "cf-aig-gateway-id": gateway },
             fetch: gatewayFetch as typeof fetch,
           })(modelID)
@@ -1317,6 +1324,35 @@ export function toPublicInfo(provider: Info): Info {
   )
 }
 
+function inspectProvider(provider: Info, refs: readonly ConfigSecrets.ProviderReference[]): Info {
+  if (!refs.length) return provider
+  const options = { ...provider.options }
+  const models = { ...provider.models }
+  for (const ref of refs) {
+    if (ref.path[0] === "options" && typeof ref.path[1] === "string") {
+      if (ref.path.length === 2 && Object.hasOwn(options, ref.path[1])) {
+        options[ref.path[1]] = ref.spelling
+      }
+      if (ref.path[1] === "headers" && typeof ref.path[2] === "string" && isRecord(options.headers) &&
+        Object.hasOwn(options.headers, ref.path[2])) {
+        options.headers = { ...options.headers, [ref.path[2]]: ref.spelling }
+      }
+    }
+    if (ref.path[0] === "models" && typeof ref.path[1] === "string" && typeof ref.path[3] === "string") {
+      const header = ref.path[3]
+      const owner = Object.hasOwn(provider.models, ref.path[1]) ? provider.models[ref.path[1]] : undefined
+      const value = owner?.headers[header]
+      if (value === undefined) continue
+      for (const [id, model] of Object.entries(models)) {
+        if (provider.models[id].headers[header] === value) {
+          models[id] = { ...model, headers: { ...model.headers, [header]: ref.spelling } }
+        }
+      }
+    }
+  }
+  return { ...provider, options, models }
+}
+
 export function defaultModelIDs<T extends { models: Record<string, { id: string }> }>(providers: Record<string, T>) {
   return mapValues(providers, (item) => sort(Object.values(item.models))[0].id)
 }
@@ -1391,10 +1427,16 @@ export interface Interface {
 interface State {
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
+  publicProviders: Record<ProviderV2.ID, Info>
+  configReferences: Map<string, readonly ConfigSecrets.ProviderReference[]>
   catalog: Record<ProviderV2.ID, Info>
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
+  authReferences: Map<string, string>
+  envOverrides: Map<string, string>
+  authLoaders: Map<string, (key: string) => Promise<Record<string, unknown> | undefined>>
+  blockedAuth: Set<string>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1579,6 +1621,21 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
+    const resolveSecret = yield* ConfigVariable.SecretResolver
+
+    async function resolveAuthKey(id: string, reference: string, signal?: AbortSignal) {
+      const keyPath = `auth[${JSON.stringify(id)}].key`
+      const name = ConfigSecret.secretName(reference)
+      if (!name) throw new ConfigSecret.SecretReferenceError(keyPath, "invalid")
+      const key = await resolveSecret(name, keyPath, signal).catch((error: unknown) => {
+        throw new ConfigSecret.SecretReferenceError(
+          keyPath,
+          error instanceof ConfigSecret.SecretReferenceError ? error.reason : "unavailable",
+        )
+      })
+      if (key.length === 0) throw new ConfigSecret.SecretReferenceError(keyPath, "invalid")
+      return key
+    }
 
     const state = yield* InstanceState.make<State>(() =>
       Effect.gen(function* () {
@@ -1608,11 +1665,17 @@ const layer = Layer.effect(
           [providerID: string]: CustomVarsLoader
         } = {}
         const sdk = new Map<string, BundledSDK>()
+        const authReferences = new Map<string, string>()
+        const envOverrides = new Map<string, string>()
+        const authLoaders: State["authLoaders"] = new Map()
+        const blockedAuth = new Set<string>()
         const discoveryLoaders: {
           [providerID: string]: CustomDiscoverModels
         } = {}
         const dep = {
-          auth: (id: string) => auth.get(id).pipe(Effect.orDie),
+          auth: (id: string) => blockedAuth.has(id) || envOverrides.has(id) ? Effect.succeed(undefined) : auth.get(id).pipe(Effect.orDie),
+          authKey: (id: string, key: string) =>
+            authReferences.get(id) === key ? resolveAuthKey(id, key) : Promise.resolve(key),
           config: () => config.get(),
           env: () => env.all(),
           get: (key: string) => env.get(key),
@@ -1636,6 +1699,11 @@ const layer = Layer.effect(
 
         // now read config providers - includes any modifications from plugin config() hook
         const configProviders = Object.entries(cfg.provider ?? {})
+        const configReferences = new Map<string, readonly ConfigSecrets.ProviderReference[]>()
+        for (const [id] of configProviders) {
+          const refs = yield* config.providerSecretReferences(id)
+          if (refs.length) configReferences.set(id, refs)
+        }
         const disabled = new Set(cfg.disabled_providers ?? [])
         const enabled = cfg.enabled_providers ? new Set(cfg.enabled_providers) : null
 
@@ -1643,6 +1711,14 @@ const layer = Layer.effect(
           if (enabled && !enabled.has(providerID)) return false
           if (disabled.has(providerID)) return false
           return true
+        }
+
+        const auths = yield* auth.all().pipe(Effect.orDie)
+        for (const [id, info] of Object.entries(auths)) {
+          if (info.type !== "api" || !ConfigSecret.isSecretReference(info.key)) continue
+          if (!isProviderAllowed(ProviderV2.ID.make(id)) || !(database[id] || cfg.provider?.[id])) continue
+          if (yield* config.providerSecretBlock(id)) blockedAuth.add(id)
+          else authReferences.set(id, info.key)
         }
 
         for (const hook of plugins) {
@@ -1655,7 +1731,9 @@ const layer = Layer.effect(
 
           const provider = database[providerID]
           if (!provider) continue
-          const pluginAuth = yield* auth.get(providerID).pipe(Effect.orDie)
+          // Model hooks may write auth metadata back to storage. Only the
+          // runtime auth loader receives a resolved referenced key.
+          const pluginAuth = authReferences.has(providerID) ? undefined : yield* dep.auth(providerID)
 
           provider.models = yield* Effect.promise(async () => {
             const next = await models(toPublicInfo(provider), { auth: pluginAuth })
@@ -1790,11 +1868,15 @@ const layer = Layer.effect(
         }
 
         // load apikeys
-        const auths = yield* auth.all().pipe(Effect.orDie)
         for (const [id, provider] of Object.entries(auths)) {
           const providerID = ProviderV2.ID.make(id)
-          if (disabled.has(providerID)) continue
+          if (disabled.has(providerID) || blockedAuth.has(id)) continue
           if (provider.type === "api") {
+            const envKey = providers[providerID]?.key
+            if (authReferences.has(id) && providers[providerID]?.source === "env" && envKey) {
+              envOverrides.set(id, envKey)
+              continue
+            }
             mergeProvider(providerID, {
               source: "api",
               key: provider.key,
@@ -1804,19 +1886,24 @@ const layer = Layer.effect(
 
         // plugin auth loader - database now has entries for config providers
         for (const plugin of plugins) {
-          if (!plugin.auth) continue
-          const providerID = ProviderV2.ID.make(plugin.auth.provider)
-          if (disabled.has(providerID)) continue
+          const hook = plugin.auth
+          if (!hook?.loader) continue
+          const providerID = ProviderV2.ID.make(hook.provider)
+          if (disabled.has(providerID) || blockedAuth.has(providerID) || envOverrides.has(providerID)) continue
 
-          const stored = yield* auth.get(providerID).pipe(Effect.orDie)
+          const stored = auths[providerID]
           if (!stored) continue
-          if (!plugin.auth.loader) continue
+          const load = hook.loader
+          const data = database[providerID]
+          if (!data) continue
+          const inspect = () => toPublicInfo(inspectProvider(data, configReferences.get(providerID) ?? []))
+          if (stored.type === "api" && authReferences.has(providerID)) {
+            authLoaders.set(providerID, (key) => load(async () => ({ ...stored, key }), inspect()))
+            continue
+          }
 
           const options = yield* Effect.promise(() =>
-            plugin.auth!.loader!(
-              () => bridge.promise(auth.get(providerID).pipe(Effect.orDie)) as any,
-              toPublicInfo(database[plugin.auth!.provider]),
-            ),
+            load(() => bridge.promise(auth.get(providerID).pipe(Effect.orDie)) as any, inspect()),
           )
           const opts = options ?? {}
           const patch: Partial<Info> = providers[providerID] ? { options: opts } : { source: "custom", options: opts }
@@ -1871,7 +1958,16 @@ const layer = Layer.effect(
           if (!gatewayBehaviour(provider)?.servedModels || !isProviderAllowed(provider.id)) continue
           const baseURL = provider.options.baseURL
           if (typeof baseURL !== "string" || !baseURL) continue
-          const served = yield* Effect.promise(() => fetchServedModels(baseURL, provider.options.apiKey))
+          const apiKey = provider.options.apiKey ?? provider.key
+          const reference = authReferences.get(provider.id)
+          const useReference = provider.options.apiKey == null && reference !== undefined && apiKey === reference
+          const served = yield* Effect.promise(async (signal) => {
+            const key: unknown = useReference
+              ? await resolveAuthKey(provider.id, reference, signal).catch((error: unknown) => error)
+              : apiKey
+            if (key instanceof ConfigSecret.SecretReferenceError) return key.reason
+            return fetchServedModels(baseURL, key, useReference || configReferences.has(provider.id))
+          })
           if (typeof served === "string") {
             yield* Effect.logWarning("served model list unavailable, offering the configured catalog", {
               providerID: provider.id,
@@ -1945,15 +2041,21 @@ const layer = Layer.effect(
         return {
           models: languages,
           providers,
+          publicProviders: mapValues(providers, (provider) => inspectProvider(provider, configReferences.get(provider.id) ?? [])),
+          configReferences,
           catalog,
           sdk,
           modelLoaders,
           varsLoaders,
+          authReferences,
+          envOverrides,
+          authLoaders,
+          blockedAuth,
         }
       }),
     )
 
-    const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.providers))
+    const list = Effect.fn("Provider.list")(() => InstanceState.use(state, (s) => s.publicProviders))
 
     function resolveBaseURL(input: {
       readonly model: Model
@@ -1975,10 +2077,11 @@ const layer = Layer.effect(
     async function resolveSDK(model: Model, s: State, input: {
       readonly envs: Record<string, string | undefined>
       readonly request?: ResolvedLanguageOptions
+      readonly options: Info["options"]
+      readonly sensitive: boolean
     }) {
       try {
-        const provider = s.providers[model.providerID]
-        const options = { ...provider.options }
+        const options = { ...input.options }
 
         if (
           model.providerID === "google-vertex" &&
@@ -2003,7 +2106,6 @@ const layer = Layer.effect(
         const baseURL = resolveBaseURL({ model, options, varsLoader: s.varsLoaders[model.providerID], envs: input.envs })
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
-        if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
         if (model.headers)
           options["headers"] = {
             ...options["headers"],
@@ -2017,7 +2119,7 @@ const layer = Layer.effect(
             options,
           }),
         )
-        const scoped = input.request?.transport || input.request?.attribution || input.request?.cybersecPreservation
+        const scoped = input.sensitive || input.request?.transport || input.request?.attribution || input.request?.cybersecPreservation
         const existing = scoped ? undefined : s.sdk.get(key)
         if (existing) return existing
 
@@ -2058,12 +2160,12 @@ const layer = Layer.effect(
         if (!scoped) s.sdk.set(key, loaded)
         return loaded as SDK
       } catch (e) {
-        throw new InitError({ providerID: model.providerID, cause: e })
+        throw new InitError({ providerID: model.providerID, cause: input.sensitive ? undefined : e })
       }
     }
 
     const getProvider = Effect.fn("Provider.getProvider")((providerID: ProviderV2.ID) =>
-      InstanceState.use(state, (s) => s.providers[providerID]),
+      InstanceState.use(state, (s) => s.publicProviders[providerID]),
     )
 
     const getModel = Effect.fn("Provider.getModel")(function* (providerID: ProviderV2.ID, modelID: ModelV2.ID) {
@@ -2087,7 +2189,7 @@ const layer = Layer.effect(
           : modelSuggestions(s.catalog[providerID], modelID, runtimeFlags.enableExperimentalModels)
         return yield* new ModelNotFoundError({ providerID, modelID, suggestions })
       }
-      return info
+      return s.publicProviders[providerID].models[modelID]
     })
 
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model, request?: LanguageOptions) {
@@ -2095,6 +2197,17 @@ const layer = Layer.effect(
       const envs = yield* env.all()
       const key = `${model.providerID}/${model.id}`
       const provider = s.providers[model.providerID]
+      const refs = s.configReferences.get(model.providerID)
+      const modelHeaders = provider.models[model.id]?.headers
+      const inspected = s.publicProviders[model.providerID].models[model.id]?.headers
+      const restoredHeaders = refs && modelHeaders && inspected
+        ? Object.entries(modelHeaders).filter(([name, value]) =>
+          value !== inspected[name] && model.headers[name] === inspected[name],
+        )
+        : undefined
+      const runtimeModel = restoredHeaders?.length
+        ? { ...model, headers: { ...model.headers, ...Object.fromEntries(restoredHeaders) } }
+        : model
       const hints =
         (request?.attribution || request?.cybersecPreservation) && provider.options.fetch == null &&
         MeridianAttribution.matchesBase(
@@ -2111,27 +2224,52 @@ const layer = Layer.effect(
       const cybersecPreservation = hints?.cybersecPreservation
         ? yield* hints.cybersecPreservation
         : undefined
-      const scoped = request?.transport || attribution || cybersecPreservation
+      const reference = s.authReferences.get(model.providerID)
+      const apiKey = s.envOverrides.get(model.providerID) ??
+        (provider.options.apiKey === undefined ? provider.key || undefined : provider.options.apiKey)
+      const useReference = reference !== undefined && reference === apiKey
+      const load = s.authLoaders.get(model.providerID)
+      const blocked = s.blockedAuth.has(model.providerID) && apiKey == null
+      const scoped = reference !== undefined || blocked || request?.transport || attribution || cybersecPreservation
       const cached = scoped ? undefined : s.models.get(key)
       if (cached) return cached
 
       return yield* EffectPromise.refineRejection(
-        async () => {
-          const sdk = await resolveSDK(model, s, {
+        async (signal) => {
+          if (blocked) throw new ConfigSecret.SecretReferenceError(`auth[${JSON.stringify(model.providerID)}].key`, "unavailable")
+          if (useReference && model.providerID === "sap-ai-core") {
+            throw new ConfigSecret.SecretReferenceError(`auth[${JSON.stringify(model.providerID)}].key`, "unavailable")
+          }
+          const resolved = useReference ? await resolveAuthKey(model.providerID, reference, signal) : apiKey
+          const authOptions = useReference && load && typeof resolved === "string" ? await load(resolved).catch(() => {
+            throw new ConfigSecret.SecretReferenceError(`auth[${JSON.stringify(model.providerID)}].key`, "unavailable")
+          }) : undefined
+          const options: Info["options"] = authOptions ? mergeDeep(authOptions, provider.options) : { ...provider.options }
+          if (resolved !== undefined && (options.apiKey === undefined || useReference || s.envOverrides.has(model.providerID))) {
+            options.apiKey = authOptions?.apiKey ?? resolved
+          }
+          const sdk = await resolveSDK(runtimeModel, s, {
             envs,
+            options,
+            sensitive: reference !== undefined || refs !== undefined,
             request: { transport: request?.transport, attribution, cybersecPreservation },
           })
-          const language = s.modelLoaders[model.providerID]
-            ? await s.modelLoaders[model.providerID](
+          const language = await Promise.resolve().then(() => s.modelLoaders[model.providerID]
+            ? s.modelLoaders[model.providerID](
                 sdk,
                 model.api.id,
                 {
-                  ...provider.options,
+                  ...(authOptions ? options : provider.options),
                   ...model.options,
                 },
-                model,
+                runtimeModel,
               )
-            : sdk.languageModel(model.api.id)
+            : sdk.languageModel(model.api.id),
+          ).catch((error: unknown) => {
+            if (error instanceof NoSuchModelError || error instanceof ConfigSecret.SecretReferenceError) throw error
+            if (reference !== undefined || refs !== undefined) throw new InitError({ providerID: model.providerID })
+            throw error
+          })
           if (!scoped) s.models.set(key, language)
           return language
         },
@@ -2170,7 +2308,7 @@ const layer = Layer.effect(
 
       const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
         "experimental.provider.small_model",
-        { provider: toPublicInfo(provider) },
+        { provider: toPublicInfo(s.publicProviders[providerID]) },
         { model: undefined },
       )
       if (experimental.model) {
@@ -2195,7 +2333,7 @@ const layer = Layer.effect(
             ? ["gpt-mini", ...smallModelFamilyPriority]
             : smallModelFamilyPriority)
       const models = sortBy(
-        Object.values(provider.models),
+        Object.values(s.publicProviders[providerID].models),
         [(model) => model.release_date, "desc"],
         [(model) => model.id, "desc"],
       )

@@ -22,7 +22,7 @@ export class Oauth extends Schema.Class<Oauth>("OAuth")({
 
 export class Api extends Schema.Class<Api>("ApiAuth")({
   type: Schema.Literal("api"),
-  key: Schema.String,
+  key: Schema.String.annotate({ description: "API key or whole `{secret:<name>}` reference resolved when used." }),
   metadata: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 }) {}
 

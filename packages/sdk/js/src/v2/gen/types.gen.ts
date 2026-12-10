@@ -123,6 +123,9 @@ export type OAuth = {
 
 export type ApiAuth = {
   type: "api"
+  /**
+   * API key or whole `{secret:<name>}` reference resolved when used.
+   */
   key: string
   metadata?: {
     [key: string]: string
