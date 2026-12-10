@@ -96,6 +96,36 @@ describe("session diff with missing patch (#26574)", () => {
   )
 
   it.instance(
+    "returns an empty diff array in child session history",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const parent = yield* withSession()
+        const child = yield* withSession({ parentID: parent.id })
+        const user = yield* Session.use.updateMessage({
+          id: MessageID.ascending(),
+          sessionID: child.id,
+          role: "user",
+          time: { created: 1 },
+          agent: "build",
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("model") },
+          summary: { diffs: [] },
+        })
+
+        const response = yield* requestInDirectory(
+          pathFor(SessionPaths.messages, { sessionID: child.id }),
+          test.directory,
+        )
+
+        expect(response.status).toBe(200)
+        expect(yield* response.json).toEqual([
+          { info: expect.objectContaining({ id: user.id, summary: { diffs: [] } }), parts: [] },
+        ])
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
     "message lists retain turn diff metadata and the diff route returns the stored patch",
     () =>
       Effect.gen(function* () {

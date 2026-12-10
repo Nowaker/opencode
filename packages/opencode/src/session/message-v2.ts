@@ -351,14 +351,14 @@ const newer = (row: Cursor) =>
   or(gt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), gt(MessageTable.id, row.id)))
 
 const messageColumns = getColumns(MessageTable)
-// Strip bodies before Drizzle decodes the JSON, preserving non-diff fields and legacy array entries.
+// Strip diff bodies before decoding. The scalar subquery can lose its JSON subtype; json() restores it before json_set().
 const projectedMessageColumns = {
   ...messageColumns,
   data: sql`case
     when not json_valid(${MessageTable.data}) then ${MessageTable.data}
     when json_extract(${MessageTable.data}, '$.role') = 'user'
       and json_type(${MessageTable.data}, '$.summary.diffs') = 'array'
-    then json_set(${MessageTable.data}, '$.summary.diffs', (
+    then json_set(${MessageTable.data}, '$.summary.diffs', json((
       select json_group_array(json(entry.value)) from (
         select case when diff.type = 'object'
           then json_remove(diff.value, '$.patch', '$.before', '$.after')
@@ -367,7 +367,7 @@ const projectedMessageColumns = {
         from json_each(${MessageTable.data}, '$.summary.diffs') as diff
         order by diff.key
       ) as entry
-    ))
+    )))
     else ${MessageTable.data}
   end`.mapWith(MessageTable.data),
 }
