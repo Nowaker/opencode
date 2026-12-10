@@ -23,6 +23,7 @@ import { SessionAbort } from "./abort"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MeridianRefusal } from "@/provider/meridian-refusal"
 import { Question } from "@/question"
 import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, type ResultOwner } from "@/tool/shell/foreground"
 import { ShellID } from "@/tool/shell/id"
@@ -1245,6 +1246,12 @@ const layer = Layer.effect(
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
+      const refusalFor = (e: unknown, parsed: ReturnType<typeof parse>) => SessionPause.refusal(parsed, {
+        chatgpt: MeridianRouting.routeProvider(input.model.providerID) === "chatgpt",
+        // The SDK wrapper counts HTTP calls within a stream; the processor also retries whole streams.
+        attested: attempts === 1 ? MeridianRefusal.chatgptParkOf(e) : undefined,
+      })
+
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown, replacement: boolean) {
         yield* mutateTool(Effect.sync(clearRaw))
         if (e instanceof MeridianRouting.DispatchBlocked) {
@@ -1273,7 +1280,7 @@ const layer = Layer.effect(
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
-        const refusal = ctx.assistantMessage.summary ? undefined : SessionPause.refusal(error)
+        const refusal = ctx.assistantMessage.summary ? undefined : refusalFor(e, error)
         if (refusal) {
           ctx.refusal = refusal
           if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
@@ -1385,7 +1392,7 @@ const layer = Layer.effect(
               while: (error) =>
                 !singleDispatch &&
                 !(error instanceof MeridianRouting.DispatchBlocked) &&
-                !SessionPause.refusal(parse(error)),
+                !refusalFor(error, parse(error)),
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {

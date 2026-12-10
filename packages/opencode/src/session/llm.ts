@@ -3,6 +3,7 @@ import { llmClient } from "@opencode-ai/core/effect/app-node-platform"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MeridianRefusal } from "@/provider/meridian-refusal"
 import { MeridianAttribution } from "@/provider/meridian-attribution"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -130,7 +131,10 @@ const live: Layer.Layer<
           variant: input.user.model.variant ?? null,
         }),
       }
-      const source = beforeDispatch ? undefined : MeridianRouting.transportFor(trust, input.model)
+      const item = yield* provider.getProvider(input.model.providerID)
+      const source = beforeDispatch ? undefined : MeridianRouting.sourceTransportFor(
+        trust, input.model, item.options.baseURL || input.model.api.url,
+      )
       const attribution = input.meridianPurpose
         ? MeridianAttribution.request(
             { purpose: input.meridianPurpose, sessionID: input.sessionID, version: InstallationVersion },
@@ -148,13 +152,12 @@ const live: Layer.Layer<
               ),
             )
           : undefined
-      const [standardLanguage, cfg, item, info] = yield* Effect.all(
+      const [standardLanguage, cfg, info] = yield* Effect.all(
         [
           beforeDispatch
             ? Effect.void
             : provider.getLanguage(input.model, { transport: source, attribution, cybersecPreservation }),
           config.get(),
-          provider.getProvider(input.model.providerID),
           auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
@@ -370,7 +373,7 @@ const live: Layer.Layer<
         type: "ai-sdk" as const,
         result: streamText({
           onError(error) {
-            if (error.error instanceof MeridianRouting.DispatchBlocked || MeridianRouting.refusalOf(error.error)) return
+            if (error.error instanceof MeridianRouting.DispatchBlocked || MeridianRouting.refusalOf(error.error) || MeridianRefusal.chatgptParkOf(error.error)) return
             bridge.fork(
               Effect.logError("stream error", {
                 providerID: input.model.providerID,

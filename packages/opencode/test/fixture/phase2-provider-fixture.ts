@@ -4,7 +4,7 @@ export type Reply = string | boolean | {
   readonly text?: string
   readonly reasoning?: string | { readonly text: string; readonly signature?: string; readonly encryptedContent?: string }
   readonly tool?: ToolReply
-  readonly refusal?: boolean | "quota_exhausted" | "reserve_held"
+  readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "pool_unavailable"
   readonly ordinaryRefusal?: boolean
   readonly omitResponseMarker?: boolean
   readonly available?: boolean
@@ -192,14 +192,16 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol") {
           if (request.headers.get("x-meridian-route-refusal") !== "1" || typeof effort !== "string") {
             return Response.json({ error: "GPT refusal requires its request fence and reasoning effort" }, { status: 409 })
           }
+          const unavailable = reason === "pool_unavailable"
           return Response.json({
             error: {
-              type: "rate_limit_error",
-              code: "no_routable_account",
+              type: unavailable ? "overloaded_error" : "rate_limit_error",
+              code: unavailable ? "chatgpt_route_unavailable" : "no_routable_account",
+              ...(unavailable && { message: "The ChatGPT pool is unavailable" }),
               request_id: requestID,
               route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model: body.model, variant: effort, reason },
             },
-          }, { status: 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
+          }, { status: unavailable ? 503 : 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
         }
         return eventStream(wire === "anthropic" ? anthropic(reply, id) : openai(reply, id))
       } catch (error) {

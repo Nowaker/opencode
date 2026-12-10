@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Effect } from "effect"
+import { MeridianRefusal } from "../../src/provider/meridian-refusal"
 import { MeridianRouting } from "../../src/provider/meridian-routing"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { it } from "../lib/effect"
@@ -30,6 +31,59 @@ describe("MeridianRouting.routeProvider", () => {
     expect(MeridianRouting.routeProvider("anthropic-cybersec")).toBeUndefined()
   })
 })
+
+const managedAlias = "http://meridian-proxy.localhost:3450/v1"
+for (const reply of ["503 refusal", "429 refusal", "without proxy witness", "old proxy", "old proxy 429", "nested proxy witness", "wrong port", "wrong host"] as const) {
+  test(`implicit ChatGPT capture is park-only at the managed proxy: ${reply}`, async () => {
+    const gpt = {
+      providerID: ProviderV2.ID.make("openai"),
+      api: { id: "gpt-wire", npm: "@ai-sdk/openai", url: "" },
+      variants: {},
+    }
+    const base = reply === "wrong port" ? managedAlias.replace(":3450", ":3451")
+      : reply === "wrong host" ? managedAlias.replace("meridian-proxy.localhost", "other.localhost") : managedAlias
+    const endpoint = `${base}/responses`
+    const candidate = MeridianRouting.sourceTransportFor(reply === "429 refusal" ? trust : {}, gpt, base)
+    if (reply === "wrong port" || reply === "wrong host") {
+      expect(candidate).toBeUndefined()
+      return
+    }
+    if (!candidate) throw new Error("Expected the managed Responses route to be captured")
+    const send = MeridianRouting.wrapFetch(async (_input, init) => {
+      const sent = new Headers(init?.headers)
+      expect(sent.get(MeridianRefusal.header)).toBe("1")
+      const headers = new Headers({ [MeridianRefusal.header]: "1" })
+      headers.set("x-meridian-proxy", "outer")
+      if (reply !== "without proxy witness") headers.set("x-meridian-proxy-impl", "vibeterm")
+      if (reply === "503 refusal" || reply === "429 refusal" || reply === "without proxy witness")
+        headers.set("x-vibeterm-route-refusal-verified", "outer")
+      if (reply === "nested proxy witness") headers.set("x-vibeterm-route-refusal-verified", "inner")
+      const quota = reply === "429 refusal" || reply === "old proxy 429"
+      const response = Response.json({ error: {
+        type: quota ? "rate_limit_error" : "overloaded_error",
+        code: quota ? "no_routable_account" : "chatgpt_route_unavailable",
+        message: "No pool available",
+        request_id: sent.get("x-request-id"),
+        route_refusal: {
+          version: 1, phase: "before_inference", sent: false, provider: "chatgpt",
+          model: "gpt-wire", variant: "medium", reason: quota ? "quota_exhausted" : "pool_unavailable",
+        },
+      } }, { status: quota ? 429 : 503, headers })
+      return Object.defineProperty(response, "url", { value: endpoint })
+    }, candidate)
+    const result = await send(endpoint, {
+      method: "POST",
+      body: JSON.stringify({ model: "gpt-wire", reasoning: { effort: "medium" } }),
+    }).catch((error: unknown) => error)
+    expect(MeridianRouting.refusalOf(result)).toBeUndefined()
+    if (reply !== "503 refusal" && reply !== "429 refusal") {
+      expect(result).toBeInstanceOf(Response)
+      expect(MeridianRefusal.chatgptParkOf(result)).toBeUndefined()
+      return
+    }
+    expect(MeridianRefusal.chatgptParkOf(result)?.route).toEqual({ endpoint, model: "gpt-wire", effort: "medium" })
+  })
+}
 
 for (const row of [
   { providerID: "anthropic", provider: "claude", preference: "on", expected: "on" },

@@ -343,22 +343,33 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
   }),
 )
 
-for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin"] as const) {
-  it.instance(`parks for ${cause} without sending an alternate request`, () =>
+for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin", "pool unavailable"] as const) {
+  it.instance(`${cause === "missing response marker" ? "retries" : "parks"} for ${cause} without sending an alternate request`, () =>
     Effect.gen(function* () {
       const pinnedProfile = cause === "profile pin" ? "matrix-profile" : undefined
       const ctx = yield* setup({ claudeInputLimit: cause === "context-budget" ? 128 : undefined, pinnedProfile })
-      ctx.fixture.enqueue("openai", { ...refusal, omitResponseMarker: cause === "missing response marker", ordinaryRefusal: pinnedProfile !== undefined })
+      ctx.fixture.enqueue("openai", {
+        refusal: cause === "pool unavailable" ? "pool_unavailable" : refusal.refusal,
+        omitResponseMarker: cause === "missing response marker",
+        ordinaryRefusal: pinnedProfile !== undefined,
+      })
       const input = submission(ctx.sessionID, gpt, "Return an answer without changing the requirements.")
       const format = cause === "unsupported-output"
         ? new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema: { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }, retryCount: 0 })
         : undefined
 
-      yield* ctx.submit({ ...input, format })
-
-      const [source] = expectPosts(ctx.fixture, ["/v1/responses"])
+      if (cause === "missing response marker") ctx.fixture.enqueue("openai", "Retried on ChatGPT.")
+      const result = yield* ctx.submit({ ...input, format })
       const pauses = yield* SessionPause.Service
       const pause = yield* pauses.get(ctx.sessionID)
+      if (cause === "missing response marker") {
+        expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+        expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
+        expect(pause).toBeUndefined()
+        expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Retried on ChatGPT." }))
+        return
+      }
+      const [source] = expectPosts(ctx.fixture, ["/v1/responses"])
       expect(pause?.error).toMatchObject({
         code: "no_routable_account", model: { providerID: gpt.providerID, modelID: gpt.modelID },
       })
@@ -370,7 +381,7 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         expect(pause?.error?.request_id).toEqual(expect.stringMatching(uuid))
         expect(source?.headers["x-request-id"]).toBe(pause?.error?.request_id)
       }
-      if (cause === "missing response marker" || pinnedProfile) {
+      if (pinnedProfile || cause === "pool unavailable") {
         expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
         expect(pause?.reason).not.toContain("Claude")
         return

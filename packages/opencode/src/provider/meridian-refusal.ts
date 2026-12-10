@@ -6,8 +6,8 @@ const fields = {
   phase: Schema.Literal("before_inference"),
   sent: Schema.Literal(false),
   model: Schema.String,
-  reason: Schema.Literals(["quota_exhausted", "reserve_held"]),
 }
+const quotaReason = Schema.Literals(["quota_exhausted", "reserve_held"])
 const errorFields = {
   type: Schema.Literal("rate_limit_error"),
   code: Schema.Literal("no_routable_account"),
@@ -17,14 +17,25 @@ const errorFields = {
 const claude = Schema.fromJsonString(
   Schema.Struct({
     type: Schema.Literal("error"),
-    error: Schema.Struct({ ...errorFields, route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("claude") }) }),
+    error: Schema.Struct({ ...errorFields, route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("claude"), reason: quotaReason }) }),
   }),
 )
 const chatgpt = Schema.fromJsonString(
   Schema.Struct({
     error: Schema.Struct({
       ...errorFields,
-      route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("chatgpt"), variant: Schema.String }),
+      route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("chatgpt"), variant: Schema.String, reason: quotaReason }),
+    }),
+  }),
+)
+const chatgptUnavailable = Schema.fromJsonString(
+  Schema.Struct({
+    error: Schema.Struct({
+      type: Schema.Literal("overloaded_error"),
+      code: Schema.Literal("chatgpt_route_unavailable"),
+      request_id: Schema.String,
+      message: Schema.String,
+      route_refusal: Schema.Struct({ ...fields, provider: Schema.Literal("chatgpt"), variant: Schema.String, reason: Schema.Literal("pool_unavailable") }),
     }),
   }),
 )
@@ -33,39 +44,70 @@ export const header = "x-meridian-route-refusal"
 type Route =
   | { readonly type: "claude"; readonly wireModel: string; readonly variant?: string }
   | { readonly type: "chatgpt"; readonly wireModel: string; readonly variant: string }
-export type Proof = Route & { readonly requestID: string; readonly reason: typeof fields.reason.Type }
+export type Proof = Route & { readonly requestID: string; readonly reason: typeof quotaReason.Type }
+export type ChatgptPark = {
+  readonly requestID: string
+  readonly message: string
+  readonly route: { readonly endpoint: string; readonly model: string; readonly effort: string }
+}
 
 class AttestedError extends APICallError {
-  constructor(readonly proof: Proof, response: Response, details: { readonly body: string; readonly message: string }) {
+  constructor(response: Response, evidence: {
+    readonly body: string
+    readonly message: string
+    readonly proof?: Proof
+    readonly park?: ChatgptPark
+  }) {
     super({
-      message: details.message,
+      message: evidence.message,
       url: response.url,
       statusCode: response.status,
       responseHeaders: Object.fromEntries(response.headers),
-      responseBody: details.body,
+      responseBody: evidence.body,
       requestBodyValues: undefined,
-      isRetryable: false,
+      isRetryable: response.status === 503,
     })
+    this.proof = evidence.proof
+    this.park = evidence.park
   }
+
+  readonly proof: Proof | undefined
+  readonly park: ChatgptPark | undefined
 }
 
 export function proofOf(error: unknown) {
   return error instanceof AttestedError ? error.proof : undefined
 }
 
-export async function attest(response: Response, request: Route & { readonly requestID: string }) {
+export function chatgptParkOf(error: unknown) {
+  return error instanceof AttestedError ? error.park : undefined
+}
+
+export async function attest(response: Response, request: Route & { readonly requestID: string }, managedProxy: boolean) {
   // GPT's upstream can see a request ID; only Meridian may emit this response marker.
   if (request.type === "chatgpt" && response.headers.get(header) !== "1") return
   const text = await response.clone().text().catch(() => undefined)
   if (text === undefined) return
   const decoded = request.type === "claude"
     ? Option.getOrUndefined(Schema.decodeUnknownOption(claude)(text))
-    : Option.getOrUndefined(Schema.decodeUnknownOption(chatgpt)(text))
+    : response.status === 503
+      ? Option.getOrUndefined(Schema.decodeUnknownOption(chatgptUnavailable)(text))
+      : Option.getOrUndefined(Schema.decodeUnknownOption(chatgpt)(text))
   const route = decoded?.error.route_refusal
   if (!decoded || !route || decoded.error.request_id !== request.requestID || route.model !== request.wireModel) return
   if (request.type === "chatgpt" && (route.provider !== "chatgpt" || route.variant !== request.variant)) return
   const message = typeof decoded.error.message === "string" ? decoded.error.message : "No routable account"
-  return new AttestedError({ ...request, reason: route.reason }, response, { body: text, message })
+  return new AttestedError(response, {
+    body: text,
+    message,
+    // The implicit managed proxy can attest a park, but never grant an alternate dispatch.
+    proof: managedProxy || route.reason === "pool_unavailable" ? undefined : { ...request, reason: route.reason },
+    park: request.type === "chatgpt" ? {
+      requestID: request.requestID,
+      message,
+      route: { endpoint: response.url, model: request.wireModel, effort: request.variant },
+    } : undefined,
+  })
 }
 
 export * as MeridianRefusal from "./meridian-refusal"

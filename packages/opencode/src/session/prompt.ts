@@ -2001,8 +2001,8 @@ const layer = Layer.effect(
     })
 
     /*
-     * Meridian refused the step: no Claude account can serve it. The step's message and its partial output are
-     * dropped, so the history is again what the step was built from, and the session is paused with the refusal as
+     * Meridian refused the step. A clean attempt is dropped, so the history is again what the step was built from,
+     * and the session is paused with the refusal as
      * its reason. The loop then stops at this boundary, and unpause builds the same request again. A subagent waits
      * instead, as for an inherited pause, because its parent's task tool is still running it.
      */
@@ -2027,7 +2027,11 @@ const layer = Layer.effect(
         {
           sessionID,
           source: { kind: "api", client: SessionPause.REFUSAL_CODE },
-          reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
+          reason: input.refusal.chatgptRoute
+            ? input.blockedReason
+              ? `${input.refusal.message} (Automatic switch parked: ${input.blockedReason})`
+              : input.refusal.message
+            : input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
         },
         {
           ...input.refusal,
@@ -3124,9 +3128,11 @@ const layer = Layer.effect(
           }
           if (outcome === "break") break
           if (outcome === "park" && handle.refusal) {
+            const preserveChatgptAttempt = !!handle.refusal.chatgptRoute && handle.hasEffects
             const newer = yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {
-              yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
+              if (!preserveChatgptAttempt)
+                yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
               // The refused turn ends here; holding prompts for its end would hide the one to answer.
               nextInput = newer.id
               continue
@@ -3138,12 +3144,13 @@ const layer = Layer.effect(
               (yield* Deferred.await(resume.committed)) &&
               run?.resume === resume
             ) {
-              yield* dropRefused({
-                sessionID,
-                messageID: handle.message.id,
-                refusal: handle.refusal,
-                prompt: { ...lastUser, ...resume.selection },
-              })
+               if (!preserveChatgptAttempt)
+                 yield* dropRefused({
+                  sessionID,
+                  messageID: handle.message.id,
+                  refusal: handle.refusal,
+                  prompt: { ...lastUser, ...resume.selection },
+                 })
               nextInput = lastUser.id
               continue
             }
@@ -3323,7 +3330,7 @@ const layer = Layer.effect(
               parentID: handle.message.parentID,
               refusal: handle.refusal,
               route: { providerID: model.providerID, modelID: model.id },
-              preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
+              preserveAttempt: preserveChatgptAttempt || (!!switchState?.policy?.enabled && handle.hasEffects),
               blockedReason: alternateProjectionReason,
             })
             if (session.parentID) nextInput = lastUser.id

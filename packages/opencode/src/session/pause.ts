@@ -7,6 +7,7 @@ import { and, eq, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
+import type { MeridianRefusal } from "@/provider/meridian-refusal"
 import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
@@ -84,6 +85,7 @@ export type Refusal = SessionPauseEvent.Refusal & { readonly retryMessageID?: Me
 
 export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
+const CHATGPT_REFUSAL_PREFIX = "No routable ChatGPT account: "
 
 /*
  * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
@@ -106,26 +108,39 @@ export function switchParkReason(cause: string) {
  * and the incident is read from the message's "(incident inc_...)" token. Only fields of the expected type are
  * copied, because a malformed one would make the whole stored pause undecodable.
  */
-export function refusal(error: { name: string; data?: unknown }): Refusal | undefined {
+export function refusal(error: { name: string; data?: unknown }, options?: {
+  readonly chatgpt: boolean
+  readonly attested?: MeridianRefusal.ChatgptPark
+}): Refusal | undefined {
   const data = isRecord(error.data) ? error.data : {}
-  const found = [data.responseBody, data.message].flatMap((value) => {
+  const attested = options?.attested
+  if (options?.chatgpt && !attested && data.statusCode !== 429) return
+  const parsed = [data.responseBody, data.message].flatMap((value) => {
     if (typeof value !== "string") return []
     const body = parseObject(value)
     const inner = body && isRecord(body.error) ? body.error : body
+    return [{ value, inner }]
+  })
+  // A structured GPT refusal must never fall back to the legacy code-only park after failed attestation.
+  if (options?.chatgpt && !attested && parsed.some(({ inner }) => inner && Object.hasOwn(inner, "route_refusal"))) return
+  const found = parsed.flatMap(({ value, inner }) => {
     if (inner && (inner.code === REFUSAL_CODE || startsWithPrefix(inner.message))) return [inner]
     const at = value.indexOf(REFUSAL_PREFIX)
     return at === -1 ? [] : [{ message: value.slice(at) }]
-  })[0]
+  })[0] ?? (attested && { message: attested.message })
   if (!found) return undefined
-  const message = typeof found.message === "string" ? found.message : "No routable account"
+  const detail = attested?.message ?? string(found.message) ?? "No routable account"
+  const message = attested && !detail.startsWith(CHATGPT_REFUSAL_PREFIX) ? CHATGPT_REFUSAL_PREFIX + detail : detail
   const incident = string(found.incident_id) ?? /\(incident (inc_\d+_\d+)\)\s*$/.exec(message)?.[1]
+  const requestID = attested?.requestID ?? string(found.request_id)
   return {
     code: REFUSAL_CODE,
     message,
     ...(incident !== undefined && { incident_id: incident }),
-    ...(string(found.request_id) !== undefined && { request_id: string(found.request_id) }),
+    ...(requestID !== undefined && { request_id: requestID }),
     ...(string(found.reset_at) !== undefined && { reset_at: string(found.reset_at) }),
     ...(Array.isArray(found.profiles) && { profiles: found.profiles.flatMap(profileSummary) }),
+    ...(attested && { chatgptRoute: attested.route }),
     api_error: errorSummary(error, data),
   }
 }

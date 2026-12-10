@@ -746,6 +746,11 @@ export type SessionPauseRefusal = {
     providerID: string
     modelID: string
   }
+  chatgptRoute?: {
+    endpoint: string
+    model: string
+    effort: string
+  }
   api_error: unknown
 }
 

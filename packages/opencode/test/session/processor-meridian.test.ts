@@ -1,9 +1,10 @@
 import { expect } from "bun:test"
 import { APICallError, tool } from "ai"
-import { Clock, Effect, Layer, Stream } from "effect"
+import { Clock, Effect, Fiber, Layer, Stream } from "effect"
 import { z } from "zod"
 import path from "node:path"
 import type { Agent } from "@/agent/agent"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -15,7 +16,9 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { Provider } from "@/provider/provider"
 import { LLM } from "@/session/llm"
+import { SessionPause } from "@/session/pause"
 import { SessionProcessor } from "@/session/processor"
+import { SessionPrompt } from "@/session/prompt"
 import { MessageID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { provideTmpdirInstance, tmpdirScoped } from "../fixture/fixture"
@@ -23,6 +26,9 @@ import { it as effectTest, testEffect } from "../lib/effect"
 
 const routes = LayerNode.group([SessionProcessor.node, Session.node, Provider.node, EventV2Bridge.node, CrossSpawnSpawner.node])
 const it = testEffect(LayerNode.compile(routes))
+const owner = testEffect(AppNodeBuilder.build(LayerNode.group([routes, SessionPrompt.node, SessionPause.node, SessionProjector.node]), [
+  [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
+]))
 const claude = { providerID: ProviderV2.ID.make("anthropic-meridian"), modelID: ModelV2.ID.make("claude-alias") }
 const chatgpt = { providerID: ProviderV2.ID.make("openai-meridian"), modelID: ModelV2.ID.make("gpt-alias") }
 const wireClaude = "claude-wire"
@@ -184,21 +190,118 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
               reason: "quota_exhausted",
             },
           },
-        }, { status: 429, headers: fault === "missing marker" ? undefined : { "x-meridian-route-refusal": "1" } })
+        }, { status: 429, headers: { "retry-after-ms": "1", ...(fault !== "missing marker" && { "x-meridian-route-refusal": "1" }) } })
       })
       const { handle } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt)).pipe(
         Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: new URL("/profiles/route-availability", server.url).href,
         }),
       )
-      expect(requests).toHaveLength(1)
+      expect(requests).toHaveLength(fault === "none" ? 1 : 6)
       expect(requests[0]).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/)
-      expect(handle.refusal?.code).toBe("no_routable_account")
       if (fault !== "none") {
+        expect(handle.refusal).toBeUndefined()
+        expect(handle.message.error).toMatchObject({ name: "APIError", data: { statusCode: 429 } })
         expect(handle.routeRefusal).toBeUndefined()
         return
       }
+      expect(handle.refusal?.code).toBe("no_routable_account")
       expect(handle.routeRefusal).toMatchObject({ type: "chatgpt", requestID: requests[0], wireModel: wireChatgpt, variant: "high" })
+    }),
+  )
+}
+
+for (const reply of ["503 refusal", "429 refusal", "generic 503", "mismatched request", "mismatched effort", "missing marker", "untrusted path", "after retry", "manual pause"] as const) {
+  owner.live(`the owning prompt loop parks only on a bound ChatGPT refusal: ${reply}`, () =>
+    Effect.gen(function* () {
+      const requests: { readonly id: string | null; readonly marker: string | null; readonly body: unknown }[] = []
+      const detail = "the requested effort has no available pool"
+      const dispatched = Promise.withResolvers<void>()
+      const respond = Promise.withResolvers<void>()
+      const server = yield* serve(async (request) => {
+        if (request.method === "GET") return Response.json({ data: [{ id: wireChatgpt }] })
+        const id = request.headers.get("x-request-id")
+        requests.push({ id, marker: request.headers.get("x-meridian-route-refusal"), body: await request.json() })
+        if (reply === "manual pause") {
+          dispatched.resolve()
+          await respond.promise
+        }
+        const headers = new Headers({ "retry-after-ms": "1" })
+        if (reply === "generic 503" || (reply === "after retry" && requests.length === 1)) {
+          return Response.json({ error: { type: "overloaded_error", code: null, message: "Service unavailable" } }, { status: 503, headers })
+        }
+        if (reply !== "missing marker") headers.set("x-meridian-route-refusal", "1")
+        const quota = reply === "429 refusal"
+        return Response.json({ error: {
+          type: quota ? "rate_limit_error" : "overloaded_error",
+          code: quota ? "no_routable_account" : "chatgpt_route_unavailable",
+          message: detail,
+          request_id: reply === "mismatched request" ? "stale-id" : id,
+          route_refusal: {
+            version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model: wireChatgpt,
+            variant: reply === "mismatched effort" ? "high" : "medium",
+            reason: quota ? "quota_exhausted" : "pool_unavailable",
+          },
+        } }, { status: quota ? 429 : 503, headers })
+      })
+      const endpoint = new URL("/v1/responses", server.url).href
+      const options = fixture(server.url, chatgpt, "medium")
+      yield* provideTmpdirInstance(() => Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompts = yield* SessionPrompt.Service
+        const pauses = yield* SessionPause.Service
+        const session = yield* sessions.create({ title: "ChatGPT route ownership" })
+        const submit = prompts.prompt({
+          sessionID: session.id,
+          agent: "build",
+          model: chatgpt,
+          variant: "high",
+          parts: [{ type: "text", text: "Answer on this route" }],
+        })
+        if (reply === "manual pause") {
+          const running = yield* Effect.forkChild(submit)
+          yield* Effect.gen(function* () {
+            yield* Effect.promise(() => dispatched.promise)
+            yield* prompts.pause({ sessionID: session.id, source: { kind: "tui" }, reason: "Hold for a human" })
+          }).pipe(Effect.ensuring(Effect.sync(() => respond.resolve())))
+          yield* Fiber.join(running)
+          expect(yield* pauses.get(session.id)).toMatchObject({ state: "paused", source: { kind: "tui" }, reason: "Hold for a human" })
+          expect((yield* pauses.get(session.id))?.error).toBeUndefined()
+          expect(requests).toHaveLength(1)
+          return
+        }
+        const result = yield* submit
+        const pause = yield* pauses.get(session.id)
+        const expectedPark = reply === "503 refusal" || reply === "429 refusal"
+        if (!expectedPark) {
+          expect(pause).toBeUndefined()
+          expect(result.info).toMatchObject({ role: "assistant", error: { name: "APIError", data: { statusCode: 503, isRetryable: true } } })
+          expect(requests).toHaveLength(6)
+          if (reply === "untrusted path") expect(requests.map((req) => req.marker)).toEqual(Array(6).fill(null))
+          return
+        }
+        expect(pause).toMatchObject({
+          state: "paused",
+          source: { kind: "api", client: "no_routable_account" },
+          reason: `No routable ChatGPT account: ${detail}`,
+          error: {
+            code: "no_routable_account",
+            request_id: requests[0]?.id,
+            model: chatgpt,
+            chatgptRoute: { endpoint, model: wireChatgpt, effort: "medium" },
+          },
+        })
+        expect(requests).toEqual([{
+          id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/),
+          marker: "1",
+          body: expect.objectContaining({ model: wireChatgpt, reasoning: expect.objectContaining({ effort: "medium" }) }),
+        }])
+        expect((yield* sessions.messages({ sessionID: session.id })).filter((message) => message.info.role === "assistant")).toEqual([])
+      }), { config: { ...options.config, snapshot: false, compaction: { auto: false } } }).pipe(
+        Effect.provideService(MeridianRouting.Trust, {
+          chatgptAvailabilityURL: new URL(reply === "untrusted path" ? "/other/profiles/route-availability" : "/profiles/route-availability", server.url).href,
+        }),
+      )
     }),
   )
 }

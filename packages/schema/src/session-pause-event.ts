@@ -26,7 +26,7 @@ export const Held = Schema.Struct({
 }).annotate({ identifier: "SessionPauseHeld" })
 
 /**
- * Meridian's terminal refusal when no Claude account can serve a request, as far as it reached opencode. Fields keep
+ * Meridian's terminal refusal when no account can serve a request, as far as it reached opencode. Fields keep
  * Meridian's names. Inside a stream the Anthropic SDK keeps only the message, so `incident_id` is then read from the
  * message's trailing "(incident inc_...)" token, and the other Meridian fields are absent.
  */
@@ -45,6 +45,8 @@ export const Refusal = Schema.Struct({
    * older build wrote.
    */
   model: optional(Schema.Struct({ providerID: Schema.String, modelID: Schema.String })),
+  /** The exact ChatGPT Responses POST URL, model and reasoning effort witnessed on the wire. */
+  chatgptRoute: optional(Schema.Struct({ endpoint: Schema.String, model: Schema.String, effort: Schema.String })),
   /**
    * The provider error opencode recorded for the failed step, before the step was dropped: its name and HTTP status.
    * A park an older build wrote holds the whole error, response body and headers included.

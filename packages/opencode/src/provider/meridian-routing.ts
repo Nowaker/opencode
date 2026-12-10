@@ -28,6 +28,8 @@ const managementBases = Schema.Struct({
 const AVAILABILITY_PATH = "/profiles/route-availability"
 const CLAUDE_INFERENCE_PATH = "/v1/messages"
 const CHATGPT_INFERENCE_PATH = "/v1/responses"
+const MANAGED_PROXY_BASE = "http://meridian-proxy.localhost:3450/v1"
+const MANAGED_PROXY_RESPONSES = new URL(`${MANAGED_PROXY_BASE}/responses`)
 const AVAILABILITY_MAX_AGE_MS = 30_000
 const AVAILABILITY_TIMEOUT_MS = 1_500
 
@@ -141,13 +143,21 @@ type Fence = {
   readonly dispatch: (send: () => Promise<Response>) => Promise<Response>
 }
 
-export type Transport = { readonly endpoint: URL; readonly wireModel: string } & (
-  | { readonly type: "claude"; readonly fence?: Fence }
-  | { readonly type: "chatgpt"; readonly fence?: Fence }
+export type Transport = { readonly wireModel: string; readonly fence?: Fence } & (
+  | { readonly type: "claude"; readonly endpoint: URL }
+  | { readonly type: "chatgpt"; readonly endpoint?: URL; readonly managedProxy?: true }
 )
 
 export function transportFor(trust: TrustConfig, model: Model, fence?: Fence) {
   return routeProvider(model.providerID) === "claude" ? claudeTransport(trust, model, fence) : chatgptTransport(trust, model, fence)
+}
+
+export function sourceTransportFor(trust: TrustConfig, model: Model, baseURL: unknown): Transport | undefined {
+  const configured = transportFor(trust, model)
+  if (!matchesProvider("chatgpt", model) || typeof baseURL !== "string" || baseURL.replace(/\/+$/, "") !== MANAGED_PROXY_BASE) {
+    return configured
+  }
+  return { type: "chatgpt", endpoint: configured?.endpoint, wireModel: model.api.id, managedProxy: true }
 }
 
 export function claudeTransport(trust: TrustConfig, model: Model, fence?: Fence): Transport | undefined {
@@ -174,7 +184,10 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
   let requests = 0
   return async (input, init) => {
     const url = URL.parse(typeof input === "string" || input instanceof URL ? input : input.url)
-    const matches = url?.href === transport.endpoint.href && init?.method === "POST"
+    const managedProxy = transport.type === "chatgpt" && transport.managedProxy === true && url?.href === MANAGED_PROXY_RESPONSES.href
+    const endpoint = init?.method !== "POST" ? undefined
+      : managedProxy ? MANAGED_PROXY_RESPONSES
+      : url?.href === transport.endpoint?.href ? transport.endpoint : undefined
     const body = typeof init?.body === "string"
       ? Option.getOrUndefined(Schema.decodeUnknownOption(requestBody)(init.body))
       : undefined
@@ -182,14 +195,14 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
     const effort = transport.type === "claude" ? body?.output_config?.effort : body?.reasoning?.effort
     const headers = new Headers(init?.headers)
     const pinned = headers.has("x-meridian-profile")
-    if (fence && (pinned || !matches || body?.model !== transport.wireModel || effort !== fence.effort))
+    if (fence && (pinned || !endpoint || body?.model !== transport.wireModel || effort !== fence.effort))
       throw new DispatchBlocked()
 
     const send = async () => {
       if (fence?.singleDispatch && requests > 0) throw new DispatchBlocked()
       init?.signal?.throwIfAborted()
       requests++
-      if (!matches) return fetch(input, init)
+      if (!endpoint) return fetch(input, init)
       const requestID = !pinned && (transport.type === "claude" || (effort && body?.model === transport.wireModel))
         ? crypto.randomUUID()
         : undefined
@@ -202,21 +215,29 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
         await response.body?.cancel()
         throw new APICallError({
           message: "Meridian inference endpoint returned a redirect",
-          url: transport.endpoint.href,
+          url: endpoint.href,
           requestBodyValues: undefined,
           statusCode: response.status,
           isRetryable: false,
         })
       }
-      if (!requestID || requests !== 1 || body?.model !== transport.wireModel || !isJSONResponse(response, transport.endpoint, 429)) {
+      const status = response.status
+      const proxy = managedProxy ? response.headers.get("x-meridian-proxy") : undefined
+      if (
+        !requestID || requests !== 1 || body?.model !== transport.wireModel ||
+        (status !== 429 && (transport.type !== "chatgpt" || status !== 503)) ||
+        !isJSONResponse(response, endpoint, status) ||
+        (managedProxy && (response.headers.get("x-meridian-proxy-impl") !== "vibeterm" ||
+          !proxy || response.headers.get("x-vibeterm-route-refusal-verified") !== proxy))
+      ) {
         return response
       }
 
       const request = { requestID, wireModel: transport.wireModel }
       const error = transport.type === "claude"
-        ? await MeridianRefusal.attest(response, { ...request, type: "claude", variant: effort })
-        : effort && await MeridianRefusal.attest(response, { ...request, type: "chatgpt", variant: effort })
-      if (!error) return response
+        ? await MeridianRefusal.attest(response, { ...request, type: "claude", variant: effort }, false)
+        : effort && await MeridianRefusal.attest(response, { ...request, type: "chatgpt", variant: effort }, managedProxy)
+      if (!error || (transport.type === "chatgpt" && (requests !== 1 || init?.signal?.aborted))) return response
       await response.body?.cancel()
       throw error
     }
