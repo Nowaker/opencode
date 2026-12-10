@@ -1,5 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
+import { NamedError } from "@opencode-ai/core/util/error"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -1251,6 +1252,13 @@ const layer = Layer.effect(
         // The SDK wrapper counts HTTP calls within a stream; the processor also retries whole streams.
         attested: attempts === 1 ? MeridianRefusal.chatgptParkOf(e) : undefined,
       })
+      let failedAttempt: { readonly cause: unknown; readonly error: ReturnType<typeof parse>; readonly refusal: ReturnType<typeof refusalFor> } | undefined
+      const failureFor = (cause: unknown) => {
+        if (failedAttempt && Object.is(failedAttempt.cause, cause)) return failedAttempt
+        const error = parse(cause)
+        failedAttempt = { cause, error, refusal: refusalFor(cause, error) }
+        return failedAttempt
+      }
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown, replacement: boolean) {
         yield* mutateTool(Effect.sync(clearRaw))
@@ -1266,7 +1274,7 @@ const layer = Layer.effect(
           stack: e instanceof Error ? e.stack : undefined,
           ...(sqlite ? { sqlite } : {}),
         })
-        const error = parse(e)
+        const { error, refusal } = failureFor(e)
         if (!replacement && SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -1280,15 +1288,20 @@ const layer = Layer.effect(
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
-        const refusal = ctx.assistantMessage.summary ? undefined : refusalFor(e, error)
-        if (refusal) {
+        if (!ctx.assistantMessage.summary && refusal && refusal !== "unverified") {
           ctx.refusal = refusal
           if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
           return
         }
-        ctx.assistantMessage.error = error
+        // Older recovery readers treat an API status or provider wording as permission to replay, even if isRetryable is false.
+        const visible = refusal === "unverified" && error.name === "APIError"
+          ? new NamedError.Unknown({
+              message: `ChatGPT refusal (HTTP ${error.data.statusCode}) could not be verified; retry manually.`,
+            }, { cause: e }).toObject()
+          : error
+        ctx.assistantMessage.error = visible
         if (!replacement) {
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error: visible })
         }
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
@@ -1319,6 +1332,7 @@ const layer = Layer.effect(
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
             attempts++
+            failedAttempt = undefined
             const attempt = {}
             yield* mutateTool(
               Effect.sync(() => {
@@ -1377,7 +1391,7 @@ const layer = Layer.effect(
             Effect.retry({
               schedule: SessionRetry.policy({
                 provider: input.model.providerID,
-                parse,
+                parse: (error) => failureFor(error).error,
                 set: (info) => {
                   return status.set(ctx.sessionID, {
                     type: "retry",
@@ -1388,11 +1402,11 @@ const layer = Layer.effect(
                   })
                 },
               }),
-              // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
+              // A route refusal ends this step whether attested for parking or surfaced as an API error.
               while: (error) =>
                 !singleDispatch &&
                 !(error instanceof MeridianRouting.DispatchBlocked) &&
-                !refusalFor(error, parse(error)),
+                !failureFor(error).refusal,
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {

@@ -179,6 +179,7 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
           error: {
             type: "rate_limit_error",
             code: "no_routable_account",
+            message: "rate limit reached for this route",
             request_id: fault === "wrong request" ? "stale-id" : id,
             route_refusal: {
               version: 1,
@@ -192,16 +193,20 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
           },
         }, { status: 429, headers: { "retry-after-ms": "1", ...(fault !== "missing marker" && { "x-meridian-route-refusal": "1" }) } })
       })
-      const { handle } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt)).pipe(
+      const { handle, errors } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt)).pipe(
         Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: new URL("/profiles/route-availability", server.url).href,
         }),
       )
-      expect(requests).toHaveLength(fault === "none" ? 1 : 6)
+      expect(requests).toHaveLength(1)
       expect(requests[0]).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/)
       if (fault !== "none") {
         expect(handle.refusal).toBeUndefined()
-        expect(handle.message.error).toMatchObject({ name: "APIError", data: { statusCode: 429 } })
+        expect(handle.message.error).toEqual({
+          name: "UnknownError",
+          data: { message: "ChatGPT refusal (HTTP 429) could not be verified; retry manually." },
+        })
+        expect(errors).toEqual([{ sessionID: handle.message.sessionID, error: handle.message.error }])
         expect(handle.routeRefusal).toBeUndefined()
         return
       }
@@ -211,11 +216,11 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
   )
 }
 
-for (const reply of ["503 refusal", "429 refusal", "generic 503", "mismatched request", "mismatched effort", "missing marker", "untrusted path", "after retry", "manual pause"] as const) {
+for (const reply of ["503 refusal", "429 refusal", "generic 503", "missing envelope", "mismatched request", "mismatched effort", "missing marker", "untrusted path", "after retry", "manual pause"] as const) {
   owner.live(`the owning prompt loop parks only on a bound ChatGPT refusal: ${reply}`, () =>
     Effect.gen(function* () {
       const requests: { readonly id: string | null; readonly marker: string | null; readonly body: unknown }[] = []
-      const detail = "the requested effort has no available pool"
+      const detail = "the requested effort is overloaded"
       const dispatched = Promise.withResolvers<void>()
       const respond = Promise.withResolvers<void>()
       const server = yield* serve(async (request) => {
@@ -237,11 +242,11 @@ for (const reply of ["503 refusal", "429 refusal", "generic 503", "mismatched re
           code: quota ? "no_routable_account" : "chatgpt_route_unavailable",
           message: detail,
           request_id: reply === "mismatched request" ? "stale-id" : id,
-          route_refusal: {
+          ...(reply !== "missing envelope" && { route_refusal: {
             version: 1, phase: "before_inference", sent: false, provider: "chatgpt", model: wireChatgpt,
             variant: reply === "mismatched effort" ? "high" : "medium",
             reason: quota ? "quota_exhausted" : "pool_unavailable",
-          },
+          } }),
         } }, { status: quota ? 429 : 503, headers })
       })
       const endpoint = new URL("/v1/responses", server.url).href
@@ -275,9 +280,18 @@ for (const reply of ["503 refusal", "429 refusal", "generic 503", "mismatched re
         const expectedPark = reply === "503 refusal" || reply === "429 refusal"
         if (!expectedPark) {
           expect(pause).toBeUndefined()
-          expect(result.info).toMatchObject({ role: "assistant", error: { name: "APIError", data: { statusCode: 503, isRetryable: true } } })
-          expect(requests).toHaveLength(6)
-          if (reply === "untrusted path") expect(requests.map((req) => req.marker)).toEqual(Array(6).fill(null))
+          expect(requests).toHaveLength(reply === "generic 503" ? 6 : reply === "after retry" ? 2 : 1)
+          if (reply === "generic 503") {
+            expect(result.info).toMatchObject({ role: "assistant", error: { name: "APIError", data: {
+              statusCode: 503, isRetryable: true, message: "Service unavailable",
+            } } })
+            return
+          }
+          const error = { name: "UnknownError", data: { message: "ChatGPT refusal (HTTP 503) could not be verified; retry manually." } } as const
+          expect(result.info).toMatchObject({ role: "assistant", error })
+          const stored = (yield* sessions.messages({ sessionID: session.id })).find((message) => message.info.id === result.info.id)
+          expect(stored?.info.role === "assistant" && stored.info.error).toEqual(error)
+          if (reply === "untrusted path") expect(requests.map((req) => req.marker)).toEqual([null])
           return
         }
         expect(pause).toMatchObject({

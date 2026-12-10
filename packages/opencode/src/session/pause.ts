@@ -87,6 +87,9 @@ export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
 const CHATGPT_REFUSAL_PREFIX = "No routable ChatGPT account: "
 
+type RefusalError = { readonly name: string; readonly data?: unknown }
+type RefusalOptions = { readonly chatgpt: boolean; readonly attested?: MeridianRefusal.ChatgptPark }
+
 /*
  * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
  * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
@@ -102,27 +105,35 @@ export function switchParkReason(cause: string) {
 }
 
 /*
- * Meridian's "no routable account" refusal, found in an error as opencode recorded it, or undefined for any other
- * error. A refusal before the stream is an HTTP 429 whose body keeps every Meridian field; one inside the stream
- * reaches us through the Anthropic SDK with only its message, so the stable message prefix is the fallback match
+ * Meridian's "no routable account" refusal, found in an error as opencode recorded it. An unverified structured
+ * ChatGPT refusal is terminal without being a pause; unrelated errors return undefined. A refusal before the stream
+ * keeps every Meridian field in its HTTP body; one inside the stream reaches us through the Anthropic SDK with
+ * only its message, so the stable message prefix is the fallback match
  * and the incident is read from the message's "(incident inc_...)" token. Only fields of the expected type are
  * copied, because a malformed one would make the whole stored pause undecodable.
  */
-export function refusal(error: { name: string; data?: unknown }, options?: {
-  readonly chatgpt: boolean
-  readonly attested?: MeridianRefusal.ChatgptPark
-}): Refusal | undefined {
+export function refusal(error: RefusalError): Refusal | undefined
+export function refusal(error: RefusalError, options: RefusalOptions): Refusal | "unverified" | undefined
+export function refusal(error: RefusalError, options?: RefusalOptions): Refusal | "unverified" | undefined {
   const data = isRecord(error.data) ? error.data : {}
   const attested = options?.attested
-  if (options?.chatgpt && !attested && data.statusCode !== 429) return
+  if (options?.chatgpt && !attested && data.statusCode !== 429 && data.statusCode !== 503) return
   const parsed = [data.responseBody, data.message].flatMap((value) => {
     if (typeof value !== "string") return []
     const body = parseObject(value)
     const inner = body && isRecord(body.error) ? body.error : body
     return [{ value, inner }]
   })
-  // A structured GPT refusal must never fall back to the legacy code-only park after failed attestation.
-  if (options?.chatgpt && !attested && parsed.some(({ inner }) => inner && Object.hasOwn(inner, "route_refusal"))) return
+  if (options?.chatgpt && !attested) {
+    if (data.statusCode === 503) {
+      return parsed.some(({ inner }) => inner?.type === "overloaded_error" && inner.code === "chatgpt_route_unavailable")
+        ? "unverified"
+        : undefined
+    }
+    // No structured GPT refusal can fall back to the legacy code-only park after failed attestation.
+    const structured = parsed.filter(({ inner }) => inner && Object.hasOwn(inner, "route_refusal"))
+    if (structured.length) return structured.some(({ inner }) => inner?.code === REFUSAL_CODE) ? "unverified" : undefined
+  }
   const found = parsed.flatMap(({ value, inner }) => {
     if (inner && (inner.code === REFUSAL_CODE || startsWithPrefix(inner.message))) return [inner]
     const at = value.indexOf(REFUSAL_PREFIX)

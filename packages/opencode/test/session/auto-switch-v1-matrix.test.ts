@@ -344,7 +344,7 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
 )
 
 for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin", "pool unavailable"] as const) {
-  it.instance(`${cause === "missing response marker" ? "retries" : "parks"} for ${cause} without sending an alternate request`, () =>
+  it.instance(`${cause === "missing response marker" ? "surfaces a terminal error" : "parks"} for ${cause} without sending an alternate request`, () =>
     Effect.gen(function* () {
       const pinnedProfile = cause === "profile pin" ? "matrix-profile" : undefined
       const ctx = yield* setup({ claudeInputLimit: cause === "context-budget" ? 128 : undefined, pinnedProfile })
@@ -358,15 +358,19 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         ? new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema: { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }, retryCount: 0 })
         : undefined
 
-      if (cause === "missing response marker") ctx.fixture.enqueue("openai", "Retried on ChatGPT.")
+      if (cause === "missing response marker") ctx.fixture.enqueue("openai", "An unintended retry would answer this.")
       const result = yield* ctx.submit({ ...input, format })
       const pauses = yield* SessionPause.Service
       const pause = yield* pauses.get(ctx.sessionID)
       if (cause === "missing response marker") {
-        expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+        expectPosts(ctx.fixture, ["/v1/responses"])
         expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
         expect(pause).toBeUndefined()
-        expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Retried on ChatGPT." }))
+        const stored = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).find((message) => message.info.id === result.info.id)
+        expect(stored?.info.role === "assistant" && stored.info.error).toEqual({
+          name: "UnknownError",
+          data: { message: "ChatGPT refusal (HTTP 429) could not be verified; retry manually." },
+        })
         return
       }
       const [source] = expectPosts(ctx.fixture, ["/v1/responses"])
