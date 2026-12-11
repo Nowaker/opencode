@@ -252,6 +252,9 @@ const flakyPlugin = LayerNode.make({
 const BeforeTouch = Context.Reference("test/BeforeTouch", {
   defaultValue: () => Effect.void,
 })
+const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeChildren", {
+  defaultValue: () => () => Effect.void,
+})
 const heldTouch = LayerNode.make({
   service: Session.Service,
   layer: Layer.effect(
@@ -266,6 +269,10 @@ const heldTouch = LayerNode.make({
             yield* beforeTouch
             yield* real.touch(sessionID)
           }),
+        children: (sessionID) =>
+          Effect.flatMap(BeforeChildren, (beforeChildren) => beforeChildren(sessionID)).pipe(
+            Effect.andThen(real.children(sessionID)),
+          ),
       })
     }),
   ).pipe(Layer.provide(Session.node.implementation as Layer.Layer<Session.Service>)),
@@ -1420,6 +1427,77 @@ it.instance("unpausing a root whose own pause is already gone releases the subag
   }),
 )
 
+for (const change of ["unpause", "new timestamp", "new source"] as const) {
+  it.instance(`a tree pause does not propagate or announce its old pause after root ${change}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+      const other = yield* ctx.sessions.create({ parentID: root, title: "Independent hold" })
+      const reached = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      const propagating = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } }).pipe(
+        Effect.provideService(BeforeChildren, (id) =>
+          id === root ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed))) : Effect.void,
+        ),
+        Effect.forkChild,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the root pause did not reach the descendant read")
+      const original = yield* ctx.pauses.get(root)
+      if (!original) throw new Error("expected a committed root pause before propagation")
+      const independent = yield* ctx.prompt.pause({ sessionID: other.id, source: { kind: "tool", tool: "test" } })
+      const replacement: SessionPause.Info = {
+        ...original,
+        at: change === "new timestamp" ? original.at + 1 : original.at,
+        source: change === "new source" ? { kind: "api", client: "replacement" } : original.source,
+      }
+      if (change === "unpause") expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+      else yield* ctx.pauses.write(root, replacement)
+
+      yield* Deferred.succeed(proceed, undefined)
+      yield* Fiber.join(propagating)
+
+      expect(yield* ctx.pauses.get(root)).toEqual(change === "unpause" ? undefined : replacement)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+      expect(yield* ctx.pauses.get(other.id)).toEqual(independent.pause)
+      const messages = yield* ctx.sessions.messages({ sessionID: root })
+      const actions = messages.flatMap(({ parts }) =>
+        parts.flatMap((part) => (part.type === "text" && part.metadata?.pause ? [part.metadata.pause.action] : [])),
+      )
+      expect(actions).toEqual(change === "unpause" ? ["unpause"] : [])
+    }),
+  )
+}
+
+it.instance("a pause notice prepared before unpause is not written after it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: sessionID, title: "Child" })
+    const reached = yield* Deferred.make<void>()
+    const proceed = yield* Deferred.make<void>()
+    const pausing = yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } }).pipe(
+      Effect.provideService(BeforeChatMessage, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed)))),
+      Effect.forkChild,
+    )
+    yield* awaitWithTimeout(Deferred.await(reached), "the pause notice did not reach the chat.message hook")
+    const original = yield* ctx.pauses.get(sessionID)
+    expect(original?.source.kind).toBe("tui")
+    expect((yield* ctx.pauses.get(child.id))?.root).toBe(sessionID)
+
+    const released = yield* awaitWithTimeout(ctx.prompt.unpause({ sessionID }), "the hook blocked root unpause")
+    expect(released.changed).toBe(true)
+    yield* Deferred.succeed(proceed, undefined)
+    expect(yield* Fiber.join(pausing)).toEqual({ sessionID, pause: original, changed: true })
+
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    const messages = yield* ctx.sessions.messages({ sessionID })
+    expect(messages).toHaveLength(1)
+    expect(messages[0]?.parts[0]).toMatchObject({ type: "text", metadata: { pause: { action: "unpause" } } })
+  }),
+)
+
 it.instance(
   "a subagent paused through its parent waits at its step boundary, and the parent's unpause finishes both",
   () =>
@@ -2060,6 +2138,63 @@ const firstUser = (needle: string) => (hit: { body: Record<string, unknown> }) =
   const messages = Array.isArray(hit.body.messages) ? hit.body.messages : []
   return JSON.stringify(messages.find((msg) => msg?.role === "user") ?? "").includes(needle)
 }
+
+it.instance(
+  "a provider refusal parks an active grandchild through an idle parent, not historical descendants",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const neverStarted = yield* ctx.sessions.create({ parentID: root, title: "Never started" })
+      const settled = yield* ctx.sessions.create({ parentID: root, title: "Settled" })
+      const failed = yield* ctx.sessions.create({ parentID: root, title: "Failed" })
+      const active = yield* ctx.sessions.create({ parentID: neverStarted.id, title: "Active", permission: allowAll })
+      const note = path.join(ctx.directory, "child.txt")
+      yield* (yield* FSUtil.Service).writeWithDirs(note, "child input")
+      yield* ctx.llm.text("settled reply")
+      expect(answerTexts([yield* ctx.prompt.prompt(text(settled.id, "settle"))])).toEqual(["settled reply"])
+      yield* ctx.llm.error(400, { error: { type: "invalid_request_error", message: "invalid request" } })
+      const failure = yield* ctx.prompt.prompt(text(failed.id, "fail"))
+      expect(failure.info.role === "assistant" && failure.info.error?.name).toBe("APIError")
+
+      const tail = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(tail, undefined))
+      yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(tail))).tool("read", { filePath: note }))
+      const childInput = text(active.id, "active child work")
+      const childTurn = yield* ctx.prompt.prompt(childInput).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(ctx.llm.wait(3), "the grandchild did not reach its provider")
+
+      yield* ctx.llm.push(httpError(429, refusalBody))
+      yield* ctx.prompt.prompt(text(root, "root work"))
+      expect((yield* ctx.pauses.get(root))?.error?.code).toBe("no_routable_account")
+      expect((yield* ctx.pauses.get(active.id))?.root).toBe(root)
+      expect([...(yield* ctx.pauses.list()).keys()].sort()).toEqual([root, active.id].sort())
+
+      yield* ctx.llm.textMatch(firstUser("first admission"), "started while the root was parked")
+      const first = yield* ctx.prompt.prompt(text(neverStarted.id, "first admission"))
+      expect(answerTexts([first])).toEqual(["started while the root was parked"])
+      yield* Deferred.succeed(tail, undefined)
+      yield* pollWithTimeout(
+        ctx.pauses.get(active.id).pipe(Effect.map((pause) => pause?.waiter)),
+        "the active grandchild did not wait at its step boundary",
+        "10 seconds",
+      )
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID: active.id })).map(SessionPause.isDeferred)).toEqual([true])
+
+      yield* ctx.llm.textMatch(firstUser("root work"), "root recovered")
+      yield* ctx.llm.textMatch(firstUser("active child work"), "grandchild recovered")
+      yield* ctx.prompt.unpause({ sessionID: root })
+      const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: childInput.messageID })
+      expect(answerTexts([answer])).toEqual(["grandchild recovered"])
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID: active.id })).map((part) => part.state.status)).toEqual([
+        "completed",
+      ])
+      expect(yield* ctx.pauses.get(active.id)).toBeUndefined()
+    }),
+  { git: true },
+  60_000,
+)
 
 const resultParts = (messages: SessionV1.WithParts[]) =>
   messages.flatMap((msg) =>

@@ -374,6 +374,9 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
   message: Schema.String,
 }) {}
 
+class SupersededPauseNotice extends AdmissionRejected {}
+type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
+
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
@@ -982,7 +985,10 @@ const layer = Layer.effect(
       }
     })
 
-    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (input: PromptInput) {
+    const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
+      input: PromptInput,
+      expectedPause?: PauseIdentity,
+    ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
@@ -1387,64 +1393,72 @@ const layer = Layer.effect(
 
       return yield* live.guard(
         input.sessionID,
-        DatabaseTransaction.batch(
-          db,
-          Effect.gen(function* () {
-            yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
-            const current = yield* SessionArchive.admit(sessions, input)
-            yield* MessageHistoryState.assertWritable(current)
-            // A chat.message hook can replace IDs before the row and parts reach the projector.
-            yield* assertReferencedHistoryWritable({
+        Effect.gen(function* () {
+          yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
+          const current = yield* SessionArchive.admit(sessions, input)
+          yield* MessageHistoryState.assertWritable(current)
+          // A chat.message hook can replace IDs before the row and parts reach the projector.
+          yield* assertReferencedHistoryWritable({
+            sessionID: input.sessionID,
+            messageIDs: [admittedInfo.id, ...parts.map((part) => part.messageID)],
+            parts,
+          })
+          const destinations = new Set([admittedInfo.sessionID, ...parts.map((part) => part.sessionID)])
+          destinations.delete(input.sessionID)
+          for (const id of destinations) {
+            const destination = yield* sessions.requireExecutionHome(id)
+            yield* MessageHistoryState.assertWritable(destination)
+          }
+          if (routeGuard !== undefined && (
+            routeGuard === "invalid" || admittedInfo.sessionID !== current.id ||
+            !AutoSwitchAdmission.routeMatches(routeGuard, current.metadata)
+          )) return yield* new AdmissionRejected({ message: "Vibeterm inbox route park changed before admission" })
+          yield* revert.cleanup(current)
+          const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
+          const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
+          const escape = pause && liftedByRoute(pause, admittedInfo)
+          const cleared = pause && (!heldWhilePaused(input) || escape)
+            ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
+                .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+            : []
+          const pauseNotice =
+            input.noReply === true &&
+            MessageV2.isNotice(message) &&
+            parts.some((part) => part.type === "text" && part.metadata?.pause)
+          if (
+            !pauseNotice &&
+            (current.agent !== info.agent ||
+              current.model?.providerID !== info.model.providerID ||
+              current.model?.id !== info.model.modelID ||
+              (current.model?.variant === "default" ? undefined : current.model?.variant) !== info.model.variant)
+          ) {
+            yield* sessions.setAgentModel({
               sessionID: input.sessionID,
-              messageIDs: [admittedInfo.id, ...parts.map((part) => part.messageID)],
-              parts,
+              agent: info.agent,
+              model: {
+                id: info.model.modelID,
+                providerID: info.model.providerID,
+                variant: info.model.variant ?? "default",
+              },
+              time: info.time.created,
             })
-            const destinations = new Set([admittedInfo.sessionID, ...parts.map((part) => part.sessionID)])
-            destinations.delete(input.sessionID)
-            for (const id of destinations) {
-              const destination = yield* sessions.requireExecutionHome(id)
-              yield* MessageHistoryState.assertWritable(destination)
-            }
-            if (routeGuard !== undefined && (
-              routeGuard === "invalid" || admittedInfo.sessionID !== current.id ||
-              !AutoSwitchAdmission.routeMatches(routeGuard, current.metadata)
-            )) return yield* new AdmissionRejected({ message: "Vibeterm inbox route park changed before admission" })
-            yield* revert.cleanup(current)
-            const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
-            const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-            const escape = pause && liftedByRoute(pause, admittedInfo)
-            const cleared = pause && (!heldWhilePaused(input) || escape)
-              ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
-                  .pipe(Effect.catchTag("PauseChangedError", Effect.die))
-              : []
-            const pauseNotice =
-              input.noReply === true &&
-              MessageV2.isNotice(message) &&
-              parts.some((part) => part.type === "text" && part.metadata?.pause)
-            if (
-              !pauseNotice &&
-              (current.agent !== info.agent ||
-                current.model?.providerID !== info.model.providerID ||
-                current.model?.id !== info.model.modelID ||
-                (current.model?.variant === "default" ? undefined : current.model?.variant) !== info.model.variant)
-            ) {
-              yield* sessions.setAgentModel({
-                sessionID: input.sessionID,
-                agent: info.agent,
-                model: {
-                  id: info.model.modelID,
-                  providerID: info.model.providerID,
-                  variant: info.model.variant ?? "default",
-                },
-                time: info.time.created,
-              })
-            }
-            yield* sessions.createMessage(admittedInfo)
-            for (const part of parts) yield* sessions.updatePart(part)
-            const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
-            return { message, held, cleared }
-          }),
-        ).pipe(Effect.catchTag("SqlError", Effect.die)),
+          }
+          yield* sessions.createMessage(admittedInfo)
+          for (const part of parts) yield* sessions.updatePart(part)
+          const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          return { message, held, cleared }
+        }).pipe((write) =>
+          expectedPause
+            ? pauses.mutate(
+                { sessionID: input.sessionID, expectedPauseAt: expectedPause.at, expectedPauseSource: expectedPause.source },
+                () => write,
+              ).pipe(
+                Effect.catchTag("PauseChangedError", () =>
+                  Effect.fail(new SupersededPauseNotice({ message: "The pause no longer owns its notice" })),
+                ),
+              )
+            : DatabaseTransaction.batch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)),
+        ),
       )
     }, Effect.scoped)
 
@@ -1558,16 +1572,21 @@ const layer = Layer.effect(
         .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
         .pipe(Effect.orDie)
       const info = Option.isSome(latest) && latest.value.info.role === "user" ? latest.value.info : undefined
-      yield* prompt({
-        sessionID,
-        noReply: true,
-        ...(info && {
-          agent: info.agent,
-          model: { providerID: info.model.providerID, modelID: info.model.modelID },
-          variant: info.model.variant,
-        }),
-        parts: [{ type: "text", text, ignored: true, metadata: { pause } }],
-      }).pipe(
+      yield* prompt(
+        {
+          sessionID,
+          noReply: true,
+          ...(info && {
+            agent: info.agent,
+            model: { providerID: info.model.providerID, modelID: info.model.modelID },
+            variant: info.model.variant,
+          }),
+          parts: [{ type: "text", text, ignored: true, metadata: { pause } }],
+        },
+        undefined,
+        pause.action === "pause" ? pause : undefined,
+      ).pipe(
+        Effect.catchIf((error) => error instanceof SupersededPauseNotice, () => Effect.void),
         Effect.orDie,
         Effect.asVoid,
         /* The notice only records an action already committed. A failure writing it (a plugin's chat.message hook
@@ -1621,22 +1640,35 @@ const layer = Layer.effect(
         ...(error && { error }),
       }
       yield* pauses.write(input.sessionID, next)
-      for (const child of yield* descendants(input.sessionID)) {
-        if (yield* pauses.get(child.id)) continue
-        if (!(yield* canInheritPauseChange(child))) continue
-        const { error: _, ...inherited } = next
-        yield* pauses.write(child.id, {
-          ...inherited,
-          state: runs.has(child.id) ? "pending" : "paused",
-          root: input.sessionID,
-        })
-      }
-      yield* notice(
-        input.sessionID,
-        input.notice ??
-          SessionPause.noticeText({ action: "pause", source, at, reason: input.reason, parked: error !== undefined, preserved }),
-        { action: "pause", source, at },
-      )
+      const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
+      const { error: _, ...inherited } = next
+      yield* Effect.gen(function* () {
+        for (const { id } of yield* descendants(input.sessionID)) {
+          // A provider refusal holds live loops, not historical subagents or their future admissions. Still walk
+          // through idle children: a grandchild can own a live loop even after its parent finishes.
+          const run = runs.get(id)
+          if (error && (!run || run.drained)) continue
+          yield* live.guard(
+            id,
+            pauses.mutate(expected, () =>
+              Effect.gen(function* () {
+                // Release and inheritance use the same write lock: neither a changed root nor a separately paused
+                // child can race this write. The run may also have finished while the mutation waited for the lock.
+                const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
+                if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(child))) return
+                if (error && (!run || run.drained || runs.get(id) !== run)) return
+                yield* pauses.write(id, { ...inherited, state: runs.has(id) ? "pending" : "paused", root: input.sessionID })
+              }),
+            ),
+          )
+        }
+        yield* notice(
+          input.sessionID,
+          input.notice ??
+            SessionPause.noticeText({ action: "pause", source, at, reason: input.reason, parked: error !== undefined, preserved }),
+          { action: "pause", source, at },
+        )
+      }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
       return { sessionID: input.sessionID, pause: next, changed: true }
     })
 
@@ -1958,7 +1990,7 @@ const layer = Layer.effect(
       stoppedAt?: number,
     ) {
       return yield* pauses
-        .mutate({ sessionID, expectedPauseAt: pause.at }, (current) =>
+        .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
           current
             ? pauses
                 .write(sessionID, { ...current, state: "paused", ...(stoppedAt !== undefined && { stoppedAt }) })
@@ -2090,7 +2122,7 @@ const layer = Layer.effect(
     const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
       const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
       yield* pauses
-        .mutate({ sessionID, expectedPauseAt: pause.at }, (current) =>
+        .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
           current && current.waiter?.owner !== waiter.owner
             ? pauses.write(sessionID, { ...current, waiter })
             : Effect.void,
@@ -2259,9 +2291,14 @@ const layer = Layer.effect(
       return "continue" as const
     })
 
-    const prompt: Interface["prompt"] = Effect.fn("SessionPrompt.prompt")(function* (
+    const prompt: (
       input: PromptInput,
       admission?: Deferred.Deferred<void, AdmissionError>,
+      expectedPause?: PauseIdentity,
+    ) => ReturnType<Interface["prompt"]> = Effect.fn("SessionPrompt.prompt")(function* (
+      input: PromptInput,
+      admission?: Deferred.Deferred<void, AdmissionError>,
+      expectedPause?: PauseIdentity,
     ) {
       const messageID = input.messageID ?? MessageID.ascending()
       const key = `${input.sessionID}/${messageID}`
@@ -2276,7 +2313,7 @@ const layer = Layer.effect(
           if (Exit.isFailure(outcome)) return yield* Effect.failCause(outcome.cause)
         }
         yield* pending.done.await
-        const retry = prompt(input, admission)
+        const retry = prompt(input, admission, expectedPause)
         if (!admission) return yield* retry
         return yield* retry.pipe(Effect.mapError((error) => MachineProvenance.isExecutionError(error)
           ? MachineProvenance.afterAdmission(error)
@@ -2301,7 +2338,7 @@ const layer = Layer.effect(
           return replied.value
         }
         yield* SessionArchive.check(session, input)
-        return yield* admit({ ...input, messageID }, accepted)
+        return yield* admit({ ...input, messageID }, accepted, expectedPause)
       }).pipe(
         Effect.onExit((exit) =>
           Effect.gen(function* () {
@@ -2363,8 +2400,12 @@ const layer = Layer.effect(
         .pipe(Effect.orDie)
     })
 
-    const admit = Effect.fnUntraced(function* (input: PromptInput, admission: Deferred.Deferred<void, AdmissionError>) {
-      const { message, held, cleared } = yield* createUserMessage(input)
+    const admit = Effect.fnUntraced(function* (
+      input: PromptInput,
+      admission: Deferred.Deferred<void, AdmissionError>,
+      expectedPause?: PauseIdentity,
+    ) {
+      const { message, held, cleared } = yield* createUserMessage(input, expectedPause)
       yield* Deferred.succeed(admission, undefined)
       if (cleared.length > 0) {
         const released = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
