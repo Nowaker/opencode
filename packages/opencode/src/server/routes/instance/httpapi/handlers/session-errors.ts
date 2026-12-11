@@ -7,6 +7,7 @@ import { SessionArchive } from "@/session/archive"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionPause } from "@/session/pause"
 import { MachineProvenance } from "@/session/machine-provenance"
+import { SessionPrompt } from "@/session/prompt"
 import * as ApiError from "../errors"
 
 export function mapExecutionHome<A, E, R>(self: Effect.Effect<A, E | MachineProvenance.ExecutionError, R>) {
@@ -135,6 +136,11 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
         if (error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission)
           return new HttpApiError.InternalServerError({})
         if (MachineProvenance.isExecutionError(error)) return executionConflict(error)
+        if (error instanceof SessionPrompt.AdmissionRejected)
+          return new ApiError.PromptAdmissionError({
+            name: "PromptAdmissionError",
+            data: { message: error.message, possiblyAccepted: false },
+          })
         return new HttpApiError.BadRequest({})
       }),
     )

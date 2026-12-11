@@ -423,6 +423,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(Schema.Boolean, "200"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,
@@ -491,6 +492,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(SessionV1.WithParts, "Created message"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,
@@ -535,6 +537,7 @@ export const SessionApi = HttpApi.make("session")
           success: described(SessionV1.WithParts, "Created message"),
           error: [
             HttpApiError.BadRequest,
+            PromptAdmissionError,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
             OwnerSealedError,

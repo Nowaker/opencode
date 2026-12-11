@@ -400,6 +400,32 @@ The `tool.deferral` hook runs once per tool for every request, built-in, plugin 
 
 For `@ai-sdk/openai` and `@ai-sdk/anthropic`, every callable tool marked deferred for that SDK remains visible in a compact name-and-description catalog on each request. Agent permissions, session permissions and the user's disabled tools are applied before catalog construction. The catalog uses the provider's active tool set, excluding internal repair handlers. Each description uses its first paragraph, normalized to one line and limited to 240 characters; all remaining names are included. The catalog contains metadata only and directs the model to `tool_search` for the calling schema. It is appended after plugin system and parameter transforms, through system messages or OpenAI OAuth instructions. Tools exposed directly retain their full schemas and do not appear in this catalog. No catalog is added when no tool is deferred for the active SDK.
 
+### Refuse a prompt
+
+A `chat.message` hook runs before the prompt is stored. To refuse that one prompt, throw an error with its own property `promptRefusal: true` and a `message` written for the person who sent it:
+
+```ts title=".opencode/plugins/refuse.ts"
+import type { Plugin } from "@opencode-ai/plugin"
+import { writeFile } from "node:fs/promises"
+
+export const Refuse: Plugin = async ({ directory }) => ({
+  "chat.message": async (input) => {
+    const failed = await writeFile(`${directory}/.claim-${input.sessionID}`, String(Date.now())).then(
+      () => undefined,
+      (error: NodeJS.ErrnoException) => error,
+    )
+    if (failed)
+      throw Object.assign(new Error(`prompt not sent: ${failed.code} writing continuation claim`), {
+        promptRefusal: true,
+      })
+  },
+})
+```
+
+The prompt is not stored and no turn starts. `POST /session/:id/prompt_async`, `POST /session/:id/message`, `POST /session/:id/command` and `POST /session/:id/init` answer `400` with `{ "name": "PromptAdmissionError", "data": { "message": "<your message>", "possiblyAccepted": false } }`, and no `session.error` event is published. The TUI puts the prompt, attachments included, back in the composer and shows the message. Nothing about the session changes, so the next prompt goes through the hook again.
+
+Any other error a `chat.message` hook throws also keeps the prompt from being stored, but it is reported as an unexpected server error.
+
 ### Compaction hooks
 
 Customize the context included when a session is compacted:
