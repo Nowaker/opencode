@@ -72,6 +72,7 @@ async function fixture() {
         OPENCODE_TEST_HOME: tmp.path,
         OPENCODE_TEST_MANAGED_CONFIG_DIR: path.join(tmp.path, "managed"),
         OPENCODE_DISABLE_MODELS_FETCH: "1",
+        npm_config_offline: "true",
         VIBETERM_MACHINE_ID: "admission-fixture",
       },
       stdout: "pipe",
