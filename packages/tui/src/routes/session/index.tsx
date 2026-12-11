@@ -22,6 +22,7 @@ import { useRoute, useRouteData } from "../../context/route"
 import { useProject } from "../../context/project"
 import { useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
+import { HistoryErrorRow } from "./history-error"
 import { BashBackgroundAction } from "./bash-background-action"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
@@ -674,6 +675,17 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     return value && value.count > 0 ? value : undefined
   })
 
+  const historyError = () => sync.data.history_error[route.sessionID]
+  const [retryingHistory, setRetryingHistory] = createSignal(false)
+  function retryHistory() {
+    if (retryingHistory()) return
+    setRetryingHistory(true)
+    void sync.session
+      .sync(route.sessionID)
+      .catch((error: unknown) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }))
+      .finally(() => setRetryingHistory(false))
+  }
+
   // Loading into the gap above the viewport would slide the transcript under a
   // fixed scrollTop, so the first visible block is put back on the row it was
   // on. The scroll position is set, not adjusted, so another layout listener
@@ -1265,6 +1277,13 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       run: () => void loadHidden("all"),
     },
     {
+      title: "Retry loading the session history",
+      value: "session.history.retry",
+      category: "Session",
+      enabled: historyError() !== undefined,
+      run: retryHistory,
+    },
+    {
       title: "Next message",
       value: "session.message.next",
       category: "Session",
@@ -1689,6 +1708,11 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                 scrollAcceleration={scrollAcceleration()}
               >
                 <box height={TuiLayout.Session.logPaddingTop} />
+                <Show when={historyError()}>
+                  {(error) => (
+                    <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />
+                  )}
+                </Show>
                 <For each={messages()}>
                   {(message, index) => (
                     <>
@@ -3661,10 +3685,16 @@ function Task(props: ToolProps) {
   const { navigate } = useRoute()
   const sync = useSync()
   const dialog = useDialog()
+  const toast = useToast()
 
   onMount(() => {
     const sessionID = stringValue(props.metadata.sessionId)
-    if (sessionID && !sync.data.message[sessionID]?.length) void sync.session.sync(sessionID)
+    if (sessionID && !sync.data.message[sessionID]?.length)
+      void sync.session
+        .sync(sessionID)
+        .catch((error: unknown) =>
+          toast.show({ message: `Subagent ${sessionID} not loaded: ${errorMessage(error)}`, variant: "error" }),
+        )
   })
 
   const sessionID = createMemo(() => stringValue(props.metadata.sessionId))

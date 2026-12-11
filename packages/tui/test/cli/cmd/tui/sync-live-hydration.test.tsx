@@ -283,3 +283,71 @@ test("a message removed during hydration does not regain stale parts", async () 
     app.renderer.destroy()
   }
 })
+
+const rejected = { name: "BadRequest", data: { message: 'Missing key\n  at [1]["parts"][1]["state"]["time"]', kind: "Body" } }
+
+test("a rejected history read keeps visible history and records the error until a retry loads it", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+
+  let reads = 0
+  const { app, emit, sync } = await mount((url) => {
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) {
+      reads++
+      if (reads === 1) return json(rejected, { status: 400 })
+      return json([{ info: assistant, parts: [{ id: partID, sessionID, messageID, type: "text", text: "loaded" }] }])
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    return undefined
+  }, tmp.path)
+
+  try {
+    emit(global({ id: "evt_message", type: "message.updated", properties: { sessionID, info: assistant } }))
+    emit(
+      global({
+        id: "evt_part",
+        type: "message.part.updated",
+        properties: { sessionID, time: 1, part: { id: partID, sessionID, messageID, type: "text", text: "visible" } },
+      }),
+    )
+    await wait(() => sync.data.part[messageID]?.[0]?.type === "text")
+
+    await sync.session.sync(sessionID)
+
+    expect(sync.data.message[sessionID]?.map((message) => message.id)).toEqual([messageID])
+    expect(sync.data.part[messageID][0]).toMatchObject({ text: "visible" })
+    expect(sync.session.get(sessionID)?.title).toBe("race")
+    expect(sync.data.history_error[sessionID]).toContain("Missing key")
+
+    await sync.session.sync(sessionID)
+
+    expect(reads).toBe(2)
+    expect(sync.data.history_error[sessionID]).toBeUndefined()
+    expect(sync.data.part[messageID][0]).toMatchObject({ text: "loaded" })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("an unreachable history read keeps the session and records the error", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+
+  const { app, sync } = await mount((url) => {
+    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}/message`) return Promise.reject(new Error("connection reset"))
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+    return undefined
+  }, tmp.path)
+
+  try {
+    await sync.session.sync(sessionID)
+
+    expect(sync.session.get(sessionID)?.title).toBe("race")
+    expect(sync.data.history_error[sessionID]).toContain("connection reset")
+    expect(sync.data.message[sessionID]).toBeUndefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})

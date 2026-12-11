@@ -33,6 +33,7 @@ import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
+import { errorMessage } from "../util/error"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -120,6 +121,10 @@ export const {
       hidden: {
         [sessionID: string]: HiddenMessages
       }
+      // Why the last history read of a session failed; cleared by the next one that succeeds.
+      history_error: {
+        [sessionID: string]: string
+      }
       lsp: LspStatus[]
       mcp: {
         [key: string]: McpStatus
@@ -155,6 +160,7 @@ export const {
       message: {},
       part: {},
       hidden: {},
+      history_error: {},
       lsp: [],
       mcp: {},
       mcp_resource: {},
@@ -663,25 +669,33 @@ export const {
               sdk.client.session.todo({ sessionID }),
               sdk.client.session.diff({ sessionID }),
             ])
+            const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
-            const cropped = total > (messages.data?.length ?? 0)
+            const cropped = history !== undefined && total > history.length
             const first =
               cropped && keepFirstPrompt()
                 ? await sdk.client.session.messages({ sessionID, limit: 1, order: "asc" })
                 : undefined
             const oldest = first?.data?.[0]
             const pinned =
-              oldest?.info.role === "user" &&
-              !(messages.data ?? []).some((message) => message.info.id === oldest.info.id)
+              oldest?.info.role === "user" && !(history ?? []).some((message) => message.info.id === oldest.info.id)
                 ? oldest
                 : undefined
-            const loaded = [...(pinned ? [pinned] : []), ...(messages.data ?? [])]
+            const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
             setStore(
               produce((draft) => {
                 const match = search(draft.session, sessionID, (s) => s.id)
                 if (match.found) draft.session[match.index] = session.data!
                 if (!match.found) draft.session.splice(match.index, 0, session.data!)
                 draft.todo[sessionID] = todo.data ?? []
+                draft.session_diff[sessionID] = diff.data ?? []
+                // A failed read leaves the transcript as the live events drew it: drawing it as
+                // empty would show a session with history as one without.
+                if (!history) {
+                  draft.history_error[sessionID] = errorMessage(messages.error)
+                  return
+                }
+                delete draft.history_error[sessionID]
                 const currentMessages = draft.message[sessionID] ?? []
                 const infos = loaded.flatMap((message) => {
                   if (!tracker.messages.has(message.info.id)) return [message.info]
@@ -733,10 +747,9 @@ export const {
                 }
                 for (const message of removed) delete draft.part[message.id]
                 draft.message[sessionID] = visible
-                draft.session_diff[sessionID] = diff.data ?? []
               }),
             )
-            fullSyncedSessions.add(sessionID)
+            if (history) fullSyncedSessions.add(sessionID)
           })().finally(() => {
             syncingSessions.delete(sessionID)
             hydratingSessions.delete(sessionID)

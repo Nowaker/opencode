@@ -69,6 +69,10 @@ A prompt sent while a turn is running waits, marked **QUEUED**, until the turn r
 
 A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Click it and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
 
+### When session history does not load
+
+If the first history read for an open session fails, the transcript shows **History did not load** and the error instead of clearing messages already on screen. Click **retry** in the error row or choose **Retry loading the session history** in the command palette. Retrying reads history without sending your draft, starting a turn, or unpausing the session.
+
 ### Delivery provenance
 
 A prompt that another session or tool delivered, such as a Vibeterm `vibeterm_prompt_session` message, starts with a short `[vibeterm_metadata]` block naming the sender. The model reads only that short block. The full record of the delivery can travel with the prompt as metadata on its text part, `metadata.vibeterm = { schema: 1, provenance: { block, entries, displayText?, modelText } }`, and that metadata is never sent to the model. `modelText` is the exact text the record was written for. A TUI plugin sends the record with `api.prompt.deliver({ sessionID, text, metadata })` when `api.prompt.deliveryMetadata` is `true`; a prompt sent over the server API carries it as its text part's `metadata`.
