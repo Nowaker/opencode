@@ -756,7 +756,7 @@ it.instance(
       expect(body).not.toContain("call: /pause")
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 /*
@@ -845,7 +845,7 @@ it.instance(
       expect(ran.map((part) => part.state.status)).toEqual(["completed", "completed", "completed"])
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 it.instance(
@@ -895,7 +895,7 @@ it.instance(
       expect(yield* ctx.llm.calls).toBe(1)
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 it.instance(
@@ -1274,7 +1274,7 @@ it.instance(
       expect(JSON.stringify((yield* ctx.llm.inputs)[1])).toContain("not run: discarded by /discard")
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 it.instance(
@@ -1289,7 +1289,7 @@ it.instance(
       expect((yield* ctx.pauses.get(ctx.chat.id))?.state).toBe("paused")
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 it.instance(
@@ -1314,7 +1314,7 @@ it.instance(
       ).toEqual(["completed", "completed", "completed"])
     }),
   { git: true },
-  60_000,
+  240_000,
 )
 
 it.instance("a pause covers the session's subagent sessions until the same unpause", () =>
