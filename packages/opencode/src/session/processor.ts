@@ -1248,7 +1248,7 @@ const layer = Layer.effect(
       })
 
       const refusalFor = (e: unknown, parsed: ReturnType<typeof parse>) => {
-        if (MeridianRefusal.isUnverifiedChatgptQuota(e)) return "unverified" as const
+        if (MeridianRefusal.isUnverifiedChatgptRefusal(e)) return "unverified" as const
         return SessionPause.refusal(parsed, {
           chatgpt: MeridianRouting.routeProvider(input.model.providerID) === "chatgpt",
           // The SDK wrapper counts HTTP calls within a stream; the processor also retries whole streams.

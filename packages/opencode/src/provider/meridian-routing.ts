@@ -229,21 +229,23 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
         throw error
       }
       const proxy = managedProxy ? response.headers.get("x-meridian-proxy") : undefined
-      if (
-        !requestID || requests !== 1 || body?.model !== transport.wireModel ||
-        (status !== 429 && (transport.type !== "chatgpt" || status !== 503)) ||
-        !isJSONResponse(response, endpoint, status) ||
-        (managedProxy && (response.headers.get("x-meridian-proxy-impl") !== "vibeterm" ||
-          !proxy || response.headers.get("x-vibeterm-route-refusal-verified") !== proxy))
-      ) {
-        return response
-      }
-
-      const request = { requestID, wireModel: transport.wireModel }
-      const error = transport.type === "claude"
-        ? await MeridianRefusal.attest(response, { ...request, type: "claude", variant: effort }, false)
-        : effort && await MeridianRefusal.attest(response, { ...request, type: "chatgpt", variant: effort }, managedProxy)
-      if (!error || (transport.type === "chatgpt" && (requests !== 1 || init?.signal?.aborted))) return response
+      const canAttest = requests === 1 && body?.model === transport.wireModel &&
+        (status === 429 || (transport.type === "chatgpt" && status === 503)) &&
+        isJSONResponse(response, endpoint, status) &&
+        (!managedProxy || (response.headers.get("x-meridian-proxy-impl") === "vibeterm" &&
+          proxy && response.headers.get("x-vibeterm-route-refusal-verified") === proxy))
+      const attested = requestID && canAttest
+        ? transport.type === "claude"
+          ? await MeridianRefusal.attest(response, { requestID, wireModel: transport.wireModel, type: "claude", variant: effort }, false)
+          : effort && await MeridianRefusal.attest(response, { requestID, wireModel: transport.wireModel, type: "chatgpt", variant: effort }, managedProxy)
+        : undefined
+      if (transport.type === "chatgpt" && init?.signal?.aborted) return response
+      // An exact opted-in GPT response can deny replay without meeting the stricter requirements to authorize parking.
+      const error = (transport.type === "claude" || requests === 1 ? attested : undefined) ||
+        (transport.type === "chatgpt" && requestID && !response.redirected && response.url === endpoint.href
+          ? MeridianRefusal.unverifiedMarkedChatgptRefusal(response)
+          : undefined)
+      if (!error) return response
       await response.body?.cancel()
       throw error
     }

@@ -33,7 +33,10 @@ describe("MeridianRouting.routeProvider", () => {
 })
 
 const managedAlias = "http://meridian-proxy.localhost:3450/v1"
-for (const reply of ["503 refusal", "429 refusal", "without proxy witness", "old proxy", "old proxy 429", "nested proxy witness", "wrong port", "wrong host"] as const) {
+for (const reply of [
+  "503 refusal", "429 refusal", "without proxy witness", "old proxy", "old proxy 429", "nested proxy witness",
+  "non-JSON content type", "later dispatch", "pinned request", "wrong port", "wrong host",
+] as const) {
   test(`implicit ChatGPT capture is park-only at the managed proxy: ${reply}`, async () => {
     const gpt = {
       providerID: ProviderV2.ID.make("openai"),
@@ -51,13 +54,15 @@ for (const reply of ["503 refusal", "429 refusal", "without proxy witness", "old
     if (!candidate) throw new Error("Expected the managed Responses route to be captured")
     const send = MeridianRouting.wrapFetch(async (_input, init) => {
       const sent = new Headers(init?.headers)
-      expect(sent.get(MeridianRefusal.header)).toBe("1")
+      expect(sent.get(MeridianRefusal.header)).toBe(reply === "pinned request" ? null : "1")
       const headers = new Headers({ [MeridianRefusal.header]: "1" })
       headers.set("x-meridian-proxy", "outer")
       if (reply !== "without proxy witness") headers.set("x-meridian-proxy-impl", "vibeterm")
-      if (reply === "503 refusal" || reply === "429 refusal" || reply === "without proxy witness")
+      if (reply === "503 refusal" || reply === "429 refusal" || reply === "without proxy witness" ||
+        reply === "non-JSON content type" || reply === "later dispatch" || reply === "pinned request")
         headers.set("x-vibeterm-route-refusal-verified", "outer")
       if (reply === "nested proxy witness") headers.set("x-vibeterm-route-refusal-verified", "inner")
+      if (reply === "non-JSON content type") headers.set("content-type", "text/plain")
       const quota = reply === "429 refusal" || reply === "old proxy 429"
       const response = Response.json({ error: {
         type: quota ? "rate_limit_error" : "overloaded_error",
@@ -71,13 +76,20 @@ for (const reply of ["503 refusal", "429 refusal", "without proxy witness", "old
       } }, { status: quota ? 429 : 503, headers })
       return Object.defineProperty(response, "url", { value: endpoint })
     }, candidate)
-    const result = await send(endpoint, {
+    const init = {
       method: "POST",
       body: JSON.stringify({ model: "gpt-wire", reasoning: { effort: "medium" } }),
-    }).catch((error: unknown) => error)
+      headers: reply === "pinned request" ? { "x-meridian-profile": "pinned" } : undefined,
+    }
+    if (reply === "later dispatch") {
+      const first = await send(endpoint, init).catch((error: unknown) => error)
+      expect(MeridianRefusal.chatgptParkOf(first)?.route).toEqual({ endpoint, model: "gpt-wire", effort: "medium" })
+    }
+    const result = await send(endpoint, init).catch((error: unknown) => error)
     expect(MeridianRouting.refusalOf(result)).toBeUndefined()
     if (reply !== "503 refusal" && reply !== "429 refusal") {
-      expect(result).toBeInstanceOf(Response)
+      if (reply === "pinned request") expect(result).toBeInstanceOf(Response)
+      else expect(MeridianRefusal.isUnverifiedChatgptRefusal(result)).toBe(true)
       expect(MeridianRefusal.chatgptParkOf(result)).toBeUndefined()
       return
     }

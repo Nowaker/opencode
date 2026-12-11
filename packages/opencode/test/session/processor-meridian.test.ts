@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { APICallError, tool } from "ai"
 import { Clock, Effect, Fiber, Layer, Stream } from "effect"
 import { z } from "zod"
@@ -333,6 +333,87 @@ for (const reply of [
       }), { config: { ...options.config, snapshot: false, compaction: { auto: false } } }).pipe(
         Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: new URL(reply === "untrusted path" ? "/other/profiles/route-availability" : "/profiles/route-availability", server.url).href,
+        }),
+      )
+    }),
+  )
+}
+
+for (const reply of [
+  "stops on marked overflow", "stops on marked overflow without a managed proxy witness", "stops on marked 429 overflow",
+  "compacts on unmarked overflow", "retries ordinary unmarked 503",
+] as const) {
+  owner.live(`the owning prompt loop ${reply} on an exact GPT transport`, () =>
+    Effect.gen(function* () {
+      const managed = reply === "stops on marked overflow without a managed proxy witness"
+      const status = reply === "stops on marked 429 overflow" ? 429 : 503
+      const base = new URL(managed ? "http://meridian-proxy.localhost:3450" : "https://meridian.test")
+      const endpoint = new URL("/v1/responses", base).href
+      const posts: { readonly id: string | null; readonly marker: string | null; readonly body: unknown }[] = []
+      const respond = async (...[input, init]: Parameters<typeof fetch>): Promise<Response> => {
+        const request = new Request(input, init)
+        if (request.method === "GET" && request.url === new URL("/v1/models", base).href) {
+          return Response.json({ data: [{ id: wireChatgpt }] })
+        }
+        if (request.method !== "POST" || request.url !== endpoint) throw new Error(`Unexpected fetch: ${request.method} ${request.url}`)
+        const id = request.headers.get("x-request-id")
+        posts.push({ id, marker: request.headers.get("x-meridian-route-refusal"), body: await request.json() })
+        const headers = new Headers({ "retry-after-ms": "1" })
+        const ordinary = reply === "retries ordinary unmarked 503"
+        if (!ordinary && posts.length > 1) return Response.json({ error: { message: "End the compaction attempt" } }, { status: 400 })
+        if (reply.startsWith("stops")) headers.set("x-meridian-route-refusal", "1")
+        const error = ordinary
+          ? { type: "overloaded_error", code: null, message: "Service unavailable" }
+          : { type: "invalid_request_error", code: "context_length_exceeded", message: "Private provider detail", request_id: id }
+        const response = Response.json({ error }, { status, headers })
+        return Object.defineProperty(response, "url", { value: endpoint })
+      }
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(globalThis, "fetch").mockImplementation(Object.assign(respond, {
+          preconnect: () => { throw new Error("Unexpected preconnect in the in-process wire fixture") },
+        }))),
+        (fetch) => Effect.sync(() => fetch.mockRestore()),
+      )
+      const options = fixture(base, chatgpt, "medium")
+      yield* provideTmpdirInstance(() => Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompts = yield* SessionPrompt.Service
+        const pauses = yield* SessionPause.Service
+        const session = yield* sessions.create({ title: "ChatGPT overflow ownership" })
+        const result = yield* prompts.prompt({
+          sessionID: session.id,
+          agent: "build",
+          model: chatgpt,
+          variant: "high",
+          parts: [{ type: "text", text: "Answer on this route" }],
+        })
+        const messages = yield* sessions.messages({ sessionID: session.id })
+        const compactions = messages.flatMap((message) => message.parts.filter((part) => part.type === "compaction"))
+        expect(posts[0]).toEqual({
+          id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/),
+          marker: "1",
+          body: expect.objectContaining({ model: wireChatgpt, reasoning: expect.objectContaining({ effort: "medium" }) }),
+        })
+        expect(yield* pauses.get(session.id)).toBeUndefined()
+        if (reply === "compacts on unmarked overflow") {
+          expect(compactions).toEqual([expect.objectContaining({ auto: true, overflow: true })])
+          expect(posts).toHaveLength(2)
+          return
+        }
+        expect(compactions).toEqual([])
+        if (reply === "retries ordinary unmarked 503") {
+          expect(posts).toHaveLength(6)
+          expect(result.info).toMatchObject({ role: "assistant", error: { name: "APIError", data: { statusCode: 503, isRetryable: true } } })
+          return
+        }
+        expect(posts).toHaveLength(1)
+        const error = { name: "UnknownError", data: { message: `ChatGPT refusal (HTTP ${status}) could not be verified; retry manually.` } } as const
+        expect(result.info).toMatchObject({ role: "assistant", ...chatgpt, error })
+        const stored = messages.find((message) => message.info.id === result.info.id)
+        expect(stored?.info.role === "assistant" && stored.info.error).toEqual(error)
+      }), { config: { ...options.config, snapshot: false, compaction: { auto: true } } }).pipe(
+        Effect.provideService(MeridianRouting.Trust, {
+          chatgptAvailabilityURL: managed ? undefined : new URL("/profiles/route-availability", base).href,
         }),
       )
     }),

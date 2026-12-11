@@ -89,14 +89,14 @@ export function chatgptParkOf(error: unknown) {
   return error instanceof AttestedError ? error.park : undefined
 }
 
-class UnverifiedChatgptQuota extends APICallError {
-  constructor(url: string) {
-    super({ message: "Unverified ChatGPT route refusal", url, statusCode: 429, requestBodyValues: undefined, isRetryable: false })
+class UnverifiedChatgptRefusal extends APICallError {
+  constructor(url: string, statusCode: 429 | 503) {
+    super({ message: "Unverified ChatGPT route refusal", url, statusCode, requestBodyValues: undefined, isRetryable: false })
   }
 }
 
-export function isUnverifiedChatgptQuota(error: unknown) {
-  return error instanceof UnverifiedChatgptQuota
+export function isUnverifiedChatgptRefusal(error: unknown) {
+  return error instanceof UnverifiedChatgptRefusal
 }
 
 // The SDK drops the sent headers. An exact echo of the opt-in ID is enough to deny legacy parking, never to grant proof.
@@ -106,7 +106,14 @@ export async function unmarkedChatgptQuota(response: Response, requestID: string
   if (!decoded) return
   const inner = "error" in decoded ? decoded.error : decoded
   if (inner.request_id === requestID && !Object.hasOwn(inner, "route_refusal")) {
-    return new UnverifiedChatgptQuota(response.url)
+    return new UnverifiedChatgptRefusal(response.url, 429)
+  }
+}
+
+export function unverifiedMarkedChatgptRefusal(response: Response) {
+  const status = response.status
+  if ((status === 429 || status === 503) && response.headers.get(header) === "1") {
+    return new UnverifiedChatgptRefusal(response.url, status)
   }
 }
 
