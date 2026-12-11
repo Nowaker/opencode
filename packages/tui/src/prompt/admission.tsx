@@ -7,6 +7,7 @@ import { errorMessage } from "../util/error"
 import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { archiveError } from "./archive"
+import { executionHomeDivergence, type ExecutionHomeDivergence } from "./execution-home"
 import type { TuiComposerAdmissionRequest } from "@opencode-ai/plugin/tui"
 
 /*
@@ -42,6 +43,10 @@ export type Admission<Body> = {
   slow: boolean
   error?: string
   archive?: SessionArchive.Details
+  /** The engine refused it because sending here would make the session's history diverge from its execution home. */
+  divergence?: ExecutionHomeDivergence
+  /** Sent by a person's own gesture in this composer. It changes only what a refusal tells them, never admission. */
+  typed?: boolean
   /**
    * Sent past the composer by `api.prompt.deliver`. Its sender looks the message up by ID and sends again with the
    * same IDs, so a delivery that is not known to be stored is dropped here rather than handed back to the composer.
@@ -55,7 +60,7 @@ export type Admission<Body> = {
 
 export type AdmissionSend =
   | { type: "ok" }
-  | { type: "rejected"; message: string; archive?: SessionArchive.Details }
+  | { type: "rejected"; message: string; archive?: SessionArchive.Details; divergence?: ExecutionHomeDivergence }
   | { type: "ambiguous"; message: string }
 
 export type AdmissionLookup =
@@ -103,9 +108,13 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     const result = await io.send(entry.body)
     if (!find(messageID)) return
     if (result.type === "ok") return remove(messageID)
-    if (result.type === "rejected" && result.archive) {
+    // Both refusals are the server's final answer, so the message is not looked up. A delivery's sender finds it
+    // missing by ID and reports it.
+    if (result.type === "rejected" && (result.archive || result.divergence)) {
       if (entry.delivery) return remove(messageID)
-      return update(messageID, { state: "rejected", error: result.message, archive: result.archive })
+      return update(messageID, {
+        state: "rejected", error: result.message, archive: result.archive, divergence: result.divergence,
+      })
     }
     await reconcile(messageID, result)
   }
@@ -149,7 +158,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (!sessionID) return store.entries
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
-    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim">) {
+    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">) {
       if (find(entry.messageID)) return
       setStore(
         produce((draft) => {
@@ -198,6 +207,8 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         const message = errorMessage(result.error)
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, archive }
+        const divergence = executionHomeDivergence(result.error)
+        if (divergence) return { type: "rejected", message, divergence }
         // A gateway error or a missing response says nothing about whether the
         // server stored the prompt; any other status is the server's own answer.
         const status = result.response?.status

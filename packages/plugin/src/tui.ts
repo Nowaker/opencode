@@ -40,6 +40,7 @@ export type {
   TuiComposerDeliverRequest,
   TuiComposerDeliverResult,
   TuiComposerDraft,
+  TuiComposerExecutionHomeRefusal,
   TuiComposerGuard,
   TuiComposerResult,
   TuiComposerSeal,

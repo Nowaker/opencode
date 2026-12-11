@@ -64,6 +64,10 @@ valid same-session record by `(at, executionId, machineId)`; new fork sessions
 do not inherit it. This uses existing JSON storage, not migrations, triggers,
 historical backfills, or writes on streamed deltas.
 
+The v1 engine uses that record to prevent divergent session histories. A valid transfer home takes precedence over a transfer replica marker, which takes precedence over the session's own `lastExecution`. An absent or malformed execution record, or one bound to a different session, does not identify a home. Duplicate authority keys are ambiguous and refuse admission. A typed prompt, SDK call, or automatic wake cannot start a turn on a copy that lives elsewhere; a rejected prompt writes no message or part.
+
+The v1 HTTP API returns `409` with `{ code: "execution-home-elsewhere", sessionId, machineId, machine, hostname, message }` (`machine` and `hostname` may be `null`) or `{ code: "ambiguous-session-authority", sessionId, message }` when no single authority can be trusted. These codes mean the request was refused before admission. If the home changes after input was stored, the synchronous request returns `500` instead; `prompt_async` keeps its admission acknowledgement and reports the later failure as a session event. The interactive composer restores definitively refused input and shows how to move the session with `vt-transfer-session <id>`. TUI plugins can subscribe with `api.prompt.onExecutionHomeRefusal` to receive the structured refusal, original outbound parts and a snapshot of the restored composer. The hook observes a refusal; it neither sends the prompt nor moves the session.
+
 ### Installation
 
 ```bash

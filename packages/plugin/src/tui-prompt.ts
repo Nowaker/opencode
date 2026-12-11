@@ -1,4 +1,11 @@
-import type { AgentPartInput, FilePartInput, TextPartInput } from "@opencode-ai/sdk/v2"
+import type {
+  AgentPartInput,
+  AmbiguousSessionAuthorityError,
+  ExecutionHomeElsewhereError,
+  FilePartInput,
+  SubtaskPartInput,
+  TextPartInput,
+} from "@opencode-ai/sdk/v2"
 import type { TuiPromptInfo } from "./tui.js"
 
 export type TuiComposerSnapshot = {
@@ -46,6 +53,20 @@ export type TuiComposerDraft = Pick<TuiComposerSnapshot, "generation" | "revisio
   parts: TuiPromptInfo["parts"]
   /** Null when the composer cannot report its caret. Moving the caret does not advance `revision`. */
   caret: TuiComposerCaret | null
+}
+
+export type TuiComposerExecutionHomeRefusal = {
+  readonly refusal: ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+  readonly messageID: string
+  readonly kind: "prompt" | "command" | "shell"
+  /** Original outbound parts, including expanded paste text, attachments and any assigned part IDs. */
+  readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
+  /** The original editable prompt, before expansion and before any merge with newer input. */
+  readonly draft: TuiPromptInfo
+  /** The composer after restoring the rejected draft. Recheck it before acting on the draft. */
+  readonly snapshot: TuiComposerSnapshot
+  /** `merged` preserves newer input; never clear that composer as a whole after forwarding the rejected prompt. */
+  readonly restored: "restored" | "merged" | "present"
 }
 
 type TuiComposerTypingContext = {
@@ -220,6 +241,8 @@ export type TuiComposerApi = {
   observeTyping?(observer: TuiComposerTypingObserver): () => void
   /** One guard per TUI; a later registration replaces it, and each disposer removes only its own guard. */
   registerAdmissionGuard?(guard: TuiComposerAdmissionGuard): () => void
+  /** Observes a definitive execution-home refusal of an interactive submit after its draft is restored. No replay or automatic retry. */
+  onExecutionHomeRefusal?(listener: (event: TuiComposerExecutionHomeRefusal) => void): () => void
   /**
     * Pauses composer input synchronously until release. Keys, pastes, mouse input, navigation and legacy prompt
     * mutations are blocked, not queued or accepted; the TUI shows persistent paused feedback. `replace()`/`submit()`

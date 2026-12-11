@@ -52,7 +52,15 @@ import { DialogPasteOptions, type PasteOrigin, type PasteResult } from "../dialo
 import { PasteOptionsDefault, PasteOptionsKVKey, readPasteOptions } from "../../prompt/paste-options"
 import { type AutocompleteRef, Autocomplete } from "./autocomplete"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
-import type { AssistantMessage, FilePart, UserMessage } from "@opencode-ai/sdk/v2"
+import type {
+  AgentPartInput,
+  AssistantMessage,
+  FilePart,
+  FilePartInput,
+  SubtaskPartInput,
+  TextPartInput,
+  UserMessage,
+} from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
@@ -71,6 +79,7 @@ import { DialogSessionArchived } from "../dialog-session-archived"
 import { DialogCybersecSession } from "../dialog-cybersec"
 import { cybersecUsage, parseCybersecCommand, saveCybersec, type CybersecCommand } from "../cybersec-preservation"
 import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archive"
+import { divergenceNotice, executionHomeDivergence, type ExecutionHomeDivergence } from "../../prompt/execution-home"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
@@ -153,8 +162,10 @@ type PromptSubmission = {
   readonly expected?: ExpectedPrompt
   readonly unarchive?: boolean
   readonly initialSessionTitle?: string
-  /** Prompts a plugin or the CLI put in the composer and sent; the admission guard sees only what a person sends. */
-  readonly unguarded?: boolean
+  /** A local key gesture. Used for refusal presentation only, never sent to the server. */
+  readonly typed?: true
+  /** The independent composer duplicate guard does not apply to explicit handoffs and startup prompts. */
+  readonly skipDuplicateGuard?: boolean
   /**
    * The one retry after "Send anyway": the session already created for it, the same message ID, and whether the
    * typing observer has already recorded that ID.
@@ -168,6 +179,20 @@ const money = new Intl.NumberFormat("en-US", {
 })
 
 const DRAFT_RETENTION_MIN_CHARS = 20
+/** What a send carried, so an execution-home refusal can report it without turning a shell or command into a prompt. */
+type SentKind = {
+  readonly typed: boolean
+  readonly messageID: string
+  readonly kind: "prompt" | "command" | "shell"
+  /** Exactly as sent, IDs included. */
+  readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
+}
+/** Where a refused draft went, as the notice says it. */
+const givenBack = {
+  restored: "restored to the prompt",
+  merged: "added above your new text",
+  present: "already in the prompt",
+}
 const ABORT_TIMEOUT_MS = 15_000
 
 function randomIndex(count: number) {
@@ -249,6 +274,7 @@ export function Prompt(props: PromptProps) {
   const composerSeal = useComposerSeal()
   const typingObservers = usePromptRef().typing
   const admissionGuard = usePromptRef().admissionGuard
+  const executionHomeRefusals = usePromptRef().executionHomeRefusals
   const [recordingSubmit, setRecordingSubmit] = createSignal(false)
   const sealed = () => composerSeal?.sealed() === true
   const disabled = () => props.disabled === true || sealed() || recordingSubmit()
@@ -610,9 +636,10 @@ export function Prompt(props: PromptProps) {
         name: "prompt.submit",
         category: "Prompt",
         hidden: true,
-        run: async () => {
+        run: async (ctx: CommandContext<Renderable, KeyEvent>) => {
           if (!input.focused) return
-          const handled = await submit()
+          // HTTP TUI events and plugins can dispatch the command without a keyboard gesture.
+          const handled = await submit(ctx.event.name === "command" ? {} : { typed: true })
           if (!handled) return
 
           dialog.clear()
@@ -1048,7 +1075,7 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().length > 0 ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) { void submit({ expected, unguarded: true }) },
+        submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
         caret: readCaret,
         place: placeCaret,
       }
@@ -1091,7 +1118,7 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => void submit(startup && {
         expected: { input: startup.input, parts: 0 },
         initialSessionTitle: startup.title,
-        unguarded: true,
+        skipDuplicateGuard: true,
       }))
     },
   }
@@ -1327,20 +1354,21 @@ export function Prompt(props: PromptProps) {
     </Switch>
   )
 
-  // A draft the server turned down comes back to the composer. Text typed there since stays, below the draft,
-  // with the caret on the same character it was on.
-  function giveBack(draft: PromptInfo) {
+  // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text
+  // typed there since stays, below the draft, with the caret on the same character it was on.
+  function giveBack(draft: PromptInfo): keyof typeof givenBack {
     if (!input.plainText && store.prompt.parts.length === 0) {
       typing.replace(draft.draftID)
       input.setText(draft.input)
       setStore("prompt", { input: draft.input, parts: draft.parts })
+      setStore("mode", draft.mode ?? "normal")
       restoreExtmarksFromParts(draft.parts)
       input.gotoBufferEnd()
-      return "restored to the prompt"
+      return "restored"
     }
     syncExtmarksWithPromptParts()
     const merged = mergeFailedPrompt(draft, structuredClone(unwrap({ ...store.prompt, input: input.plainText })))
-    if (!merged) return "already in the prompt"
+    if (!merged) return "present"
     const caret = readCaret()
     typing.replace(undefined, "merged_rejected_draft")
     input.setText(merged.prompt.input)
@@ -1352,7 +1380,27 @@ export function Prompt(props: PromptProps) {
         ? { selection: { start: caret.selection.start + merged.shift, end: caret.selection.end + merged.shift } }
         : {}),
     })
-    return "added above your new text"
+    return "merged"
+  }
+
+  // The engine refused the prompt because this copy is not the session's execution home. Only a person who typed it
+  // is told where the session runs and how to move it here; anything else gets the engine's own message.
+  // Plugins hear of a typed refusal only once its draft is back, so the composer they see already holds it.
+  function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind) {
+    const restored = giveBack(draft)
+    const where = givenBack[restored]
+    const notice = sent.typed ? divergenceNotice(refusal, where) : `Not sent (${refusal.message}) - ${where}`
+    setUnsent(notice)
+    toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
+    if (!sent.typed || !executionHomeRefusals.observed) return
+    executionHomeRefusals.emit({
+      refusal: structuredClone(refusal),
+      messageID: sent.messageID,
+      kind: sent.kind,
+      parts: structuredClone(sent.parts),
+      draft: structuredClone(draft),
+      restored,
+    })
   }
 
   function showArchived(details: SessionArchive.Details, send: () => void, refresh = false) {
@@ -1370,7 +1418,6 @@ export function Prompt(props: PromptProps) {
   function recoverArchived(details: SessionArchive.Details, draft: PromptInfo, send: () => void) {
     const newer = structuredClone(unwrap({ ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }))
     giveBack(draft)
-    if (!newer.input && !newer.parts.length) setStore("mode", draft.mode ?? "normal")
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
     showArchived(details, () => {
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
@@ -1385,15 +1432,17 @@ export function Prompt(props: PromptProps) {
     }, true)
   }
 
-  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown }>, draft: PromptInfo, unarchive: boolean) {
+  function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
     void send(unarchive).then((result) => {
       if (!result.error) return
       const archive = archiveError(result.error)
-      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true))
-      const notice = `Not sent (${errorMessage(result.error)}) - ${giveBack(draft)}`
+      if (archive) return recoverArchived(archive, draft, () => sendAction(send, draft, true, sent))
+      const divergence = executionHomeDivergence(result.error)
+      if (divergence) return refuseDivergence(divergence, draft, sent)
+      const notice = `Not sent (${errorMessage(result.error)}) - ${givenBack[giveBack(draft)]}`
       toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
     }).catch((error: unknown) => {
-      const notice = `Not sent (${errorMessage(error)}) - ${giveBack(draft)}`
+      const notice = `Not sent (${errorMessage(error)}) - ${givenBack[giveBack(draft)]}`
       toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
     })
   }
@@ -1464,6 +1513,8 @@ export function Prompt(props: PromptProps) {
         const archive = entry.archive
         const body = structuredClone(unwrap(entry.body))
         const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
+        // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
+        const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
         const draft = admission.release(entry.messageID)
         if (!draft) return
         if (claim) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "rejected" })
@@ -1472,15 +1523,19 @@ export function Prompt(props: PromptProps) {
           if (claim && verdict.status !== "allow") {
             if ("threw" in verdict) releaseAdmission({ sessionID: claim.sessionID, messageID: claim.messageID, reason: "not_dispatched" })
             const reason = verdict.status === "duplicate" ? "already sent" : (verdict.detail ?? "duplicate check unavailable")
-            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${giveBack(draft)}`, variant: "error" })
+            toast.show({ title: "Failed to send prompt", message: `Not sent (${reason}) - ${givenBack[giveBack(draft)]}`, variant: "error" })
             return
           }
           admission.submit({
             messageID: entry.messageID, sessionID: entry.sessionID, textPartID: entry.textPartID,
-            prompt: draft, body: { ...body, unarchive: true }, claim,
+            prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
           })
         })
-        const notice = `Not sent (${error}) - ${giveBack(draft)}`
+        if (divergence)
+          return refuseDivergence(divergence, draft, {
+            typed: entry.typed === true, messageID: entry.messageID, kind: "prompt", parts: body.parts ?? [],
+          })
+        const notice = `Not sent (${error}) - ${givenBack[giveBack(draft)]}`
         setUnsent(notice)
         toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
       }),
@@ -1511,7 +1566,7 @@ export function Prompt(props: PromptProps) {
         run: () => {
           unconfirmed().forEach((entry) => {
             const draft = admission.release(entry.messageID)
-            if (draft) setUnsent(`Prompt may already have been received - ${giveBack(draft)}`)
+            if (draft) setUnsent(`Prompt may already have been received - ${givenBack[giveBack(draft)]}`)
           })
           dialog.clear()
         },
@@ -1906,7 +1961,7 @@ export function Prompt(props: PromptProps) {
       inputText.startsWith("/") &&
       sync.data.command.some((x) => x.name === inputText.split("\n")[0].split(" ")[0].slice(1))
     const admissionRequest: TuiComposerAdmissionRequest | undefined =
-      !options.unguarded && currentMode === "normal" && !serverCommand && admissionGuard.current
+      !options.skipDuplicateGuard && currentMode === "normal" && !serverCommand && admissionGuard.current
         ? {
             sessionID,
             messageID,
@@ -1958,7 +2013,7 @@ export function Prompt(props: PromptProps) {
         },
         command: inputText,
         unarchive,
-      }), draft, unarchive)
+      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "shell", parts: [] })
       setStore("mode", "normal")
     } else if (serverCommand) {
       move.startSubmit()
@@ -1968,6 +2023,7 @@ export function Prompt(props: PromptProps) {
       const [command, ...firstLineArgs] = firstLine.split(" ")
       const restOfInput = firstLineEnd === -1 ? "" : inputText.slice(firstLineEnd + 1)
       const args = firstLineArgs.join(" ") + (restOfInput ? "\n" + restOfInput : "")
+      const fileParts = nonTextParts.filter((x) => x.type === "file")
 
       sendAction((unarchive) => sdk.client.session.command({
         sessionID,
@@ -1977,10 +2033,10 @@ export function Prompt(props: PromptProps) {
         agent: agent.name,
         model: `${selectedModel.providerID}/${selectedModel.modelID}`,
         variant,
-        parts: nonTextParts.filter((x) => x.type === "file"),
+        parts: fileParts,
         unpause: true,
         unarchive,
-      }), draft, unarchive)
+      }), draft, unarchive, { typed: options.typed === true, messageID, kind: "command", parts: fileParts })
     } else {
       // The claim is the last step before admission, with no await between, so nothing it allowed is left unsent.
       if (admissionRequest) {
@@ -2014,6 +2070,7 @@ export function Prompt(props: PromptProps) {
           unarchive,
         },
         claim: admissionRequest,
+        typed: options.typed,
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
@@ -2386,7 +2443,7 @@ export function Prompt(props: PromptProps) {
       current.variant === notice.selection.variant
     if (!same) return setStartupNotice({ type: "changed" })
     setStartupNotice(undefined)
-    void submit()
+    void submit({ typed: true })
   })
   // A click on the instant startup screen's agent, model, variant, hints or
   // session title runs its command once the TUI has what that command shows.
@@ -2543,7 +2600,7 @@ export function Prompt(props: PromptProps) {
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
-                await submit()
+                await submit({ typed: true })
               })
             }}
             onPaste={async (event: PasteEvent) => {
