@@ -1866,6 +1866,7 @@ it.instance("prompt submitted during an active run is included in the next LLM i
 
 const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: {
   queued?: string
+  queuedAgent?: string
   config?: Partial<ConfigV1.Info>
 }) {
   const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...input.config }))
@@ -1881,6 +1882,7 @@ const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: 
   yield* llm.push(reply().tool("first", { value: "first" }).wait(deferredAsPromise(gate)))
   yield* llm.text("summary of the work")
   yield* llm.text("after compaction")
+  if (input.queuedAgent) yield* llm.text("answer to the override")
 
   const turn = yield* prompt
     .prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: "do the work" }] })
@@ -1890,7 +1892,7 @@ const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: 
 
   const queued = input.queued
     ? yield* prompt
-        .prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: input.queued }] })
+        .prompt({ sessionID: chat.id, agent: input.queuedAgent ?? "build", model: ref, parts: [{ type: "text", text: input.queued }] })
         .pipe(Effect.forkChild)
     : undefined
   if (input.queued) {
@@ -1977,6 +1979,21 @@ it.instance("with queued_prompts turn_end, /compact during a turn still answers 
     const answered = messages.find((msg) => msg.info.id === (last?.info.role === "assistant" && last.info.parentID))
     expect(answered?.parts.some((part) => part.type === "text" && part.text === "queued question")).toBe(true)
     expect(answered!.info.id > summary!.info.id).toBe(true)
+  }),
+  30_000,
+)
+
+it.instance("next_step compaction keeps a queued profile out of the summary and the resumed turn", () =>
+  Effect.gen(function* () {
+    const { hits, messages } = yield* compactDuringTurn({ queued: "queued override", queuedAgent: "plan" })
+
+    expect(hits).toHaveLength(4)
+    expect(JSON.stringify(hits[1]?.body)).not.toContain("queued override")
+    expect(JSON.stringify(hits[2]?.body)).not.toContain("queued override")
+    expect(JSON.stringify(hits[3]?.body)).toContain("queued override")
+    expect(messages.flatMap(({ info }) => info.role === "assistant" && !info.summary ? [info.agent] : [])).toEqual([
+      "build", "build", "plan",
+    ])
   }),
   30_000,
 )
@@ -3853,6 +3870,65 @@ it.instance(
   { git: true },
   30_000,
 )
+
+for (const override of [{ agent: "plan" }, { variant: "high" }]) {
+  it.instance(
+    `next_step steers before changing ${override.agent ? "agent" : "variant"}, then answers each profile in order`,
+    () =>
+      Effect.gen(function* () {
+        const steer = MessageID.ascending()
+        const different = MessageID.ascending()
+        const back = MessageID.ascending()
+        const run = yield* sendDuringStep({
+          first: reply().tool("first", { value: "a" }),
+          then: [reply().text("first answer").stop(), reply().text("override answer").stop(), reply().text("back answer").stop()],
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              const prompt = yield* SessionPrompt.Service
+              const inputs = [
+                queuedPrompt(sessionID, steer, "matching steer"),
+                { ...queuedPrompt(sessionID, different, "profile override"), ...override },
+                queuedPrompt(sessionID, back, "profile restored"),
+              ]
+              return yield* Effect.forEach(inputs, (input) =>
+                Effect.gen(function* () {
+                  const fiber = yield* prompt.prompt(input).pipe(Effect.forkChild)
+                  yield* stored(sessionID, input.messageID)
+                  return fiber
+                }),
+              )
+            }),
+        })
+
+        expect(run.inputs).toHaveLength(4)
+        expect(lastMessages(run.inputs[1], 1)).toEqual([{ role: "user", content: "matching steer" }])
+        expect(run.inputs[1]).toContain('"role":"tool"')
+        expect(run.inputs[1]).not.toContain("profile override")
+        expect(run.inputs[1]).not.toContain("profile restored")
+        const [beforeOverride, overrideInput] = lastMessages(run.inputs[2], 2)
+        expect(beforeOverride).toEqual({ role: "assistant", content: "first answer" })
+        expect(overrideInput?.role).toBe("user")
+        expect(JSON.stringify(overrideInput?.content)).toContain("profile override")
+        expect(occurrences(run.inputs[2], "profile override")).toBe(1)
+        expect(run.inputs[2]).not.toContain("profile restored")
+        const [beforeRestored, restoredInput] = lastMessages(run.inputs[3], 2)
+        expect(beforeRestored).toEqual({ role: "assistant", content: "override answer" })
+        expect(restoredInput?.role).toBe("user")
+        expect(JSON.stringify(restoredInput?.content)).toContain("profile restored")
+        expect(run.messages.flatMap(({ info }) =>
+          info.role === "assistant" && info.finish === "stop"
+            ? [[info.parentID, info.agent, info.variant]]
+            : [],
+        )).toEqual([
+          [steer, "build", undefined],
+          [different, override.agent ?? "build", override.variant],
+          [back, "build", undefined],
+        ])
+      }),
+    { git: true },
+    30_000,
+  )
+}
 
 it.instance(
   "a note sent without a reply during a turn is read at its next step and starts no turn of its own",

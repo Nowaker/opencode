@@ -202,6 +202,7 @@ type ProcessInput = {
   readonly sessionID: SessionID
   /** The loop was already running a turn: prompts queued behind it are answered after the summary. */
   readonly deferQueued?: boolean
+  readonly profileDeferred?: ReadonlySet<MessageID>
   /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
 } & (
@@ -400,8 +401,9 @@ const layer = Layer.effect(
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
         : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
       const cfg = yield* config.get()
-      const queued = input.deferQueued ? queuedPrompts(messages, parentID) : []
-      const deferred = new Set(queued.map((msg) => msg.info.id))
+      const deferred = new Set(input.deferQueued ? queuedPrompts(messages, parentID).map((msg) => msg.info.id) : [])
+      for (const id of input.profileDeferred ?? []) deferred.add(id)
+      const queued = input.messages.filter((msg) => deferred.has(msg.info.id))
       const history = messages.filter(
         (msg) => !deferred.has(msg.info.id) && !(compactionPart && msg.info.id === parentID),
       )
@@ -443,7 +445,9 @@ const layer = Layer.effect(
         ? userMessage
         : (history
             .flatMap((msg) =>
-              msg.info.role === "user" && !msg.parts.some((part) => part.type === "compaction") ? [msg.info] : [],
+              msg.info.role === "user" && !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction")
+                ? [msg.info]
+                : [],
             )
             .reduce<SessionV1.User | undefined>(
               (newest, info) => (!newest || info.time.created >= newest.time.created ? info : newest),
@@ -594,7 +598,7 @@ const layer = Layer.effect(
           }
         }
 
-        if (!replay && queued.length === 0) {
+        if (!replay && queued.every((msg) => input.profileDeferred?.has(msg.info.id))) {
           const info = yield* provider.getProvider(continueAs.model.providerID)
           if (
             (yield* plugin.trigger(

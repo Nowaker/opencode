@@ -164,6 +164,23 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
+function compareMessageTime(left: SessionV1.Info, right: SessionV1.Info) {
+  return left.time.created - right.time.created || (left.id < right.id ? -1 : left.id === right.id ? 0 : 1)
+}
+
+function hasOutstandingTurn(msg: SessionV1.WithParts) {
+  return (
+    msg.info.role === "assistant" &&
+    (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
+      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+    ))
+  )
+}
+
+function isLoopTask(msg: SessionV1.WithParts) {
+  return msg.parts.some((part) => part.type === "compaction" || part.type === "subtask")
+}
+
 /*
  * With `queued_prompts: "turn_end"`, a turn still in its tool chain reads no user input stored after its own prompt.
  * Those prompts and notes stay in history and the loop answers them once the turn ends. A compaction or subtask
@@ -173,18 +190,14 @@ function holdForTurnEnd(msgs: SessionV1.WithParts[]) {
   const last = MessageV2.latest(msgs).assistant
   const step = last && msgs.findLast((msg) => msg.info.id === last.id)
   if (!last?.finish || last.error || !step) return msgs
-  const toolCalls = step.parts.some(
-    (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
-  )
-  if (!["tool-calls", "unknown"].includes(last.finish) && !toolCalls) return msgs
+  if (!hasOutstandingTurn(step)) return msgs
   const prompt = msgs.find((msg) => msg.info.id === last.parentID)?.info
   if (!prompt) return msgs
   return msgs.filter(
     (msg) =>
       msg.info.role !== "user" ||
-      msg.info.time.created < prompt.time.created ||
-      (msg.info.time.created === prompt.time.created && msg.info.id <= prompt.id) ||
-      msg.parts.some((part) => part.type === "compaction" || part.type === "subtask"),
+      compareMessageTime(msg.info, prompt) <= 0 ||
+      isLoopTask(msg),
   )
 }
 
@@ -199,22 +212,49 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
   const last = MessageV2.latest(msgs).assistant
   const index = last ? msgs.findLastIndex((msg) => msg.info.id === last.id) : -1
   if (!last?.finish || last.error || index === -1) return msgs
-  const toolCalls = msgs[index].parts.some(
-    (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
-  )
-  if (["tool-calls", "unknown"].includes(last.finish) || toolCalls) return msgs
+  if (hasOutstandingTurn(msgs[index])) return msgs
   const prompt = msgs.find((msg) => msg.info.id === last.parentID)?.info
   if (!prompt) return msgs
   const held = (msg: SessionV1.WithParts, position: number) =>
-    position < index &&
-    msg.info.role === "user" &&
-    (msg.info.time.created > prompt.time.created ||
-      (msg.info.time.created === prompt.time.created && msg.info.id > prompt.id))
+    position < index && msg.info.role === "user" && compareMessageTime(msg.info, prompt) > 0
   const moved = msgs.filter(held)
   if (moved.length === 0) return msgs
   const kept = msgs.filter((msg, position) => !held(msg, position))
   const after = kept.findIndex((msg) => msg.info.id === last.id) + 1
   return [...kept.slice(0, after), ...moved, ...kept.slice(after)]
+}
+
+// Raw row order can differ from model order after compaction. Select each cohort by its stored chronology,
+// then move its waiting inputs behind the turn they were held by without changing their stored IDs.
+function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID) {
+  const target = exact && msgs.find((msg) => msg.info.id === exact)?.info
+  const pinned = target?.role === "user" ? target : undefined
+  if (!pinned && turnEnd) return answerAfterTurn(holdForTurnEnd(msgs))
+
+  const last = MessageV2.latest(msgs).assistant
+  const parent = last && msgs.find((msg) => msg.info.id === last.parentID)?.info
+  const step = last && msgs.find((msg) => msg.info.id === last.id)
+  const active = !pinned && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
+  const oldestAfter = (after: SessionV1.Info | undefined, accept: (user: SessionV1.User) => boolean) => {
+    let oldest: SessionV1.User | undefined
+    for (const msg of msgs) {
+      const user = msg.info
+      if (user.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg)) continue
+      if (after && compareMessageTime(user, after) <= 0) continue
+      if ((!oldest || compareMessageTime(user, oldest) < 0) && accept(user)) oldest = user
+    }
+    return oldest
+  }
+  const first = active ? parent : oldestAfter(parent, () => true)
+  const cutoff = !pinned && first?.role === "user" ? oldestAfter(first, (user) => !sameProfile(user, first)) : undefined
+  const kept = pinned || cutoff
+    ? msgs.filter((msg) => {
+        if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg)) return true
+        if (pinned) return compareMessageTime(msg.info, pinned) <= 0
+        return !cutoff || compareMessageTime(msg.info, cutoff) < 0
+      })
+    : msgs
+  return !active && last ? answerAfterTurn(kept) : kept
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {
@@ -246,6 +286,14 @@ type Route = { readonly providerID: string; readonly modelID: string }
 
 function sameRoute(left: Route, right: Route) {
   return left.providerID === right.providerID && left.modelID === right.modelID
+}
+
+function sameProfile(left: SessionV1.User, right: SessionV1.User) {
+  return (
+    left.agent === right.agent &&
+    sameRoute(left.model, right.model) &&
+    (left.model.variant ?? "default") === (right.model.variant ?? "default")
+  )
 }
 
 /*
@@ -1356,8 +1404,10 @@ const layer = Layer.effect(
             yield* revert.cleanup(current)
             const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
             const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-            const cleared = pause && (!heldWhilePaused(input) || liftedByRoute(pause, admittedInfo))
-              ? yield* clearPause(releaseInput).pipe(Effect.catchTag("PauseChangedError", Effect.die))
+            const escape = pause && liftedByRoute(pause, admittedInfo)
+            const cleared = pause && (!heldWhilePaused(input) || escape)
+              ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
+                  .pipe(Effect.catchTag("PauseChangedError", Effect.die))
               : []
             const pauseNotice =
               input.noReply === true &&
@@ -1433,10 +1483,8 @@ const layer = Layer.effect(
 
     const pickUp = (sessionID: SessionID, msgs: SessionV1.WithParts[]) => {
       const run = runs.get(sessionID)
-      if (!run) return msgs
-      const kept = msgs.filter((msg) => !run.withdrawn.has(msg.info.id))
-      for (const msg of kept) if (msg.info.role === "user") run.seen.add(msg.info.id)
-      return kept
+      if (!run) return
+      for (const msg of msgs) if (msg.info.role === "user") run.seen.add(msg.info.id)
     }
 
     const unqueue = Effect.fn("SessionPrompt.unqueue")(function* (input: {
@@ -1488,6 +1536,7 @@ const layer = Layer.effect(
 
     // Prompts an unpause let through, announced when the loop that answers them reaches its next model call.
     const releasing = new Map<SessionID, SessionPause.Held[]>()
+    const releasedInput = new Map<SessionID, MessageID>()
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, Deferred.Deferred<void>>()
 
@@ -1613,7 +1662,9 @@ const layer = Layer.effect(
 
     const clearPause = Effect.fnUntraced(function* (
       input: UnpauseInput,
-      resume?: { readonly committed: Deferred.Deferred<boolean>; readonly holding: boolean },
+      resume?:
+        | { readonly kind: "selection"; readonly committed: Deferred.Deferred<boolean>; readonly holding: boolean }
+        | { readonly kind: "escape"; readonly messageID: MessageID },
     ) {
       const inheritedFrom = Effect.fnUntraced(function* (sessionID: SessionID) {
         return (yield* Effect.forEach(yield* descendants(sessionID), (child) =>
@@ -1639,7 +1690,8 @@ const layer = Layer.effect(
           const inherited = yield* inheritedFrom(input.sessionID)
           for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
           const selection = input.selection
-          if (selection && resume) {
+          let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
+          if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
             const history = (yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
               Effect.provideService(Database.Service, database),
@@ -1653,22 +1705,31 @@ const layer = Layer.effect(
                 eligible: new Set(history.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : []))),
               }
             } else if (
+              exact ||
               current.stoppedAt !== undefined ||
               current.held?.length ||
               history.some((msg) => msg.parts.some(isDeferredToolPart))
             ) {
-              const turn = turnAt(resume.holding ? answerAfterTurn(holdForTurnEnd(history)) : history)
+              const turn = turnAt(projectTurnHistory(history, resume.holding, exact))
               if (!turn.finished && turn.latest.user) {
                 const exactTarget = yield* MessageV2.get({ sessionID: input.sessionID, messageID: turn.latest.user.id }).pipe(
                   Effect.provideService(Database.Service, database),
                   Effect.option,
                 )
-                if (Option.isSome(exactTarget) && exactTarget.value.info.role === "user")
+                if (Option.isSome(exactTarget) && exactTarget.value.info.role === "user") {
                   yield* applyResumeSelection(exactTarget.value.info, selection, true)
+                  if (!resume.holding) exact = exactTarget.value.info.id
+                }
               }
             }
           }
           const cleared = [{ sessionID: input.sessionID, pause: current }, ...inherited]
+          if (exact) {
+            const messageID = exact
+            yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
+              releasedInput.set(input.sessionID, messageID)
+            }))
+          }
           for (const item of cleared) yield* pauses.write(item.sessionID, undefined)
           return cleared
         }),
@@ -1710,7 +1771,7 @@ const layer = Layer.effect(
       const holding = (yield* config.get()).queued_prompts === "turn_end"
       const cleared = yield* live.guard(
         input.sessionID,
-        DatabaseTransaction.batch(db, clearPause(input, { committed, holding })).pipe(
+        DatabaseTransaction.batch(db, clearPause(input, { kind: "selection", committed, holding })).pipe(
           Effect.catchTag("SqlError", Effect.die),
           Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
         ),
@@ -1813,7 +1874,8 @@ const layer = Layer.effect(
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
       // read history for the last time, so it is joined and told to go again as it ends rather than left to end.
-      const work = deferred > 0 || (current.held?.length ?? 0) > 0 || current.stoppedAt !== undefined
+      const work = deferred > 0 || (current.held?.length ?? 0) > 0 || current.stoppedAt !== undefined ||
+        current.error?.retryMessageID !== undefined
       const run = runs.get(input.sessionID)
       if (
         work &&
@@ -1907,6 +1969,7 @@ const layer = Layer.effect(
     const park = Effect.fnUntraced(function* (input: {
       session: Session.Info
       messageID: MessageID
+      parentID: MessageID
       refusal: SessionPause.Refusal
       route: Route
       preserveAttempt?: boolean
@@ -1926,7 +1989,11 @@ const layer = Layer.effect(
           source: { kind: "api", client: SessionPause.REFUSAL_CODE },
           reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
         },
-        { ...input.refusal, model: { providerID: input.route.providerID, modelID: input.route.modelID } },
+        {
+          ...input.refusal,
+          model: { providerID: input.route.providerID, modelID: input.route.modelID },
+          retryMessageID: input.parentID,
+        },
         input.preserveAttempt,
       )
       if (input.session.parentID) yield* waitForUnpause(sessionID, result.pause)
@@ -1940,7 +2007,8 @@ const layer = Layer.effect(
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
       )
-      const newest = MessageV2.latest(pickUp(sessionID, history)).user
+      const run = runs.get(sessionID)
+      const newest = MessageV2.latest(history.filter((msg) => !run?.withdrawn.has(msg.info.id) && !isLoopTask(msg))).user
       if (!newest || newest.id === refused.id || sameRoute(newest.model, refused.model)) return undefined
       return newest
     })
@@ -2326,7 +2394,7 @@ const layer = Layer.effect(
         const ctx = yield* InstanceState.context
         let structured: unknown
         let step = 0
-        let answerNewest = false
+        let nextInput: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         const run = runs.get(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -2338,12 +2406,16 @@ const layer = Layer.effect(
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
           const resume = run?.resume
-          const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          const released = releasedInput.get(sessionID)
+          const storedHistory = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
             Effect.provideService(Database.Service, database),
           )
-          const holding = !answerNewest && (yield* config.get()).queued_prompts === "turn_end"
-          if (resume !== run?.resume) continue
-          let msgs = pickUp(sessionID, holding ? answerAfterTurn(holdForTurnEnd(history)) : history)
+          const holding = (yield* config.get()).queued_prompts === "turn_end"
+          const paused = yield* pauses.get(sessionID)
+          if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
+          const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
+          const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID)
+          if (!paused && !resume) pickUp(sessionID, msgs)
 
           const turn = turnAt(msgs)
           const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
@@ -2352,6 +2424,7 @@ const layer = Layer.effect(
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
 
           if (turn.finished) {
+            if (released) releasedInput.delete(sessionID)
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
             )
@@ -2367,10 +2440,7 @@ const layer = Layer.effect(
             break
           }
 
-          const paused = yield* pauses.get(sessionID)
-          if (resume !== run?.resume) continue
           if (paused) {
-            answerNewest = false
             if (!paused.root || !session.parentID) {
               if (!(yield* stopForPause(sessionID, paused))) continue
               yield* Effect.logInfo("loop paused at step boundary", { "session.id": sessionID })
@@ -2408,11 +2478,10 @@ const layer = Layer.effect(
                   ),
                 )
                 .pipe(Effect.orDie)
-              continue
+              if (!holding) nextInput = lastUser.id
             }
+            continue
           }
-          answerNewest = false
-
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
@@ -2532,9 +2601,10 @@ const layer = Layer.effect(
                 resume,
               },
             })
+            const visible = !holding && msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             const result = yield* compaction.process({
-              // Held prompts go to the compaction too, which keeps them verbatim behind the summary.
-              messages: holding ? pickUp(sessionID, history) : msgs,
+              messages: holding || visible ? history : msgs,
+              profileDeferred: visible && new Set(history.flatMap((msg) => visible.has(msg.info.id) ? [] : [msg.info.id])),
               part: task,
               sessionID,
               deferQueued: inflight,
@@ -2924,6 +2994,8 @@ const layer = Layer.effect(
           })
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
+          nextInput = undefined
+          if (released && releasedInput.get(sessionID) === released) releasedInput.delete(sessionID)
           const { outcome, handle, sourceRequestChanged, projectionReason } = yield* runAttempt({
             agent: selectedAgent,
             model,
@@ -3007,7 +3079,7 @@ const layer = Layer.effect(
             if (newer) {
               yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
               // The refused turn ends here; holding prompts for its end would hide the one to answer.
-              answerNewest = true
+              nextInput = newer.id
               continue
             }
             const resume = run?.resume
@@ -3023,6 +3095,7 @@ const layer = Layer.effect(
                 refusal: handle.refusal,
                 prompt: { ...lastUser, ...resume.selection },
               })
+              nextInput = lastUser.id
               continue
             }
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
@@ -3162,10 +3235,12 @@ const layer = Layer.effect(
                       yield* park({
                         session,
                         messageID: attempt.handle.message.id,
+                        parentID: attempt.handle.message.parentID,
                         refusal: attempt.handle.refusal,
                         route: { providerID: target.value.providerID, modelID: target.value.id },
                         preserveAttempt: attempt.handle.hasEffects,
                       })
+                      if (session.parentID) nextInput = lastUser.id
                     }
                     if (attempt.outcome === "break") break turnLoop
                     continue turnLoop
@@ -3182,7 +3257,7 @@ const layer = Layer.effect(
                 refusal: handle.refusal,
                 prompt: newerBeforePark,
               })
-              answerNewest = true
+              nextInput = newerBeforePark.id
               continue
             }
             if (switchState?.policy?.enabled && (yield* pauses.get(sessionID)) && !handle.hasEffects) {
@@ -3196,11 +3271,13 @@ const layer = Layer.effect(
             yield* park({
               session,
               messageID: handle.message.id,
+              parentID: handle.message.parentID,
               refusal: handle.refusal,
               route: { providerID: model.providerID, modelID: model.id },
               preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
               blockedReason: alternateProjectionReason,
             })
+            if (session.parentID) nextInput = lastUser.id
           }
           continue
         }

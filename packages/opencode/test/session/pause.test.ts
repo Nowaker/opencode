@@ -1619,6 +1619,65 @@ const stepInputs = (inputs: Record<string, unknown>[]) =>
 
 const assistants = (messages: SessionV1.WithParts[]) => messages.filter((msg) => msg.info.role === "assistant")
 
+for (const scenario of ["surviving tool", "refused first", "refused first with selection"] as const) {
+  it.instance(
+    `next_step unpause keeps a held profile behind the ${scenario} step`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup({ queued_prompts: "next_step" })
+        const sessionID = ctx.chat.id
+        const original = text(sessionID, "original question")
+        const refused = scenario !== "surviving tool"
+        const selection = scenario === "refused first with selection" ? { agent: "plan", model: ref } : undefined
+        const held = text(sessionID, "held override", refused ? { agent: "plan" } : { agent: "plan", model: other })
+        if (refused) {
+          yield* ctx.llm.push(httpError(429, refusalBody))
+          yield* ctx.prompt.prompt(original)
+          yield* ctx.prompt.prompt(held)
+        } else {
+          const gate = yield* Deferred.make<void>()
+          yield* ctx.llm.push(
+            reply().wait(Effect.runPromise(Deferred.await(gate))).tool("bash", {
+              command: "printf original-tool-result",
+              description: "provide the original result",
+            }),
+          )
+          const turn = yield* ctx.prompt.prompt(original).pipe(Effect.forkChild)
+          yield* ctx.llm.wait(1)
+          yield* ctx.prompt.pause({ sessionID })
+          yield* ctx.prompt.prompt(held)
+          yield* Deferred.succeed(gate, undefined)
+          yield* Fiber.join(turn)
+        }
+        expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([held.messageID])
+        yield* ctx.llm.text("original answer")
+        yield* ctx.llm.text("override answer")
+
+        yield* ctx.prompt.unpause({ sessionID, selection })
+        yield* ctx.llm.wait(2)
+        yield* idle(sessionID)
+
+        const requests = stepInputs(yield* ctx.llm.inputs)
+        expect(requests.map((request) => request.model)).toEqual([
+          ref.modelID, ref.modelID, held.model.modelID,
+        ])
+        expect(JSON.stringify(requests[1].messages)).not.toContain("held override")
+        if (!refused) expect(JSON.stringify(requests[1].messages)).toContain("original-tool-result")
+        expect(JSON.stringify(requests[2].messages)).toContain("held override")
+        expect(assistants(yield* ctx.sessions.messages({ sessionID })).flatMap(({ info }) =>
+          info.role === "assistant" && info.finish === "stop"
+            ? [[info.parentID, info.agent, info.modelID]]
+            : [],
+        )).toEqual([
+          [original.messageID, selection?.agent ?? "build", ref.modelID],
+          [held.messageID, "plan", held.model.modelID],
+        ])
+      }),
+    { git: true },
+    30_000,
+  )
+}
+
 it.instance(
   "unpause with a composer selection retries a refused prompt on the chosen route without a new user message",
   () =>

@@ -8,7 +8,7 @@ import { Context, Effect, Layer, Option, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { isRecord } from "@/util/record"
-import { SessionID } from "./schema"
+import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
 
@@ -19,7 +19,7 @@ import { SessionStatus } from "./status"
  */
 
 export const Info = SessionPauseEvent.Info
-export type Info = SessionPauseEvent.Info
+export type Info = SessionPauseEvent.Info & { readonly error?: Refusal }
 export const Source = SessionPauseEvent.Source
 export type Source = SessionPauseEvent.Source
 export const Held = SessionPauseEvent.Held
@@ -43,11 +43,15 @@ export class ChangedError extends Schema.TaggedErrorClass<ChangedError>()("Pause
 }) {}
 
 const decode = Schema.decodeUnknownOption(Info)
+const decodeRetryMessageID = Schema.decodeUnknownOption(MessageID)
 
 export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const value = metadata?.pause
-  if (value === undefined || value === null) return undefined
-  return Option.getOrUndefined(decode(value))
+  if (!isRecord(value)) return undefined
+  const pause = Option.getOrUndefined(decode(value))
+  if (!pause?.error || !isRecord(value.error)) return pause
+  const retryMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.retryMessageID))
+  return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
 }
 
 /** A tool part the model asked for while its session was paused; it was never started. */
@@ -75,7 +79,8 @@ export function deferredOf(metadata: Record<string, unknown>) {
 }
 
 export const Refusal = SessionPauseEvent.Refusal
-export type Refusal = SessionPauseEvent.Refusal
+// Engine-only binding to the exact user input after a refused assistant row is dropped.
+export type Refusal = SessionPauseEvent.Refusal & { readonly retryMessageID?: MessageID }
 
 export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
@@ -244,8 +249,9 @@ const layer = Layer.effect(
       // A cleared pause stays as `null`, never a deleted key: Vibeterm's session sync adds every key the local row
       // lacks from the other machine's copy, so a deleted key came back from a peer still holding the old pause.
       yield* sessions.setMetadata({ sessionID, metadata: { ...current, pause: pause ?? null } })
-      yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, pause))
-      yield* events.publish(Event.Updated, { sessionID, pause: pause ?? null })
+      const publicPause = pause?.error?.retryMessageID ? Option.getOrUndefined(decode(pause)) : pause
+      yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, publicPause))
+      yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
     const mutate: Interface["mutate"] = (input, f) =>
