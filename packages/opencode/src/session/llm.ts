@@ -132,9 +132,7 @@ const live: Layer.Layer<
         }),
       }
       const item = yield* provider.getProvider(input.model.providerID)
-      const source = beforeDispatch ? undefined : MeridianRouting.sourceTransportFor(
-        trust, input.model, item.options.baseURL || input.model.api.url,
-      )
+      const source = beforeDispatch ? undefined : yield* provider.sourceTransport(input.model, trust)
       const attribution = input.meridianPurpose
         ? MeridianAttribution.request(
             { purpose: input.meridianPurpose, sessionID: input.sessionID, version: InstallationVersion },

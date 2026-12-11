@@ -1415,6 +1415,7 @@ export interface Interface {
   readonly list: () => Effect.Effect<Record<ProviderV2.ID, Info>>
   readonly getProvider: (providerID: ProviderV2.ID) => Effect.Effect<Info>
   readonly getModel: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => Effect.Effect<Model, ModelNotFoundError>
+  readonly sourceTransport: (model: Model, trust: MeridianRouting.TrustConfig) => Effect.Effect<MeridianRouting.Transport | undefined>
   readonly getLanguage: (model: Model, request?: LanguageOptions) => Effect.Effect<LanguageModelV3, ModelNotFoundError>
   readonly closest: (
     providerID: ProviderV2.ID,
@@ -2192,6 +2193,11 @@ const layer = Layer.effect(
       return s.publicProviders[providerID].models[modelID]
     })
 
+    const sourceTransport = Effect.fnUntraced(function* (model: Model, trust: MeridianRouting.TrustConfig) {
+      const s = yield* InstanceState.get(state)
+      return MeridianRouting.sourceTransportFor(trust, model, s.providers[model.providerID].options.baseURL || model.api.url)
+    })
+
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model, request?: LanguageOptions) {
       const s = yield* InstanceState.get(state)
       const envs = yield* env.all()
@@ -2405,7 +2411,7 @@ const layer = Layer.effect(
       }
     })
 
-    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
+    return Service.of({ list, getProvider, getModel, sourceTransport, getLanguage, closest, getSmallModel, defaultModel })
   }),
 )
 
