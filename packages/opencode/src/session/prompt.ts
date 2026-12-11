@@ -1887,7 +1887,7 @@ const layer = Layer.effect(
         {
           sessionID,
           source: { kind: "api", client: SessionPause.REFUSAL_CODE },
-          reason: input.blockedReason ? `Automatic switch parked: ${input.blockedReason}` : input.refusal.message,
+          reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
         },
         { ...input.refusal, model: { providerID: input.route.providerID, modelID: input.route.modelID } },
         input.preserveAttempt,
@@ -2448,14 +2448,14 @@ const layer = Layer.effect(
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "unsafe-step")
-            yield* pause({ sessionID, source: { kind: "api", client: "auto-switch" }, reason: "The alternate cannot preserve the original system instructions." })
+            yield* pause({ sessionID, source: { kind: "api", client: "auto-switch" }, reason: SessionPause.switchParkReason("the other provider cannot keep the original system instructions") })
             break
           }
           if (episode?.state === "claimed" && episode.turnID === lastUser.id) {
             yield* pause({
               sessionID,
               source: { kind: "api", client: "auto-switch" },
-              reason: "An interrupted auto-switch attempt may have run; submit a new prompt to continue.",
+              reason: "opencode paused this session because an interrupted automatic switch may already have run its step; send a new prompt to continue.",
             })
             break
           }
@@ -2476,7 +2476,7 @@ const layer = Layer.effect(
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
-                reason: "Compaction of switched history is not qualified.",
+                reason: SessionPause.switchParkReason("compacting history after a switch is not qualified"),
               })
               break
             }
@@ -2583,7 +2583,7 @@ const layer = Layer.effect(
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
-                reason: "Switched history will not fit without unqualified compaction.",
+                reason: SessionPause.switchParkReason("the switched history will not fit without compaction, which is not qualified"),
               })
               break
             }
@@ -2966,9 +2966,7 @@ const layer = Layer.effect(
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
-                reason: projectionReason
-                  ? `Automatic switch parked: ${projectionReason}`
-                  : "The selected route could not safely preserve the current step.",
+                reason: SessionPause.switchParkReason(projectionReason ?? "the selected route could not safely keep the current step"),
               })
             }
             break

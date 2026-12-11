@@ -81,6 +81,20 @@ export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
 
 /*
+ * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
+ * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
+ * trailing "(incident inc_...)" token from there.
+ */
+export function parkReason(message: string) {
+  return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
+}
+
+/** An automatic switch to another provider stopped the step for `cause`. */
+export function switchParkReason(cause: string) {
+  return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}.`
+}
+
+/*
  * Meridian's "no routable account" refusal, found in an error as opencode recorded it, or undefined for any other
  * error. A refusal before the stream is an HTTP 429 whose body keeps every Meridian field; one inside the stream
  * reaches us through the Anthropic SDK with only its message, so the stable message prefix is the fallback match
