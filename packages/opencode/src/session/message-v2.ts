@@ -1102,7 +1102,7 @@ export function fromError(
       return new NamedError.Unknown({ message: errorMessage(e) }, { cause: e }).toObject()
     default:
       try {
-        const parsed = ProviderError.parseStreamError(e)
+        const parsed = ProviderError.parseStreamError(e, ctx.providerID)
         if (parsed) {
           if (parsed.type === "context_overflow") {
             return new ContextOverflowError(
@@ -1117,6 +1117,7 @@ export function fromError(
             {
               message: parsed.message,
               isRetryable: parsed.isRetryable,
+              ...(parsed.responseHeaders ? { responseHeaders: parsed.responseHeaders } : {}),
               responseBody: parsed.responseBody,
             },
             {

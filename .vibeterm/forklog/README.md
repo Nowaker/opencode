@@ -56,6 +56,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Awaited v2 compaction summary completion](./features/2026-11-11-v2-compaction-summary.md)
 - [Awaited plugin configuration on v2](./features/2026-11-11-plugin-configuration.md)
 - [Native v2 plugin session and Job controls](./features/2026-11-10-v2-plugin-controls.md)
+- [Claude streaming errors honor Meridian's retry_after](./features/2026-11-13-claude-stream-retry-hints.md)
 - [Atomic native v2 recovery guards](./features/2026-11-13-v2-recovery-guards.md)
 - [Selected-agent request defaults on v2](./features/2026-11-13-v2-agent-request.md)
 - [Anthropic Meridian provider clone](./features/2026-11-12-anthropic-meridian-provider.md)
