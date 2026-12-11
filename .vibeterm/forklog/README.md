@@ -34,7 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
-- [Generated session titles never start with a label](./features/2026-12-11-session-title-labels.md)
+- [Generated session titles: no leading label, no markup, the prompt as fallback](./features/2026-12-11-session-title-labels.md)
 - [Homebrew's SQLite on macOS](./features/2026-12-08-homebrew-sqlite.md)
 - [MCP sign-ins stay bound to their server URL](./features/2026-12-03-mcp-auth-url-binding.md)
 - [tool.definition can extend a built-in tool's JSON Schema](./features/2026-12-01-tool-definition-json-schema.md)
@@ -180,6 +180,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-11 session titles from the prompt when the answer is only markup](./sessions/2026-12-11-session-title-markup.md) - the tool-less title model wrote tool calls as text (`<invoke_tool>`, `<function_calls>`); `c52657c024` skips markup-only lines and names the session from the first prompt line after its Vibeterm head; three sessions renamed.
+- [2026-12-11 generated session titles without a leading label](./sessions/2026-12-11-session-title-labels.md) - `e45de5ba816` strips `Title:`-style labels and wrappers from title model output; 12 sessions renamed.
 - [2026-12-10 prevent divergent v1 session histories](./sessions/2026-12-10-execution-home-guard.md) - bound execution home at pre-write admission, structured HTTP refusals, and the draft-preserving TUI plugin hook; baseline and candidate evidence recorded separately.
 - [2026-12-10 pause reasons as sentences](./sessions/2026-12-10-pause-reason-sentences.md) - every pause reason the engine writes says who paused the session and why (`e498e21af2`), alongside opencode-tools `5e7d075` for Vibeterm's own writers.
 - [2026-12-09 paused copies on m4max: orphaned inherited pauses, slim refusal](./sessions/2026-12-09-pause-orphans-slim-refusal.md) - of 220 paused rows on m4max none was a missed auto-resume at its home; 14 subagents kept a pause inherited from an unpaused root, which `f4ee781369` lets the root's unpause clear; `e1590604d9` keeps a summary of the provider error in a refusal park; not built or installed.

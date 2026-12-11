@@ -75,5 +75,5 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, the user's words conden
 
 - When the opencode-tools codec changes, mirror it and re-copy `fixtures/tui-fork.json`; the parity test is the contract.
 - An upstream bump must re-check that v1 `toModelMessages` still drops user text part metadata.
-- `splitVibetermHead` is fork-only and sits outside the codec mirror; the parity test does not cover it.
+- `splitVibetermHead` is fork-only and sits outside the codec mirror; the parity test does not cover it. Since `c52657c024` it lives with `LEADING_BLOCK` in `packages/core/src/util/vibeterm-head.ts` (test `packages/core/test/util/vibeterm-head.test.ts`), shared with `SessionTitle.clean`, and the TUI imports both from there.
 - `vibeterm_color`'s Vibeterm default follows opencode-tools `sidebar.brandColor` (opencode-tools `1483d7b3e73`); the opencode default stays ANSI 13 to match.
