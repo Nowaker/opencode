@@ -91,6 +91,31 @@ it.live("the first prompt keeps a preset title without calling the title model",
   ),
 )
 
+it.live("the first prompt saves the title model's answer without its leading label", () =>
+  provideTmpdirServer(
+    ({ llm }) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompt = yield* SessionPrompt.Service
+        const session = yield* sessions.create()
+        yield* llm.title('**Title:** "Repair the cache"')
+        yield* llm.text("Main response")
+
+        yield* prompt.prompt({ sessionID: session.id, parts })
+        const title = yield* pollWithTimeout(
+          sessions
+            .get(session.id)
+            .pipe(Effect.map((current) => (Session.isDefaultTitle(current.title) ? undefined : current.title))),
+          "the generated title was never saved",
+        )
+
+        expect(title).toBe("Repair the cache")
+        expect(yield* llm.calls).toBe(2)
+      }),
+    { config },
+  ),
+)
+
 for (const rename of [false, true]) {
   it.live(
     rename ? "a manual rename wins while the first prompt's title response is held" : "the first prompt names an untitled session",
