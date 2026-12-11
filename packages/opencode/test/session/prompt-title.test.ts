@@ -116,6 +116,42 @@ it.live("the first prompt saves the title model's answer without its leading lab
   ),
 )
 
+const request = "Review the report in report.md\nand list its gaps."
+const head = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nsession_id: ses_fixture\n[/vibeterm_metadata]"
+for (const input of [
+  { answer: "<invoke_tool>", text: request, name: "a markup-only title answer names the session from the prompt's first line" },
+  {
+    answer: '<invoke_tool name="read">\n<parameter name="path">report.md</parameter>\n</invoke_tool>',
+    text: `${head}\n\n---\n\n${request}`,
+    name: "a markup-only title answer names a Vibeterm delivery from the first line after its head",
+  },
+]) {
+  it.live(input.name, () =>
+    provideTmpdirServer(
+      ({ llm }) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const prompt = yield* SessionPrompt.Service
+          const session = yield* sessions.create()
+          yield* llm.title(input.answer)
+          yield* llm.text("Main response")
+
+          yield* prompt.prompt({ sessionID: session.id, parts: [{ type: "text", text: input.text }] })
+          const title = yield* pollWithTimeout(
+            sessions
+              .get(session.id)
+              .pipe(Effect.map((current) => (Session.isDefaultTitle(current.title) ? undefined : current.title))),
+            "no title was saved",
+          )
+
+          expect(title).toBe("Review the report in report.md")
+          expect(yield* llm.calls).toBe(2)
+        }),
+      { config },
+    ),
+  )
+}
+
 for (const rename of [false, true]) {
   it.live(
     rename ? "a manual rename wins while the first prompt's title response is held" : "the first prompt names an untitled session",

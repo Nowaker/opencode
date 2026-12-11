@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { MouseButton, type MouseEvent } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import type { Part } from "@opencode-ai/sdk/v2"
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 import { useClipboard } from "../../context/clipboard"
 import { useTheme } from "../../context/theme"
 import { toolInputColors } from "../../theme/tool-code"
@@ -11,7 +12,7 @@ import { idUnder } from "../../ui/id-click"
 import { useToast } from "../../ui/toast"
 import { yamlSegments } from "../../util/message-blocks"
 import { isAutomatedVtCall, isTransportVtCall } from "../../util/content-class/deliveries"
-import { parseProvenanceBlock, provenanceView, splitVibetermHead } from "../../util/vibeterm-provenance"
+import { parseProvenanceBlock, provenanceView } from "../../util/vibeterm-provenance"
 
 // What the session-wide toggle last chose, and the sections opened or closed one at a time since, by
 // text part ID. They last until opencode exits.

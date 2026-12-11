@@ -58,6 +58,8 @@ describe("SessionTitle.clean", () => {
     "Title bar layout fix",
     "Fix page title rendering",
     "HTML <title> tag audit",
+    "Fix <Button> focus ring",
+    "Debugging <think> block stripping",
     "Subtitle: sync offsets",
     "Portal: prompts view lags title rename",
     "Vibeterm Setup Doctor settings: checking title",
@@ -89,5 +91,64 @@ describe("SessionTitle.clean", () => {
   test("cuts a long title to 100 characters after stripping its label", () => {
     const long = "a".repeat(120)
     expect(SessionTitle.clean(`Title: ${long}`)).toBe("a".repeat(97) + "...")
+  })
+
+  // Tool calls and settings the tool-less title model wrote as text, saved as titles before.
+  test.each([
+    "<invoke_tool>",
+    "</invoke_tool>",
+    "<function_calls>",
+    '<invoke_tool name="read">',
+    "<reasoning_effort>5</reasoning_effort>",
+    '<parameter name="path">report.md</parameter>',
+    "</parameter></invoke_tool> </function_calls>",
+    '<invoke_tool name="read"><parameter name="path">report.md</parameter></invoke_tool>',
+    "<br/> <hr />",
+    "**<invoke_tool>**",
+    "Title: <function_calls>",
+  ])("skips the markup-only line %p", (raw) => {
+    expect(SessionTitle.clean(raw)).toBeUndefined()
+    expect(SessionTitle.clean(`${raw}\nRepair the cache`)).toBe("Repair the cache")
+  })
+})
+
+describe("SessionTitle.clean with the user's prompt", () => {
+  const prompt = "Review the report in report.md\nand list its gaps."
+  const head = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nsession_id: ses_fixture\n[/vibeterm_metadata]"
+
+  test.each([
+    "<invoke_tool>",
+    '<invoke_tool name="read">\n<parameter name="path">report.md</parameter>\n</invoke_tool>',
+    "",
+    "  \n \n",
+    "**Title:**",
+    "<think>the user wants a title</think>",
+  ])("names the session from the prompt's first line when the answer is %p", (answer) => {
+    expect(SessionTitle.clean(answer, prompt)).toBe("Review the report in report.md")
+  })
+
+  test("keeps a usable answer over the prompt", () => {
+    expect(SessionTitle.clean("Title: Repair the cache", prompt)).toBe("Repair the cache")
+  })
+
+  test("skips the Vibeterm delivery head and the rule after it", () => {
+    expect(SessionTitle.clean("<invoke_tool>", `${head}\n\n---\n\n${prompt}`)).toBe("Review the report in report.md")
+    expect(SessionTitle.clean("<invoke_tool>", `${head}\n\n${head}\n\n---\n\n${prompt}`)).toBe(
+      "Review the report in report.md",
+    )
+  })
+
+  test("skips blank and markup-only prompt lines, strips a label and collapses whitespace", () => {
+    expect(SessionTitle.clean("<invoke_tool>", "\n  \n<context>\n</context>\nTitle:   Fix\tthe   cache  ")).toBe(
+      "Fix the cache",
+    )
+  })
+
+  test("cuts a long prompt line to 100 characters", () => {
+    expect(SessionTitle.clean("", "b".repeat(150))).toBe("b".repeat(97) + "...")
+  })
+
+  test.each(["", "  \n", `${head}\n\n---\n`, "<attachment/>"])("returns nothing when the prompt %p has no usable line either", (empty) => {
+    expect(SessionTitle.clean("<invoke_tool>", empty)).toBeUndefined()
   })
 })

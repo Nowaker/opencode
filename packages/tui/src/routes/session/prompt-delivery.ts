@@ -1,5 +1,5 @@
 import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
-import { splitVibetermHead } from "../../util/vibeterm-provenance"
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 
 export type PromptDelivery = { state: "queued" | "paused" | "inbox" | "mid-turn"; wakesAt?: number }
 

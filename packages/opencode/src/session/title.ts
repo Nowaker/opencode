@@ -1,3 +1,5 @@
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+
 // Title models sometimes answer with a label or wrapper around the real title:
 // "Title: X", "**Title:** X", "**Title: X**", "Conversation title: **X**",
 // "Generate Thread Title: X", '**Title:** "X"'. A label is a line-leading run of
@@ -12,16 +14,31 @@ const WRAPPERS = [
   ["\u201c", "\u201d"],
   ["\u2018", "\u2019"],
 ] as const
+// The title agent has no tools, so a model may write a tool call or a setting as text:
+// `<invoke_tool name="read">`, `</function_calls>`, `<reasoning_effort>5</reasoning_effort>`.
+// A line is markup only when nothing that names something is left after removing every
+// element with plain text inside (`<a ...>text</a>`) and then every remaining tag. A title
+// that mentions a tag among other words ("HTML <title> tag audit") keeps those words.
+const ELEMENT = /<([A-Za-z][\w:.-]*)(?:\s[^<>]*)?>[^<]*<\/\1\s*>/g
+const TAG = /<\/?[A-Za-z][\w:.-]*(?:\s[^<>]*)?\/?>/g
 
-// Returns the first line of a title model's answer that still names something
-// after its reasoning, labels and wrappers are removed, or undefined when none
-// does, so a label-only or empty answer never becomes a session title.
-export function clean(text: string) {
+// The session title: the first line of the title model's answer that still names
+// something once its reasoning, labels, wrappers and markup are set aside. When the
+// answer has no such line (empty, label-only, only markup), the first such line of the
+// user's prompt, after the Vibeterm delivery head it may start with. Undefined when
+// neither has one, so the session keeps its default title.
+export function clean(answer: string, prompt = "") {
+  return (
+    firstLine(answer.replace(/<think>[\s\S]*?<\/think>\s*/g, "")) ??
+    firstLine(splitVibetermHead(prompt)?.body ?? prompt)
+  )
+}
+
+function firstLine(text: string) {
   const title = text
-    .replace(/<think>[\s\S]*?<\/think>\s*/g, "")
     .split("\n")
-    .map(strip)
-    .find((line) => /[\p{L}\p{N}]/u.test(line))
+    .map((line) => strip(line).replace(/\s+/g, " "))
+    .find((line) => /[\p{L}\p{N}]/u.test(line) && !markupOnly(line))
   if (!title) return
   return title.length > 100 ? title.substring(0, 97) + "..." : title
 }
@@ -40,6 +57,12 @@ function strip(line: string): string {
   const unlabeled = trimmed.replace(LABEL, "")
   if (unlabeled !== trimmed) return strip(unlabeled)
   return trimmed
+}
+
+function markupOnly(line: string): boolean {
+  const unwrapped = line.replace(ELEMENT, "")
+  if (unwrapped !== line) return markupOnly(unwrapped)
+  return !/[\p{L}\p{N}]/u.test(line.replace(TAG, ""))
 }
 
 export * as SessionTitle from "./title"

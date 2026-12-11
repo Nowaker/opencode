@@ -539,6 +539,9 @@ const layer = Layer.effect(
 
       const subtasks = firstUser.parts.filter((p): p is SessionV1.SubtaskPart => p.type === "subtask")
       const onlySubtasks = subtasks.length > 0 && firstUser.parts.every((p) => p.type === "subtask")
+      const prompt = onlySubtasks
+        ? subtasks.map((p) => p.prompt).join("\n")
+        : firstUser.parts.flatMap((p) => (p.type === "text" && !p.synthetic && !p.ignored ? [p.text] : [])).join("\n")
 
       const ag = yield* agents.get("title")
       if (!ag) return
@@ -547,7 +550,7 @@ const layer = Layer.effect(
         : ((yield* provider.getSmallModel(input.providerID)) ??
           (yield* provider.getModel(input.providerID, input.modelID)))
       const msgs = onlySubtasks
-        ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
+        ? [{ role: "user" as const, content: prompt }]
         : yield* MessageV2.toModelMessagesEffect(context, mdl)
       const text = yield* llm
         .stream({
@@ -568,7 +571,7 @@ const layer = Layer.effect(
           Stream.mkString,
           Effect.orDie,
         )
-      const t = SessionTitle.clean(text)
+      const t = SessionTitle.clean(text, prompt)
       if (!t) return
       yield* sessions
         .setTitle({ sessionID: input.session.id, title: t, onlyIfDefault: true })
