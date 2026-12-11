@@ -145,11 +145,14 @@ Load all grew TUI RSS by 1.3-4.3 GB (median 0.52 MB per hidden message) and took
   commit was re-authored without AI trailers as `e0991c916e` (same tree),
   matching our other v1 PR branches.
 
+- 2026-12-11 [Moved paused-session history](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d9d194047ffebV86mdUXzvrGOy) - `session.sync` now preserves already-visible history on a failed initial read and shows **History did not load** with a read-only retry. A scratch move and cold reopen with a retained pause and valid running tool did not reproduce the reported blank screen. Removing the running tool's required `state.time` reproduced a separate 400 response that the old TUI treated as empty history. The packaged scratch test restored the field and retried through the command palette, with the draft, pause bytes, and provider call count unchanged. The cause of the original report remains unconfirmed.
+
 ## Current maintenance notes
 
 - Drop the fork commits once PR #56280 (or an equivalent) is in upstream `v1`.
 - No host setting needed: `max_messages` stays at its default and
   `keep_first_prompt` defaults to `true`.
+- `session.history.retry` reloads the initial page only; the hidden-message divider continues to own older-page requests.
 
 ### Upstream integration checklist
 
