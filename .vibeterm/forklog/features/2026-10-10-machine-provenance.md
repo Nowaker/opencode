@@ -58,6 +58,7 @@ commit message and the fork's README section.
 
 ## Timeline
 
+- 2026-12-10 [Execution-home guard](../sessions/2026-12-10-execution-home-guard.md) - `f14672180c`: refuse v1 admission on a replica before writing a prompt, distinguish ambiguous authority, and keep explicit local transfer authority ahead of a stale execution stamp.
 - 2026-10-14 [`ses_ec549ca11ffeaEknagLhxmfpFp`](../sessions/native-fork-lineage.md) - `b0ebca176f`: native forks expose the actual current fork source at birth without requiring source creator/origin metadata.
 - 2026-10-10 `ses_ede14eb59ffe4qffBGjJtqvQIZ` - `20670c19cd`: introduce.
   Evidence: commit trailer; no session record exists.
