@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `park-no-routable`
 - First local commit: `54423dac1b`
-- Current local commit(s): `54423dac1b`, `02caa6450b`, `e1590604d9`, `e498e21af2`
+- Current local commit(s): `54423dac1b`, `02caa6450b`, `e1590604d9`, `e498e21af2`, `011a1a68f7`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 
@@ -92,6 +92,7 @@ Session [`ses_e19b13eecffe6sjiKlzQOQXiNl`](../sessions/2026-11-16-park-no-routab
 
 ## Timeline
 
+- 2026-12-11 [Fence inherited pauses and their notices](../sessions/2026-12-11-pause-child-fence.md): a provider refusal parks only descendants with active runs, including active grandchildren behind idle parents. An explicit pause still fences the whole tree.
 - 2026-12-10 [Pause reasons as sentences](../sessions/2026-12-10-pause-reason-sentences.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): Damian could not tell what a bare reason meant in the paused footer; `e498e21af2` makes every engine-written reason say who paused and why. Needs opencode-tools `5e7d075`, whose readers find Meridian's prefix anywhere in the reason.
 - 2026-12-09 [Slim refusal record](../sessions/2026-12-09-pause-orphans-slim-refusal.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): `e1590604d9`; only `error.code` and `error.model` have readers (fork `liftedByRoute`, opencode-tools `delivery-inbox/v1-parked-start.ts`, `session-pause/record.ts`).
 - 2026-11-22 [Phase 2 and follow-ups](../sessions/2026-11-25-cross-provider-switch-phase-two.md) - GPT-origin same-step continuation and exact idle return landed at `936fbe45d2`, with the reverse-family routing matrix and guarded installs on both hosts.

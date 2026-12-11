@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `session-pause`
 - First local commit: `d634b67a9be`
-- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`, `cae7051a7d`, `f4ee781369`
+- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`, `cae7051a7d`, `f4ee781369`, `011a1a68f7`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Upstream: not filed; see [pr-queue entry 09](../pr-queue/09-session-pause.md). Answers [#27511](https://github.com/anomalyco/opencode/issues/27511); the v2 shape is [#63875](https://github.com/anomalyco/opencode/issues/63875) `soft`.
@@ -67,6 +67,7 @@ Session [`ses_e26c25ca4ffeYUicqdusaViOJa`](../sessions/2026-11-14-session-pause.
 
 ## Timeline
 
+- 2026-12-11 [Fence inherited pauses and their notices](../sessions/2026-12-11-pause-child-fence.md): `011a1a68f7` prevents a late child write or transcript notice after release or replacement, while leaving independent child holds alone.
 - 2026-12-09 [Paused copies on m4max: orphaned inherited pauses, slim refusal](../sessions/2026-12-09-pause-orphans-slim-refusal.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): 14 subagents on m4max kept a pause inherited from roots no longer paused, and the root's unpause could not clear them; `f4ee781369` releases them. Evidence: `pause.test.ts` + `pause-refusal.test.ts` 66 pass, 2 fail (the same two transfer-home tests fail on the base).
 - 2026-12-08 [Pause reported before its step's snapshot parts](../sessions/2026-12-08-pause-after-step-parts.md) - [`ses_dabb83922ffe7YZsKOQIzcMY2Q`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_dabb83922ffe7YZsKOQIzcMY2Q): a session transfer waiting for `paused` read the step before its step-finish snapshot and patch landed; `markPaused` now waits for the step's snapshot work, bounded at 2 minutes. Evidence: `cae7051a7d`, red/green `pause.test.ts`, vt-755 live check on m4max.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - rewrite only the resuming prompt, with no extra turn or prompt. An omitted selection preserves automated behavior. The owning v1 engine advertises support via `sessionUnpauseSelection: true` on `/global/health`.
