@@ -42,7 +42,7 @@ it.live("Session.touch does not dispatch an implicit yield while holding the SQL
         return "available"
       }
 
-      const dispatches = (work: Effect.Effect<void>) =>
+      const dispatches = <E>(work: Effect.Effect<void, E>) =>
         Effect.gen(function* () {
           const states: ReturnType<typeof tryWriter>[] = []
           const mixed = new Scheduler.MixedScheduler("async", (resume) => {

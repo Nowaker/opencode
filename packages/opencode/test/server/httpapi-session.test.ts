@@ -29,7 +29,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import type { SessionPause } from "@/session/pause"
 import { MessageID, PartID, SessionID, type SessionID as SessionIDType } from "../../src/session/schema"
 import { Database } from "@opencode-ai/core/database/database"
-import { SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionMessage } from "@opencode-ai/core/session/message"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -240,6 +240,15 @@ function requestJson<T>(path: string, init?: RequestInit) {
   return request(path, init).pipe(Effect.flatMap(json<T>))
 }
 
+const seedExecutionAuthority = Effect.fnUntraced(function* (sessionID: SessionIDType, rawAuthority: string) {
+  const database = yield* Database.Service
+  yield* database.db
+    .update(SessionTable)
+    .set({ metadata: sql`json_set(coalesce(${SessionTable.metadata}, '{}'), '$.vibeterm', json(${rawAuthority}))` })
+    .where(eq(SessionTable.id, sessionID))
+    .run()
+})
+
 afterEach(async () => {
   Flag.OPENCODE_EXPERIMENTAL_WORKSPACES = originalWorkspaces
   await disposeAllInstances()
@@ -247,6 +256,140 @@ afterEach(async () => {
 })
 
 describe("session HttpApi", () => {
+  for (const authority of ["transferHome", "lastExecution", "duplicate lastExecution"] as const) {
+    it.instance(
+      `POST prompt_async refuses ${authority} without writing a user message or part`,
+      () => Effect.gen(function* () {
+        const previous = process.env.VIBETERM_MACHINE_ID
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            process.env.VIBETERM_MACHINE_ID = "fixture-api"
+          }),
+          () => Effect.sync(() => {
+            if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+            else process.env.VIBETERM_MACHINE_ID = previous
+          }),
+        )
+        const test = yield* TestInstance
+        const session = yield* createSession()
+        const headers = { "content-type": "application/json", "x-opencode-directory": test.directory }
+        const pause = yield* request(pathFor(SessionPaths.pause, { sessionID: session.id }), {
+          headers,
+          method: "POST",
+          body: "{}",
+        })
+        expect(pause.status).toBe(200)
+
+        const machine = { sessionId: session.id, machineId: "fixture-home", at: 1 }
+        const records = {
+          transferHome: JSON.stringify({
+            transferHome: {
+              ...machine,
+              sourceMachineId: "fixture-api",
+              jobId: "fixture-transfer",
+              source: "fixture",
+              machine: "Home",
+            },
+          }),
+          lastExecution: JSON.stringify({
+            lastExecution: {
+              ...machine,
+              machine: null,
+              hostname: "home.example",
+              executionId: "fixture-run",
+              platform: "linux",
+            },
+          }),
+          "duplicate lastExecution": '{"lastExecution":null,"lastExecution":null}',
+        }
+        yield* seedExecutionAuthority(session.id, records[authority])
+        const database = yield* Database.Service
+        const messages = database.db
+          .select()
+          .from(MessageTable)
+          .where(eq(MessageTable.session_id, session.id))
+          .orderBy(MessageTable.id)
+        const parts = database.db
+          .select()
+          .from(PartTable)
+          .where(eq(PartTable.session_id, session.id))
+          .orderBy(PartTable.id)
+        const messagesBefore = yield* messages.all()
+        const partsBefore = yield* parts.all()
+        const before = yield* Session.use.get(session.id)
+
+        const response = yield* request(pathFor(SessionPaths.promptAsync, { sessionID: session.id }), {
+          headers: { ...headers, "x-opencode-client": "tui" },
+          method: "POST",
+          body: JSON.stringify({
+            messageID: MessageID.ascending(),
+            unpause: true,
+            promptOrigin: { client: "oh-my-openagent", version: "1.0.0", purpose: "helper" },
+            parts: [{ type: "text", text: "must not persist" }],
+          }),
+        })
+
+        const body = yield* response.json
+        expect(response.status, JSON.stringify(body)).toBe(409)
+        expect(body).toEqual(
+          authority === "duplicate lastExecution"
+            ? { code: "ambiguous-session-authority", sessionId: session.id, message: expect.any(String) }
+            : {
+                code: "execution-home-elsewhere",
+                sessionId: session.id,
+                machineId: "fixture-home",
+                machine: authority === "transferHome" ? "Home" : null,
+                hostname: authority === "transferHome" ? null : "home.example",
+                message: expect.any(String),
+              },
+        )
+        expect(yield* messages.all()).toEqual(messagesBefore)
+        expect(yield* parts.all()).toEqual(partsBefore)
+        const current = yield* Session.use.get(session.id)
+        expect(current.metadata?.pause).toEqual(before.metadata?.pause)
+      }),
+      { git: true },
+    )
+  }
+
+  it.instance(
+    "POST message does not return a definitive refusal when execution home changes after admission",
+    () => Effect.gen(function* () {
+      const test = yield* TestInstance
+      const session = yield* createSession()
+      const messageID = MessageID.ascending()
+      const database = yield* Database.Service
+      yield* Effect.acquireRelease(
+        database.db.run(`CREATE TRIGGER transfer_on_prompt_commit AFTER INSERT ON part
+          WHEN json_extract(NEW.data, '$.text') = 'transfer during admission'
+          BEGIN
+            UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.vibeterm.transferHome', json_object(
+              'sessionId', NEW.session_id, 'machineId', 'fixture-home', 'machine', 'Home', 'at', 1,
+              'sourceMachineId', 'fixture-source', 'jobId', 'fixture-transfer', 'source', 'fixture'
+            )) WHERE id = NEW.session_id;
+          END`),
+        () => database.db.run("DROP TRIGGER transfer_on_prompt_commit").pipe(Effect.orDie),
+      )
+
+      const response = yield* request(pathFor(SessionPaths.prompt, { sessionID: session.id }), {
+        headers: { "content-type": "application/json", "x-opencode-directory": test.directory },
+        method: "POST",
+        body: JSON.stringify({
+          messageID,
+          model: { providerID: "test", modelID: "test-model" },
+          parts: [{ type: "text", text: "transfer during admission" }],
+        }),
+      })
+
+      expect(response.status, yield* response.text).toBe(500)
+      const messages = yield* Session.use.messages({ sessionID: session.id })
+      expect(messages).toMatchObject([
+        { info: { id: messageID, role: "user" }, parts: [{ type: "text", text: "transfer during admission" }] },
+      ])
+    }),
+    { git: true, config: testProviderConfig("http://127.0.0.1:1/v1") },
+  )
+
   it.instance("DELETE returns a typed conflict for a staged session", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

@@ -14,7 +14,6 @@ import { InstanceActivity } from "@/project/instance-activity"
 import type { InstanceContext } from "@/project/instance-context"
 import { ApprovedCallbackClaim } from "@/session/approved-callback-claim"
 import { AutoSwitch } from "@/session/auto-switch"
-import { MachineProvenance } from "@/session/machine-provenance"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionPause } from "@/session/pause"
 import type { SessionPrompt } from "@/session/prompt"
@@ -125,12 +124,18 @@ export function forPlugin(instance: PluginInstance): ApprovedAction | undefined 
         if ("kind" in session) return session
         if (!alive() || OwnerQuiescence.status().sealed) return refused("owner-unavailable")
         if (displayed !== id) return refused("unsupported-owner")
-        const execution = yield* MachineProvenance.assertExecutionHome(session).pipe(Effect.option)
+        const execution = yield* sessions.requireExecutionHome(id).pipe(
+          Effect.catchDefect((error) => NotFoundError.isInstance(error) ? Effect.void : Effect.die(error)),
+          Effect.option,
+        )
         if (Option.isNone(execution)) return refused("stale-owner")
-        if (session.time.archived !== undefined) return refused("archived")
-        if (currentStatus.paused || SessionPause.read(session.metadata)) return refused("paused")
-        const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
-        if (session.revert || Option.isNone(writable)) return refused("armed-revert")
+        const current = execution.value
+        if (!current) return refused("session-not-found")
+        if (!here(current) || current.workspaceID !== session.workspaceID) return refused("unsupported-owner")
+        if (current.time.archived !== undefined) return refused("archived")
+        if (currentStatus.paused || SessionPause.read(current.metadata)) return refused("paused")
+        const writable = yield* MessageHistoryState.assertWritable(current).pipe(Effect.option)
+        if (current.revert || Option.isNone(writable)) return refused("armed-revert")
       }),
     )
 

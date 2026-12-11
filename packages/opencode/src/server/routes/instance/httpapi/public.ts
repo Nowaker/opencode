@@ -79,11 +79,12 @@ const LegacyComponentDescriptions: Record<string, string> = {
   LayoutConfig: "@deprecated Always uses stretch layout.",
 }
 
-const AutoSwitchNullableComponents = new Set([
+const NullableComponents = new Set([
   "AutoSwitchStatus",
   "AutoSwitchConflict",
   "AutoSwitchUnavailable",
   "AutoSwitchRoute",
+  "ExecutionHomeElsewhereError",
 ])
 
 const RequiredLegacyRequestBodies = new Set([
@@ -105,7 +106,7 @@ function matchLegacyOpenApi(input: Record<string, unknown>) {
   // but the legacy SDK expected plain `T` for optional fields. Strip null
   // from older component schemas so both request and response types match.
   for (const [name, schema] of Object.entries(spec.components?.schemas ?? {})) {
-    spec.components!.schemas![name] = normalizeLegacySchema(structuredClone(schema), AutoSwitchNullableComponents.has(name))
+    spec.components!.schemas![name] = normalizeLegacySchema(structuredClone(schema), NullableComponents.has(name))
   }
   normalizeComponentNames(spec)
   collapseDuplicateComponents(spec)

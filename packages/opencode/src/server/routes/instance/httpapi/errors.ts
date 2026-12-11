@@ -33,6 +33,27 @@ export class SessionTransferPendingError extends Schema.TaggedErrorClass<Session
   { httpApiStatus: 409 },
 ) {}
 
+export class ExecutionHomeElsewhereError extends Schema.ErrorClass<ExecutionHomeElsewhereError>(
+  "ExecutionHomeElsewhereError",
+)(
+  {
+    code: Schema.Literal("execution-home-elsewhere"),
+    sessionId: Schema.String,
+    machineId: Schema.String,
+    machine: Schema.NullOr(Schema.String),
+    hostname: Schema.NullOr(Schema.String),
+    message: Schema.String,
+  },
+  { httpApiStatus: 409 },
+) {}
+
+export class AmbiguousSessionAuthorityError extends Schema.ErrorClass<AmbiguousSessionAuthorityError>(
+  "AmbiguousSessionAuthorityError",
+)(
+  { code: Schema.Literal("ambiguous-session-authority"), sessionId: Schema.String, message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
 export class PromptAdmissionError extends Schema.ErrorClass<PromptAdmissionError>("PromptAdmissionError")(
   {
     name: Schema.Literal("PromptAdmissionError"),

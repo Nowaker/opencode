@@ -11,14 +11,38 @@ import * as ApiError from "../errors"
 
 export function mapExecutionHome<A, E, R>(self: Effect.Effect<A, E | MachineProvenance.ExecutionError, R>) {
   return self.pipe(
-    Effect.mapError((error): E | ApiError.ConflictError =>
+    Effect.mapError((error): E | ReturnType<typeof executionConflict> =>
       MachineProvenance.isExecutionError(error) ? executionConflict(error) : error,
     ),
   )
 }
 
 export function executionConflict(error: MachineProvenance.ExecutionError) {
-  return new ApiError.ConflictError({ resource: error.sessionId, message: error.message })
+  if (error._tag === "TransferPending")
+    return new ApiError.ConflictError({ resource: error.sessionId, message: error.message })
+  return executionHomeRefusal(error)
+}
+
+export function executionHomeRefusal(
+  error: Exclude<MachineProvenance.ExecutionError, MachineProvenance.TransferPending>,
+): ApiError.ExecutionHomeElsewhereError | ApiError.AmbiguousSessionAuthorityError {
+  switch (error._tag) {
+    case "WrongExecutionHome":
+      return new ApiError.ExecutionHomeElsewhereError({
+        code: "execution-home-elsewhere",
+        sessionId: error.sessionId,
+        machineId: error.machineId,
+        machine: error.machine,
+        hostname: error.hostname,
+        message: error.message,
+      })
+    case "AmbiguousExecutionHome":
+      return new ApiError.AmbiguousSessionAuthorityError({
+        code: "ambiguous-session-authority",
+        sessionId: error.sessionId,
+        message: error.message,
+      })
+  }
 }
 
 export function mapStorageNotFound<A, R>(self: Effect.Effect<A, NotFoundError, R>) {
@@ -100,7 +124,7 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
     const client = yield* archiveClient
     return yield* self.pipe(
       Effect.provideService(SessionArchive.Client, client),
-      Effect.mapError((error): HttpApiError.BadRequest | ApiError.ProtectedMessageHistoryError | ApiError.SessionArchivedError | ApiError.ConflictError => {
+      Effect.mapError((error) => {
         if (error instanceof SessionArchive.Error)
           return new ApiError.SessionArchivedError({ name: "SessionArchivedError", data: error.data })
         if (error instanceof MessageHistoryState.Error)
@@ -108,6 +132,8 @@ export function mapPromptRequest<A, E, R>(self: Effect.Effect<A, E, R>) {
             name: "ProtectedMessageHistoryError",
             data: { code: error.code, message: error.message },
           })
+        if (error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission)
+          return new HttpApiError.InternalServerError({})
         if (MachineProvenance.isExecutionError(error)) return executionConflict(error)
         return new HttpApiError.BadRequest({})
       }),

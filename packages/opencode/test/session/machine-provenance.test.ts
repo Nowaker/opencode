@@ -8,12 +8,13 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
 import { SessionTable } from "@opencode-ai/core/session/sql"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { MachineProvenance } from "@opencode-ai/schema/machine-provenance"
 import { Session } from "@/session/session"
+import { ApprovedCallbackClaim } from "@/session/approved-callback-claim"
 import { SessionRunState } from "@/session/run-state"
 import { MessageV2 } from "@/session/message-v2"
-import { MessageID, type SessionID } from "@/session/schema"
+import { MessageID, SessionID } from "@/session/schema"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, MessageV2.node, SessionProjector.node, SessionRunState.node, EventV2.node, Database.node])))
@@ -102,6 +103,99 @@ function identity<A, E, R>(work: Effect.Effect<A, E, R>) {
 function transferredToB(sessionId: SessionID) {
   return { sessionId, jobId: "job", at: 1, machineId: "machine-B", machine: "B", sourceMachineId: "machine-A", source: "A" }
 }
+
+function executedOnB(sessionId: SessionID) {
+  return { sessionId, executionId: "run-B", machineId: "machine-B", machine: "B", hostname: "host-b", platform: "linux", at: 2.5 }
+}
+
+it.instance("a bound execution stamp refuses a user message and leaves the replica unchanged", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create()
+  const lastExecution = executedOnB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { lastExecution } } }).where(eq(SessionTable.id, session.id)).run()
+
+  const result = yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID: session.id, role: "user", time: { created: 1 }, agent: "build", model,
+  }).pipe(Effect.result)
+
+  expect(result).toMatchObject({
+    _tag: "Failure",
+    failure: { _tag: "WrongExecutionHome", sessionId: session.id, machineId: "machine-B", machine: "B", hostname: "host-b" },
+  })
+  expect(yield* sessions.messages({ sessionID: session.id })).toEqual([])
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution).toEqual(lastExecution)
+})))
+
+for (const raw of [
+  '{"vibeterm":{"lastExecution":null},"vibeterm":{}}',
+  '{"vibeterm":{"lastExecution":{},"lastExecutio\\u006e":null}}',
+  '{"vibeterm":{"successor":null,"successor":null}}',
+]) {
+  it.instance(`refuses ambiguous raw authority ${raw}`, () => identity(Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const session = yield* sessions.create()
+    yield* db.update(SessionTable).set({ metadata: sql`${raw}` }).where(eq(SessionTable.id, session.id)).run()
+
+    expect(yield* sessions.requireExecutionHome(session.id).pipe(Effect.result)).toMatchObject({
+      _tag: "Failure", failure: { _tag: "AmbiguousExecutionHome", sessionId: session.id },
+    })
+  })))
+}
+
+it.instance("an ambiguous parent and callback claim cannot create new ownership records", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create()
+  const raw = '{"vibeterm":{"transferHome":null,"transferHome":null}}'
+  yield* db.update(SessionTable).set({ metadata: sql`${raw}` }).where(eq(SessionTable.id, session.id)).run()
+
+  expect(yield* ApprovedCallbackClaim.acquire(db, session.id)).toEqual({ kind: "refused", reason: "stale-owner" })
+  expect(yield* sessions.create({ parentID: session.id }).pipe(Effect.result)).toMatchObject({
+    _tag: "Failure", failure: { _tag: "AmbiguousExecutionHome", sessionId: session.id },
+  })
+  expect(yield* sessions.children(session.id)).toEqual([])
+  const stored = yield* db.select({ raw: sql<string>`${SessionTable.metadata}` }).from(SessionTable)
+    .where(eq(SessionTable.id, session.id)).get()
+  expect(stored?.raw).toBe(raw)
+})))
+
+it.instance("invalid authority falls through to the next valid bound record", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create()
+  const transferReplica = transferredToB(session.id)
+  const local = { ...transferReplica, machineId: "machine-A", machine: "A" }
+  const rows = [
+    { authority: { transferHome: { ...local, epoch: -1 }, transferReplica }, expected: "WrongExecutionHome" },
+    { authority: { transferHome: { ...local, at: Number.MAX_SAFE_INTEGER + 1 }, transferReplica }, expected: "WrongExecutionHome" },
+    { authority: { transferReplica: { ...local, source: "" }, lastExecution: executedOnB(session.id) }, expected: "WrongExecutionHome" },
+    { authority: { transferHome: { ...local, epoch: 2 }, transferReplica, lastExecution: executedOnB(session.id) }, expected: "Success" },
+    { authority: { lastExecution: executedOnB(SessionID.descending()) }, expected: "Success" },
+    { authority: { lastExecution: { ...executedOnB(session.id), executionId: "" } }, expected: "Success" },
+    { authority: { lastExecution: { ...executedOnB(session.id), machineId: "" } }, expected: "Success" },
+  ] as const
+  for (const { authority, expected } of rows) {
+    yield* db.update(SessionTable).set({ metadata: { vibeterm: authority } }).where(eq(SessionTable.id, session.id)).run()
+    const result = yield* sessions.requireExecutionHome(session.id).pipe(Effect.result)
+    const verdict = result._tag === "Failure" ? result.failure._tag : result._tag
+    expect(verdict).toBe(expected)
+  }
+})))
+
+it.instance("an unbound local engine does not infer a remote home from ordinary execution history", () => identity(Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create()
+  const lastExecution = executedOnB(session.id)
+  yield* db.update(SessionTable).set({ metadata: { vibeterm: { lastExecution } } }).where(eq(SessionTable.id, session.id)).run()
+  delete process.env.VIBETERM_MACHINE_ID
+
+  yield* sessions.recordExecution(session.id)
+
+  expect((yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution).toEqual(lastExecution)
+})))
 
 for (const key of ["transferHome", "transferPending", "transferReplica"] as const) {
   it.instance(`child creation refuses a parent fenced by ${key} without inserting a child`, () => identity(Effect.gen(function* () {
@@ -326,7 +420,6 @@ it.instance("stamps only admitted work, keeps joined runner execution and clears
   const first = yield* runners.ensureRunning(session.id, Effect.succeed(message), work).pipe(Effect.forkChild)
   yield* Deferred.await(started)
   const stamp = (yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution
-  process.env.VIBETERM_MACHINE_ID = "machine-B"
   const joined = yield* runners.ensureRunning(session.id, Effect.succeed(message), Effect.die("joined work must not run")).pipe(Effect.forkChild)
   yield* Effect.yieldNow
   yield* Deferred.succeed(release, undefined)
@@ -336,8 +429,9 @@ it.instance("stamps only admitted work, keeps joined runner execution and clears
   expect(stamp).toMatchObject({ sessionId: session.id, machineId: "machine-A" })
   const fork = yield* sessions.fork({ sessionID: session.id })
   expect(fork.metadata?.vibeterm.lastExecution).toBeUndefined()
-  yield* runners.ensureRunning(session.id, Effect.succeed(message), Effect.succeed(message))
-  expect((yield* sessions.get(session.id)).metadata?.vibeterm.lastExecution.machineId).toBe("machine-B")
+  process.env.VIBETERM_MACHINE_ID = "machine-B"
+  yield* runners.ensureRunning(fork.id, Effect.succeed(message), Effect.succeed(message))
+  expect((yield* sessions.get(fork.id)).metadata?.vibeterm.lastExecution.machineId).toBe("machine-B")
 })))
 
 test("merges by total execution order and ignores foreign session projections", () => {
