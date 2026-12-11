@@ -1356,6 +1356,7 @@ const layer = Layer.effect(
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
       const message = { info: admittedInfo, parts }
+      const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
       if (promptOrigin && !MessageV2.isNotice(message)) admittedInfo.promptOrigin = promptOrigin
       const parsed = decodeMessageInfo(admittedInfo, { errors: "all", propertyOrder: "original" })
       if (Exit.isFailure(parsed)) {
@@ -1401,6 +1402,10 @@ const layer = Layer.effect(
               const destination = yield* sessions.requireExecutionHome(id)
               yield* MessageHistoryState.assertWritable(destination)
             }
+            if (routeGuard !== undefined && (
+              routeGuard === "invalid" || admittedInfo.sessionID !== current.id ||
+              !AutoSwitchAdmission.routeMatches(routeGuard, current.metadata)
+            )) return yield* new AdmissionRejected({ message: "Vibeterm inbox route park changed before admission" })
             yield* revert.cleanup(current)
             const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
             const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const

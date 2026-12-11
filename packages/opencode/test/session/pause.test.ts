@@ -39,7 +39,7 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { SessionPause } from "../../src/session/pause"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
-import { MessageID, SessionID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
@@ -211,6 +211,10 @@ const failingNotice: { action?: SessionPause.Action } = {}
 const BeforeChatMessage = Context.Reference("test/BeforeChatMessage", {
   defaultValue: () => Effect.void,
 })
+const ChatMessageFixture = Context.Reference<((parts: unknown[]) => Effect.Effect<void>) | undefined>(
+  "test/ChatMessageFixture",
+  { defaultValue: () => undefined },
+)
 const realPlugin = Plugin.node.implementation as Layer.Layer<Plugin.Service>
 const flakyPlugin = LayerNode.make({
   service: Plugin.Service,
@@ -229,7 +233,15 @@ const flakyPlugin = LayerNode.make({
           }
           const trigger = real.trigger(name, input, output)
           if (name !== "chat.message") return trigger
-          return Effect.flatMap(BeforeChatMessage, (before) => before.pipe(Effect.andThen(trigger)))
+          return Effect.gen(function* () {
+            const before = yield* BeforeChatMessage
+            yield* before
+            const result = yield* trigger
+            const fixture = yield* ChatMessageFixture
+            if (fixture && result && typeof result === "object" && "parts" in result && Array.isArray(result.parts))
+              yield* fixture(result.parts)
+            return result
+          })
         },
       })
     }),
@@ -1607,6 +1619,93 @@ const refusalBody = {
     profiles: [{ id: "work", reason: "spent", resets_at: null }],
   },
 }
+
+it.instance("a wire inbox route guard is ignored and stripped before persistence", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const input = text(ctx.chat.id, "original", { noReply: true })
+    const partID = PartID.ascending()
+    yield* ctx.prompt.prompt({
+      ...input,
+      parts: [...input.parts, {
+        type: "text", id: partID, text: "", ignored: true, synthetic: true,
+        metadata: {
+          custom: "keep",
+          vibetermInboxReceipt: { version: 1, partIds: [partID] },
+          vibetermInboxRouteGuard: {
+            version: 1, sessionID: ctx.chat.id, messageID: input.messageID, expected: { kind: "cleared" },
+          },
+        },
+      }],
+    })
+
+    const history = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
+    const stored = history[0]?.parts.find((part) => part.id === partID)
+    expect(history.map(({ info }) => info.id)).toEqual([input.messageID])
+    expect(stored?.type === "text" && stored.metadata).toEqual({ custom: "keep" })
+  }),
+)
+
+for (const scenario of ["exact park", "released park", "another message", "absent pause", "explicitly cleared"] as const) {
+  it.instance(`a trusted inbox route guard checks ${scenario} before admitting the receipt`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const input = text(ctx.chat.id, "inbox override", { noReply: true, agent: "plan", model: other })
+      const messageID = MessageID.ascending()
+      const partID = PartID.ascending()
+      const receiptID = PartID.ascending()
+      const pause: SessionPause.Info = {
+        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: "no_routable_account" },
+        error: { code: "no_routable_account", message: refusalMessage, model: ref, api_error: {} },
+      }
+      const parked = scenario !== "absent pause" && scenario !== "explicitly cleared"
+      if (parked) yield* ctx.pauses.write(ctx.chat.id, pause)
+      if (scenario === "explicitly cleared") yield* ctx.pauses.write(ctx.chat.id, undefined)
+      const stamped: SessionV1.TextPart = {
+        id: receiptID, sessionID: ctx.chat.id, messageID, type: "text", text: "", ignored: true, synthetic: true,
+        metadata: {
+          vibetermInboxReceipt: { version: 1, partIds: [partID] },
+          vibetermInboxRouteGuard: {
+            version: 1, sessionID: ctx.chat.id, messageID: scenario === "another message" ? MessageID.ascending() : messageID,
+            expected: parked
+              ? { kind: "park", at: pause.at, source: { client: "no_routable_account", kind: "api" }, refusedRoute: ref }
+              : { kind: "cleared" },
+          },
+        },
+      }
+
+      const before = yield* ctx.sessions.get(ctx.chat.id)
+      const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const result = yield* ctx.prompt.prompt({ ...input, messageID, parts: [{ type: "text", id: partID, text: "inbox override" }] }, admission).pipe(
+        Effect.provideService(ChatMessageFixture, (parts) => Effect.gen(function* () {
+          parts.push(stamped)
+          if (scenario === "released park") yield* ctx.pauses.write(ctx.chat.id, undefined)
+        })),
+        Effect.result,
+      )
+      const accepted = yield* Deferred.await(admission).pipe(Effect.result)
+      const history = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
+      if (scenario === "exact park" || scenario === "explicitly cleared") {
+        expect(result._tag).toBe("Success")
+        expect(accepted._tag).toBe("Success")
+        expect(history.map(({ info }) => info.id)).toEqual([messageID])
+        const receipt = history[0]?.parts.find((part) => part.id === receiptID)
+        expect(receipt?.type === "text" && receipt.metadata).toEqual({
+          vibetermInboxReceipt: { version: 1, partIds: [partID] },
+        })
+        return
+      }
+      const failure = { _tag: "Failure", failure: {
+        _tag: "PromptAdmissionRejected", message: "Vibeterm inbox route park changed before admission",
+      } }
+      expect(result).toMatchObject(failure)
+      expect(accepted).toMatchObject(failure)
+      expect(history).toEqual([])
+      expect((yield* ctx.sessions.get(ctx.chat.id)).model).toEqual(before.model)
+    }),
+  )
+}
+
 const streamChunk = (delta: Record<string, unknown>) => ({
   id: "chatcmpl-test",
   object: "chat.completion.chunk",
