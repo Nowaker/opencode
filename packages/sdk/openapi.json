@@ -424,9 +424,21 @@
                     },
                     "version": {
                       "type": "string"
+                    },
+                    "sessionUnpauseSelection": {
+                      "type": "boolean",
+                      "enum": [true]
+                    },
+                    "autoSwitch": {
+                      "type": "number",
+                      "enum": [1]
+                    },
+                    "cybersecPreservation": {
+                      "type": "number",
+                      "enum": [1]
                     }
                   },
-                  "required": ["healthy", "version"],
+                  "required": ["healthy", "version", "sessionUnpauseSelection"],
                   "additionalProperties": false,
                   "description": "Health information"
                 }
@@ -2295,6 +2307,85 @@
         ]
       }
     },
+    "/experimental/background/{jobID}/cancel": {
+      "post": {
+        "tags": ["experimental"],
+        "operationId": "experimental.background.cancel",
+        "parameters": [
+          {
+            "name": "jobID",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "toolResultForSessionID",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether a running job was stopped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean",
+                  "description": "Whether a running job was stopped"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Stop a running background job. An optional toolResultForSessionID scopes the stop to a running background Bash job of that session and marks a winning stop as reported by background_cancel. Returns true only when this request stopped the job.",
+        "summary": "Cancel a background job",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.experimental.background.cancel({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/experimental/resource": {
       "get": {
         "tags": ["experimental"],
@@ -3757,6 +3848,17 @@
                     },
                     "oauthState": {
                       "type": "string"
+                    },
+                    "callbackMode": {
+                      "type": "string",
+                      "enum": ["external"]
+                    },
+                    "expiresAt": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": ["connected"]
                     }
                   },
                   "required": ["authorizationUrl", "oauthState"],
@@ -3767,13 +3869,16 @@
             }
           },
           "400": {
-            "description": "McpUnsupportedOAuthError | InvalidRequestError",
+            "description": "McpUnsupportedOAuthError | McpOAuthFlowError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/McpUnsupportedOAuthError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/McpOAuthFlowError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -3796,6 +3901,26 @@
         },
         "description": "Start OAuth authentication flow for a Model Context Protocol (MCP) server.",
         "summary": "Start MCP OAuth",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "callbackMode": {
+                    "type": "string",
+                    "enum": ["external"]
+                  },
+                  "redirectUri": {
+                    "type": "string"
+                  }
+                },
+                "required": ["callbackMode", "redirectUri"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
         "x-codeSamples": [
           {
             "lang": "js",
@@ -3853,11 +3978,18 @@
             }
           },
           "400": {
-            "description": "Bad request",
+            "description": "McpOAuthFlowError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BadRequestError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/McpOAuthFlowError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
                 }
               }
             }
@@ -3925,13 +4057,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | McpOAuthFlowError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/McpOAuthFlowError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -3962,9 +4097,17 @@
                 "properties": {
                   "code": {
                     "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "string"
+                  },
+                  "errorDescription": {
+                    "type": "string"
                   }
                 },
-                "required": ["code"],
                 "additionalProperties": false
               }
             }
@@ -4020,13 +4163,16 @@
             }
           },
           "400": {
-            "description": "McpUnsupportedOAuthError | InvalidRequestError",
+            "description": "McpUnsupportedOAuthError | McpOAuthFlowError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/McpUnsupportedOAuthError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/McpOAuthFlowError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -5549,10 +5695,12 @@
                 "properties": {
                   "reply": {
                     "type": "string",
-                    "enum": ["once", "always", "reject"]
+                    "enum": ["once", "always", "reject", "defer"],
+                    "description": "once/always allow the call. reject refuses it and every other pending request of the session. defer fails only this call with `message` as its error text, which does not end the turn"
                   },
                   "message": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Feedback for the model. With reject it follows a note that the user rejected the call; with defer it is the whole error text"
                   }
                 },
                 "required": ["reply"],
@@ -6051,6 +6199,26 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
           }
         },
         "description": "Create a new OpenCode session for interacting with AI assistants and managing conversations.",
@@ -6324,6 +6492,29 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionTransferPendingError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    }
+                  ]
+                }
+              }
+            }
           }
         },
         "description": "Delete a session and permanently remove all associated data, including messages and history.",
@@ -6415,6 +6606,22 @@
                   "title": {
                     "type": "string"
                   },
+                  "model": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "providerID": {
+                        "type": "string"
+                      },
+                      "variant": {
+                        "type": "string"
+                      }
+                    },
+                    "required": ["id", "providerID"],
+                    "additionalProperties": false
+                  },
                   "metadata": {
                     "type": "object",
                     "description": "Session metadata; vibeterm.lastExecution is the latest actual same-session runner admission, ordered by at, executionId, machineId."
@@ -6441,6 +6648,352 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.update({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/auto-switch": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.autoSwitch.status",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "AutoSwitchStatus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSwitchStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get session auto-switch status",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.autoSwitch.status({\n  ...\n})"
+          }
+        ]
+      },
+      "put": {
+        "tags": ["session"],
+        "operationId": "session.autoSwitch.update",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "AutoSwitchStatus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSwitchStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AutoSwitchConflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSwitchConflict"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "AutoSwitchUnavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoSwitchUnavailable"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Update session auto-switch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoSwitchMutation"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.autoSwitch.update({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/cybersec-preservation": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.cybersecPreservation.status",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CybersecPreservationStatus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CybersecPreservationStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get session cybersec preservation preference",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.cybersecPreservation.status({\n  ...\n})"
+          }
+        ]
+      },
+      "put": {
+        "tags": ["session"],
+        "operationId": "session.cybersecPreservation.update",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CybersecPreservationStatus",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CybersecPreservationStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Set session cybersec preservation preference",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "preference": {
+                    "type": "string",
+                    "enum": ["inherit", "on", "off"]
+                  }
+                },
+                "required": ["preference"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.cybersecPreservation.update({\n  ...\n})"
           }
         ]
       }
@@ -6901,11 +7454,40 @@
             }
           },
           "409": {
-            "description": "OwnerSealed",
+            "description": "OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerSealed"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionArchivedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
                 }
               }
             }
@@ -6942,6 +7524,12 @@
                   "noReply": {
                     "type": "boolean"
                   },
+                  "unarchive": {
+                    "type": "boolean"
+                  },
+                  "unpause": {
+                    "type": "boolean"
+                  },
                   "tools": {
                     "type": "object",
                     "additionalProperties": {
@@ -6950,6 +7538,9 @@
                   },
                   "format": {
                     "$ref": "#/components/schemas/OutputFormat"
+                  },
+                  "promptOrigin": {
+                    "$ref": "#/components/schemas/PromptOrigin"
                   },
                   "system": {
                     "type": "string"
@@ -7172,11 +7763,21 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | OwnerSealed | ProtectedMessageHistoryError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -7260,6 +7861,32 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
           }
         },
         "description": "Create a new session by forking an existing session at a specific message point.",
@@ -7273,6 +7900,33 @@
                   "messageID": {
                     "type": "string",
                     "pattern": "^msg"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^ses",
+                    "description": "ID for the new session, so a caller can name it before the copy finishes. Generated when omitted."
+                  },
+                  "unsettled": {
+                    "type": "string",
+                    "enum": ["exclude", "settle"],
+                    "description": "How to copy an assistant message that is still streaming: exclude drops it, settle copies it completed with every unfinished tool marked interrupted. Omitted copies it as is."
+                  },
+                  "history": {
+                    "type": "string",
+                    "enum": ["all", "context"],
+                    "description": "Which messages to copy: all of them, or context, the part the next turn reads (from the latest compaction on, with its kept tail). Defaults to all."
+                  },
+                  "parentID": {
+                    "type": "string",
+                    "pattern": "^ses",
+                    "description": "Session the copy belongs to as a child, the way a subagent's session does. A top-level session when omitted."
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Title of the copy. Defaults to the source's title with a fork number."
+                  },
+                  "permission": {
+                    "$ref": "#/components/schemas/PermissionRuleset"
                   }
                 },
                 "additionalProperties": false
@@ -7439,11 +8093,40 @@
             }
           },
           "409": {
-            "description": "OwnerSealed",
+            "description": "OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerSealed"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionArchivedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
                 }
               }
             }
@@ -7717,11 +8400,37 @@
             }
           },
           "409": {
-            "description": "OwnerSealed",
+            "description": "OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerSealed"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
                 }
               }
             }
@@ -7825,17 +8534,33 @@
             }
           },
           "409": {
-            "description": "OwnerSealed",
+            "description": "OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerSealed"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionArchivedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
                 }
               }
             }
           }
         },
-        "description": "Return after the user message is durably admitted, without waiting for the AI response. Admission rejection returns PromptAdmissionError; later failures are reported as session events.",
+        "description": "Return after the user message is durably admitted, without waiting for the AI response. Execution-home refusals return 409; other admission failures can return PromptAdmissionError. Later failures are reported as session events.",
         "summary": "Send async message",
         "requestBody": {
           "content": {
@@ -7866,6 +8591,12 @@
                   "noReply": {
                     "type": "boolean"
                   },
+                  "unarchive": {
+                    "type": "boolean"
+                  },
+                  "unpause": {
+                    "type": "boolean"
+                  },
                   "tools": {
                     "type": "object",
                     "additionalProperties": {
@@ -7874,6 +8605,9 @@
                   },
                   "format": {
                     "$ref": "#/components/schemas/OutputFormat"
+                  },
+                  "promptOrigin": {
+                    "$ref": "#/components/schemas/PromptOrigin"
                   },
                   "system": {
                     "type": "string"
@@ -7997,11 +8731,40 @@
             }
           },
           "409": {
-            "description": "OwnerSealed",
+            "description": "OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OwnerSealed"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionArchivedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
                 }
               }
             }
@@ -8033,6 +8796,12 @@
                   },
                   "variant": {
                     "type": "string"
+                  },
+                  "unarchive": {
+                    "type": "boolean"
+                  },
+                  "unpause": {
+                    "type": "boolean"
                   },
                   "parts": {
                     "type": "array",
@@ -8163,7 +8932,7 @@
             }
           },
           "409": {
-            "description": "SessionBusyError | OwnerSealed",
+            "description": "SessionBusyError | OwnerSealed | SessionArchivedError | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
@@ -8173,8 +8942,33 @@
                     },
                     {
                       "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionArchivedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
                     }
                   ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
                 }
               }
             }
@@ -8210,6 +9004,9 @@
                   },
                   "command": {
                     "type": "string"
+                  },
+                  "unarchive": {
+                    "type": "boolean"
                   }
                 },
                 "required": ["agent", "command"],
@@ -8296,11 +9093,21 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | OwnerSealed | ProtectedMessageHistoryError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -8336,6 +9143,106 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.revert({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/revert/apply": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.applyRevert",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SessionBusyError | OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Permanently remove the pending reverted messages and parts and clear the revert marker without admitting input or starting an AI turn. Files remain in their current state. An idle session without a pending revert is unchanged.",
+        "summary": "Apply pending revert",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.applyRevert({\n  ...\n})"
           }
         ]
       }
@@ -8410,11 +9317,21 @@
             }
           },
           "409": {
-            "description": "SessionBusyError",
+            "description": "SessionBusyError | OwnerSealed | ProtectedMessageHistoryError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionBusyError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -8528,7 +9445,8 @@
                 "properties": {
                   "response": {
                     "type": "string",
-                    "enum": ["once", "always", "reject"]
+                    "enum": ["once", "always", "reject", "defer"],
+                    "description": "once/always allow the call. reject refuses it and every other pending request of the session. defer fails only this call with `message` as its error text, which does not end the turn"
                   }
                 },
                 "required": ["response"],
@@ -8638,11 +9556,21 @@
             }
           },
           "409": {
-            "description": "PromptNotQueuedError",
+            "description": "PromptNotQueuedError | OwnerSealed | ProtectedMessageHistoryError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PromptNotQueuedError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PromptNotQueuedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -8654,6 +9582,541 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.unqueue({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/send-now": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.sendNow",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The queued messages the new turn reads, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "sessionID": {
+                      "type": "string",
+                      "pattern": "^ses"
+                    },
+                    "messageIDs": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^msg"
+                      }
+                    }
+                  },
+                  "required": ["sessionID", "messageIDs"],
+                  "additionalProperties": false,
+                  "description": "The queued messages the new turn reads, oldest first"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SendNowRefusedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused.",
+        "summary": "Send now",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.sendNow({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/pause": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.pause",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session's pause",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPauseResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged; a pause never aborts.",
+        "summary": "Pause after this step",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "notice": {
+                    "type": "string",
+                    "description": "Text of the user-only notice, used as given. opencode writes one when omitted."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.pause({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/unpause": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.unpause",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unpaused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionUnpauseResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "PauseChangedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PauseChangedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ExecutionHomeElsewhereError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/AmbiguousSessionAuthorityError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or running tools.",
+        "summary": "Unpause session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedPauseAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "expectedPauseSource": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "notice": {
+                    "type": "string",
+                    "description": "Text of the user-only notice, used as given. opencode writes one when omitted."
+                  },
+                  "selection": {
+                    "type": "object",
+                    "properties": {
+                      "agent": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "object",
+                        "properties": {
+                          "providerID": {
+                            "type": "string"
+                          },
+                          "modelID": {
+                            "type": "string"
+                          },
+                          "variant": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["providerID", "modelID"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["agent", "model"],
+                    "additionalProperties": false,
+                    "description": "Apply this selection to the existing resuming prompt. An omitted variant selects the default."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.unpause({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/discard": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.discard",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Discarded deferred tool calls",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDiscardResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SessionBusyError | PauseChangedError | OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PauseChangedError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Give every tool call a pause deferred the result 'not run: discarded by /discard' instead of running it. The session stays paused. Fails with 409 while the paused step is still running. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or tool parts.",
+        "summary": "Discard deferred tool calls",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedPauseAt": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "expectedPauseSource": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/SessionPauseSource"
+                  },
+                  "notice": {
+                    "type": "string",
+                    "description": "Text of the user-only notice, used as given. opencode writes one when omitted."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.discard({\n  ...\n})"
           }
         ]
       }
@@ -8742,6 +10205,23 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -8837,6 +10317,23 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    }
+                  ]
                 }
               }
             }
@@ -10468,6 +11965,29 @@
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OwnerSealed | ProtectedMessageHistoryError | SessionTransferPendingError | ConflictError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/OwnerSealed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProtectedMessageHistoryError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionTransferPendingError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ConflictError"
                     }
                   ]
                 }
@@ -16294,6 +17814,12 @@
             "$ref": "#/components/schemas/EventSessionIdle"
           },
           {
+            "$ref": "#/components/schemas/EventSessionPauseUpdated"
+          },
+          {
+            "$ref": "#/components/schemas/EventSessionPauseReleased"
+          },
+          {
             "$ref": "#/components/schemas/EventQuestionAsked"
           },
           {
@@ -16328,6 +17854,18 @@
           },
           {
             "$ref": "#/components/schemas/EventGlobalDisposed"
+          },
+          {
+            "$ref": "#/components/schemas/EventShellBackgroundStarted"
+          },
+          {
+            "$ref": "#/components/schemas/EventShellBackgroundLines"
+          },
+          {
+            "$ref": "#/components/schemas/EventShellBackgroundExited"
+          },
+          {
+            "$ref": "#/components/schemas/EventVibetermSessionCybersec_preservationUpdated"
           },
           {
             "$ref": "#/components/schemas/EventServerInstanceDisposed"
@@ -16405,7 +17943,8 @@
             "enum": ["api"]
           },
           "key": {
-            "type": "string"
+            "type": "string",
+            "description": "API key or whole `{secret:<name>}` reference resolved when used."
           },
           "metadata": {
             "type": "object",
@@ -16516,9 +18055,12 @@
           },
           "active": {
             "type": "number"
+          },
+          "parked": {
+            "type": "number"
           }
         },
-        "required": ["ownerID", "generation", "sealed", "committed", "active"],
+        "required": ["ownerID", "generation", "sealed", "committed", "active", "parked"],
         "additionalProperties": false
       },
       "OwnerQuiescenceCapability": {
@@ -16772,6 +18314,25 @@
         "required": ["id", "slug", "projectID", "directory", "title", "version", "time"],
         "additionalProperties": false
       },
+      "PromptOrigin": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": "string",
+            "enum": ["oh-my-openagent"]
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._+-]{1,64}$"
+          },
+          "purpose": {
+            "type": "string",
+            "enum": ["subagent", "helper", "review"]
+          }
+        },
+        "required": ["client", "version", "purpose"],
+        "additionalProperties": false
+      },
       "OutputFormatText": {
         "type": "object",
         "properties": {
@@ -16837,6 +18398,9 @@
           "role": {
             "type": "string",
             "enum": ["user"]
+          },
+          "promptOrigin": {
+            "$ref": "#/components/schemas/PromptOrigin"
           },
           "time": {
             "type": "object",
@@ -17599,6 +19163,9 @@
           },
           "raw": {
             "type": "string"
+          },
+          "metadata": {
+            "type": "object"
           }
         },
         "required": ["status", "input", "raw"],
@@ -18030,6 +19597,10 @@
           "tail_start_id": {
             "type": "string",
             "pattern": "^msg"
+          },
+          "continuation_message_id": {
+            "type": "string",
+            "pattern": "^msg"
           }
         },
         "required": ["id", "sessionID", "messageID", "type", "auto"],
@@ -18154,6 +19725,145 @@
         "required": ["content", "status", "priority"],
         "additionalProperties": false
       },
+      "SessionPauseSource": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["tui", "tool", "api"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "sessionTitle": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          }
+        },
+        "required": ["kind"],
+        "additionalProperties": false
+      },
+      "SessionPauseHeld": {
+        "type": "object",
+        "properties": {
+          "messageID": {
+            "type": "string"
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "delivery": {}
+        },
+        "required": ["messageID", "at"],
+        "additionalProperties": false
+      },
+      "SessionPauseRefusal": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["no_routable_account"]
+          },
+          "message": {
+            "type": "string"
+          },
+          "incident_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "reset_at": {
+            "type": "string"
+          },
+          "profiles": {
+            "type": "array"
+          },
+          "model": {
+            "type": "object",
+            "properties": {
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              }
+            },
+            "required": ["providerID", "modelID"],
+            "additionalProperties": false
+          },
+          "api_error": {}
+        },
+        "required": ["code", "message", "api_error"],
+        "additionalProperties": false
+      },
+      "SessionPause": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["soft"]
+          },
+          "state": {
+            "type": "string",
+            "enum": ["pending", "paused"]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SessionPauseSource"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "stoppedAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "root": {
+            "type": "string"
+          },
+          "held": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionPauseHeld"
+            }
+          },
+          "error": {
+            "$ref": "#/components/schemas/SessionPauseRefusal"
+          },
+          "waiter": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "host": {
+                "type": "string"
+              }
+            },
+            "required": ["owner", "pid", "host"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["at", "mode", "state", "source"],
+        "additionalProperties": false
+      },
       "SessionStatus": {
         "anyOf": [
           {
@@ -18162,6 +19872,9 @@
               "type": {
                 "type": "string",
                 "enum": ["idle"]
+              },
+              "paused": {
+                "$ref": "#/components/schemas/SessionPause"
               }
             },
             "required": ["type"],
@@ -18209,6 +19922,9 @@
               "next": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "paused": {
+                "$ref": "#/components/schemas/SessionPause"
               }
             },
             "required": ["type", "attempt", "message", "next"],
@@ -18220,6 +19936,9 @@
               "type": {
                 "type": "string",
                 "enum": ["busy"]
+              },
+              "paused": {
+                "$ref": "#/components/schemas/SessionPause"
               }
             },
             "required": ["type"],
@@ -20638,7 +22357,8 @@
                       },
                       "reply": {
                         "type": "string",
-                        "enum": ["once", "always", "reject"]
+                        "enum": ["once", "always", "reject", "defer"],
+                        "description": "once/always allow the call. reject refuses it and every other pending request of the session. defer fails only this call with `message` as its error text, which does not end the turn"
                       }
                     },
                     "required": ["sessionID", "requestID", "reply"],
@@ -20988,6 +22708,67 @@
                   },
                   "type": {
                     "type": "string",
+                    "enum": ["session.pause.updated"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "pause": {
+                        "$ref": "#/components/schemas/SessionPause"
+                      }
+                    },
+                    "required": ["sessionID", "pause"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["session.pause.released"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "held": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/SessionPauseHeld"
+                        }
+                      }
+                    },
+                    "required": ["sessionID", "held"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
                     "enum": ["question.asked"]
                   },
                   "properties": {
@@ -21301,6 +23082,220 @@
                   "properties": {
                     "type": "object",
                     "properties": {}
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["shell.background.started"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "messageID": {
+                        "type": "string"
+                      },
+                      "callID": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "outputPath": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": ["requested", "timeout", "user"]
+                      },
+                      "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "cancelToolReceipt": {
+                        "type": "number",
+                        "enum": [1]
+                      }
+                    },
+                    "required": [
+                      "sessionID",
+                      "messageID",
+                      "callID",
+                      "id",
+                      "command",
+                      "outputPath",
+                      "reason",
+                      "timeoutMs"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["shell.background.lines"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "outputPath": {
+                        "type": "string"
+                      },
+                      "sequence": {
+                        "type": "integer"
+                      },
+                      "lines": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "suppressed": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": ["sessionID", "id", "outputPath", "sequence", "lines", "suppressed"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["shell.background.exited"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": ["completed", "failed", "timeout", "cancelled"]
+                      },
+                      "reportedBy": {
+                        "type": "string",
+                        "enum": ["background_cancel"]
+                      },
+                      "exitCode": {
+                        "type": "integer"
+                      },
+                      "durationMs": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "outputPath": {
+                        "type": "string"
+                      },
+                      "output": {
+                        "type": "string"
+                      },
+                      "finalLines": {
+                        "type": "object",
+                        "properties": {
+                          "sequence": {
+                            "type": "integer"
+                          },
+                          "lines": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "suppressed": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        },
+                        "required": ["sequence", "lines", "suppressed"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["sessionID", "id", "command", "status", "durationMs", "outputPath", "output"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["id", "type", "properties"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^evt_"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": ["vibeterm.session.cybersec_preservation.updated"]
+                  },
+                  "properties": {
+                    "type": "object",
+                    "properties": {
+                      "version": {
+                        "type": "number",
+                        "enum": [1]
+                      },
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses"
+                      },
+                      "revision": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": ["version", "sessionID", "revision"],
+                    "additionalProperties": false
                   }
                 },
                 "required": ["id", "type", "properties"],
@@ -22199,6 +24194,19 @@
           "snapshot": {
             "type": "boolean"
           },
+          "snapshot_oversize_bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "exclusiveMinimum": 0
+              },
+              {
+                "type": "boolean",
+                "enum": [false]
+              }
+            ],
+            "description": "Log a 'snapshot oversized' warning naming the largest files when one snapshot adds more than this many bytes of file content. The files are still recorded. Set to false to disable. Defaults to 52428800 (50 MiB)."
+          },
           "plugin": {
             "type": "array",
             "items": {
@@ -22494,6 +24502,33 @@
                 }
               ]
             }
+          },
+          "queued_prompts": {
+            "type": "string",
+            "enum": ["next_step", "turn_end"]
+          },
+          "bash_background": {
+            "type": "object",
+            "properties": {
+              "timeout": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "type": "boolean",
+                    "enum": [false]
+                  }
+                ],
+                "description": "Longest a bash command running in the background may run, in milliseconds counted from its start, or false for no limit; it is then stopped and reported as timed out (default: 1800000, 30 minutes)."
+              },
+              "on_timeout": {
+                "type": "string",
+                "enum": ["background", "kill"]
+              }
+            },
+            "additionalProperties": false
           },
           "compaction": {
             "type": "object",
@@ -23704,6 +25739,16 @@
         "required": ["error"],
         "additionalProperties": false
       },
+      "McpOAuthFlowError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": ["error"],
+        "additionalProperties": false
+      },
       "McpServerNotFoundError": {
         "type": "object",
         "properties": {
@@ -24090,6 +26135,568 @@
           }
         }
       },
+      "AutoSwitchRoute": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "providerID": {
+            "type": "string"
+          },
+          "modelID": {
+            "type": "string"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": ["agent", "providerID", "modelID", "variant"],
+        "additionalProperties": false
+      },
+      "AutoSwitchStatus": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "availability": {
+            "type": "string",
+            "enum": ["available", "unavailable"]
+          },
+          "ownerEpoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "session-on",
+              "session-off",
+              "rule-on",
+              "rule-off",
+              "default-on",
+              "default-off",
+              "pinned",
+              "older-engine",
+              "owner-unavailable",
+              "no-approved-alternate",
+              "route-ineligible",
+              "unsafe-step",
+              "stale-evidence",
+              "attempted",
+              "alternate-active",
+              "return-pending",
+              "global-disabled",
+              "policy-unavailable",
+              "busy"
+            ]
+          },
+          "preferred": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "returnPending": {
+            "type": "boolean"
+          },
+          "returnPreference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "returnEnabled": {
+            "type": "boolean"
+          },
+          "returnState": {
+            "type": "string",
+            "enum": ["preferred", "alternate", "returning", "return-off"]
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "sessionID",
+          "availability",
+          "ownerEpoch",
+          "revision",
+          "preference",
+          "enabled",
+          "reason",
+          "preferred",
+          "effective",
+          "returnPending"
+        ],
+        "additionalProperties": false
+      },
+      "AutoSwitchMutation": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["set-preference"]
+              },
+              "preference": {
+                "type": "string",
+                "enum": ["inherit", "on", "off"]
+              },
+              "ownerEpoch": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["action", "preference", "ownerEpoch", "revision"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["set-return-preference"]
+              },
+              "preference": {
+                "type": "string",
+                "enum": ["inherit", "on", "off"]
+              },
+              "ownerEpoch": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["action", "preference", "ownerEpoch", "revision"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["return-to-preferred"]
+              },
+              "ownerEpoch": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["action", "ownerEpoch", "revision"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AutoSwitchConflict": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "availability": {
+            "type": "string",
+            "enum": ["available", "unavailable"]
+          },
+          "ownerEpoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "session-on",
+              "session-off",
+              "rule-on",
+              "rule-off",
+              "default-on",
+              "default-off",
+              "pinned",
+              "older-engine",
+              "owner-unavailable",
+              "no-approved-alternate",
+              "route-ineligible",
+              "unsafe-step",
+              "stale-evidence",
+              "attempted",
+              "alternate-active",
+              "return-pending",
+              "global-disabled",
+              "policy-unavailable",
+              "busy"
+            ]
+          },
+          "preferred": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "returnPending": {
+            "type": "boolean"
+          },
+          "returnPreference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "returnEnabled": {
+            "type": "boolean"
+          },
+          "returnState": {
+            "type": "string",
+            "enum": ["preferred", "alternate", "returning", "return-off"]
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "sessionID",
+          "availability",
+          "ownerEpoch",
+          "revision",
+          "preference",
+          "enabled",
+          "reason",
+          "preferred",
+          "effective",
+          "returnPending"
+        ],
+        "additionalProperties": false
+      },
+      "AutoSwitchUnavailable": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "availability": {
+            "type": "string",
+            "enum": ["available", "unavailable"]
+          },
+          "ownerEpoch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "session-on",
+              "session-off",
+              "rule-on",
+              "rule-off",
+              "default-on",
+              "default-off",
+              "pinned",
+              "older-engine",
+              "owner-unavailable",
+              "no-approved-alternate",
+              "route-ineligible",
+              "unsafe-step",
+              "stale-evidence",
+              "attempted",
+              "alternate-active",
+              "return-pending",
+              "global-disabled",
+              "policy-unavailable",
+              "busy"
+            ]
+          },
+          "preferred": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "returnPending": {
+            "type": "boolean"
+          },
+          "returnPreference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "returnEnabled": {
+            "type": "boolean"
+          },
+          "returnState": {
+            "type": "string",
+            "enum": ["preferred", "alternate", "returning", "return-off"]
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoSwitchRoute"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "sessionID",
+          "availability",
+          "ownerEpoch",
+          "revision",
+          "preference",
+          "enabled",
+          "reason",
+          "preferred",
+          "effective",
+          "returnPending"
+        ],
+        "additionalProperties": false
+      },
+      "CybersecPreservationStatus": {
+        "type": "object",
+        "properties": {
+          "preference": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["preference", "revision"],
+        "additionalProperties": false
+      },
+      "ServiceUnavailableError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["ServiceUnavailableError"]
+          },
+          "message": {
+            "type": "string"
+          },
+          "service": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "message"],
+        "additionalProperties": false
+      },
+      "ExecutionHomeElsewhereError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["execution-home-elsewhere"]
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "machineId": {
+            "type": "string"
+          },
+          "machine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hostname": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["code", "sessionId", "machineId", "machine", "hostname", "message"],
+        "additionalProperties": false
+      },
+      "AmbiguousSessionAuthorityError": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["ambiguous-session-authority"]
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["code", "sessionId", "message"],
+        "additionalProperties": false
+      },
       "OwnerSealed": {
         "type": "object",
         "properties": {
@@ -24102,6 +26709,110 @@
           }
         },
         "required": ["_tag", "generation"],
+        "additionalProperties": false
+      },
+      "ProtectedMessageHistoryError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["ProtectedMessageHistoryError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": ["protected-message-history"]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
+      "SessionTransferPendingError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SessionTransferPendingError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "message"],
+        "additionalProperties": false
+      },
+      "SessionArchiveActor": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["tui", "tool", "api", "system"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "sessionTitle": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          },
+          "client": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "component": {
+            "type": "string"
+          }
+        },
+        "required": ["kind"],
+        "additionalProperties": false
+      },
+      "SessionArchivedError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["SessionArchivedError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string"
+              },
+              "archivedAt": {
+                "type": "number"
+              },
+              "note": {
+                "type": "string"
+              },
+              "by": {
+                "$ref": "#/components/schemas/SessionArchiveActor"
+              }
+            },
+            "required": ["sessionID", "archivedAt"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
         "additionalProperties": false
       },
       "TextPartInput": {
@@ -24313,6 +27024,132 @@
           }
         },
         "required": ["_tag", "sessionID", "messageID", "reason", "message"],
+        "additionalProperties": false
+      },
+      "SendNowRefusedError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SendNowRefusedError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["busy", "empty", "paused"]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "reason", "message"],
+        "additionalProperties": false
+      },
+      "SessionPauseResult": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "pause": {
+            "$ref": "#/components/schemas/SessionPause"
+          },
+          "changed": {
+            "type": "boolean"
+          }
+        },
+        "required": ["sessionID", "pause", "changed"],
+        "additionalProperties": false
+      },
+      "SessionUnpauseResult": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "deferred": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": ["sessionID", "changed", "deferred"],
+        "additionalProperties": false
+      },
+      "PauseChangedError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["PauseChangedError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "message"],
+        "additionalProperties": false
+      },
+      "SessionDiscardResult": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "discarded": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
+          }
+        },
+        "required": ["sessionID", "discarded"],
         "additionalProperties": false
       },
       "EventTuiPromptAppend": {
@@ -24651,23 +27488,6 @@
           }
         },
         "required": ["text"],
-        "additionalProperties": false
-      },
-      "ServiceUnavailableError": {
-        "type": "object",
-        "properties": {
-          "_tag": {
-            "type": "string",
-            "enum": ["ServiceUnavailableError"]
-          },
-          "message": {
-            "type": "string"
-          },
-          "service": {
-            "type": "string"
-          }
-        },
-        "required": ["_tag", "message"],
         "additionalProperties": false
       },
       "MessageNotFoundError": {
@@ -25285,6 +28105,12 @@
             "$ref": "#/components/schemas/SessionIdle"
           },
           {
+            "$ref": "#/components/schemas/SessionPauseUpdated"
+          },
+          {
+            "$ref": "#/components/schemas/SessionPauseReleased"
+          },
+          {
             "$ref": "#/components/schemas/QuestionAsked"
           },
           {
@@ -25319,6 +28145,15 @@
           },
           {
             "$ref": "#/components/schemas/GlobalDisposed"
+          },
+          {
+            "$ref": "#/components/schemas/ShellBackgroundStarted"
+          },
+          {
+            "$ref": "#/components/schemas/ShellBackgroundLines"
+          },
+          {
+            "$ref": "#/components/schemas/ShellBackgroundExited"
           }
         ]
       },
@@ -33809,7 +36644,8 @@
               },
               "reply": {
                 "type": "string",
-                "enum": ["once", "always", "reject"]
+                "enum": ["once", "always", "reject", "defer"],
+                "description": "once/always allow the call. reject refuses it and every other pending request of the session. defer fails only this call with `message` as its error text, which does not end the turn"
               }
             },
             "required": ["sessionID", "requestID", "reply"],
@@ -34319,6 +37155,111 @@
         "required": ["id", "type", "data"],
         "additionalProperties": false
       },
+      "SessionPauseUpdated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.pause.updated"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "pause": {
+                "$ref": "#/components/schemas/SessionPause"
+              }
+            },
+            "required": ["sessionID", "pause"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "SessionPauseReleased": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.pause.released"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "held": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SessionPauseHeld"
+                }
+              }
+            },
+            "required": ["sessionID", "held"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
       "QuestionAsked": {
         "type": "object",
         "properties": {
@@ -34795,6 +37736,243 @@
           "data": {
             "type": "object",
             "properties": {}
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "ShellBackgroundStarted": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.started"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "messageID": {
+                "type": "string"
+              },
+              "callID": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["requested", "timeout", "user"]
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cancelToolReceipt": {
+                "type": "number",
+                "enum": [1]
+              }
+            },
+            "required": ["sessionID", "messageID", "callID", "id", "command", "outputPath", "reason", "timeoutMs"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "ShellBackgroundLines": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.lines"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "sequence": {
+                "type": "integer"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "suppressed": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["sessionID", "id", "outputPath", "sequence", "lines", "suppressed"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "data"],
+        "additionalProperties": false
+      },
+      "ShellBackgroundExited": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.exited"]
+          },
+          "durable": {
+            "type": "object",
+            "properties": {
+              "aggregateID": {
+                "type": "string"
+              },
+              "seq": {
+                "type": "integer"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": ["aggregateID", "seq", "version"],
+            "additionalProperties": false
+          },
+          "location": {
+            "$ref": "#/components/schemas/LocationRef"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": ["completed", "failed", "timeout", "cancelled"]
+              },
+              "reportedBy": {
+                "type": "string",
+                "enum": ["background_cancel"]
+              },
+              "exitCode": {
+                "type": "integer"
+              },
+              "durationMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "output": {
+                "type": "string"
+              },
+              "finalLines": {
+                "type": "object",
+                "properties": {
+                  "sequence": {
+                    "type": "integer"
+                  },
+                  "lines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "suppressed": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["sequence", "lines", "suppressed"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["sessionID", "id", "command", "status", "durationMs", "outputPath", "output"],
+            "additionalProperties": false
           }
         },
         "required": ["id", "type", "data"],
@@ -37250,7 +40428,8 @@
               },
               "reply": {
                 "type": "string",
-                "enum": ["once", "always", "reject"]
+                "enum": ["once", "always", "reject", "defer"],
+                "description": "once/always allow the call. reject refuses it and every other pending request of the session. defer fails only this call with `message` as its error text, which does not end the turn"
               }
             },
             "required": ["sessionID", "requestID", "reply"],
@@ -37447,6 +40626,67 @@
               }
             },
             "required": ["sessionID"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventSessionPauseUpdated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.pause.updated"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "pause": {
+                "$ref": "#/components/schemas/SessionPause"
+              }
+            },
+            "required": ["sessionID", "pause"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventSessionPauseReleased": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["session.pause.released"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "held": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SessionPauseHeld"
+                }
+              }
+            },
+            "required": ["sessionID", "held"],
             "additionalProperties": false
           }
         },
@@ -37775,6 +41015,211 @@
           "properties": {
             "type": "object",
             "properties": {}
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventShellBackgroundStarted": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.started"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "messageID": {
+                "type": "string"
+              },
+              "callID": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["requested", "timeout", "user"]
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cancelToolReceipt": {
+                "type": "number",
+                "enum": [1]
+              }
+            },
+            "required": ["sessionID", "messageID", "callID", "id", "command", "outputPath", "reason", "timeoutMs"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventShellBackgroundLines": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.lines"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "sequence": {
+                "type": "integer"
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "suppressed": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["sessionID", "id", "outputPath", "sequence", "lines", "suppressed"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventShellBackgroundExited": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["shell.background.exited"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": ["completed", "failed", "timeout", "cancelled"]
+              },
+              "reportedBy": {
+                "type": "string",
+                "enum": ["background_cancel"]
+              },
+              "exitCode": {
+                "type": "integer"
+              },
+              "durationMs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outputPath": {
+                "type": "string"
+              },
+              "output": {
+                "type": "string"
+              },
+              "finalLines": {
+                "type": "object",
+                "properties": {
+                  "sequence": {
+                    "type": "integer"
+                  },
+                  "lines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "suppressed": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": ["sequence", "lines", "suppressed"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["sessionID", "id", "command", "status", "durationMs", "outputPath", "output"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["id", "type", "properties"],
+        "additionalProperties": false
+      },
+      "EventVibetermSessionCybersec_preservationUpdated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["vibeterm.session.cybersec_preservation.updated"]
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "number",
+                "enum": [1]
+              },
+              "sessionID": {
+                "type": "string",
+                "pattern": "^ses"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["version", "sessionID", "revision"],
+            "additionalProperties": false
           }
         },
         "required": ["id", "type", "properties"],
