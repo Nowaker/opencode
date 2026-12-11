@@ -5,6 +5,8 @@ import { pathToFileURL } from "node:url"
 import { tmpdir } from "../fixture/fixture"
 import { MessageID } from "../../src/session/schema"
 
+const REFUSAL = "prompt not sent: ENOSPC writing continuation claim"
+
 // Boot the production routes with a real plugin and private HOME/database.
 // The optional binary runs the same proof against the installed artifact.
 async function fixture() {
@@ -16,6 +18,8 @@ async function fixture() {
     "chat.message": async (input, output) => {
       if (output.parts.some(part => part.text === "reject"))
         throw new Error("Admission fixture rejected the selected profile")
+      if (output.parts.some(part => part.text === "refuse"))
+        throw Object.assign(new Error(${JSON.stringify(REFUSAL)}), { promptRefusal: true })
       if (output.parts.some(part => part.text === "reject-once") && attempts++ === 0) {
         await Bun.write(${JSON.stringify(path.join(tmp.path, "ready"))}, "")
         while (!(await Bun.file(${JSON.stringify(path.join(tmp.path, "release"))}).exists())) await Bun.sleep(10)
@@ -113,6 +117,26 @@ async function fixture() {
       directory: tmp.path,
       request: (suffix: string, body?: unknown) => request(`/session/${session.id}${suffix}`, body),
       quiescence: () => request("/global/quiescence"),
+      events: async () => {
+        const reader = (await request("/event")).body!.pipeThrough(new TextDecoderStream()).getReader()
+        const seen: { type: string; properties: Record<string, any> }[] = []
+        const buffer = { text: "" }
+        const until = async (match: (event: (typeof seen)[number]) => boolean) => {
+          while (true) {
+            const found = seen.find(match)
+            if (found) return found
+            const next = await reader.read()
+            if (next.done) throw new Error("event stream ended")
+            buffer.text += next.value
+            const frames = buffer.text.split("\n\n")
+            buffer.text = frames.pop() ?? ""
+            seen.push(...frames.flatMap((frame) => frame.split("\n").filter((line) => line.startsWith("data: "))
+              .map((line) => JSON.parse(line.slice(6)))))
+          }
+        }
+        await until((event) => event.type === "server.connected")
+        return { seen, until, close: () => reader.cancel() }
+      },
       async [Symbol.asyncDispose]() {
         await Bun.write(path.join(tmp.path, "release"), "")
         child.kill("SIGTERM")
@@ -141,6 +165,68 @@ test("async prompt rejects a throwing chat.message hook before durable admission
     name: "PromptAdmissionError",
     data: { message: "Admission fixture rejected the selected profile", possiblyAccepted: false },
   })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
+test("a chat.message promptRefusal refuses only that prompt with its own message and no session error", async () => {
+  await using server = await fixture()
+  const events = await server.events()
+  const response = await server.request("/prompt_async", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "refuse" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: REFUSAL, possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+  const deadline = Date.now() + 20_000
+  while ((await (await server.quiescence()).json()).active !== 0) {
+    if (Date.now() > deadline) throw new Error("refused admission never settled")
+    await Bun.sleep(10)
+  }
+
+  // The session is not marked: the next prompt is admitted, and the refusal published no session.error before it.
+  const messageID = MessageID.ascending()
+  const accepted = await server.request("/prompt_async", {
+    messageID,
+    parts: [{ type: "text", text: "after refusal" }],
+    noReply: true,
+  })
+  expect(accepted.status, await accepted.clone().text()).toBe(204)
+  await events.until((event) => event.type === "message.updated" && event.properties.info?.id === messageID)
+  await events.close()
+  expect(events.seen.filter((event) => event.type === "session.error")).toEqual([])
+  expect(await (await server.request("/message")).json()).toMatchObject([
+    { info: { id: messageID, role: "user" }, parts: [{ text: "after refusal" }] },
+  ])
+}, 60_000)
+
+test("the synchronous prompt route returns a promptRefusal as PromptAdmissionError", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "refuse" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(400)
+  expect(await response.json()).toEqual({
+    name: "PromptAdmissionError",
+    data: { message: REFUSAL, possiblyAccepted: false },
+  })
+  expect(await (await server.request("/message")).json()).toEqual([])
+}, 60_000)
+
+test("a chat.message hook throwing a plain Error is not a typed refusal on the synchronous route", async () => {
+  await using server = await fixture()
+  const response = await server.request("/message", {
+    messageID: MessageID.ascending(),
+    parts: [{ type: "text", text: "reject" }],
+    noReply: true,
+  })
+  expect(response.status).toBe(500)
   expect(await (await server.request("/message")).json()).toEqual([])
 }, 60_000)
 

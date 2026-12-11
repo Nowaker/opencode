@@ -2957,6 +2957,14 @@ export type SessionTransferPendingError = {
   message: string
 }
 
+export type PromptAdmissionError = {
+  name: "PromptAdmissionError"
+  data: {
+    message: string
+    possiblyAccepted: false
+  }
+}
+
 export type SessionArchiveActor = {
   kind: "tui" | "tool" | "api" | "system"
   sessionID?: string
@@ -3024,14 +3032,6 @@ export type SubtaskPartInput = {
     modelID: string
   }
   command?: string
-}
-
-export type PromptAdmissionError = {
-  name: "PromptAdmissionError"
-  data: {
-    message: string
-    possiblyAccepted: false
-  }
 }
 
 export type SessionBusyError = {
@@ -10858,9 +10858,9 @@ export type SessionPromptData = {
 
 export type SessionPromptErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11087,9 +11087,9 @@ export type SessionInitData = {
 
 export type SessionInitErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -11340,9 +11340,9 @@ export type SessionCommandData = {
 
 export type SessionCommandErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | PromptAdmissionError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | PromptAdmissionError | InvalidRequestError
   /**
    * NotFoundError
    */

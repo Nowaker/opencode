@@ -374,6 +374,12 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
   message: Schema.String,
 }) {}
 
+function isPromptRefusal(error: unknown): error is { promptRefusal: true; message: string } {
+  return typeof error === "object" && error !== null && Object.hasOwn(error, "promptRefusal") &&
+    "promptRefusal" in error && error.promptRefusal === true &&
+    "message" in error && typeof error.message === "string" && error.message !== ""
+}
+
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
@@ -1343,6 +1349,12 @@ const layer = Layer.effect(
           variant: input.variant,
         },
         { message: info, parts: resolvedParts },
+      ).pipe(
+        // A hook refuses this one prompt by throwing an error with its own `promptRefusal: true`; its message is
+        // what the sender is shown. Anything else a hook throws stays a defect.
+        Effect.catchDefect((error) =>
+          isPromptRefusal(error) ? new AdmissionRejected({ message: error.message }) : Effect.die(error),
+        ),
       )
 
       const parts = yield* Effect.forEach(resolvedParts, (part) =>
