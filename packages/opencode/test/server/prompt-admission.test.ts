@@ -207,7 +207,7 @@ test("async admission reports a staged transfer as rejected while history is rea
   expect(await (await server.request("/message")).json()).toEqual(before)
 }, 60_000)
 
-test("session actions return a conflict with the transfer refusal instead of an internal error", async () => {
+test("session actions return the typed transfer-home conflict without changing history or releasing the pause", async () => {
   await using server = await fixture()
   expect((await server.request("/pause", {})).status).toBe(200)
   using db = new Database(server.databasePath)
@@ -227,12 +227,17 @@ test("session actions return a conflict with the transfer refusal instead of an 
     ["/command", { command: "init", arguments: "" }],
     ["/summarize", { providerID: "test", modelID: "probe" }],
     ["/send-now", {}],
-    ["/unpause", {}],
+    ["/unpause", { source: { kind: "tui", machine: "admission-fixture" } }],
   ] as const) {
     const response = await server.request(route, body)
-    expect(response.status, route).toBe(409)
-    expect(await response.json(), route).toMatchObject({
-      _tag: "ConflictError", message: expect.stringContaining("can only run on other-host"),
+    expect(response.status, `${route}: ${await response.clone().text()}`).toBe(409)
+    expect(await response.json(), route).toEqual({
+      code: "execution-home-elsewhere",
+      sessionId: server.sessionID,
+      machineId: "other-host",
+      machine: "other-host",
+      hostname: null,
+      message: expect.any(String),
     })
   }
   expect(await (await server.request("/message")).json()).toEqual(before)

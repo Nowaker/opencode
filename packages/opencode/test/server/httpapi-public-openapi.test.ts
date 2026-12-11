@@ -101,6 +101,19 @@ describe("PublicApi OpenAPI v2 errors", () => {
       expect(componentNames(spec.paths[`/session/{sessionID}/${path}`]?.post?.responses?.["409"])).toContain("SessionArchivedError")
   })
 
+  test("documents async prompt execution-home refusals with required nullable routing fields", () => {
+    const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
+    const response = spec.paths["/session/{sessionID}/prompt_async"]?.post?.responses?.["409"]
+    expect(componentNames(response)).toEqual(expect.arrayContaining([
+      "ExecutionHomeElsewhereError", "AmbiguousSessionAuthorityError",
+    ]))
+    const home = spec.components.schemas.ExecutionHomeElsewhereError
+    expect(home?.required).toEqual(expect.arrayContaining(["sessionId", "machineId", "machine", "hostname"]))
+    for (const field of ["machine", "hostname"]) {
+      expect(home?.properties?.[field]?.anyOf).toEqual(expect.arrayContaining([{ type: "string" }, { type: "null" }]))
+    }
+  })
+
   test("includes plugin-facing core schemas", () => {
     const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
 
@@ -295,7 +308,7 @@ describe("PublicApi OpenAPI v2 errors", () => {
     const spec = OpenApi.fromApi(PublicApi) as OpenApiSpec
 
     for (const [method, path, errors] of [
-      ["post", "/session/{sessionID}/shell", ["ConflictError", "OwnerSealed", "ProtectedMessageHistoryError", "SessionArchivedError", "SessionBusyError"]],
+      ["post", "/session/{sessionID}/shell", ["AmbiguousSessionAuthorityError", "ConflictError", "ExecutionHomeElsewhereError", "OwnerSealed", "ProtectedMessageHistoryError", "SessionArchivedError", "SessionBusyError"]],
       ["post", "/session/{sessionID}/revert", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],
       ["post", "/session/{sessionID}/unrevert", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],
       ["delete", "/session/{sessionID}/message/{messageID}", ["OwnerSealed", "ProtectedMessageHistoryError", "SessionBusyError"]],

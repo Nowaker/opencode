@@ -2,7 +2,7 @@ import { createSimpleContext } from "./helper"
 import type { PromptRef } from "../component/prompt"
 import type { PromptHeld } from "../plugin/prompt-control"
 import { createTypingObservers } from "../component/prompt/typing"
-import type { TuiComposerAdmissionGuard } from "@opencode-ai/plugin/tui"
+import type { TuiComposerAdmissionGuard, TuiComposerExecutionHomeRefusal, TuiComposerSnapshot } from "@opencode-ai/plugin/tui"
 
 export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleContext({
   name: "PromptRef",
@@ -10,9 +10,36 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
     let current: PromptRef | undefined
     let held: (() => PromptHeld | undefined) | undefined
     let guard: TuiComposerAdmissionGuard | undefined
+    const refusalObservers = new Set<{
+      listener: (event: TuiComposerExecutionHomeRefusal) => void
+      snapshot: () => TuiComposerSnapshot
+    }>()
 
     return {
       typing: createTypingObservers(),
+      executionHomeRefusals: {
+        get observed() {
+          return refusalObservers.size > 0
+        },
+        observe(listener: (event: TuiComposerExecutionHomeRefusal) => void, snapshot: () => TuiComposerSnapshot) {
+          const observer = { listener, snapshot }
+          refusalObservers.add(observer)
+          return () => { refusalObservers.delete(observer) }
+        },
+        emit(refusal: Omit<TuiComposerExecutionHomeRefusal, "snapshot">) {
+          const observer = refusalObservers.values().next().value
+          if (!observer) return
+          const event = { ...refusal, snapshot: observer.snapshot() }
+          for (const entry of [...refusalObservers]) {
+            try {
+              entry.listener(event)
+            } catch (error) {
+              // A plugin failure must not suppress restoration feedback or another observer.
+              console.error("TUI execution-home refusal observer failed", error instanceof Error ? error.name : typeof error)
+            }
+          }
+        },
+      },
       admissionGuard: {
         get current() {
           return guard

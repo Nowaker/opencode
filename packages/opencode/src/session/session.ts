@@ -20,6 +20,7 @@ import { NotFoundError } from "@/storage/storage"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { eq } from "drizzle-orm"
+import { getColumns } from "drizzle-orm"
 import { and } from "drizzle-orm"
 import { gte } from "drizzle-orm"
 import { isNull } from "drizzle-orm"
@@ -66,6 +67,7 @@ export function isDefaultTitle(title: string) {
 }
 
 type SessionRow = typeof SessionTable.$inferSelect
+const sessionColumns = getColumns(SessionTable)
 
 export function fromRow(row: SessionRow): Info {
   const summary =
@@ -532,7 +534,7 @@ export interface Interface {
     workspaceID?: WorkspaceV2.ID
   }) => Effect.Effect<Info, MachineProvenance.ExecutionError>
   readonly fork: (input: ForkInput) => Effect.Effect<Info, NotFound | MessageHistoryState.Error | MachineProvenance.ExecutionError>
-  readonly touch: (sessionID: SessionID) => Effect.Effect<void>
+  readonly touch: (sessionID: SessionID) => Effect.Effect<void, MachineProvenance.ExecutionError>
   readonly get: (id: SessionID) => Effect.Effect<Info, NotFound>
   readonly requireExecutionHome: (id: SessionID) => Effect.Effect<Info, MachineProvenance.ExecutionError>
   readonly setTitle: (input: {
@@ -684,12 +686,12 @@ const layer: Layer.Layer<
           db,
           Effect.gen(function* () {
             const parent = yield* db
-              .select({ metadata: SessionTable.metadata })
+               .select(MachineProvenance.executionAuthority)
               .from(SessionTable)
               .where(eq(SessionTable.id, parentID))
               .get()
               .pipe(Effect.orDie)
-            yield* MachineProvenance.assertExecutionHome({ id: parentID, metadata: parent?.metadata ?? undefined })
+             if (parent) yield* MachineProvenance.assertExecutionHome(parentID, parent)
             const vibeterm = parent?.metadata?.vibeterm
             const stored = Schema.decodeUnknownOption(AutoSwitchSchema.StoredPreference)(
               isRecord(vibeterm) ? vibeterm.autoSwitch : undefined,
@@ -735,9 +737,12 @@ const layer: Layer.Layer<
     const get = Effect.fn("Session.get")((id: SessionID) => getRow(id).pipe(Effect.map(fromRow)))
 
     const requireExecutionHome = Effect.fn("Session.requireExecutionHome")(function* (id: SessionID) {
-      const session = yield* get(id).pipe(Effect.orDie)
-      yield* MachineProvenance.assertExecutionHome(session)
-      return session
+      yield* SessionMaintenance.assertCurrent(db, id).pipe(Effect.orDie)
+      const row = yield* db.select({ ...sessionColumns, ...MachineProvenance.executionAuthority })
+        .from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(Effect.orDie)
+      if (!row) return yield* Effect.die(new NotFoundError({ message: `Session not found: ${id}` }))
+      yield* MachineProvenance.assertExecutionHome(id, row)
+      return fromRow(row)
     })
 
     const list = Effect.fn("Session.list")(function* (input?: ListInput) {
@@ -1040,8 +1045,14 @@ const layer: Layer.Layer<
       writeSession(sessionID, publishPatch(sessionID, info, when))
 
     const touch = Effect.fn("Session.touch")(function* (sessionID: SessionID) {
-      const work = publishPatch(sessionID, { time: { updated: Date.now() } })
-      yield* writeSession(sessionID, work, DatabaseTransaction.boundedBatch)
+      const work = Effect.gen(function* () {
+        const current = yield* requireExecutionHome(sessionID)
+        yield* events.publish(SessionV1.Event.Updated, {
+          sessionID,
+          info: { ...current, time: { ...current.time, updated: Date.now() } },
+        })
+      })
+      yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, work)).pipe(Effect.catchTag("SqlError", Effect.die))
     })
 
     const setTitle: Interface["setTitle"] = Effect.fn("Session.setTitle")(function* (input) {

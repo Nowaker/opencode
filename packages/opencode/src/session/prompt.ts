@@ -276,14 +276,17 @@ export interface Interface {
   readonly prompt: (
     input: PromptInput,
     admission?: Deferred.Deferred<void, AdmissionError>,
-  ) => Effect.Effect<SessionV1.WithParts, Image.Error | AdmissionError>
+  ) => Effect.Effect<SessionV1.WithParts, PromptError>
   readonly settleApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["settle"]>>>
   readonly receiptApprovedAction: (input: ApprovedActionReceipt) => Effect.Effect<Awaited<ReturnType<ApprovedAction["receipt"]>>>
   readonly loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts, FencedRunError>
   readonly shell: (
     input: ShellInput,
-  ) => Effect.Effect<SessionV1.WithParts, Session.BusyError | SessionArchive.Error | FencedRunError>
-  readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, Image.Error | AdmissionError>
+  ) => Effect.Effect<
+    SessionV1.WithParts,
+    Session.BusyError | SessionArchive.Error | FencedRunError | MachineProvenance.ExecutionHomeChangedAfterAdmission
+  >
+  readonly command: (input: CommandInput) => Effect.Effect<SessionV1.WithParts, PromptError>
   readonly resolvePromptParts: (template: string) => Effect.Effect<PromptInput["parts"]>
   readonly unqueue: (input: {
     sessionID: SessionID
@@ -325,6 +328,7 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
+type PromptError = Image.Error | AdmissionError | MachineProvenance.ExecutionHomeChangedAfterAdmission
 
 const layer = Layer.effect(
   Service,
@@ -405,7 +409,10 @@ const layer = Layer.effect(
           if (row.messageOwner !== input.sessionID) owners.add(row.messageOwner)
         }
       }
-      yield* Effect.forEach(owners, assertHistoryWritable, { discard: true })
+      for (const owner of owners) {
+        const session = yield* sessions.requireExecutionHome(owner)
+        yield* MessageHistoryState.assertWritable(session)
+      }
     })
 
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
@@ -725,13 +732,7 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const markReady = ready ? ready.open.pipe(Effect.asVoid) : Effect.void
           const prepare = Effect.gen(function* () {
-            if (input.messageID) yield* rejectReceiptOverwrite(input.messageID)
             const ctx = yield* InstanceState.context
-            const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
-            if (session.revert) {
-              // The shell caller already checked this session inside its owner activity.
-              yield* revert.cleanup(session).pipe(Effect.orDie)
-            }
             const agent = yield* agents.get(input.agent)
             if (!agent) {
               const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
@@ -741,62 +742,69 @@ const layer = Layer.effect(
               throw error
             }
             const model = input.model ?? agent.model ?? (yield* currentModel(input.sessionID))
-            const userMsg: SessionV1.User = {
-              id: input.messageID ?? MessageID.ascending(),
-              sessionID: input.sessionID,
-              time: { created: Date.now() },
-              role: "user",
-              agent: input.agent,
-              model: { providerID: model.providerID, modelID: model.modelID },
-            }
-            yield* sessions.createMessage(userMsg)
-            const userPart: SessionV1.Part = {
-              type: "text",
-              id: PartID.ascending(),
-              messageID: userMsg.id,
-              sessionID: input.sessionID,
-              text: "The following tool was executed by the user",
-              synthetic: true,
-            }
-            yield* sessions.updatePart(userPart)
+            const persist = Effect.gen(function* () {
+              const session = yield* SessionArchive.admit(sessions, input)
+              if (input.messageID) {
+                yield* assertReferencedHistoryWritable({ sessionID: input.sessionID, messageIDs: [input.messageID] })
+                yield* rejectReceiptOverwrite(input.messageID)
+              }
+              yield* revert.cleanup(session)
+              const userMsg: SessionV1.User = {
+                id: input.messageID ?? MessageID.ascending(),
+                sessionID: input.sessionID,
+                time: { created: Date.now() },
+                role: "user",
+                agent: input.agent,
+                model: { providerID: model.providerID, modelID: model.modelID },
+              }
+              yield* sessions.createMessage(userMsg)
+              const userPart: SessionV1.Part = {
+                type: "text",
+                id: PartID.ascending(),
+                messageID: userMsg.id,
+                sessionID: input.sessionID,
+                text: "The following tool was executed by the user",
+                synthetic: true,
+              }
+              yield* sessions.updatePart(userPart)
 
-            const msg: SessionV1.Assistant = {
-              id: MessageID.ascending(),
-              sessionID: input.sessionID,
-              parentID: userMsg.id,
-              mode: input.agent,
-              agent: input.agent,
-              cost: 0,
-              path: { cwd: ctx.directory, root: ctx.worktree },
-              time: { created: Date.now() },
-              role: "assistant",
-              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-              modelID: model.modelID,
-              providerID: model.providerID,
-            }
-            yield* sessions.createMessage(msg)
-            const started = Date.now()
-            const part: SessionV1.ToolPart = {
-              type: "tool",
-              id: PartID.ascending(),
-              messageID: msg.id,
-              sessionID: input.sessionID,
-              tool: ShellID.ToolID,
-              callID: ulid(),
-              state: {
-                status: "running",
-                time: { start: started },
-                input: { command: input.command },
-              },
-            }
-            yield* sessions.updatePart(part)
-            return { msg, part, cwd: ctx.directory, worktree: snapshotWorktree(ctx) }
+              const msg: SessionV1.Assistant = {
+                id: MessageID.ascending(),
+                sessionID: input.sessionID,
+                parentID: userMsg.id,
+                mode: input.agent,
+                agent: input.agent,
+                cost: 0,
+                path: { cwd: ctx.directory, root: ctx.worktree },
+                time: { created: Date.now() },
+                role: "assistant",
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                modelID: model.modelID,
+                providerID: model.providerID,
+              }
+              yield* sessions.createMessage(msg)
+              const started = Date.now()
+              const part: SessionV1.ToolPart = {
+                type: "tool",
+                id: PartID.ascending(),
+                messageID: msg.id,
+                sessionID: input.sessionID,
+                tool: ShellID.ToolID,
+                callID: ulid(),
+                state: {
+                  status: "running",
+                  time: { start: started },
+                  input: { command: input.command },
+                },
+              }
+              yield* sessions.updatePart(part)
+              return { msg, part, cwd: ctx.directory, worktree: snapshotWorktree(ctx) }
+            })
+            return yield* live.guard(input.sessionID, DatabaseTransaction.batch(db, persist)).pipe(
+              Effect.catch((error) => MachineProvenance.isExecutionError(error) ? Effect.fail(error) : Effect.die(error)),
+            )
           })
-          const { msg, part, cwd, worktree } = yield* (
-            input.messageID
-              ? live.guard(input.sessionID, DatabaseTransaction.batch(db, prepare).pipe(Effect.orDie))
-              : prepare
-          ).pipe(Effect.ensuring(markReady))
+          const { msg, part, cwd, worktree } = yield* prepare.pipe(Effect.ensuring(markReady))
 
           const cfg = yield* config.get()
           const sh = Shell.preferred(cfg.shell)
@@ -842,7 +850,9 @@ const layer = Layer.effect(
                 stdin: "ignore",
                 forceKillAfter: "3 seconds",
               })
-              yield* sessions.requireExecutionHome(input.sessionID)
+              yield* sessions.requireExecutionHome(input.sessionID).pipe(
+                Effect.catch((error) => Effect.die(MachineProvenance.afterAdmission(error))),
+              )
               const handle = yield* spawner.spawn(cmd)
               yield* Stream.runForEach(Stream.decodeText(handle.all), (chunk) =>
                 Effect.gen(function* () {
@@ -1333,7 +1343,7 @@ const layer = Layer.effect(
           db,
           Effect.gen(function* () {
             yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
-            const current = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
+            const current = yield* SessionArchive.admit(sessions, input)
             yield* MessageHistoryState.assertWritable(current)
             // A chat.message hook can replace IDs before the row and parts reach the projector.
             yield* assertReferencedHistoryWritable({
@@ -1343,7 +1353,16 @@ const layer = Layer.effect(
             })
             const destinations = new Set([admittedInfo.sessionID, ...parts.map((part) => part.sessionID)])
             destinations.delete(input.sessionID)
-            yield* Effect.forEach(destinations, assertHistoryWritable, { discard: true })
+            for (const id of destinations) {
+              const destination = yield* sessions.requireExecutionHome(id)
+              yield* MessageHistoryState.assertWritable(destination)
+            }
+            yield* revert.cleanup(current)
+            const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
+            const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
+            const cleared = pause && (!heldWhilePaused(input) || liftedByRoute(pause, admittedInfo))
+              ? yield* clearPause(releaseInput).pipe(Effect.catchTag("PauseChangedError", Effect.die))
+              : []
             const pauseNotice =
               input.noReply === true &&
               MessageV2.isNotice(message) &&
@@ -1369,7 +1388,7 @@ const layer = Layer.effect(
             yield* sessions.createMessage(admittedInfo)
             for (const part of parts) yield* sessions.updatePart(part)
             const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
-            return { message, held }
+            return { message, held, cleared }
           }),
         ).pipe(Effect.catchTag("SqlError", Effect.die)),
       )
@@ -1596,11 +1615,10 @@ const layer = Layer.effect(
       yield* sessions.setAgentModel({ sessionID: user.sessionID, agent: selection.agent, model, time: Date.now() })
     })
 
-    // Clears the pause of a session and of every descendant paused through it, and wakes the subagents waiting.
-    const release = Effect.fnUntraced(function* (input: UnpauseInput) {
-      const selection = input.selection
-      const committed = selection ? yield* Deferred.make<boolean>() : undefined
-      const holding = selection && (yield* config.get()).queued_prompts === "turn_end"
+    const clearPause = Effect.fnUntraced(function* (
+      input: UnpauseInput,
+      resume?: { readonly committed: Deferred.Deferred<boolean>; readonly holding: boolean },
+    ) {
       const inheritedFrom = Effect.fnUntraced(function* (sessionID: SessionID) {
         return (yield* Effect.forEach(yield* descendants(sessionID), (child) =>
           Effect.gen(function* () {
@@ -1610,7 +1628,7 @@ const layer = Layer.effect(
           }),
         )).filter((item) => item !== undefined)
       })
-      const change = pauses.mutate(input, (current) =>
+      return yield* pauses.mutate(input, (current) =>
         Effect.gen(function* () {
           yield* sessions.requireExecutionHome(input.sessionID)
           if (!current) {
@@ -1622,7 +1640,10 @@ const layer = Layer.effect(
             for (const item of orphaned) yield* pauses.write(item.sessionID, undefined)
             return orphaned
           }
-          if (selection && committed) {
+          const inherited = yield* inheritedFrom(input.sessionID)
+          for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
+          const selection = input.selection
+          if (selection && resume) {
             const run = runs.get(input.sessionID)
             const history = (yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
               Effect.provideService(Database.Service, database),
@@ -1632,7 +1653,7 @@ const layer = Layer.effect(
               // never retarget an input admitted after this transaction clears the pause.
               run.resume = {
                 selection,
-                committed,
+                committed: resume.committed,
                 eligible: new Set(history.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : []))),
               }
             } else if (
@@ -1640,7 +1661,7 @@ const layer = Layer.effect(
               current.held?.length ||
               history.some((msg) => msg.parts.some(isDeferredToolPart))
             ) {
-              const turn = turnAt(holding ? answerAfterTurn(holdForTurnEnd(history)) : history)
+              const turn = turnAt(resume.holding ? answerAfterTurn(holdForTurnEnd(history)) : history)
               if (!turn.finished && turn.latest.user) {
                 const exactTarget = yield* MessageV2.get({ sessionID: input.sessionID, messageID: turn.latest.user.id }).pipe(
                   Effect.provideService(Database.Service, database),
@@ -1651,23 +1672,18 @@ const layer = Layer.effect(
               }
             }
           }
-          const inherited = yield* inheritedFrom(input.sessionID)
           const cleared = [{ sessionID: input.sessionID, pause: current }, ...inherited]
-          for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
           for (const item of cleared) yield* pauses.write(item.sessionID, undefined)
           return cleared
         }),
       )
-      const cleared = yield* committed
-        ? live.guard(
-            input.sessionID,
-            DatabaseTransaction.batch(db, change).pipe(
-              Effect.catchTag("SqlError", Effect.die),
-              Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
-            ),
-          )
-        : change
-      // Wake readers only after the transaction committed, outside its inherited connection context.
+    })
+
+    // Wake readers only after the transaction committed, outside its inherited connection context.
+    const finishRelease = Effect.fnUntraced(function* (
+      input: UnpauseInput,
+      cleared: readonly { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[],
+    ) {
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
@@ -1688,6 +1704,24 @@ const layer = Layer.effect(
       return { pause: current, orphans }
     })
 
+    const release = Effect.fnUntraced(function* (input: UnpauseInput) {
+      yield* sessions.requireExecutionHome(input.sessionID)
+      if (!input.selection) {
+        const cleared = yield* clearPause(input)
+        return yield* finishRelease(input, cleared)
+      }
+      const committed = yield* Deferred.make<boolean>()
+      const holding = (yield* config.get()).queued_prompts === "turn_end"
+      const cleared = yield* live.guard(
+        input.sessionID,
+        DatabaseTransaction.batch(db, clearPause(input, { committed, holding })).pipe(
+          Effect.catchTag("SqlError", Effect.die),
+          Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
+        ),
+      )
+      return yield* finishRelease(input, cleared)
+    })
+
     /*
      * A subagent stopped mid-turn by a pause whose loop no engine still holds: the engine that ran it was replaced
      * while it waited for this unpause. Its turn is resumed from the database, and its result goes to the parent as
@@ -1700,9 +1734,12 @@ const layer = Layer.effect(
     })
 
     const resumeOrphan = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const record = yield* backgroundRecord(sessionID)
+      const child = yield* sessions.requireExecutionHome(sessionID)
+      const record = yield* backgroundRecord(child)
       const exit = yield* drive(sessionID, undefined, () => true).pipe(Effect.exit)
-      if (!record || (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause))) return
+      if (!record || (Exit.isFailure(exit) && (
+        Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
+      ))) return
       const outcome = Exit.isSuccess(exit)
         ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
         : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
@@ -1746,8 +1783,8 @@ const layer = Layer.effect(
     })
 
     // The child's durable launch record, or the one its parent's launching tool part describes (kept on the child).
-    const backgroundRecord = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const child = yield* sessions.get(sessionID).pipe(Effect.orDie)
+    const backgroundRecord = Effect.fnUntraced(function* (child: Session.Info) {
+      const sessionID = child.id
       const stored = BackgroundTask.read(child.metadata)
       if (stored || !child.parentID) return stored
       const parentID = child.parentID
@@ -1758,7 +1795,11 @@ const layer = Layer.effect(
         .flatMap((msg) => msg.parts)
         .findLast((part) => BackgroundTask.fromToolPart(sessionID, part) !== undefined)
       const derived = record && BackgroundTask.fromToolPart(sessionID, record)
-      if (derived) yield* BackgroundTask.write(sessions, db, sessionID, derived)
+      if (derived) {
+        yield* live.guard(sessionID, DatabaseTransaction.batch(db,
+          sessions.requireExecutionHome(sessionID).pipe(Effect.andThen(BackgroundTask.write(sessions, db, sessionID, derived))),
+        )).pipe(Effect.catchTag("SqlError", Effect.die))
+      }
       return derived
     })
 
@@ -2154,20 +2195,28 @@ const layer = Layer.effect(
       const key = `${input.sessionID}/${messageID}`
       const pending = admitting.get(key)
       if (pending) {
+        yield* sessions.requireExecutionHome(input.sessionID).pipe(
+          Effect.tapError((error) => admission ? Deferred.fail(admission, error) : Effect.void),
+        )
         if (admission) {
           const outcome = yield* Effect.exit(Deferred.await(pending.admission))
           yield* Deferred.done(admission, outcome)
           if (Exit.isFailure(outcome)) return yield* Effect.failCause(outcome.cause)
         }
         yield* pending.done.await
-        return yield* prompt(input, admission)
+        const retry = prompt(input, admission)
+        if (!admission) return yield* retry
+        return yield* retry.pipe(Effect.mapError((error) => MachineProvenance.isExecutionError(error)
+          ? MachineProvenance.afterAdmission(error)
+          : error))
       }
       const done = Latch.makeUnsafe(false)
       const accepted = admission ?? (yield* Deferred.make<void, AdmissionError>())
       admitting.set(key, { done, admission: accepted })
       return yield* Effect.gen(function* () {
-        // A stored exact-ID reply does not count as acceptance while history is protected.
-        yield* assertHistoryWritable(input.sessionID)
+        // A stored exact-ID reply does not authorize execution, or bypass protected history.
+        const session = yield* sessions.requireExecutionHome(input.sessionID)
+        yield* MessageHistoryState.assertWritable(session)
         yield* assertReferencedHistoryWritable({
           sessionID: input.sessionID,
           messageIDs: input.messageID ? [input.messageID] : [],
@@ -2179,6 +2228,7 @@ const layer = Layer.effect(
           yield* Deferred.succeed(accepted, undefined)
           return replied.value
         }
+        yield* SessionArchive.check(session, input)
         return yield* admit({ ...input, messageID }, accepted)
       }).pipe(
         Effect.onExit((exit) =>
@@ -2189,7 +2239,7 @@ const layer = Layer.effect(
               return
             }
             const error = Cause.squash(exit.cause)
-            if (error instanceof MessageHistoryState.Error || error instanceof AdmissionRejected) {
+            if (error instanceof MessageHistoryState.Error || error instanceof AdmissionRejected || MachineProvenance.isExecutionError(error)) {
               yield* Deferred.fail(accepted, error)
               return
             }
@@ -2208,7 +2258,7 @@ const layer = Layer.effect(
               yield* Deferred.succeed(accepted, undefined)
               return
             }
-            if (error instanceof SessionArchive.Error || MachineProvenance.isExecutionError(error)) {
+            if (error instanceof SessionArchive.Error) {
               yield* Deferred.fail(accepted, error)
               return
             }
@@ -2242,41 +2292,25 @@ const layer = Layer.effect(
     })
 
     const admit = Effect.fnUntraced(function* (input: PromptInput, admission: Deferred.Deferred<void, AdmissionError>) {
-      const session = yield* SessionArchive.admit(sessions, input)
-      yield* revert.cleanup(session)
-      const paused = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
-      // The loop this prompt drives runs the deferred calls before it answers the prompt.
-      if (paused && !heldWhilePaused(input)) {
-        const released = yield* release({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }).pipe(
-          Effect.catchTag("PauseChangedError", Effect.die),
-        )
-        // This prompt drives the session itself; only its descendants left without a loop are resumed here.
+      const { message, held, cleared } = yield* createUserMessage(input)
+      yield* Deferred.succeed(admission, undefined)
+      if (cleared.length > 0) {
+        const released = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
         yield* resumeOrphans(released?.orphans.filter((id) => id !== input.sessionID) ?? [])
       }
-      const { message, held } = yield* createUserMessage(input)
-      if (paused && !held && message.info.role === "user" && liftedByRoute(paused, message.info))
-        yield* release({
-          sessionID: input.sessionID,
-          expectedPauseAt: paused.at,
-          source: { kind: "api", client: "prompt" },
-        }).pipe(
-          Effect.catchTag("PauseChangedError", () => Effect.succeed(undefined)),
-          Effect.flatMap((released) => resumeOrphans(released?.orphans.filter((id) => id !== input.sessionID) ?? [])),
-        )
-      yield* Deferred.succeed(admission, undefined)
-      yield* sessions.touch(input.sessionID)
-
       const permissions: PermissionV1.Rule[] = []
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
         permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
       }
-      if (permissions.length > 0) {
-        session.permission = permissions
-        yield* sessions.setPermission({ sessionID: session.id, permission: permissions })
-      }
+      const touch = sessions.touch(input.sessionID)
+      yield* (permissions.length > 0
+        ? live.guard(input.sessionID, DatabaseTransaction.batch(db, touch.pipe(
+            Effect.andThen(sessions.setPermission({ sessionID: input.sessionID, permission: permissions })),
+          ))).pipe(Effect.catchTag("SqlError", Effect.die))
+        : touch).pipe(Effect.mapError(MachineProvenance.afterAdmission))
 
       if (input.noReply === true || held) return message
-      return yield* drive(input.sessionID, message.info.id)
+      return yield* drive(input.sessionID, message.info.id).pipe(Effect.mapError(MachineProvenance.afterAdmission))
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -2297,7 +2331,7 @@ const layer = Layer.effect(
         let structured: unknown
         let step = 0
         let answerNewest = false
-        const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+        const session = yield* sessions.requireExecutionHome(sessionID)
         const run = runs.get(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -3201,6 +3235,7 @@ const layer = Layer.effect(
     const loop: Interface["loop"] = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
+      yield* sessions.requireExecutionHome(input.sessionID)
       // A caller that stored its own input first, like a compaction request, needs it answered like a prompt.
       const newest = yield* sessions.findMessage(input.sessionID, (msg) => msg.info.role === "user").pipe(Effect.orDie)
       return yield* drive(input.sessionID, Option.isSome(newest) ? newest.value.info.id : undefined)
@@ -3258,11 +3293,10 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               const prior = yield* ApprovedActionReceiptPart.lookup(input)
               if (prior.kind !== "missing") return { result: prior, wake: false }
-              const session = yield* sessions.get(sessionID).pipe(
-                Effect.catchIf(NotFoundError.isInstance, () => Effect.void),
+              const session = yield* sessions.requireExecutionHome(sessionID).pipe(
+                Effect.catchDefect((error) => NotFoundError.isInstance(error) ? Effect.void : Effect.die(error)),
               )
               if (!session) return { result: ApprovedActionReceiptPart.refuse("session-not-found"), wake: false }
-              yield* MachineProvenance.assertExecutionHome(session)
               if (session.time.archived !== undefined)
                 return { result: ApprovedActionReceiptPart.refuse("archived"), wake: false }
               const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
@@ -3298,9 +3332,14 @@ const layer = Layer.effect(
         yield* assertReferencedHistoryWritable({ sessionID: input.sessionID, messageIDs: [input.messageID] })
         yield* rejectReceiptOverwrite(input.messageID)
       }
-      yield* SessionArchive.admit(sessions, input)
+      const session = yield* sessions.requireExecutionHome(input.sessionID)
+      yield* SessionArchive.check(session, input)
       const ready = yield* Latch.make()
-      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready)
+      return yield* state.startShell(input.sessionID, lastAssistant(input.sessionID), shellImpl(input, ready), ready).pipe(
+        Effect.catchDefect((error) => error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
+          ? Effect.fail(error)
+          : Effect.die(error)),
+      )
     })
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
@@ -3309,7 +3348,8 @@ const layer = Layer.effect(
         messageIDs: input.messageID ? [input.messageID] : [],
         parts: input.parts,
       })
-      yield* SessionArchive.admit(sessions, input)
+      const session = yield* sessions.requireExecutionHome(input.sessionID)
+      yield* SessionArchive.check(session, input)
       yield* Effect.logInfo("command", {
         "session.id": input.sessionID,
         command: input.command,
@@ -3423,10 +3463,14 @@ const layer = Layer.effect(
 
         const parsed = Command.parseToolCommandArguments(input.arguments ?? "", params)
         const args = parsed.ok ? parsed.args : {}
-        yield* sessions.requireExecutionHome(input.sessionID)
+        yield* sessions.requireExecutionHome(input.sessionID).pipe(
+          Effect.mapError((error) => shellMatches.length > 0 ? MachineProvenance.afterAdmission(error) : error),
+        )
+        let executed = false
         const output = yield* Effect.gen(function* () {
           if (!parsed.ok) return `error: ${parsed.error}\n\n${Command.toolCommandUsage(input.command, params)}`
-          if (def)
+          if (def) {
+            executed = true
             return (yield* def.execute(args, {
               sessionID: input.sessionID,
               messageID,
@@ -3440,12 +3484,14 @@ const layer = Layer.effect(
                    tool-call part for a dialog to attach to. */
               ask: () => Effect.void,
             })).output
+          }
           if (!mcpEntry) return `error: no tool named "${toolID}" is available in this session`
           /* `mcp.tools()` hands back `{ def, client, timeout }`, not something
              callable - the same conversion the merge point does is what makes
              it executable. */
           const exec = McpCatalog.convertTool(mcpEntry.def, mcpEntry.client, mcpEntry.timeout).execute
           if (!exec) return `error: MCP tool "${toolID}" declares no executable form`
+          executed = true
           const result = yield* OwnerQuiescence.promise(async () =>
             exec(args, {
               toolCallId: PartID.ascending(),
@@ -3486,7 +3532,10 @@ const layer = Layer.effect(
           ],
           variant: input.variant,
           noReply: true,
-        })
+          unarchive: input.unarchive,
+        }).pipe(Effect.mapError((error) => (executed || shellMatches.length > 0) && MachineProvenance.isExecutionError(error)
+          ? MachineProvenance.afterAdmission(error)
+          : error))
         yield* events.publish(Command.Event.Executed, {
           name: input.command,
           sessionID: input.sessionID,
@@ -3551,7 +3600,9 @@ const layer = Layer.effect(
         noReply: cmd.native,
         unpause: input.unpause,
         unarchive: input.unarchive,
-      })
+      }).pipe(Effect.mapError((error) => shellMatches.length > 0 && MachineProvenance.isExecutionError(error)
+        ? MachineProvenance.afterAdmission(error)
+        : error))
       yield* events.publish(Command.Event.Executed, {
         name: input.command,
         sessionID: input.sessionID,

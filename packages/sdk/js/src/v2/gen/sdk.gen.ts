@@ -4435,7 +4435,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Send async message
    *
-   * Return after the user message is durably admitted, without waiting for the AI response. Admission rejection returns PromptAdmissionError; later failures are reported as session events.
+   * Return after the user message is durably admitted, without waiting for the AI response. Execution-home refusals return 409; other admission failures can return PromptAdmissionError. Later failures are reported as session events.
    */
   public promptAsync<ThrowOnError extends boolean = false>(
     parameters: {

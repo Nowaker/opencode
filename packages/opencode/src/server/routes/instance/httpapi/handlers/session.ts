@@ -385,7 +385,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         },
         auto: ctx.payload.auto ?? false,
       }).pipe(Effect.mapError(SessionError.executionConflict))
-      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(SessionError.mapExecutionHome)
+      yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(
+        Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? new HttpApiError.InternalServerError({}) : error),
+        SessionError.mapProtectedHistory,
+      )
       return true
     })
 
@@ -428,7 +431,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             yield* events.publish(Session.Event.Error, {
               sessionID: ctx.params.sessionID,
               error: new NamedError.Unknown({
-                message: MachineProvenance.isExecutionError(error)
+                message: MachineProvenance.isExecutionError(error) || error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
                   ? error.message
                   : SqlErrorMessage.message(error) ?? Cause.pretty(cause),
               }).toObject(),
@@ -439,14 +442,15 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         OwnerQuiescence.subject(ctx.params.sessionID),
       )
       yield* Deferred.await(admission).pipe(
-        Effect.mapError((error) =>
-          error instanceof SessionArchive.Error || error._tag === "ProtectedMessageHistoryError"
-            ? error
-            : new PromptAdmissionError({
-                name: "PromptAdmissionError",
-                data: { message: error.message, possiblyAccepted: false },
-              }),
-        ),
+        Effect.mapError((error) => {
+          if (error instanceof SessionArchive.Error || error._tag === "ProtectedMessageHistoryError") return error
+          if (MachineProvenance.isExecutionError(error) && error._tag !== "TransferPending")
+            return SessionError.executionHomeRefusal(error)
+          return new PromptAdmissionError({
+            name: "PromptAdmissionError",
+            data: { message: error.message, possiblyAccepted: false },
+          })
+        }),
         SessionError.mapArchive,
         SessionError.mapProtectedHistory,
       )
@@ -472,6 +476,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         SessionError.mapBusy,
         SessionError.mapArchive,
         SessionError.mapProtectedHistory,
+        Effect.catchTag("ExecutionHomeChangedAfterAdmission", () => Effect.fail(new HttpApiError.InternalServerError({}))),
         SessionError.mapExecutionHome,
       )
     })

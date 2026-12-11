@@ -23,10 +23,12 @@ import {
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
 import {
+  AmbiguousSessionAuthorityError,
   ApiNotFoundError,
   AutoSwitchConflict,
   AutoSwitchUnavailable,
   ConflictError,
+  ExecutionHomeElsewhereError,
   PermissionNotFoundError,
   ProtectedMessageHistoryError,
   PromptAdmissionError,
@@ -45,6 +47,8 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 
 const root = "/session"
+const executionHomeRefusals = [ExecutionHomeElsewhereError, AmbiguousSessionAuthorityError] as const
+
 export const ListQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
   scope: Schema.optional(Schema.Literals(["project"])),
@@ -296,7 +300,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, Session.CreateInput],
           success: described(Session.Info, "Successfully created session"),
-          error: [HttpApiError.BadRequest, ConflictError],
+          error: [HttpApiError.BadRequest, ConflictError, ...executionHomeRefusals],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.create",
@@ -341,7 +345,14 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, ForkPayload],
           success: described(Session.Info, "200"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.fork",
@@ -366,7 +377,16 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: InitPayload,
           success: described(Schema.Boolean, "200"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            HttpApiError.InternalServerError,
+            ApiNotFoundError,
+            OwnerSealedError,
+            SessionArchivedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.init",
@@ -404,7 +424,15 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: SummarizePayload,
           success: described(Schema.Boolean, "Summarized session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            HttpApiError.InternalServerError,
+            ApiNotFoundError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.summarize",
@@ -417,7 +445,16 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: PromptPayload,
           success: described(SessionV1.WithParts, "Created message"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            HttpApiError.InternalServerError,
+            ApiNotFoundError,
+            OwnerSealedError,
+            SessionArchivedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.prompt",
@@ -437,13 +474,14 @@ export const SessionApi = HttpApi.make("session")
             OwnerSealedError,
             SessionArchivedError,
             ProtectedMessageHistoryError,
+            ...executionHomeRefusals,
           ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.prompt_async",
             summary: "Send async message",
             description:
-              "Return after the user message is durably admitted, without waiting for the AI response. Admission rejection returns PromptAdmissionError; later failures are reported as session events.",
+              "Return after the user message is durably admitted, without waiting for the AI response. Execution-home refusals return 409; other admission failures can return PromptAdmissionError. Later failures are reported as session events.",
           }),
         ),
         HttpApiEndpoint.post("command", SessionPaths.command, {
@@ -451,7 +489,16 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: CommandPayload,
           success: described(SessionV1.WithParts, "Created message"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, OwnerSealedError, SessionArchivedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            HttpApiError.InternalServerError,
+            ApiNotFoundError,
+            OwnerSealedError,
+            SessionArchivedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.command",
@@ -466,12 +513,14 @@ export const SessionApi = HttpApi.make("session")
           success: described(SessionV1.WithParts, "Created message"),
           error: [
             HttpApiError.BadRequest,
+            HttpApiError.InternalServerError,
             ApiNotFoundError,
             SessionBusyError,
             OwnerSealedError,
             SessionArchivedError,
             ProtectedMessageHistoryError,
             ConflictError,
+            ...executionHomeRefusals,
           ],
         }).annotateMerge(
           OpenApi.annotations({
@@ -566,7 +615,15 @@ export const SessionApi = HttpApi.make("session")
             Schema.Struct({ sessionID: SessionID, messageIDs: Schema.Array(MessageID) }),
             "The queued messages the new turn reads, oldest first",
           ),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, SendNowRefusedError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            SendNowRefusedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.sendNow",
@@ -594,7 +651,15 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, UnpausePayload],
           success: described(SessionPrompt.UnpauseResult, "Unpaused"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, PauseChangedError, OwnerSealedError, ProtectedMessageHistoryError, ConflictError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            PauseChangedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ...executionHomeRefusals,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.unpause",

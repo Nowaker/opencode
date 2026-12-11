@@ -179,23 +179,29 @@ function appApi(version: string): TuiPluginApi["app"] {
 }
 
 export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycle"> {
+  const promptRef = input.promptRef
+  const prompt = createPromptControl(
+    () => promptRef?.current,
+    () => ({
+      dialog: input.dialog.stack.length > 0,
+      ready: input.sync.ready,
+      sessionID: input.route.data.type === "session" ? input.route.data.sessionID : null,
+      held: promptRef?.held,
+    }),
+    input.composerSeal,
+    input.promptSend,
+  )
   return {
     app: appApi(input.version),
     attention: input.attention,
     prompt: {
-      ...createPromptControl(
-        () => input.promptRef?.current,
-        () => ({
-          dialog: input.dialog.stack.length > 0,
-          ready: input.sync.ready,
-          sessionID: input.route.data.type === "session" ? input.route.data.sessionID : null,
-          held: input.promptRef?.held,
-        }),
-        input.composerSeal,
-        input.promptSend,
-      ),
-      ...(input.promptRef
-        ? { observeTyping: input.promptRef.typing.observe, registerAdmissionGuard: input.promptRef.admissionGuard.register }
+      ...prompt,
+      ...(promptRef
+        ? {
+            observeTyping: promptRef.typing.observe,
+            registerAdmissionGuard: promptRef.admissionGuard.register,
+            onExecutionHomeRefusal: (listener) => promptRef.executionHomeRefusals.observe(listener, prompt.snapshot),
+          }
         : {}),
     },
     // Keep deprecated `api.command` working for v1 plugins; remove in v2.

@@ -1252,6 +1252,59 @@ it.instance(
   120_000,
 )
 
+it.instance("a transfer during prompt preparation leaves the pause and armed revert unchanged", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.prompt.pause({ sessionID })
+    const old = yield* ctx.prompt.prompt(text(sessionID, "stored before transfer", { noReply: true }))
+    yield* ctx.sessions.setRevert({ sessionID, revert: { messageID: old.info.id }, summary: undefined })
+    const before = yield* ctx.sessions.get(sessionID)
+    const history = yield* ctx.sessions.messages({ sessionID })
+    const transfer = moveHome(sessionID).pipe(Effect.provideService(Database.Service, yield* Database.Service))
+
+    const result = yield* ctx.prompt.prompt(text(sessionID, "not admitted", { unpause: true })).pipe(
+      Effect.provideService(BeforeChatMessage, transfer),
+      Effect.result,
+    )
+
+    expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "WrongExecutionHome", sessionId: sessionID } })
+    const after = yield* ctx.sessions.get(sessionID)
+    expect(after.revert).toEqual(before.revert)
+    expect(after.metadata?.pause).toEqual(before.metadata?.pause)
+    expect(yield* ctx.sessions.messages({ sessionID })).toEqual(history)
+  }),
+)
+
+it.instance("a transfer after the prompt commits refuses its runner without undoing admission", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const accepted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    const input = text(sessionID, "committed before transfer")
+    const { db } = yield* Database.Service
+    const transfer = Effect.gen(function* () {
+      yield* moveHome(sessionID)
+      yield* db.update(SessionTable).set({ time_updated: 123 }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
+    }).pipe(Effect.provideService(Database.Service, yield* Database.Service))
+
+    const result = yield* ctx.prompt.prompt(input, accepted).pipe(
+      Effect.provideService(BeforeTouch, transfer),
+      Effect.result,
+    )
+
+    expect(result).toMatchObject({
+      _tag: "Failure", failure: { _tag: "ExecutionHomeChangedAfterAdmission", sessionId: sessionID },
+    })
+    expect(yield* Deferred.await(accepted).pipe(Effect.result)).toMatchObject({ _tag: "Success" })
+    const stored = yield* ctx.sessions.messages({ sessionID })
+    expect(stored.map((message) => message.info.id)).toEqual([input.messageID])
+    expect(stored[0]?.parts[0]).toMatchObject({ type: "text", text: "committed before transfer" })
+    expect((yield* ctx.sessions.get(sessionID)).time.updated).toBe(123)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
 it.instance(
   "discard settles the deferred calls as not run and keeps the session paused",
   () =>

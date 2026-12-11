@@ -18,11 +18,11 @@ export const acquire = Effect.fnUntraced(function* (db: DB, sessionID: SessionID
   if (Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))) return refuse("owner-unavailable")
   return yield* DatabaseTransaction.immediate(db, () =>
     Effect.gen(function* () {
-      const row = yield* db.select({ metadata: SessionTable.metadata }).from(SessionTable)
+      const row = yield* db.select(MachineProvenance.executionAuthority).from(SessionTable)
         .where(eq(SessionTable.id, sessionID)).get()
       if (!row) return refuse("session-not-found")
       const metadata = row.metadata ?? undefined
-      const home = yield* MachineProvenance.assertExecutionHome({ id: sessionID, metadata }).pipe(Effect.option)
+      const home = yield* MachineProvenance.assertExecutionHome(sessionID, row).pipe(Effect.option)
       if (Option.isNone(home)) return refuse("stale-owner")
       if (hasApprovedCallbackClaim(metadata)) return refuse("busy")
 
