@@ -20,7 +20,7 @@ Widened by the user: "And vtns also. Generally everything that prompts into the 
 
 ## Goals
 
-- Input stored while a turn runs reaches the model before the turn's next request, after the running tool calls, in arrival order; a non-waking note never starts a turn while the session is idle.
+- Input on the current turn's agent, model and variant can reach the model before its next request, after the running tool calls, in arrival order. A different selection waits for its own turn. A non-waking note never starts a turn while the session is idle.
 - A setting turns it off.
 - The TUI shows honestly whether a prompt is still waiting or was read mid-turn.
 
@@ -35,7 +35,7 @@ Widened by the user: "And vtns also. Generally everything that prompts into the 
 - With `turn_end`, a compaction still gets the held prompts. Compaction moves queued prompts behind the summary under new IDs; a prompt hidden from it would sit before the compaction boundary and vanish from the model's view.
 - Held prompts are not marked seen, so `unqueue` still works while they wait.
 - The old badge (`index > pending` of the running assistant message) turned false as soon as the turn's next step began, read or not.
-- A message stored without `agent` gets the default agent, and the loop takes agent and model from the newest user message, so a sender must pass the session's agent and model or the running turn switches mid-chain.
+- A message stored without `agent` can get the default agent. The loop must project eligible inputs before choosing the next step's route, so an input that resolves to a different selection cannot switch the active turn.
 
 ## Changes
 
@@ -63,6 +63,7 @@ opencode-tools `2205df613b2` sets `queued_prompts: "next_step"` from the spawn p
 
 ## Timeline
 
+- 2026-12-10 [Pause release profile fix](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d9d194047ffebV86mdUXzvrGOy) - keep a different agent, model or variant out of a running tool chain. A real isolated TUI reproduced the wrong-profile continuation both during a busy turn and after unpause, then passed on the patched binary. A refused first step retains its exact origin input for retry; compaction keeps deferred input out of the summary and answers it later.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - `turn_end` preserves a later prompt's order and routing when a manual selection changes the current tool continuation.
 - 2026-11-10 [`ses_e3b33afadffe7NYeYU6qMrEk6L`](../sessions/2026-11-10-queued-prompt-timing.md) - initial build. Evidence: `68e4a9e291`, merge `3233e3566e`, vt-426 on both hosts.
 - 2026-11-10 [`ses_e38278d63ffeEgUW2xNFxMfVpm`](../sessions/2026-11-10-tail-wake.md) - fix: a prompt or OMO notice stored while a finished turn's run waits for its snapshots was never answered. Evidence: `a048180f1c`, merge `c83a1896e7`, vt-441 on desktop.
