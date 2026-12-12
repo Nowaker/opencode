@@ -989,6 +989,7 @@ const layer = Layer.effect(
       input: PromptInput,
       expectedPause?: PauseIdentity,
     ) {
+      const requestedModel = input.model && { ...input.model }
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const agentName = input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
@@ -1416,7 +1417,14 @@ const layer = Layer.effect(
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-          const escape = pause && liftedByRoute(pause, admittedInfo)
+          const alternate = pause && liftedByRoute(pause, admittedInfo)
+          const chatgptAlternate = alternate && SessionPause.isChatgptPark(pause)
+          // Inbox wire models can be inherited. Only the owner's checked park stamp proves an explicit bypass.
+          const escape = alternate && (
+            !chatgptAlternate || !heldWhilePaused(input) ||
+            (requestedModel !== undefined && sameRoute(requestedModel, admittedInfo.model) &&
+              (routeGuard?.kind === "park" || !parts.some(AutoSwitchAdmission.ownsPart)))
+          )
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
                 .pipe(Effect.catchTag("PauseChangedError", Effect.die))
@@ -1445,7 +1453,7 @@ const layer = Layer.effect(
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
-          const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message, !chatgptAlternate))
           return { message, held, cleared }
         }).pipe((write) =>
           expectedPause
@@ -1959,11 +1967,11 @@ const layer = Layer.effect(
       return { sessionID: input.sessionID, discarded: count }
     })
 
-    const hold = Effect.fnUntraced(function* (sessionID: SessionID, message: SessionV1.WithParts) {
+    const hold = Effect.fnUntraced(function* (sessionID: SessionID, message: SessionV1.WithParts, allowRouteEscape = true) {
       const current = yield* pauses.get(sessionID)
       if (!current) return false
       if (
-        message.info.role === "user" &&
+        allowRouteEscape && message.info.role === "user" &&
         liftedByRoute(current, message.info) &&
         !message.parts.some(ApprovedActionReceiptPart.ownsPart)
       ) return false

@@ -211,7 +211,7 @@ const failingNotice: { action?: SessionPause.Action } = {}
 const BeforeChatMessage = Context.Reference("test/BeforeChatMessage", {
   defaultValue: () => Effect.void,
 })
-const ChatMessageFixture = Context.Reference<((parts: unknown[]) => Effect.Effect<void>) | undefined>(
+const ChatMessageFixture = Context.Reference<((parts: unknown[], message: unknown) => Effect.Effect<void>) | undefined>(
   "test/ChatMessageFixture",
   { defaultValue: () => undefined },
 )
@@ -238,8 +238,8 @@ const flakyPlugin = LayerNode.make({
             yield* before
             const result = yield* trigger
             const fixture = yield* ChatMessageFixture
-            if (fixture && result && typeof result === "object" && "parts" in result && Array.isArray(result.parts))
-              yield* fixture(result.parts)
+            if (fixture && result && typeof result === "object" && "message" in result && "parts" in result && Array.isArray(result.parts))
+              yield* fixture(result.parts, result.message)
             return result
           })
         },
@@ -1781,6 +1781,87 @@ for (const scenario of ["exact park", "released park", "another message", "absen
       expect(accepted).toMatchObject(failure)
       expect(history).toEqual([])
       expect((yield* ctx.sessions.get(ctx.chat.id)).model).toEqual(before.model)
+    }),
+  )
+}
+
+for (const scenario of [
+  "agent pin", "inherited inbox model", "hook-mutated selection", "explicit route", "exact inbox park stamp", "explicit unpause",
+] as const) {
+  const escape = scenario === "explicit route" || scenario === "exact inbox park stamp" || scenario === "explicit unpause"
+  it.instance(`ChatGPT park admission ${escape ? "runs" : "holds"} a prompt with ${scenario}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup({ agent: { plan: { model: "test/other-model" } } })
+      const sessionID = ctx.chat.id
+      const partID = PartID.ascending()
+      const unpause = scenario === "explicit unpause"
+      const retry = unpause ? yield* ctx.prompt.prompt(text(sessionID, "refused prompt", { noReply: true })) : undefined
+      const model = scenario === "agent pin" || unpause ? undefined : scenario === "hook-mutated selection" ? { ...ref } : other
+      const input = text(sessionID, "continue", {
+        agent: "plan", model, ...(unpause && { unpause }), parts: [{ id: partID, type: "text", text: "continue" }],
+      })
+      const refusal = "No routable ChatGPT account: all fixture accounts spent"
+      const pause: SessionPause.Info = {
+        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: "no_routable_account" },
+        ...(scenario === "agent pin" && {
+          reason: SessionPause.parkReason("No routable ChatGPT account can serve this request before dispatch."),
+        }),
+        error: {
+          code: "no_routable_account", message: scenario === "agent pin" ? "Provider refusal" : refusal, model: ref,
+          api_error: {}, ...(retry && { retryMessageID: retry.info.id }),
+        },
+      }
+      const inbox = scenario === "inherited inbox model" || scenario === "exact inbox park stamp"
+      const receiptID = PartID.ascending()
+      const receipt = { version: 1, partIds: [partID] }
+      if (scenario === "exact inbox park stamp") yield* ctx.pauses.write(sessionID, pause)
+      yield* ctx.llm.text("continued")
+      if (unpause) yield* ctx.llm.text("extra reply")
+      const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+
+      const result = yield* ctx.prompt.prompt(input, admission).pipe(
+        Effect.provideService(ChatMessageFixture, (parts, message) => Effect.gen(function* () {
+          if (!parts.some((part) => typeof part === "object" && part !== null && "id" in part && part.id === partID)) return
+          if (scenario === "hook-mutated selection" && model && typeof message === "object" && message !== null) {
+            Object.assign(model, other)
+            Object.assign(message, { model: other })
+          }
+          if (inbox) {
+            parts.push({
+              id: receiptID, sessionID, messageID: input.messageID, type: "text", text: "", ignored: true, synthetic: true,
+              metadata: {
+                vibetermInboxReceipt: receipt,
+                ...(scenario === "exact inbox park stamp" && { vibetermInboxRouteGuard: {
+                  version: 1, sessionID, messageID: input.messageID,
+                  expected: { kind: "park", at: pause.at, source: pause.source, refusedRoute: ref },
+                } }),
+              },
+            } satisfies SessionV1.TextPart)
+          }
+          // This lands after chat.message has run, but before createUserMessage enters its admission transaction.
+          if (scenario !== "exact inbox park stamp") yield* ctx.pauses.write(sessionID, pause)
+        })),
+      )
+
+      yield* Deferred.await(admission)
+      const stored = yield* ctx.sessions.messages({ sessionID })
+      const user = stored.find(({ info }) => info.id === input.messageID)
+      const current = yield* ctx.pauses.get(sessionID)
+      if (escape) {
+        expect(current).toBeUndefined()
+        expect(result.info).toMatchObject({ role: "assistant", parentID: input.messageID, modelID: other.modelID })
+        expect(stepInputs(yield* ctx.llm.inputs).map((request) => request.model)).toEqual([other.modelID])
+      } else {
+        expect(current).toMatchObject({ ...pause, held: [{ messageID: input.messageID }] })
+        expect(result.info.id).toBe(input.messageID)
+        expect(stored.map(({ info }) => info.id)).toEqual([input.messageID])
+        expect(yield* ctx.llm.calls).toBe(0)
+      }
+      expect(user?.info).toMatchObject({ role: "user", agent: "plan", model: other })
+      if (inbox) {
+        const storedReceipt = user?.parts.find((part) => part.id === receiptID)
+        expect(storedReceipt?.type === "text" && storedReceipt.metadata).toEqual({ vibetermInboxReceipt: receipt })
+      }
     }),
   )
 }

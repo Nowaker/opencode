@@ -94,6 +94,18 @@ export function parkReason(message: string) {
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
 
+const CHATGPT_REFUSAL_PREFIX = "No routable ChatGPT account: "
+const LEGACY_CHATGPT_REFUSAL = "No routable ChatGPT account can serve this request before dispatch."
+
+export function isChatgptPark(pause: Info) {
+  if (pause.source.kind !== "api" || (pause.source.client !== undefined && pause.source.client !== REFUSAL_CODE))
+    return false
+  return [pause.error?.message, pause.reason].some((text) =>
+    text === LEGACY_CHATGPT_REFUSAL || text === parkReason(LEGACY_CHATGPT_REFUSAL) ||
+    text?.startsWith(CHATGPT_REFUSAL_PREFIX) || text?.startsWith(parkReason(CHATGPT_REFUSAL_PREFIX)),
+  )
+}
+
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(cause: string) {
   return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}.`
