@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tui-history-crop` (also the upstream PR head)
 - First local commit: `fcf142f4c4`
-- Current local commit(s): `fcf142f4c4`, `1947fdfb55`, `f25a2b83a7`
+- Current local commit(s): `fcf142f4c4`, `1947fdfb55`, `f25a2b83a7`, `25dd20ae5e`
 - Upstream base when introduced: `ecc4916b5a` (upstream `dev`, contains `v1.18.34`); landed on `dev-nowaker` above `a04c68d8e2`
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: v1 issue [#56279](https://github.com/anomalyco/opencode/issues/56279), v1 PR [#56280](https://github.com/anomalyco/opencode/pull/56280) (head `tui-history-crop` `e0991c916e`, base `v1`); earlier issue [#53642](https://github.com/anomalyco/opencode/issues/53642) closed as not planned and PR [#53660](https://github.com/anomalyco/opencode/pull/53660) closed, both against `dev`
@@ -146,6 +146,7 @@ Load all grew TUI RSS by 1.3-4.3 GB (median 0.52 MB per hidden message) and took
   matching our other v1 PR branches.
 
 - 2026-12-11 [Moved paused-session history](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d9d194047ffebV86mdUXzvrGOy) - `session.sync` now preserves already-visible history on a failed initial read and shows **History did not load** with a read-only retry. A scratch move and cold reopen with a retained pause and valid running tool did not reproduce the reported blank screen. Removing the running tool's required `state.time` reproduced a separate 400 response that the old TUI treated as empty history. The packaged scratch test restored the field and retried through the command palette, with the draft, pause bytes, and provider call count unchanged. The cause of the original report remains unconfirmed.
+- 2026-12-12 [Unfinished text across history paging](../sessions/2026-12-12-tui-paging-live-prefix.md) - `session.load` preserves a matching unfinished live prefix received during a page request without overruling persisted completion, metadata, or gap accounting. Exact rebased tests and TUI typecheck passed; both OpenCode mirrors fast-forwarded to signed `25dd20ae5e`.
 
 ## Current maintenance notes
 
