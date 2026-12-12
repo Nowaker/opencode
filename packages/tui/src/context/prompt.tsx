@@ -4,6 +4,21 @@ import type { PromptHeld } from "../plugin/prompt-control"
 import { createTypingObservers } from "../component/prompt/typing"
 import type { TuiComposerAdmissionGuard, TuiComposerExecutionHomeRefusal, TuiComposerSnapshot } from "@opencode-ai/plugin/tui"
 
+type RefusalCapture = NonNullable<TuiComposerExecutionHomeRefusal["capture"]>
+type CaptureCandidate = {
+  readonly ref: PromptRef
+  readonly draft: TuiComposerExecutionHomeRefusal["draft"]
+  readonly profile: RefusalCapture["profile"]
+}
+
+function freezeCapture<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const child of Object.values(value)) freezeCapture(child)
+  }
+  return value
+}
+
 export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleContext({
   name: "PromptRef",
   init: () => {
@@ -26,13 +41,14 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
           refusalObservers.add(observer)
           return () => { refusalObservers.delete(observer) }
         },
-        emit(refusal: Omit<TuiComposerExecutionHomeRefusal, "snapshot">) {
+        emit(refusal: Omit<TuiComposerExecutionHomeRefusal, "snapshot" | "capture">, candidate?: CaptureCandidate) {
           const observer = refusalObservers.values().next().value
           if (!observer) return
-          const event = { ...refusal, snapshot: observer.snapshot() }
+          const event: TuiComposerExecutionHomeRefusal = { ...refusal, snapshot: observer.snapshot() }
+          const captured = candidate && capture(event, candidate)
           for (const entry of [...refusalObservers]) {
             try {
-              entry.listener(event)
+              entry.listener(captured ?? event)
             } catch (error) {
               // A plugin failure must not suppress restoration feedback or another observer.
               console.error("TUI execution-home refusal observer failed", error instanceof Error ? error.name : typeof error)
@@ -68,6 +84,19 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
           if (held === source) held = undefined
         }
       },
+    }
+
+    function capture(event: TuiComposerExecutionHomeRefusal, candidate: CaptureCandidate) {
+      if (current !== candidate.ref || event.kind !== "prompt" || event.restored !== "restored") return
+      if (event.refusal.code !== "execution-home-elsewhere" || !event.refusal.machineId.trim()) return
+      if (event.snapshot.sessionID !== event.refusal.sessionId || event.snapshot.mode !== "normal") return
+      const draft = candidate.draft
+      const actual = current.current
+      if (!draft.draftID || draft.draftID !== actual.draftID || draft.mode !== "normal" || actual.mode !== "normal") return
+      if (draft.input !== actual.input || JSON.stringify(draft.parts) !== JSON.stringify(actual.parts)) return
+
+      // Listeners share the event. None can rewrite the proof seen by another listener.
+      return freezeCapture({ ...event, draft, capture: { state: "unarmed" as const, profile: candidate.profile } })
     }
   },
 })

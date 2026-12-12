@@ -16,8 +16,9 @@ import type {
   TuiComposerAdmissionRequest,
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
+  TuiComposerExecutionHomeRefusal,
 } from "@opencode-ai/plugin/tui"
-import { createComputed, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -164,6 +165,7 @@ type PromptSubmission = {
   readonly initialSessionTitle?: string
   /** A local key gesture. Used for refusal presentation only, never sent to the server. */
   readonly typed?: true
+  readonly nativeGestureDraftID?: string
   /** The independent composer duplicate guard does not apply to explicit handoffs and startup prompts. */
   readonly skipDuplicateGuard?: boolean
   /**
@@ -186,6 +188,7 @@ type SentKind = {
   readonly kind: "prompt" | "command" | "shell"
   /** Exactly as sent, IDs included. */
   readonly parts: readonly (TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput)[]
+  readonly profile?: NonNullable<TuiComposerExecutionHomeRefusal["capture"]>["profile"]
 }
 /** Where a refused draft went, as the notice says it. */
 const givenBack = {
@@ -371,6 +374,7 @@ export function Prompt(props: PromptProps) {
     whileOpen(() => {
       void whilePending(async () => {
         if (!input || input.isDestroyed) return
+        nativeDraftID = undefined
         input.insertText(evt.properties.text)
         await Bun.sleep(0)
         if (!input || input.isDestroyed) return
@@ -453,6 +457,28 @@ export function Prompt(props: PromptProps) {
     }
   }
   const typing = createComposerTyping({ observers: typingObservers, sessionID: () => props.sessionID, buffer: typingBuffer })
+  // Only an explicitly blank native draft may earn first-attempt provenance. A restored UUID or a new UUID for
+  // recalled text is not evidence; ordinary edits cannot restore a lost proof.
+  let nativeDraftID: string | undefined = typing.draftID
+  const firstTypedBodies = new WeakSet<object>()
+  function replaceDraft(id?: string, disposition?: string) {
+    nativeDraftID = undefined
+    typing.replace(id, disposition)
+  }
+  function markBlankDraft(id: string) {
+    if (!input.isDestroyed && !input.plainText && !store.prompt.parts.length && typing.draftID === id && store.mode === "normal")
+      nativeDraftID = id
+  }
+  function captureNativeEdit<T>(work: () => T, options?: Parameters<typeof typing.capture>[1]): T {
+    const before = typing.draftID
+    const result = typing.capture(work, options)
+    const after = typing.draftID
+    if (nativeDraftID !== before || before === after || input.isDestroyed || input.plainText) return result
+    // The typing observer rolls identity synchronously; the content event may not have dropped the old parts yet.
+    if (store.prompt.parts.length > 0) syncExtmarksWithPromptParts()
+    if (nativeDraftID === before) markBlankDraft(after)
+    return result
+  }
   const typingFocus = () => typing.focus(!!input && !input.isDestroyed && input.focused && renderer.terminalFocused !== false && !disabled() && props.visible !== false && dialog.stack.length === 0)
   renderer.on(CliRenderEvents.FOCUS, typingFocus)
   renderer.on(CliRenderEvents.BLUR, typingFocus)
@@ -466,6 +492,7 @@ export function Prompt(props: PromptProps) {
     on(
       () => props.sessionID,
       () => {
+        nativeDraftID = undefined
         setStore("placeholder", randomIndex(list().length))
       },
       { defer: true },
@@ -626,8 +653,8 @@ export function Prompt(props: PromptProps) {
         name: "prompt.clear",
         category: "Prompt",
         hidden: true,
-        run: () => {
-          clearPrompt()
+        run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+          clearPrompt(ctx.event.name !== "command")
           dialog.clear()
         },
       },
@@ -639,7 +666,7 @@ export function Prompt(props: PromptProps) {
         run: async (ctx: CommandContext<Renderable, KeyEvent>) => {
           if (!input.focused) return
           // HTTP TUI events and plugins can dispatch the command without a keyboard gesture.
-          const handled = await submit(ctx.event.name === "command" ? {} : { typed: true })
+          const handled = await submit(ctx.event.name === "command" ? {} : { typed: true, nativeGestureDraftID: typing.draftID })
           if (!handled) return
 
           dialog.clear()
@@ -665,6 +692,7 @@ export function Prompt(props: PromptProps) {
           ctx.event.stopPropagation()
           await whilePending(async () => {
             const content = await clipboard.read?.()
+            if (content && ctx.event.name === "command") nativeDraftID = undefined
             if (content?.mime.startsWith("image/")) {
               await pasteAttachment({
                 filename: "clipboard",
@@ -683,9 +711,10 @@ export function Prompt(props: PromptProps) {
         title: "Paste without a placeholder",
         name: "prompt.paste.raw",
         category: "Prompt",
-        run: () =>
+        run: (ctx: CommandContext<Renderable, KeyEvent>) =>
           whilePending(async () => {
             const content = await clipboard.read?.()
+            if (content && ctx.event.name === "command") nativeDraftID = undefined
             if (content?.mime.startsWith("image/")) {
               await pasteAttachment({
                 filename: "clipboard",
@@ -864,6 +893,7 @@ export function Prompt(props: PromptProps) {
           if (!content) return
           const normalized = normalizePromptContent(content)
 
+          nativeDraftID = undefined
           input.setText(normalized)
 
           // Update positions for nonTextParts based on their location in new content
@@ -935,6 +965,7 @@ export function Prompt(props: PromptProps) {
           dialog.replace(() => (
             <DialogSkill
               onSelect={(skill) => {
+                nativeDraftID = undefined
                 input.setText(`/${skill} `)
                 setStore("prompt", {
                   input: `/${skill} `,
@@ -1003,7 +1034,6 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
 
-  let handoffRevision = 0
   // Reads every property the prompt holds, which is what a solid store
   // subscribes on - but WITHOUT serializing them. This computation reruns on
   // each keystroke, and a single pasted part can be megabytes, so
@@ -1019,11 +1049,12 @@ export function Prompt(props: PromptProps) {
       for (const key of Object.keys(value)) trackPrompt((value as Record<string, unknown>)[key])
     }
   }
-  createComputed(() => {
+  // Reading the memo settles pending changes even when a refusal is restored inside another reactive update.
+  const handoffRevision = createMemo((revision: number) => {
     trackPrompt(store.prompt)
     store.mode
-    handoffRevision++
-  })
+    return revision + 1
+  }, 0)
   // The edit buffer counts its caret in terminal cells, so a wide glyph or a tab
   // is several offsets. Plugins hold `input` as a string, so the caret crosses
   // this boundary as the UTF-16 length of the text before it, and comes back as
@@ -1033,13 +1064,14 @@ export function Prompt(props: PromptProps) {
     if (!input || input.isDestroyed) return { offset: 0 }
     const selection = input.getSelection()
     const cells = JSON.stringify([input.cursorOffset, selection])
-    if (caretRead?.revision === handoffRevision && caretRead.cells === cells) return caretRead.caret
+    const revision = untrack(handoffRevision)
+    if (caretRead?.revision === revision && caretRead.cells === cells) return caretRead.caret
     const offset = (cell: number) => input.getTextRange(0, cell).length
     const caret = {
       offset: offset(input.cursorOffset),
       ...(selection ? { selection: { start: offset(selection.start), end: offset(selection.end) } } : {}),
     }
-    caretRead = { revision: handoffRevision, cells, caret }
+    caretRead = { revision, cells, caret }
     return caret
   }
   function placeCaret(caret: TuiComposerCaret) {
@@ -1062,7 +1094,7 @@ export function Prompt(props: PromptProps) {
   const ref: PromptRef = {
     get handoff() {
       return {
-        revision: handoffRevision,
+        revision: untrack(handoffRevision),
         visible: props.visible !== false,
         disabled: disabled(),
         ready: !!input && !input.isDestroyed && sync.ready && local.model.ready
@@ -1094,7 +1126,7 @@ export function Prompt(props: PromptProps) {
     },
     set(prompt) {
       whileOpen(() => {
-        typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
+        replaceDraft(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
         setStore("prompt", prompt)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
@@ -1104,7 +1136,7 @@ export function Prompt(props: PromptProps) {
     },
     reset() {
       whileOpen(() => {
-        typing.replace(undefined, "cleared")
+        replaceDraft(undefined, "cleared")
         input.clear()
         input.extmarks.clear()
         setStore("prompt", {
@@ -1131,6 +1163,7 @@ export function Prompt(props: PromptProps) {
       setStartupAction(instant.action)
     }
     if (instant?.text) {
+      nativeDraftID = undefined
       input.setText(instant.text)
       setStore("prompt", { input: instant.text, parts: [] })
       InstantCaret.place(input, instant.caret, instant.selection)
@@ -1140,7 +1173,7 @@ export function Prompt(props: PromptProps) {
     stashed = undefined
     if (store.prompt.input) return
     if (saved && saved.prompt.input) {
-      typing.replace(saved.prompt.draftID)
+      replaceDraft(saved.prompt.draftID)
       input.setText(saved.prompt.input)
       setStore("prompt", saved.prompt)
       restoreExtmarksFromParts(saved.prompt.parts)
@@ -1225,6 +1258,7 @@ export function Prompt(props: PromptProps) {
     const current = undoState()
     const target = direction === "undo" ? promptUndo.undo(current) : promptUndo.redo(current)
     if (!target) return
+    nativeDraftID = undefined
     undoApplying = true
     input.setText(target.input)
     setStore("prompt", { input: target.input, parts: copyPromptParts(target.parts) })
@@ -1357,8 +1391,9 @@ export function Prompt(props: PromptProps) {
   // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text
   // typed there since stays, below the draft, with the caret on the same character it was on.
   function giveBack(draft: PromptInfo): keyof typeof givenBack {
+    nativeDraftID = undefined
     if (!input.plainText && store.prompt.parts.length === 0) {
-      typing.replace(draft.draftID)
+      replaceDraft(draft.draftID)
       input.setText(draft.input)
       setStore("prompt", { input: draft.input, parts: draft.parts })
       setStore("mode", draft.mode ?? "normal")
@@ -1370,7 +1405,7 @@ export function Prompt(props: PromptProps) {
     const merged = mergeFailedPrompt(draft, structuredClone(unwrap({ ...store.prompt, input: input.plainText })))
     if (!merged) return "present"
     const caret = readCaret()
-    typing.replace(undefined, "merged_rejected_draft")
+    replaceDraft(undefined, "merged_rejected_draft")
     input.setText(merged.prompt.input)
     setStore("prompt", merged.prompt)
     restoreExtmarksFromParts(merged.prompt.parts)
@@ -1387,6 +1422,9 @@ export function Prompt(props: PromptProps) {
   // is told where the session runs and how to move it here; anything else gets the engine's own message.
   // Plugins hear of a typed refusal only once its draft is back, so the composer they see already holds it.
   function refuseDivergence(refusal: ExecutionHomeDivergence, draft: PromptInfo, sent: SentKind) {
+    const candidate = sent.profile && executionHomeRefusals.observed
+      ? { ref, draft: structuredClone(draft), profile: sent.profile }
+      : undefined
     const restored = giveBack(draft)
     const where = givenBack[restored]
     const notice = sent.typed ? divergenceNotice(refusal, where) : `Not sent (${refusal.message}) - ${where}`
@@ -1400,7 +1438,7 @@ export function Prompt(props: PromptProps) {
       parts: structuredClone(sent.parts),
       draft: structuredClone(draft),
       restored,
-    })
+    }, candidate)
   }
 
   function showArchived(details: SessionArchive.Details, send: () => void, refresh = false) {
@@ -1421,7 +1459,7 @@ export function Prompt(props: PromptProps) {
     const restored = JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) })
     showArchived(details, () => {
       if (JSON.stringify({ input: input.plainText, parts: unwrap(store.prompt.parts) }) === restored) {
-        typing.replace(newer.draftID)
+        replaceDraft(newer.draftID)
         input.setText(newer.input)
         setStore("prompt", { input: newer.input, parts: newer.parts })
         setStore("mode", newer.mode)
@@ -1433,6 +1471,7 @@ export function Prompt(props: PromptProps) {
   }
 
   function sendAction(send: (unarchive: boolean) => Promise<{ error?: unknown }>, draft: PromptInfo, unarchive: boolean, sent: SentKind) {
+    nativeDraftID = undefined
     void send(unarchive).then((result) => {
       if (!result.error) return
       const archive = archiveError(result.error)
@@ -1511,7 +1550,9 @@ export function Prompt(props: PromptProps) {
         if (!input || input.isDestroyed) return
         const error = entry.error ?? "unknown error"
         const archive = entry.archive
-        const body = structuredClone(unwrap(entry.body))
+        const originalBody = unwrap(entry.body)
+        const firstTypedAttempt = firstTypedBodies.delete(originalBody)
+        const body = structuredClone(originalBody)
         const claim = entry.claim && !entry.partial ? structuredClone(unwrap(entry.claim)) : undefined
         // A store proxy cannot be structured-cloned, and the refusal reaches plugins as a clone.
         const divergence = entry.divergence && structuredClone(unwrap(entry.divergence))
@@ -1531,10 +1572,17 @@ export function Prompt(props: PromptProps) {
             prompt: draft, body: { ...body, unarchive: true }, claim, typed: entry.typed,
           })
         })
-        if (divergence)
+        if (divergence) {
+          const profile = firstTypedAttempt && entry.firstExecutionHomeRefusal && !entry.partial &&
+            body.sessionID === entry.sessionID && body.messageID === entry.messageID && body.parts?.length &&
+            body.agent?.trim() && body.model?.providerID.trim() && body.model.modelID.trim() &&
+            body.variant !== "default" && body.variant?.trim()
+            ? { agent: body.agent, providerID: body.model.providerID, modelID: body.model.modelID, variant: body.variant }
+            : undefined
           return refuseDivergence(divergence, draft, {
-            typed: entry.typed === true, messageID: entry.messageID, kind: "prompt", parts: body.parts ?? [],
+            typed: entry.typed === true, messageID: entry.messageID, kind: "prompt", parts: body.parts ?? [], profile,
           })
+        }
         const notice = `Not sent (${error}) - ${givenBack[giveBack(draft)]}`
         setUnsent(notice)
         toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
@@ -1583,7 +1631,7 @@ export function Prompt(props: PromptProps) {
             input: store.prompt.input,
             parts: store.prompt.parts,
           })
-          typing.replace()
+          replaceDraft()
           input.extmarks.clear()
           input.clear()
           setStore("prompt", { input: "", parts: [] })
@@ -1599,7 +1647,7 @@ export function Prompt(props: PromptProps) {
         run: () => {
           const entry = stash.pop()
           if (entry) {
-            typing.replace(entry.draftID, store.prompt.input ? "stash_pop_replaced" : undefined)
+            replaceDraft(entry.draftID, store.prompt.input ? "stash_pop_replaced" : undefined)
             input.setText(entry.input)
             setStore("prompt", { input: entry.input, parts: entry.parts })
             restoreExtmarksFromParts(entry.parts)
@@ -1617,7 +1665,7 @@ export function Prompt(props: PromptProps) {
           dialog.replace(() => (
             <DialogStash
               onSelect={(entry) => {
-                typing.replace(entry.draftID, store.prompt.input ? "stash_restore_replaced" : undefined)
+                replaceDraft(entry.draftID, store.prompt.input ? "stash_restore_replaced" : undefined)
                 input.setText(entry.input)
                 setStore("prompt", { input: entry.input, parts: entry.parts })
                 restoreExtmarksFromParts(entry.parts)
@@ -1665,7 +1713,10 @@ export function Prompt(props: PromptProps) {
           name: "input.delete.to.line.start",
           title: "Delete to line start",
           category: "Prompt",
-          run: () => typing.capture(() => discardLine(input, tuiConfig.input?.line_discard)),
+          run: (ctx: CommandContext<Renderable, KeyEvent>) => {
+            const discard = () => discardLine(input, tuiConfig.input?.line_discard)
+            return ctx.event.name === "command" ? typing.capture(discard) : captureNativeEdit(discard)
+          },
         },
         {
           name: "input.undo",
@@ -1710,6 +1761,7 @@ export function Prompt(props: PromptProps) {
           desc: "Shell mode",
           group: "Prompt",
           cmd: () => {
+            nativeDraftID = undefined
             setStore("placeholder", randomIndex(shell().length))
             setStore("mode", "shell")
           },
@@ -1757,7 +1809,7 @@ export function Prompt(props: PromptProps) {
 
             const item = history.move(-1, input.plainText, props.sessionID)
             if (!item) return false
-            typing.replace(undefined, store.prompt.input ? "history_recall" : undefined)
+            replaceDraft(undefined, store.prompt.input ? "history_recall" : undefined)
             input.setText(item.input)
             setStore("prompt", item)
             setStore("mode", item.mode ?? "normal")
@@ -1794,7 +1846,7 @@ export function Prompt(props: PromptProps) {
 
             const item = history.move(1, input.plainText, props.sessionID)
             if (!item) return false
-            typing.replace(undefined, store.prompt.input ? "history_recall" : undefined)
+            replaceDraft(undefined, store.prompt.input ? "history_recall" : undefined)
             input.setText(item.input)
             setStore("prompt", item)
             setStore("mode", item.mode ?? "normal")
@@ -1843,6 +1895,7 @@ export function Prompt(props: PromptProps) {
     if (workspace.creating() || move.creating()) return false
     if (auto()?.visible) return false
     if (!store.prompt.input) return false
+    const originatingSession = props.sessionID
     // `/cybersec` is answered here: it changes the session's quota routing and is never sent as a prompt.
     const cybersecCommand = store.mode === "normal" ? parseCybersecCommand(store.prompt.input) : undefined
     if (cybersecCommand) return runCybersecCommand(cybersecCommand)
@@ -1983,7 +2036,7 @@ export function Prompt(props: PromptProps) {
     }
     if (currentMode !== "shell" && typingObservers.observed && !retry?.recorded) {
       typing.start(timeMs)
-      const revision = handoffRevision
+      const revision = untrack(handoffRevision)
       setRecordingSubmit(true)
       try {
         await typingObservers.beforeSubmit({ draftID: typing.draftID, sessionID, messageID, timeMs })
@@ -1994,7 +2047,7 @@ export function Prompt(props: PromptProps) {
       } finally {
         setRecordingSubmit(false)
       }
-      if (input.isDestroyed || handoffRevision !== revision) {
+      if (input.isDestroyed || untrack(handoffRevision) !== revision) {
         toast.show({ message: "Draft changed while recording submission. Prompt was not sent.", variant: "error" })
         if (finishMoveProgress) move.finishSubmit()
         return false
@@ -2052,25 +2105,35 @@ export function Prompt(props: PromptProps) {
       // parts get one: the server gives the rest IDs later, which keeps the parts in the order they were sent.
       const leading = editorParts.map((part) => ({ ...part, id: Identifier.ascending("part") }))
       const textPartID = Identifier.ascending("part")
+      const firstTypedAttempt = nativeDraftID !== undefined && nativeDraftID === draft.draftID && nativeDraftID === typing.draftID &&
+        options.typed === true && options.nativeGestureDraftID === nativeDraftID &&
+        !retry && !unarchive && !options.skipDuplicateGuard && originatingSession === sessionID && props.sessionID === sessionID
+      const body: Parameters<typeof sdk.client.session.prompt>[0] = {
+        sessionID,
+        messageID,
+        ...selectedModel,
+        agent: agent.name,
+        model: selectedModel,
+        variant,
+        parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
+        // A person typing to a paused session means to go on: the deferred calls run first, then this.
+        unpause: true,
+        unarchive,
+      }
+      // Detach the exact request from live selection and editor state before sending it. A later mount can restore
+      // the refused draft, but only this composer can attest to the origin of this particular request object.
+      const sentBody = firstTypedAttempt ? structuredClone(unwrap(body)) : body
+      if (firstTypedAttempt) firstTypedBodies.add(sentBody)
+      nativeDraftID = undefined
       admission.submit({
         messageID,
         sessionID,
         textPartID,
         prompt: draft,
-        body: {
-          sessionID,
-          messageID,
-          ...selectedModel,
-          agent: agent.name,
-          model: selectedModel,
-          variant,
-          parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
-          // A person typing to a paused session means to go on: the deferred calls run first, then this.
-          unpause: true,
-          unarchive,
-        },
+        body: sentBody,
         claim: admissionRequest,
         typed: options.typed,
+        ...(firstTypedAttempt ? { firstTypedAttempt: true } : {}),
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
@@ -2082,7 +2145,8 @@ export function Prompt(props: PromptProps) {
       },
       sessionID,
     )
-    typing.replace(undefined, currentMode === "shell" ? "sent_to_shell" : undefined)
+    replaceDraft(undefined, currentMode === "shell" ? "sent_to_shell" : undefined)
+    const nextDraftID = typing.draftID
     input.extmarks.clear()
     setStore("prompt", {
       input: "",
@@ -2102,6 +2166,7 @@ export function Prompt(props: PromptProps) {
       }, 50)
     }
     input.clear()
+    markBlankDraft(nextDraftID)
     if (finishMoveProgress) move.finishSubmit()
     return true
   }
@@ -2366,8 +2431,9 @@ export function Prompt(props: PromptProps) {
     return result.saved
   }
 
-  function clearPrompt() {
-    typing.replace(undefined, "cleared")
+  function clearPrompt(nativeClear = false) {
+    replaceDraft(undefined, "cleared")
+    const nextDraftID = typing.draftID
     if (store.prompt.input.trim().length >= DRAFT_RETENTION_MIN_CHARS || store.prompt.parts.length > 0) {
       history.append(
         {
@@ -2384,6 +2450,7 @@ export function Prompt(props: PromptProps) {
       parts: [],
     })
     setStore("extmarkToPartIndex", new Map())
+    if (nativeClear) markBlankDraft(nextDraftID)
   }
 
   const highlight = createMemo(() => {
@@ -2595,12 +2662,13 @@ export function Prompt(props: PromptProps) {
             }}
             onSubmit={() => {
               if (disabled()) return
+              const nativeGestureDraftID = typing.draftID
               // IME: double-defer so the last composed character (e.g. Korean
               // hangul) is flushed to plainText before we read it for submission.
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
-                await submit({ typed: true })
+                await submit({ typed: true, nativeGestureDraftID })
               })
             }}
             onPaste={async (event: PasteEvent) => {
@@ -2639,12 +2707,12 @@ export function Prompt(props: PromptProps) {
             ref={(r: TextareaRenderable) => {
               input = r
               const handleKeyPress = r.handleKeyPress.bind(r)
-              r.handleKeyPress = (key) => typing.capture(() => handleKeyPress(key), {
+              r.handleKeyPress = (key) => captureNativeEdit(() => handleKeyPress(key), {
                 replaceSelection: !key.ctrl && !key.meta && !key.super && !key.hyper && /^[^\u0000-\u001f\u007f-\u009f]+$/u.test(key.sequence),
               })
               for (const method of ["deleteChar", "deleteCharBackward", "deleteLine", "deleteToLineEnd", "deleteToLineStart", "deleteWordForward", "deleteWordBackward", "newLine"] as const) {
                 const original = r[method].bind(r)
-                r[method] = () => typing.capture(original)
+                r[method] = () => captureNativeEdit(original)
               }
               r.on(RenderableEvents.FOCUSED, typingFocus)
               r.on(RenderableEvents.BLURRED, typingFocus)
@@ -3075,6 +3143,8 @@ export function Prompt(props: PromptProps) {
         anchor={() => anchor}
         input={() => input}
         setPrompt={(cb) => {
+          // Editor-originated insertions share this sink with autocomplete.
+          nativeDraftID = undefined
           setStore("prompt", produce(cb))
         }}
         setExtmark={(partIndex, extmarkId) => {

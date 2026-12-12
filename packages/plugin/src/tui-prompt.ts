@@ -67,6 +67,20 @@ export type TuiComposerExecutionHomeRefusal = {
   readonly snapshot: TuiComposerSnapshot
   /** `merged` preserves newer input; never clear that composer as a whole after forwarding the rejected prompt. */
   readonly restored: "restored" | "merged" | "present"
+  /**
+   * Inert evidence from a fresh native draft's first typed prompt, refused for a known foreign home and restored
+   * exactly. The frozen event carries the original message ID and ordered parts, draft UUID, and restored snapshot.
+   * This capture is never permission to replay, and provides no action that can arm it.
+   */
+  readonly capture?: {
+    readonly state: "unarmed"
+    readonly profile: {
+      readonly agent: string
+      readonly providerID: string
+      readonly modelID: string
+      readonly variant: string
+    }
+  }
 }
 
 type TuiComposerTypingContext = {

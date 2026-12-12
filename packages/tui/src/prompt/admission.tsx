@@ -45,6 +45,8 @@ export type Admission<Body> = {
   archive?: SessionArchive.Details
   /** The engine refused it because sending here would make the session's history diverge from its execution home. */
   divergence?: ExecutionHomeDivergence
+  /** A definitive divergence from the original, ordinary typed attempt. */
+  firstExecutionHomeRefusal?: true
   /** Sent by a person's own gesture in this composer. It changes only what a refusal tells them, never admission. */
   typed?: boolean
   /**
@@ -60,7 +62,13 @@ export type Admission<Body> = {
 
 export type AdmissionSend =
   | { type: "ok" }
-  | { type: "rejected"; message: string; archive?: SessionArchive.Details; divergence?: ExecutionHomeDivergence }
+  | {
+      type: "rejected"
+      message: string
+      archive?: SessionArchive.Details
+      divergence?: ExecutionHomeDivergence
+      divergenceResponseStatus?: number
+    }
   | { type: "ambiguous"; message: string }
 
 export type AdmissionLookup =
@@ -81,6 +89,8 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   const timers = new Set<ReturnType<typeof setTimeout>>()
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
+  // A one-shot tied to the tracked entry, not its reusable message ID.
+  const firstTypedAttempts = new WeakMap<Admission<Body>, "ready" | "checking">()
 
   const find = (messageID: string) => store.entries.find((entry) => entry.messageID === messageID)
   const update = (messageID: string, patch: Partial<Admission<Body>>) =>
@@ -97,23 +107,35 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     timers.add(timer)
   }
 
-  async function attempt(messageID: string) {
+  async function attempt(messageID: string, firstTypedAttempt?: true) {
     const entry = find(messageID)
     if (!entry) return
+    if (firstTypedAttempt === true && entry.typed === true && !entry.delivery)
+      firstTypedAttempts.set(entry, "ready")
     update(messageID, { state: "sending", slow: false, error: undefined })
     later(io.slowMs ?? 400, () => {
       if (find(messageID)?.state === "sending") update(messageID, { slow: true })
     })
     watch(messageID, 0)
     const result = await io.send(entry.body)
-    if (!find(messageID)) return
+    const firstTyped = firstTypedAttempts.get(entry) === "ready"
+    firstTypedAttempts.delete(entry)
+    const current = find(messageID)
+    if (!current) return
     if (result.type === "ok") return remove(messageID)
-    // Both refusals are the server's final answer, so the message is not looked up. A delivery's sender finds it
-    // missing by ID and reports it.
+    // Restore the draft for either recognized refusal without waiting for a lookup. Only an actual conflict
+    // qualifies as a first Execution Home refusal; a parsed body alone preserves ordinary restoration.
     if (result.type === "rejected" && (result.archive || result.divergence)) {
       if (entry.delivery) return remove(messageID)
       return update(messageID, {
-        state: "rejected", error: result.message, archive: result.archive, divergence: result.divergence,
+        state: "rejected",
+        error: result.message,
+        archive: result.archive,
+        divergence: result.divergence,
+        firstExecutionHomeRefusal:
+          firstTyped && current === entry && result.divergence && result.divergenceResponseStatus === 409 && !result.archive
+            ? true
+            : undefined,
       })
     }
     await reconcile(messageID, result)
@@ -144,9 +166,14 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       const current = () => chains.get(messageID) === chain && find(messageID)
       const entry = current()
       if (!entry || (entry.state !== "unknown" && entry.state !== "sending")) return
+      if (firstTypedAttempts.has(entry)) firstTypedAttempts.set(entry, "checking")
       const found = await io.lookup(entry.sessionID, messageID)
       if (!current()) return
       if (found.type === "found" && found.partIDs.includes(entry.textPartID)) return remove(messageID)
+      if (firstTypedAttempts.get(entry) === "checking") {
+        if (found.type === "missing") firstTypedAttempts.set(entry, "ready")
+        else firstTypedAttempts.delete(entry)
+      }
       watch(messageID, count + 1, chain)
     })
   }
@@ -158,14 +185,19 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (!sessionID) return store.entries
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
-    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">) {
+    submit({ firstTypedAttempt, ...entry }: Pick<
+      Admission<Body>,
+      "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed"
+    > & {
+      firstTypedAttempt?: true
+    }) {
       if (find(entry.messageID)) return
       setStore(
         produce((draft) => {
-          draft.entries.push({ ...entry, state: "sending", slow: false })
+          draft.entries.push({ ...entry, state: "sending", slow: false, firstExecutionHomeRefusal: undefined })
         }),
       )
-      void attempt(entry.messageID)
+      void attempt(entry.messageID, firstTypedAttempt)
     },
     /** The server published the message's text part: it is stored. */
     acknowledge(messageID: string, partID: string) {
@@ -207,11 +239,11 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         const message = errorMessage(result.error)
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, archive }
+        const status = result.response?.status
         const divergence = executionHomeDivergence(result.error)
-        if (divergence) return { type: "rejected", message, divergence }
+        if (divergence) return { type: "rejected", message, divergence, divergenceResponseStatus: status }
         // A gateway error or a missing response says nothing about whether the
         // server stored the prompt; any other status is the server's own answer.
-        const status = result.response?.status
         if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
         return { type: "rejected", message }
       },

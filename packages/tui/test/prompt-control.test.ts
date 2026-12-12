@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import type { TuiComposerCaret, TuiPromptInfo, TuiPromptRef } from "@opencode-ai/plugin/tui"
+import type { TuiComposerCaret, TuiComposerExecutionHomeRefusal, TuiPromptInfo, TuiPromptRef } from "@opencode-ai/plugin/tui"
 import { createPromptControl, type PromptSend } from "../src/plugin/prompt-control"
+import { withPrompt, type PromptRig } from "./fixture/prompt-app"
+import { json } from "./fixture/tui-sdk"
 
 function fixture() {
   let revision = 0
@@ -379,3 +381,177 @@ function caretFixture() {
   })
   return { ...f, move: (next: TuiComposerCaret) => { caret = next }, placed: () => placed }
 }
+
+const refusal = {
+  code: "execution-home-elsewhere" as const,
+  sessionId: "ses_prompt_app",
+  machineId: "machine-foreign",
+  machine: "foreign",
+  hostname: null,
+  message: "Refused by the execution-home guard",
+}
+
+function captureRig(handle: (calls: number) => Response | Promise<Response>) {
+  const requests: unknown[] = []
+  const options: NonNullable<Parameters<typeof withPrompt>[1]> = {
+    session: { agent: "build", model: { providerID: "test", id: "model", variant: "high" } },
+    async fetch(url, request) {
+      if (url.pathname === "/config/providers") return json({
+        providers: [{ id: "test", name: "Test", source: "config", env: [], options: {}, models: {
+          model: { id: "model", name: "Model", providerID: "test", variants: { high: {}, max: {}, default: {} } },
+        } }],
+        default: { test: "model" },
+      })
+      if (url.pathname !== `/session/${refusal.sessionId}/message` || request.method !== "POST") return
+      requests.push(await request.json())
+      return handle(requests.length)
+    },
+  }
+  return { options, requests }
+}
+
+function nextRefusal(rig: PromptRig) {
+  const next = Promise.withResolvers<TuiComposerExecutionHomeRefusal>()
+  const observe = rig.api.prompt.onExecutionHomeRefusal
+  if (!observe) throw new Error("Execution-home refusals are not observable")
+  const stop = observe((event) => {
+    next.resolve(event)
+    stop()
+  })
+  return next.promise
+}
+
+test("captures the original request only after a fresh typed refusal restores the exact draft", async () => {
+  const reply = Promise.withResolvers<Response>()
+  const started = Promise.withResolvers<void>()
+  const f = captureRig(() => {
+    started.resolve()
+    return reply.promise
+  })
+  await withPrompt(async (rig) => {
+    await rig.press("a")
+    await rig.press("\x1b[200~one\ntwo\nthree\x1b[201~")
+    const original = rig.api.prompt.read()
+    const event = nextRefusal(rig)
+    await rig.press("\r")
+    await started.promise
+    expect(rig.api.keymap.dispatchCommand("variant.cycle").ok).toBe(true)
+    expect(await rig.settle()).toContain("max")
+    reply.resolve(json(refusal, { status: 409 }))
+
+    const heard = await event
+    expect(heard.capture).toEqual({
+      state: "unarmed", profile: { agent: "build", providerID: "test", modelID: "model", variant: "high" },
+    })
+    expect(heard.refusal).toEqual(refusal)
+    expect(heard.restored).toBe("restored")
+    expect(heard.draft.draftID).toBe(original.draftID)
+    expect(heard.draft.input).toBe(original.input)
+    expect(rig.text()).toBe(original.input)
+    const restored = rig.api.prompt.read()
+    expect(heard.snapshot).toMatchObject({ generation: restored.generation, revision: restored.revision })
+    expect(f.requests).toMatchObject([{ messageID: heard.messageID, variant: "high", parts: heard.parts }])
+    expect(heard.parts).toMatchObject([{ id: expect.stringMatching(/^prt_/), type: "text", text: "aone\ntwo\nthree " }])
+    expect(Reflect.set(heard.parts[0], "text", "changed after capture")).toBe(false)
+  }, f.options)
+}, 30_000)
+
+test("keeps a typed refusal manual when an unknown send was restored and edited under a new message ID", async () => {
+  const f = captureRig((calls) => calls === 1
+    ? json({ message: "Gateway unavailable" }, { status: 502 })
+    : json(refusal, { status: 409 }))
+
+  await withPrompt(async (rig) => {
+    await rig.press("a")
+    const originalID = rig.api.prompt.read().draftID
+    await rig.press("\r")
+    expect(await rig.settle()).toMatch(/Prompt may not have been received/)
+    expect(rig.api.keymap.dispatchCommand("prompt.unconfirmed.restore").ok).toBe(true)
+    expect(rig.api.prompt.read().draftID).toBe(originalID)
+    await rig.press("b")
+    const event = nextRefusal(rig)
+    await rig.press("\r")
+
+    const heard = await event
+    expect(heard.capture).toBeUndefined()
+    expect(heard.restored).toBe("restored")
+    expect(rig.text()).toBe("ab")
+    expect(f.requests).toMatchObject([{ parts: [{ text: "a" }] }, { messageID: heard.messageID, variant: "high", parts: [{ text: "ab" }] }])
+    expect(f.requests[0]).not.toMatchObject({ messageID: heard.messageID })
+  }, f.options)
+}, 30_000)
+
+test("keeps a refused Default variant manual even if the catalog contains that key", async () => {
+  const f = captureRig(() => json(refusal, { status: 409 }))
+  await withPrompt(async (rig) => {
+    for (const _ of ["max", "default", "reset to Default"]) {
+      expect(rig.api.keymap.dispatchCommand("variant.cycle").ok).toBe(true)
+    }
+    await rig.press("a")
+    const event = nextRefusal(rig)
+    await rig.press("\r")
+
+    const heard = await event
+    expect(f.requests).toMatchObject([{ variant: "default", messageID: heard.messageID, parts: [{ text: "a" }] }])
+    expect(heard.capture).toBeUndefined()
+    expect(rig.text()).toBe("a")
+  }, f.options)
+}, 30_000)
+
+test("keeps fresh proof when the claim blocks dispatch and the person submits again", async () => {
+  const f = captureRig(() => json(refusal, { status: 409 }))
+  await withPrompt(async (rig) => {
+    const register = rig.api.prompt.registerAdmissionGuard
+    if (!register) throw new Error("Admission guard is not available")
+    let allow = false
+    const stop = register({
+      check: () => ({ status: "allow" }),
+      claim: () => allow ? { status: "allow" } : { status: "unavailable" },
+      release() {},
+    })
+    try {
+      await rig.press("a")
+      await rig.press("\r")
+      expect(await rig.settle()).toMatch(/Prompt was not sent/)
+      expect(f.requests).toEqual([])
+      expect(rig.text()).toBe("a")
+      allow = true
+      const event = nextRefusal(rig)
+      await rig.press("\r")
+
+      const heard = await event
+      expect(heard.capture?.state).toBe("unarmed")
+      expect(f.requests).toMatchObject([{ messageID: heard.messageID, parts: [{ text: "a" }] }])
+    } finally {
+      stop()
+    }
+  }, f.options)
+}, 30_000)
+
+test.each(["fresh", "restored"] as const)("carries only fresh provenance when a native delete empties a %s draft", async (origin) => {
+  const f = captureRig(() => json(refusal, { status: 409 }))
+  await withPrompt(async (rig) => {
+    const observe = rig.api.prompt.observeTyping
+    if (!observe) throw new Error("Typing observation is not available")
+    const stop = observe({ event() {}, beforeSubmit: async () => {} })
+    try {
+      if (origin === "fresh") await rig.press("a")
+      else expect(rig.api.prompt.replace({ ...rig.api.prompt.snapshot(), correlationId: "restored", text: "a" }).status).toBe("accepted")
+      const first = rig.api.prompt.read()
+      await rig.press("\x7f")
+      const blank = rig.api.prompt.read()
+      expect(blank.input).toBe("")
+      expect(blank.parts).toHaveLength(0)
+      expect(blank.draftID).not.toBe(first.draftID)
+      await rig.press("b")
+      const event = nextRefusal(rig)
+      await rig.press("\r")
+
+      const heard = await event
+      expect(heard.capture?.state).toBe(origin === "fresh" ? "unarmed" : undefined)
+      expect(heard.draft).toMatchObject({ draftID: blank.draftID, input: "b" })
+    } finally {
+      stop()
+    }
+  }, f.options)
+}, 30_000)
