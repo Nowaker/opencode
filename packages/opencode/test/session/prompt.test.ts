@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
@@ -58,6 +58,7 @@ import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { Runner } from "@/effect/runner"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/location-services"
@@ -1740,16 +1741,39 @@ it.instance(
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig(providerCfg)
-      const prompt = yield* SessionPrompt.Service
-      const sessions = yield* Session.Service
-      const chat = yield* sessions.create({ title: "Pinned" })
-      yield* llm.hang
+      const { prompt, sessions, chat } = yield* boot()
+      yield* llm.push(reply().text("started").hang())
       yield* user(chat.id, "hello")
 
-      const a = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
-      yield* llm.wait(1)
+      const makeRunner = spyOn(Runner, "make")
+      const first = yield* Effect.gen(function* () {
+        const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+        yield* pollWithTimeout(
+          sessions.messages({ sessionID: chat.id }).pipe(
+            Effect.map((messages) =>
+              messages.some((item) => item.info.role === "assistant" && item.parts.some((part) => part.type === "text"))
+                ? true
+                : undefined,
+            ),
+          ),
+          "the first caller never processed the held response",
+        )
+        const result = makeRunner.mock.results[0]
+        if (result?.type !== "return") throw new Error("the first caller did not create a runner")
+        const state = result.value.state
+        if (state._tag !== "Running") throw new Error("the first caller is not running")
+        return { fiber, runner: result.value, run: state.run }
+      }).pipe(Effect.ensuring(Effect.sync(() => makeRunner.mockRestore())))
+      const a = first.fiber
       const b = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
-      yield* Effect.sleep(50)
+      yield* pollWithTimeout(
+        Effect.sync(() => {
+          const state = first.runner.state
+          if (state._tag === "Running" && state.run.id === first.run.id && state.run.again.length === first.run.again.length + 1)
+            return true
+        }),
+        "the second caller never joined the first caller's run",
+      )
 
       yield* prompt.cancel(chat.id)
       const [exitA, exitB] = yield* Effect.all([Fiber.await(a), Fiber.await(b)])
@@ -1759,7 +1783,6 @@ it.instance(
         expect(exitA.value.info.id).toBe(exitB.value.info.id)
       }
     }),
-  { git: true },
   10_000,
 )
 
