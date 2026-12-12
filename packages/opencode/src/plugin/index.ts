@@ -7,7 +7,6 @@ import type {
   Hooks,
   PluginInput,
   Plugin as PluginInstance,
-  PluginModule,
   WorkspaceAdapter as PluginWorkspaceAdapter,
 } from "@opencode-ai/plugin"
 import { Config } from "@/config/config"
@@ -42,6 +41,10 @@ import { MessageHistory } from "@/session/message-history"
 import { SessionID } from "@/session/schema"
 import { SessionStatus } from "@/session/status"
 import { realpathSync } from "node:fs"
+import { dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import { Filesystem } from "@/util/filesystem"
+import { isRecord } from "@/util/record"
 
 type State = {
   hooks: Hooks[]
@@ -105,31 +108,75 @@ function getServerPlugin(value: unknown) {
   return value.server
 }
 
+function legacyPluginID(entry: unknown) {
+  try {
+    const id: unknown = isRecord(entry) ? Object.getOwnPropertyDescriptor(entry, "id")?.value : undefined
+    return typeof id === "string" && id.trim() ? id.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function getLegacyPlugins(mod: Record<string, unknown>) {
   const seen = new Set<unknown>()
-  const result: PluginInstance[] = []
+  const result: { readonly server: PluginInstance; readonly id?: string }[] = []
 
   for (const entry of Object.values(mod)) {
     if (seen.has(entry)) continue
     seen.add(entry)
     const plugin = getServerPlugin(entry)
     if (!plugin) throw new TypeError("Plugin export is not a function")
-    result.push(plugin)
+    result.push({ server: plugin, id: legacyPluginID(entry) })
   }
 
   return result
 }
 
-async function applyPlugin(load: PluginLoader.Loaded, input: PluginInput, hooks: Hooks[]) {
+const omoNames = new Set(["oh-my-openagent", "oh-my-opencode", "@oh-my-opencode/omo-opencode"])
+type IdleIdentity = "omo" | "other" | "unknown"
+
+async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<IdleIdentity> {
+  if (id && omoNames.has(id)) return "omo"
+  if (load.source === "npm") {
+    const name = load.pkg?.json.name
+    if (typeof name === "string" && name.trim()) return omoNames.has(name.trim()) ? "omo" : "other"
+    return id ? "other" : "unknown"
+  }
+
+  try {
+    // The configured target's manifest may belong to the directory containing a symlink, not its loaded entry.
+    const entry = fileURLToPath(load.entry)
+    const resolved = typeof Bun === "undefined" ? entry : Bun.resolveSync(entry, dirname(entry))
+    const start = dirname(realpathSync(resolved))
+    for await (const file of Filesystem.up({ targets: ["package.json"], start })) {
+      const pkg = await Filesystem.readJson<unknown>(file)
+      if (isRecord(pkg) && typeof pkg.name === "string" && pkg.name.trim()) {
+        if (omoNames.has(pkg.name.trim())) return "omo"
+        break
+      }
+    }
+  } catch {
+    return "unknown"
+  }
+  return id ? "other" : "unknown"
+}
+
+type InvokePlugin = (identity: IdleIdentity, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
+
+async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hooks: Hooks[]) {
   const plugin = readV1Plugin(load.mod, load.spec, "server", "detect")
   if (plugin) {
-    await resolvePluginId(load.source, load.spec, load.target, readPluginId(plugin.id, load.spec), load.pkg)
-    hooks.push(await (plugin as PluginModule).server(input, load.options))
+    const id = readPluginId(plugin.id, load.spec)
+    await resolvePluginId(load.source, load.spec, load.target, id, load.pkg)
+    const server = getServerPlugin(plugin)
+    if (!server) throw new TypeError(`Plugin ${load.spec} has no callable server`)
+    hooks.push(await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options])))
     return
   }
 
-  for (const server of getLegacyPlugins(load.mod)) {
-    hooks.push(await server(input, load.options))
+  const servers = getLegacyPlugins(load.mod)
+  for (const { server, id } of servers) {
+    hooks.push(await invoke(await idleIdentity(load, id), (input) => server(input, load.options)))
   }
 }
 
@@ -147,10 +194,50 @@ const layer = Layer.effect(
     const state = yield* InstanceState.make<State>(
       Effect.fn("Plugin.state")(function* (ctx) {
         const hooks: Hooks[] = []
+        let initialized = false
+        let trustworthyLoad = true
+        let teardownComplete = false
+        let omoInvocations = 0
+        let identifiedInvocations = true
+        let omoHooks: Hooks | undefined
+        const omoIdle = yield* Effect.acquireRelease(
+          Effect.sync(OwnerQuiescence.openOmoIdleSlot),
+          (slot) => Effect.sync(() => slot.close(initialized && trustworthyLoad && teardownComplete)),
+        )
         const bridge = yield* EffectBridge.make()
         const lifetime = yield* Effect.acquireRelease(
           Effect.sync(() => new AbortController()),
           (controller) => Effect.sync(() => controller.abort()),
+        )
+        let unsubscribe = Effect.void
+        let abortBeforeDispose = false
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            const hadOmoReporter = omoIdle.hasReporter()
+            omoIdle.beginClose()
+            if (abortBeforeDispose) lifetime.abort()
+            let omoDisposed = false
+            const disposed = yield* Effect.forEach(hooks, (hook) =>
+              Effect.tryPromise({
+                try: async () => {
+                  const dispose = hook.dispose
+                  if (dispose == null) return
+                  await Reflect.apply(dispose, hook, [])
+                  if (hook === omoHooks) omoDisposed = true
+                },
+                catch: errorMessage,
+              }).pipe(
+                Effect.tapError((error) => Effect.logError("plugin dispose hook failed", { error })),
+                Effect.option,
+              ),
+            )
+            const accounted = identifiedInvocations && (omoInvocations === 0 ||
+              (omoInvocations === 1 && hadOmoReporter && omoDisposed))
+            return accounted && disposed.every((result) => result._tag === "Some")
+          }).pipe(
+            Effect.ensuring(Effect.suspend(() => unsubscribe)),
+            Effect.tap((succeeded) => Effect.sync(() => { teardownComplete = succeeded })),
+          ),
         )
 
         function publishPluginError(message: string) {
@@ -169,9 +256,10 @@ const layer = Layer.effect(
         const cfg = yield* config.get()
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })
         const approvedAction = WorkerApprovedAction.forPlugin({ ctx, db, bridge, signal: lifetime.signal, sessions, status })
-        const input: PluginInput = {
+        abortBeforeDispose = approvedAction !== undefined
+        const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
-          ownerQuiescence: OwnerQuiescence.control,
+          ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {
             version: 1,
@@ -210,6 +298,15 @@ const layer = Layer.effect(
           },
           // @ts-expect-error
           $: typeof Bun === "undefined" ? undefined : Bun.$,
+        })
+        const input = makeInput(omoIdle.control)
+        const omoInput = makeInput({ ...omoIdle.control, omoIdleV1: omoIdle.participant })
+        const invokePlugin: InvokePlugin = async (identity, invoke) => {
+          if (identity === "unknown") identifiedInvocations = false
+          if (identity !== "omo" || ++omoInvocations > 1) return invoke(input)
+          const result = await invoke(omoInput)
+          omoHooks = result
+          return result
         }
 
         for (const plugin of flags.disableDefaultPlugins ? [] : internalPlugins(flags)) {
@@ -236,6 +333,7 @@ const layer = Layer.effect(
               start(candidate) {},
               missing(candidate, _retry, message) {},
               error(candidate, _retry, stage, error, resolved) {
+                if (stage === "load") trustworthyLoad = false
                 const spec = candidate.plan.spec
                 const cause = error instanceof Error ? (error.cause ?? error) : error
                 const message = stage === "load" ? errorMessage(error) : errorMessage(cause)
@@ -267,8 +365,9 @@ const layer = Layer.effect(
           // Keep plugin execution sequential so hook registration and execution
           // order remains deterministic across plugin runs.
           yield* Effect.tryPromise({
-            try: () => OwnerQuiescence.runPromise(() => applyPlugin(load, input, hooks)),
+            try: () => OwnerQuiescence.runPromise(() => applyPlugin(load, invokePlugin, hooks)),
             catch: (err) => {
+              trustworthyLoad = false
               const message = errorMessage(err)
               return message
             },
@@ -297,7 +396,7 @@ const layer = Layer.effect(
           )
         }
 
-        const unsubscribe = yield* events.listen((event) => {
+        unsubscribe = yield* events.listen((event) => {
           if (event.location?.directory !== ctx.directory) return Effect.void
           return Effect.sync(() => {
             for (const hook of hooks) {
@@ -306,23 +405,8 @@ const layer = Layer.effect(
             }
           })
         })
-        yield* Effect.addFinalizer(() => unsubscribe)
-
-        yield* Effect.addFinalizer(() =>
-          Effect.forEach(
-            hooks,
-            (hook) =>
-              Effect.tryPromise({
-                try: () => Promise.resolve(hook.dispose?.()),
-                catch: errorMessage,
-              }).pipe(
-                Effect.tapError((error) => Effect.logError("plugin dispose hook failed", { error })),
-                Effect.ignore,
-              ),
-            { discard: true },
-          ),
-        )
-        if (approvedAction) yield* Effect.addFinalizer(() => Effect.sync(() => lifetime.abort()))
+        initialized = true
+        if (trustworthyLoad && identifiedInvocations && omoInvocations === 1) omoIdle.ready()
 
         return { hooks }
       }),
