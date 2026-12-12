@@ -3,6 +3,7 @@ import { Deferred, Effect, Exit, Fiber, Scope } from "effect"
 import { OwnerQuiescence } from "../../src/owner/quiescence"
 import { BackgroundJob } from "@opencode-ai/core/background-job"
 import { pollWithTimeout } from "../lib/effect"
+import { omoIdleScenarios } from "./owner-omo-idle"
 
 const scenarios: { readonly name: string; readonly run: () => void | Promise<void> }[] = []
 function test(name: string, run: () => void | Promise<void>) {
@@ -218,8 +219,13 @@ test("completed background jobs retain ownership through detached scope finaliza
   using seal = OwnerQuiescence.lease()
 })
 
-test("commit is exact and irreversible through release, disposal, deferred events and cleanup", async () => {
-  const acquired = OwnerQuiescence.control.acquire()
+omoIdleScenarios(test)
+
+test("strict commit is exact and irreversible through release, disposal, deferred events and cleanup", async () => {
+  const slot = OwnerQuiescence.openOmoIdleSlot()
+  using registration = slot.participant.register(() => ({ queuedTasks: 0, runningTasks: 0, pendingParentWakes: 0, monitors: 0 }))
+  slot.ready()
+  const acquired = OwnerQuiescence.control.acquireOmoIdle()
   if (acquired.status !== "acquired") throw new Error(acquired.status)
   const lease = acquired.lease
   const delivered: number[] = []
@@ -230,6 +236,7 @@ test("commit is exact and irreversible through release, disposal, deferred event
     { ...lease, token: OwnerQuiescence.Token.make("other") },
   ]) strictEqual(OwnerQuiescence.control.commit(stale), false)
   strictEqual(OwnerQuiescence.status().committed, false)
+  strictEqual(OwnerQuiescence.control.status().omoIdle?.generation, lease.generation)
   strictEqual(OwnerQuiescence.control.commit(lease), true)
   strictEqual(OwnerQuiescence.control.commit(lease), true)
   strictEqual(OwnerQuiescence.control.release(lease), false)
@@ -237,6 +244,8 @@ test("commit is exact and irreversible through release, disposal, deferred event
   lease[Symbol.dispose]()
   strictEqual(OwnerQuiescence.status().committed, true)
   strictEqual(OwnerQuiescence.status().sealed, true)
+  strictEqual(OwnerQuiescence.control.status().omoIdle, undefined)
+  strictEqual(slot.participant.reserve().kind, "held")
   throws(() => OwnerQuiescence.runPromise(async () => delivered.push(2)), OwnerQuiescence.Sealed)
   await Effect.runPromise(OwnerQuiescence.cleanup(Effect.promise(() => OwnerQuiescence.cleanupPromise(async () => {
     delivered.push(3)

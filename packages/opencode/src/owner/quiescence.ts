@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { Context, Effect, Latch, Schema, Scope } from "effect"
-import type { PluginInput } from "@opencode-ai/plugin"
+import type { OmoIdleProof, PluginInput } from "@opencode-ai/plugin"
 import { InstanceActivity } from "@/project/instance-activity"
+import { makeOmoIdleRegistry } from "./omo-idle"
 import { SessionTransferFenceVersion } from "./transfer-fence-version"
 
 export const Token = Schema.String.pipe(Schema.brand("QuiescenceToken"))
@@ -35,15 +36,33 @@ export const Subject = Context.Reference<string | undefined>("~opencode/OwnerQui
 })
 
 type Admission = { readonly subject?: string }
+type OmoSeal = { readonly revision: number; valid: boolean }
 
 const ownerID = randomUUID()
 const active = new Set<Admission>()
 const parkedSubjects = new Map<string, number>()
 let generation = 0
-let held: Capability | undefined
+let held: { readonly capability: Capability; readonly omo?: OmoSeal } | undefined
 let exclusive: Latch.Latch | undefined
 let committed = false
+let probingOmoIdle = false
+let shellJobs = 0
 const deferred: (() => void)[] = []
+
+const omoBlocked = () => probingOmoIdle || held?.omo !== undefined
+function assertOmoOpen() {
+  if (omoBlocked()) throw new Sealed({ generation })
+}
+const omoIdle = makeOmoIdleRegistry(assertOmoOpen, omoBlocked)
+
+function probeOmoIdle() {
+  probingOmoIdle = true
+  try {
+    return omoIdle.probe(shellJobs)
+  } finally {
+    probingOmoIdle = false
+  }
+}
 
 function counts() {
   const parked = [...active].filter(
@@ -56,22 +75,52 @@ export function status(): typeof Status.Type {
   return { ownerID, generation, sealed: held !== undefined, committed, ...counts() }
 }
 
-export function acquire(): Capability {
-  if (held) throw new Sealed({ generation })
+function assertNativeIdle() {
+  if (held || probingOmoIdle) throw new Sealed({ generation })
   const busy = counts().active
   if (busy) throw new Busy({ active: busy })
-  generation += 1
-  held = { ownerID, generation, token: Token.make(randomUUID()) }
-  return held
+}
+
+function holdSeal(omo?: OmoSeal): Capability {
+  const capability = { ownerID, generation: ++generation, token: Token.make(randomUUID()) }
+  held = { capability, omo }
+  return capability
+}
+
+export function acquire(): Capability {
+  assertNativeIdle()
+  return holdSeal()
+}
+
+function acquireOmoIdle() {
+  return acquireResult(() => {
+    assertNativeIdle()
+    const proof = probeOmoIdle()
+    if (proof.status === "unknown") return { status: "unknown" } as const
+    if (proof.status === "busy") throw new Busy({ active: proof.active })
+    assertNativeIdle()
+    return { status: "acquired", lease: disposableLease(holdSeal({ revision: proof.revision, valid: true })) } as const
+  })
+}
+
+function acquireResult<A>(run: () => A) {
+  try {
+    return run()
+  } catch (error) {
+    if (error instanceof Busy) return { status: "busy", active: error.active } as const
+    if (error instanceof Sealed) return { status: "sealed", generation: error.generation } as const
+    throw error
+  }
 }
 
 export function release(capability: Capability): void {
   if (
+    probingOmoIdle ||
     committed ||
     !held ||
     capability.ownerID !== ownerID ||
     capability.generation !== generation ||
-    capability.token !== held.token
+    capability.token !== held.capability.token
   )
     throw new Stale({})
   held = undefined
@@ -79,7 +128,13 @@ export function release(capability: Capability): void {
 }
 
 export function commit(capability: Capability): boolean {
-  if (!held || capability.ownerID !== ownerID || capability.generation !== generation || capability.token !== held.token)
+  if (
+    probingOmoIdle ||
+    !held ||
+    capability.ownerID !== ownerID ||
+    capability.generation !== generation ||
+    capability.token !== held.capability.token
+  )
     return false
   committed = true
   deferred.length = 0
@@ -87,11 +142,14 @@ export function commit(capability: Capability): boolean {
 }
 
 export function lease() {
-  const capability = acquire()
+  return disposableLease(acquire())
+}
+
+function disposableLease(capability: Capability) {
   return {
     ...capability,
     [Symbol.dispose]: () => {
-      if (!committed && held === capability) release(capability)
+      if (!probingOmoIdle && !committed && held?.capability === capability) release(capability)
     },
   }
 }
@@ -99,7 +157,7 @@ export function lease() {
 export function tryExclusive():
   | { readonly status: "acquired"; readonly lease: Disposable }
   | { readonly status: "busy" | "sealed" } {
-  if (held) return { status: "sealed" }
+  if (held || probingOmoIdle) return { status: "sealed" }
   if (counts().active) return { status: "busy" }
   const instance = InstanceActivity.enter()
   const admission = Latch.makeUnsafe()
@@ -121,20 +179,30 @@ export function tryExclusive():
   }
 }
 
+function pluginStatus(): ReturnType<typeof status> & { readonly omoIdle?: OmoIdleProof } {
+  const sealedOmo = held?.omo
+  if (!sealedOmo?.valid || committed || probingOmoIdle) return status()
+  const proof = probeOmoIdle()
+  const native = status()
+  if (proof.status !== "idle" || proof.revision !== sealedOmo.revision || native.active) {
+    sealedOmo.valid = false
+    return native
+  }
+  return {
+    ...native,
+    omoIdle: { version: 1, ownerID, generation, counts: proof.counts, reservations: proof.reservations },
+  }
+}
+
 export const control = {
   sessionTransferFence: SessionTransferFenceVersion,
-  status,
+  status: pluginStatus,
+  acquireOmoIdle,
   commit(capability) {
     return commit(Schema.decodeUnknownSync(Capability)(capability))
   },
   acquire() {
-    try {
-      return { status: "acquired", lease: lease() } as const
-    } catch (error) {
-      if (error instanceof Busy) return { status: "busy", active: error.active } as const
-      if (error instanceof Sealed) return { status: "sealed", generation: error.generation } as const
-      throw error
-    }
+    return acquireResult(() => ({ status: "acquired", lease: lease() }) as const)
   },
   release(capability) {
     try {
@@ -147,8 +215,20 @@ export const control = {
   },
 } satisfies NonNullable<PluginInput["ownerQuiescence"]>
 
+export function openOmoIdleSlot() {
+  const slot = omoIdle.open()
+  return {
+    ...slot,
+    control: {
+      ...control,
+      status: (): ReturnType<typeof pluginStatus> => (slot.isReady() ? pluginStatus() : status()),
+      acquireOmoIdle: () => (slot.isReady() ? acquireOmoIdle() : ({ status: "unknown" } as const)),
+    },
+  }
+}
+
 function enter(cleanup = false, subject?: string) {
-  if (held && !(cleanup && committed)) throw new Sealed({ generation })
+  if (probingOmoIdle || (held && !(cleanup && committed))) throw new Sealed({ generation })
   const instance = cleanup ? undefined : InstanceActivity.enter()
   const admission: Admission = subject === undefined ? {} : { subject }
   active.add(admission)
@@ -231,6 +311,19 @@ export function activity<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A
   )
 }
 
+export function shellJob<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+  return Effect.acquireUseRelease(
+    Effect.sync(() => {
+      assertOmoOpen()
+      shellJobs++
+    }),
+    () => work,
+    () => Effect.sync(() => {
+      shellJobs--
+    }),
+  )
+}
+
 export function runPromise<A>(work: () => PromiseLike<A>, subject?: string): Promise<A> {
   if (exclusive) return defer(() => runPromise(work, subject))
   const admission = enter(false, subject)
@@ -252,6 +345,7 @@ export function promise<A>(work: () => PromiseLike<A>): Effect.Effect<A> {
 }
 
 export function whenReleased<A>(work: () => PromiseLike<A>): Promise<A> {
+  if (probingOmoIdle) throw new Sealed({ generation })
   if (committed) return new Promise<A>(() => {})
   if (!held) return runPromise(work)
   return defer(() => runPromise(work))

@@ -74,6 +74,31 @@ export type WorkspaceAdapter = {
   target(config: WorkspaceInfo): WorkspaceTarget | Promise<WorkspaceTarget>
 }
 
+export type OmoIdleCounts = {
+  readonly queuedTasks: number
+  readonly runningTasks: number
+  readonly pendingParentWakes: number
+  readonly monitors: number
+}
+
+export type OmoIdleParticipant = {
+  readonly register: (readCounts: () => OmoIdleCounts | undefined) => Disposable
+  readonly reserve: () => { readonly kind: "admitted"; readonly hold: Disposable } | { readonly kind: "held" | "closed" }
+}
+
+export type OmoIdleProof = {
+  readonly version: 1
+  readonly ownerID: string
+  readonly generation: number
+  readonly counts: OmoIdleCounts & { readonly shellJobs: number }
+  readonly reservations: number
+}
+
+type OwnerQuiescenceAcquire =
+  | { readonly status: "acquired"; readonly lease: Readonly<OwnerQuiescenceCapability> & Disposable }
+  | { readonly status: "busy"; readonly active: number }
+  | { readonly status: "sealed"; readonly generation: number }
+
 export type PluginInput = {
   readonly promptOrigin?: 1
   readonly liveEvents?: LiveEvents
@@ -81,11 +106,10 @@ export type PluginInput = {
   readonly approvedAction?: ApprovedAction
   readonly ownerQuiescence?: {
     readonly sessionTransferFence?: 4
-    readonly status: () => Readonly<OwnerQuiescenceStatus>
-    readonly acquire: () =>
-      | { readonly status: "acquired"; readonly lease: Readonly<OwnerQuiescenceCapability> & Disposable }
-      | { readonly status: "busy"; readonly active: number }
-      | { readonly status: "sealed"; readonly generation: number }
+    readonly status: () => Readonly<OwnerQuiescenceStatus> & { readonly omoIdle?: OmoIdleProof }
+    readonly acquire: () => OwnerQuiescenceAcquire
+    readonly acquireOmoIdle?: () => OwnerQuiescenceAcquire | { readonly status: "unknown" }
+    readonly omoIdleV1?: OmoIdleParticipant
     readonly release: (capability: Readonly<OwnerQuiescenceCapability>) => boolean
     readonly commit: (capability: Readonly<OwnerQuiescenceCapability>) => boolean
   }
