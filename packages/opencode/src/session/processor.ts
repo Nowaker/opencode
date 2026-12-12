@@ -24,6 +24,8 @@ import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { Question } from "@/question"
+import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, type ResultOwner } from "@/tool/shell/foreground"
+import { ShellID } from "@/tool/shell/id"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -82,6 +84,7 @@ export interface Handle {
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
     tool?: string,
+    attempt?: object,
   ) => Effect.Effect<SessionV1.ToolPart | undefined>
   readonly completeToolCall: (
     toolCallID: string,
@@ -92,6 +95,14 @@ export interface Handle {
       attachments?: SessionV1.FilePart[]
     },
   ) => Effect.Effect<void>
+  readonly foregroundResult?: (dispatch: {
+    readonly callID: string
+    readonly input: Record<string, unknown>
+    readonly attempt: object
+  }) => Omit<ResultOwner, "signal"> & {
+    readonly stage: (output: ToolOutput) => void
+    readonly completeUnclaimed: (output: ToolOutput) => Effect.Effect<void>
+  }
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
   /**
    * Waits for every file snapshot this session has started so far. Tools that may modify the worktree call
@@ -124,11 +135,19 @@ type ToolCall = {
   messageID: SessionV1.ToolPart["messageID"]
   sessionID: SessionV1.ToolPart["sessionID"]
   done: Deferred.Deferred<void>
+  foregroundAttempt?: object
   raw: string
   pending?: SessionV1.ToolPart
 }
 
 type ToolOutput = Parameters<Handle["completeToolCall"]>[1]
+type ForegroundPublication = {
+  readonly done: ToolCall["done"]
+  readonly input: Record<string, unknown>
+  readonly attempt: object
+  readonly startedAt: number
+  readonly result: Deferred.Deferred<ToolOutput | undefined>
+}
 type EarlyToolResult =
   | { readonly type: "completed"; readonly output: ToolOutput }
   | { readonly type: "error"; readonly error: unknown }
@@ -228,6 +247,7 @@ const layer = Layer.effect(
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let attempts = 0
+      let streamAttempt: object | undefined
       const observeTool = <Args extends unknown[], A>(callback: (...args: Args) => A) =>
         function (this: unknown, ...args: Args): A {
           hasEffects = true
@@ -262,6 +282,7 @@ const layer = Layer.effect(
       const promotedTools = new Set<string>()
       const settledTools = new Set<string>()
       const earlyResults = new Map<string, EarlyToolResult>()
+      const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
@@ -416,7 +437,10 @@ const layer = Layer.effect(
         const done = ctx.toolcalls[toolCallID]?.done
         settledTools.add(toolCallID)
         delete ctx.toolcalls[toolCallID]
-        if (done) yield* Deferred.succeed(done, undefined).pipe(Effect.ignore)
+        if (done) {
+          foreground.delete(done)
+          yield* Deferred.succeed(done, undefined).pipe(Effect.ignore)
+        }
       })
 
       const readToolCall = Effect.fn("SessionProcessor.readToolCall")(function* (toolCallID: string) {
@@ -438,8 +462,34 @@ const layer = Layer.effect(
         toolCallID: string,
         update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
         tool?: string,
+        attempt?: object,
       ) {
         const match = yield* readToolCall(toolCallID)
+        if (attempt && attempt !== (match?.call.foregroundAttempt ?? streamAttempt)) {
+          if (!match || !acceptingToolCalls || attempt !== streamAttempt || tool !== ShellID.ToolID) return
+          if (match.part.state.status !== "pending" && match.part.state.status !== "running") return
+          const replaced = match.call.done
+          foreground.delete(replaced)
+          promotedTools.delete(toolCallID)
+          earlyResults.delete(toolCallID)
+          early.delete(toolCallID)
+          match.part = {
+            ...match.part,
+            tool,
+            metadata: undefined,
+            state: { status: "pending", input: {}, raw: "" },
+          }
+          match.call = {
+            ...match.call,
+            done: Deferred.makeUnsafe<void>(),
+            foregroundAttempt: attempt,
+            raw: "",
+            pending: match.part,
+          }
+          ctx.toolcalls[toolCallID] = match.call
+          yield* Deferred.succeed(replaced, undefined)
+          yield* session.updatePart(match.part)
+        }
         if (!match) {
           if (tool === undefined) return undefined
           return (yield* ensureToolCall({ id: toolCallID, name: tool }, update))?.part
@@ -462,14 +512,18 @@ const layer = Layer.effect(
         return part
       }, mutateTool)
 
-      const completeToolCall = Effect.fn("SessionProcessor.completeToolCall")(function* (
+      const completeToolCallNow = Effect.fnUntraced(function* (
         toolCallID: string,
         output: ToolOutput,
+        publication?: ForegroundPublication,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
+        if (publication && (publication.attempt !== match.call.foregroundAttempt || foreground.get(match.call.done) !== publication))
+          return
         const state = match.part.state
         if (
+          !publication &&
           (state.status === "pending" || state.status === "running") &&
           state.metadata?.engine !== undefined &&
           !promotedTools.has(toolCallID)
@@ -477,22 +531,69 @@ const layer = Layer.effect(
           earlyResults.set(toolCallID, { type: "completed", output })
           return
         }
-        if (state.status !== "running") return
+        if (state.status !== "pending" && state.status !== "running") return
+        // Before tool-call delivery (or after ID reuse), the part may not yet describe this execution.
+        const execution = publication ?? (state.status === "running"
+          ? { input: state.input, startedAt: state.time.start }
+          : undefined)
+        if (!execution) return
         const engine = state.metadata?.engine
         yield* session.updatePart({
           ...match.part,
+          tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
             status: "completed",
-            input: state.input,
+            input: execution.input,
             output: output.output,
             metadata: engine === undefined ? output.metadata : { ...output.metadata, engine },
             title: output.title,
-            time: { start: state.time.start, end: Date.now() },
+            time: { start: execution.startedAt, end: Date.now() },
             attachments: output.attachments,
           },
         })
         yield* settleToolCall(toolCallID)
-      }, mutateTool)
+      })
+      const completeToolCall = Effect.fn("SessionProcessor.completeToolCall")(
+        (id: string, output: ToolOutput) => completeToolCallNow(id, output),
+        mutateTool,
+      )
+
+      const foregroundResult: NonNullable<Handle["foregroundResult"]> = ({ callID, input, attempt }) => {
+        let publication: ForegroundPublication | undefined
+        let spawned = false
+        let released = false
+        return {
+          spawned: () => {
+            if (spawned || released) return
+            spawned = true
+            const call = ctx.toolcalls[callID]
+            if (!call || !acceptingToolCalls || attempt !== (call.foregroundAttempt ?? streamAttempt) || foreground.has(call.done))
+              return
+            call.foregroundAttempt = attempt
+            publication = { done: call.done, input, attempt, startedAt: Date.now(), result: Deferred.makeUnsafe() }
+            foreground.set(call.done, publication)
+          },
+          release: () => {
+            released = true
+            if (publication) Deferred.doneUnsafe(publication.result, Effect.succeed(undefined))
+          },
+          stage: (output) => {
+            if (released || !publication || foreground.get(publication.done) !== publication)
+              return
+            Deferred.doneUnsafe(publication.result, Effect.succeed(output))
+          },
+          completeUnclaimed: (output) =>
+            mutateTool(
+              Effect.suspend(() => {
+                const call = ctx.toolcalls[callID]
+                if (!call || attempt !== (call.foregroundAttempt ?? streamAttempt)) return Effect.void
+                const owner = foreground.get(call.done)
+                if (owner ? owner !== publication || !released : spawned) return Effect.void
+                return completeToolCallNow(callID, output)
+              }),
+            ),
+        }
+      }
 
       /*
        * A call the paused session did not start keeps its full input as pending work. Settling it here keeps the
@@ -785,14 +886,18 @@ const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
-            if (promotedTools.has(value.id)) return
+            const attempt = value.name === ShellID.ToolID && !value.providerExecuted ? streamAttempt : undefined
+            if (!attempt && promotedTools.has(value.id)) return
             if (value.providerExecuted) yield* mutateTool(ensureToolCall(value))
             const input = isRecord(value.input) ? value.input : { value: value.input }
+            let promoted = false
             const call = yield* updateToolCall(
               value.id,
               (match) => {
+                if (promotedTools.has(value.id)) return match
                 if (match.state.status !== "pending" && match.state.status !== "running") return match
                 promotedTools.add(value.id)
+                promoted = true
                 return {
                   ...match,
                   tool: value.name,
@@ -807,10 +912,11 @@ const layer = Layer.effect(
                 }
               },
               value.name,
+              attempt,
             )
             // The provider has already run its own tools (e.g. OpenAI's hosted tool_search) by the time we
             // see the call, so a doom_loop ask can neither stop nor change them; it would only block the turn.
-            if (!call || call.metadata?.providerExecuted) return
+            if (!promoted || !call || call.metadata?.providerExecuted) return
             const result = earlyResults.get(value.id)
             switch (result?.type) {
               case "completed":
@@ -1081,32 +1187,57 @@ const layer = Layer.effect(
         )
 
         yield* Effect.forEach(
-          Object.values(ctx.toolcalls),
-          (call) => Deferred.await(call.done).pipe(Effect.timeout("250 millis"), Effect.ignore),
-          { concurrency: "unbounded" },
+          Object.entries(ctx.toolcalls),
+          Effect.fnUntraced(function* ([toolCallID, call]) {
+            const done = Deferred.await(call.done)
+            const settled = done.pipe(Effect.as(undefined))
+            const fallback = settled.pipe(Effect.timeout("250 millis"), Effect.orElseSucceed(() => undefined))
+            const owner = foreground.get(call.done)
+            const wait = owner && owner.attempt === call.foregroundAttempt
+              ? Effect.raceFirst(
+                  settled,
+                  Deferred.await(owner.result).pipe(
+                    Effect.flatMap((output) => output === undefined ? fallback : Effect.succeed(output)),
+                  ),
+                ).pipe(
+                  Effect.timeout(FOREGROUND_RESULT_LIMIT_MS),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : fallback
+            const output = yield* wait
+            yield* mutateTool(
+              Effect.gen(function* () {
+                if (ctx.toolcalls[toolCallID]?.done !== call.done) return
+                if (output && owner && foreground.get(call.done) === owner) {
+                  yield* completeToolCallNow(toolCallID, output, owner)
+                  return
+                }
+                const match = yield* readToolCall(toolCallID)
+                if (!match) return
+                const { part } = match
+                if (part.state.status !== "pending" && part.state.status !== "running") return
+                const end = Date.now()
+                const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
+                yield* session.updatePart({
+                  ...part,
+                  state: {
+                    ...part.state,
+                    status: "error",
+                    error: "Tool execution aborted",
+                    metadata: { ...metadata, interrupted: true },
+                    time: { start: part.state.status === "running" ? part.state.time.start : end, end },
+                  },
+                })
+                yield* settleToolCall(toolCallID)
+              }),
+            )
+          }),
+          { concurrency: "unbounded", discard: true },
         )
-
         yield* mutateTool(
-          Effect.gen(function* () {
-            for (const toolCallID of Object.keys(ctx.toolcalls)) {
-              const match = yield* readToolCall(toolCallID)
-              if (!match) continue
-              const part = match.part
-              if (part.state.status !== "pending" && part.state.status !== "running") continue
-              const end = Date.now()
-              const metadata = "metadata" in part.state && isRecord(part.state.metadata) ? part.state.metadata : {}
-              yield* session.updatePart({
-                ...part,
-                state: {
-                  ...part.state,
-                  status: "error",
-                  error: "Tool execution aborted",
-                  metadata: { ...metadata, interrupted: true },
-                  time: { start: "time" in part.state ? part.state.time.start : end, end },
-                },
-              })
-            }
+          Effect.sync(() => {
             ctx.toolcalls = {}
+            foreground.clear()
           }),
         )
         ctx.assistantMessage.time.completed = Date.now()
@@ -1181,8 +1312,10 @@ const layer = Layer.effect(
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
             attempts++
-            yield* mutate(
+            const attempt = {}
+            yield* mutateTool(
               Effect.sync(() => {
+                streamAttempt = attempt
                 if (ctx.currentText && ctx.currentText.time?.end === undefined) {
                   abandoned.set(ctx.currentText.id, ctx.currentText)
                 }
@@ -1196,7 +1329,23 @@ const layer = Layer.effect(
             stopped = undefined
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
-            const stream = llm.stream({ ...streamInput, tools })
+            const bash = tools[ShellID.ToolID]
+            const execute = bash?.execute
+            const stream = llm.stream({
+              ...streamInput,
+              tools: execute
+                ? {
+                    ...tools,
+                    [ShellID.ToolID]: {
+                      ...bash,
+                      execute: (...[args, options]: Parameters<typeof execute>) => {
+                        const dispatch = { ...options, [FOREGROUND_ATTEMPT]: attempt }
+                        return execute(args, dispatch)
+                      },
+                    },
+                  }
+                : tools,
+            })
 
             if (!stopSequences) {
               yield* stream.pipe(
@@ -1292,6 +1441,7 @@ const layer = Layer.effect(
         },
         updateToolCall,
         completeToolCall,
+        foregroundResult,
         process,
         waitForSnapshots,
         skipSnapshot,

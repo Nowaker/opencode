@@ -30,7 +30,13 @@ import { Identifier } from "@opencode-ai/core/id/id"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { ShellHandoff } from "./shell/handoff"
 import { ShellBackgroundOutput } from "./shell/background-output"
-import { cancelUnsettledForeground, ForegroundShellError, spawnFailureDetail } from "./shell/foreground"
+import {
+  cancelUnsettledForeground,
+  FOREGROUND_TERM_GRACE_MS,
+  ForegroundResultOwner,
+  ForegroundShellError,
+  spawnFailureDetail,
+} from "./shell/foreground"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
 
 export { Parameters } from "./shell/prompt"
@@ -466,6 +472,8 @@ export const ShellTool = Tool.define(
       const startedAt = Date.now()
       const readinessStartedAt = performance.now()
       const handoff = !input.runInBackground && ctx.callID ? ShellHandoff.make(id, ctx.abort) : undefined
+      const owner = yield* ForegroundResultOwner
+      const resultOwner = !input.runInBackground && owner?.signal === ctx.abort ? owner : undefined
       let isBackground = input.runInBackground
       let foregroundExitChosen = false
       let timeoutPromotion: Deferred.Deferred<void> | undefined
@@ -663,10 +671,11 @@ export const ShellTool = Tool.define(
             ),
           )
           outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
-          const kill = Effect.suspend(() => handle.kill({ forceKillAfter: "3 seconds" }))
+          const kill = Effect.suspend(() => handle.kill({ forceKillAfter: FOREGROUND_TERM_GRACE_MS }))
           return yield* Effect.gen(function* () {
             isProcessRunning = handle.isRunning.pipe(Effect.orDie)
             exited.spawnedAt = Date.now()
+            if (!isBackground && !ctx.abort.aborted) resultOwner?.spawned()
             yield* Deferred.succeed(spawned, undefined)
             const reader = yield* Stream.runForEach(Stream.decodeText(handle.all), onChunk).pipe(
               Effect.tap(() => Effect.sync(() => {
@@ -815,6 +824,7 @@ export const ShellTool = Tool.define(
         foreground: handoff,
         onPromote: Effect.sync(() => {
           isBackground = true
+          resultOwner?.release()
         }),
         canReportCancellation: Effect.suspend(() =>
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,

@@ -12,6 +12,7 @@ import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { ToolTimeout } from "@/tool/timeout"
+import { FOREGROUND_ATTEMPT, ForegroundResultOwner } from "@/tool/shell/foreground"
 import { Config } from "@/config/config"
 
 import { Plugin } from "@/plugin"
@@ -59,7 +60,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   agent: Agent.Info
   model: Provider.Model
   session: Session.Info
-  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "waitForSnapshots" | "skipSnapshot">
+  processor: Pick<SessionProcessor.Handle, "message" | "updateToolCall" | "completeToolCall" | "foregroundResult" | "waitForSnapshots" | "skipSnapshot">
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
@@ -94,7 +95,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
 
   // Only the waiter races this deadline; the processor still owns the snapshot
   // fibers. Snapshot wait time does not count toward the tool's execution limit.
-  const beforeWrite = Effect.fnUntraced(function* (tool: string, callID: string, call: ToolTimeout.Call) {
+  const beforeWrite = Effect.fnUntraced(function* (tool: string, callID: string, call: ToolTimeout.Call, attempt?: object) {
     const started = yield* Clock.currentTimeNanos
     const snapshotWaitStartedAt = yield* Clock.currentTimeMillis
     const ids = { sessionID: input.session.id, messageID: input.processor.message.id, callID, tool }
@@ -106,6 +107,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           return { ...part, state: { ...part.state, metadata: { ...part.state.metadata, engine } } }
         },
         tool,
+        attempt,
       )
     const source = input.processor.waitForSnapshots
     const snapshots =
@@ -139,18 +141,23 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
             const engine = { phase: "running", snapshot: "skipped", snapshotWaitMs, executionStartedAt } as const
             const mark = phase(engine).pipe(Effect.map((part) => part?.state.metadata?.engine === engine))
             const unmark = input.processor
-              .updateToolCall(callID, (part) => {
-                const metadata = part.state.metadata
-                const current: unknown = metadata?.engine
-                if (
-                  !isRecord(current) ||
-                  current.phase !== engine.phase ||
-                  current.snapshot !== engine.snapshot ||
-                  current.executionStartedAt !== engine.executionStartedAt ||
-                  current.snapshotWaitMs !== engine.snapshotWaitMs
-                ) return part
-                return { ...part, state: { ...part.state, metadata: { ...metadata, engine: waitingEngine } } }
-              })
+              .updateToolCall(
+                callID,
+                (part) => {
+                  const metadata = part.state.metadata
+                  const current: unknown = metadata?.engine
+                  if (
+                    !isRecord(current) ||
+                    current.phase !== engine.phase ||
+                    current.snapshot !== engine.snapshot ||
+                    current.executionStartedAt !== engine.executionStartedAt ||
+                    current.snapshotWaitMs !== engine.snapshotWaitMs
+                  ) return part
+                  return { ...part, state: { ...part.state, metadata: { ...metadata, engine: waitingEngine } } }
+                },
+                undefined,
+                attempt,
+              )
               .pipe(Effect.asVoid)
             const skip = input.processor.skipSnapshot
             const marked = skip
@@ -187,14 +194,14 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // how a call's limit is chosen.
   const guard = <A, E>(
     options: ToolExecutionOptions,
-    limit: { tool: string; declared?: ToolTimeout.Limit; call?: number; readOnly?: boolean },
+    limit: { tool: string; declared?: ToolTimeout.Limit; call?: number; readOnly?: boolean; attempt?: object },
     execute: (call: ToolTimeout.Call) => Effect.Effect<A, E>,
   ) =>
     ToolTimeout.run(ToolTimeout.resolve({ ...limit, config: limits }), options.abortSignal, (call) =>
       run.fork(
         Effect.gen(function* () {
           if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
-          if (!limit.readOnly) yield* beforeWrite(limit.tool, options.toolCallId, call)
+          if (!limit.readOnly) yield* beforeWrite(limit.tool, options.toolCallId, call, limit.attempt)
           if (call.signal.aborted) return yield* Effect.fail(AppProcess.abortError(call.signal))
           return yield* execute(call)
         }),
@@ -205,6 +212,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     args: Record<string, unknown>,
     options: ToolExecutionOptions,
     call: ToolTimeout.Call,
+    attempt?: object,
   ): Tool.Context => ({
     sessionID: input.session.id,
     abort: call.signal,
@@ -215,20 +223,25 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     ...(input.autoSwitch && { autoSwitch: input.autoSwitch }),
     messages: input.messages,
     metadata: (val) =>
-      input.processor.updateToolCall(options.toolCallId, (match) => {
-        if (match.state.status !== "running" && match.state.status !== "pending") return match
-        const engine = match.state.metadata?.engine
-        return {
-          ...match,
-          state: {
-            title: val.title ?? (match.state.status === "running" ? match.state.title : undefined),
-            metadata: { ...match.state.metadata, ...val.metadata, ...(engine !== undefined && { engine }) },
-            status: "running",
-            input: match.state.status === "running" ? match.state.input : args,
-            time: match.state.status === "running" ? match.state.time : { start: Date.now() },
-          },
-        }
-      }),
+      input.processor.updateToolCall(
+        options.toolCallId,
+        (match) => {
+          if (match.state.status !== "running" && match.state.status !== "pending") return match
+          const engine = match.state.metadata?.engine
+          return {
+            ...match,
+            state: {
+              title: val.title ?? (match.state.status === "running" ? match.state.title : undefined),
+              metadata: { ...match.state.metadata, ...val.metadata, ...(engine !== undefined && { engine }) },
+              status: "running",
+              input: match.state.status === "running" ? match.state.input : args,
+              time: match.state.status === "running" ? match.state.time : { start: Date.now() },
+            },
+          }
+        },
+        undefined,
+        attempt,
+      ),
     ask: (req) => {
       if (ceiling) {
         // Permission.ask appends remembered approvals. Only decisions allowed by every policy may run here.
@@ -267,21 +280,30 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       description: item.description,
       inputSchema: jsonSchema(schema),
       execute(args, options) {
+        const marker = FOREGROUND_ATTEMPT in options ? options[FOREGROUND_ATTEMPT] : undefined
+        const attempt = typeof marker === "object" && marker !== null ? marker : undefined
         const limit = {
           tool: item.id,
           declared: item.timeout === undefined ? undefined : { ms: item.timeout, source: "tool default" },
           call: item.callTimeout?.(toRecord(args)),
           readOnly: item.readOnly,
+          attempt,
         }
-        return guard(options, limit, (call) =>
+        const owner = attempt
+          ? input.processor.foregroundResult?.({ callID: options.toolCallId, input: toRecord(args), attempt })
+          : undefined
+        const execution = guard(options, limit, (call) =>
           Effect.gen(function* () {
-            const ctx = context(args, options, call)
+            const ctx = context(args, options, call, attempt)
             yield* plugin.trigger(
               "tool.execute.before",
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, ...routeContext },
               { args },
             )
-            const result = yield* item.execute(args, ctx)
+            const work = item.execute(args, ctx)
+            const result = yield* (owner
+              ? work.pipe(Effect.provideService(ForegroundResultOwner, { ...owner, signal: call.signal }))
+              : work)
             const output = {
               ...result,
               attachments: result.attachments?.map((attachment) => ({
@@ -297,10 +319,24 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               output,
             )
             if (options.abortSignal?.aborted) {
-              yield* input.processor.completeToolCall(options.toolCallId, output)
+              yield* (owner
+                ? owner.completeUnclaimed(output)
+                : input.processor.completeToolCall(options.toolCallId, output))
             }
             return output
           }),
+        )
+        if (!owner) return execution
+        // Stage only after the tool timeout has accepted the post-hook result, before returning it to the stream.
+        return execution.then(
+          (output) => {
+            owner.stage(output)
+            return output
+          },
+          (error) => {
+            owner.release()
+            throw error
+          },
         )
       },
     })

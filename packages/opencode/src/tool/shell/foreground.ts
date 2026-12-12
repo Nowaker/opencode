@@ -1,7 +1,22 @@
-import { Effect, Fiber, Schema } from "effect"
+import { Context, Effect, Fiber, Schema } from "effect"
 import type { PlatformError } from "effect/PlatformError"
 import { constants } from "node:os"
 import type { BackgroundJob } from "@/background/job"
+
+export const FOREGROUND_TERM_GRACE_MS = 3_000
+// Allow the native post-KILL close grace and result publication, but bound a lost owner's wait.
+export const FOREGROUND_RESULT_LIMIT_MS = FOREGROUND_TERM_GRACE_MS + 2_000
+export const FOREGROUND_ATTEMPT = Symbol("Foreground tool dispatch attempt")
+
+export interface ResultOwner {
+  readonly signal: AbortSignal
+  readonly spawned: () => void
+  readonly release: () => void
+}
+
+export const ForegroundResultOwner = Context.Reference<ResultOwner | undefined>("@opencode/ForegroundResultOwner", {
+  defaultValue: () => undefined,
+})
 
 export class ForegroundShellError extends Schema.TaggedErrorClass<ForegroundShellError>()("ForegroundShellError", {
   reason: Schema.Literals(["startup-failed", "missing-spawn", "missing-exit"]),

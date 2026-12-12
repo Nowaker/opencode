@@ -8,7 +8,10 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, spyOn } from "bun:test"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema } from "effect"
+import { APICallError } from "ai"
+import { LLMEvent } from "@opencode-ai/llm"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { ChildProcessSpawner } from "effect/unstable/process"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
 import { fileURLToPath, pathToFileURL } from "url"
@@ -3008,13 +3011,13 @@ unixNoLLMServer(
   30_000,
 )
 
-unix(
-  "cancel finalizes interrupted bash tool output through normal truncation",
-  () =>
+function cancelDrainedBash(mixed: boolean) {
+  return () =>
     Effect.gen(function* () {
-      const { dir, llm } = yield* useServerConfig(providerCfg)
+      const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), shell: "/bin/sh" }))
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
       const chat = yield* sessions.create({
         title: "Interrupted bash truncation",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
@@ -3027,42 +3030,270 @@ unix(
         parts: [{ type: "text", text: "run bash" }],
       })
 
-      yield* llm.tool("bash", {
-        command:
-          'i=0; while [ "$i" -lt 4000 ]; do printf "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx %05d\\n" "$i"; i=$((i + 1)); done; printf truncation-ready; sleep 30',
-        timeout: 30_000,
-        workdir: path.resolve(dir),
+      // Ignore TERM before producing the sentinel, then close both pipes without exiting.
+      const command = `trap '' TERM; i=0; while [ "$i" -lt 4000 ]; do printf "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx %05d\\n" "$i"; i=$((i + 1)); done; printf truncation-ready; exec 1>&- 2>&-; exec sleep 30`
+      const response = reply().tool("bash", { command, timeout: 30_000, workdir: path.resolve(dir) })
+      const terminal: { readonly callID: string; readonly status: "completed" | "error"; readonly error?: string }[] = []
+      const readStarted = yield* Deferred.make<void>()
+      if (mixed) {
+        const registry = yield* ToolRegistry.Service
+        const { read } = yield* registry.named()
+        const release = yield* Deferred.make<void>()
+        const execute = read.execute
+        read.execute = () =>
+          Deferred.succeed(readStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.andThen(Effect.interrupt),
+          )
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(release, undefined).pipe(Effect.andThen(Effect.sync(() => void (read.execute = execute)))),
+        )
+        const events = yield* EventV2Bridge.Service
+        const off = yield* events.listen((event) =>
+          Effect.sync(() => {
+            if (event.type !== SessionV1.Event.PartUpdated.type) return
+            const { part } = Schema.decodeUnknownSync(SessionV1.Event.PartUpdated.data)(event.data)
+            if (part.sessionID !== chat.id || part.type !== "tool") return
+            if (part.state.status === "completed" || part.state.status === "error") {
+              terminal.push({
+                callID: part.callID,
+                status: part.state.status,
+                ...(part.state.status === "error" && { error: part.state.error }),
+              })
+            }
+          }),
+        )
+        yield* Effect.addFinalizer(() => off)
+        response.tool("read", { filePath: path.join(dir, "unresolved.txt") })
+      }
+      yield* llm.push(response)
+
+      const reader = yield* Deferred.make<{
+        fiber: Fiber.Fiber<unknown, unknown>
+        child: ChildProcessSpawner.ChildProcessHandle
+      }>()
+      const spawn = spawner.spawn
+      const observeReader = spyOn(spawner, "spawn").mockImplementation((input) => {
+        const child = spawn(input)
+        if (input._tag !== "StandardCommand" || input.command !== command) return child
+        return child.pipe(
+          Effect.map((handle) => {
+            const output = handle.all
+            return Object.assign(handle, {
+              all: Stream.unwrap(
+                Effect.withFiber((fiber) => Deferred.succeed(reader, { fiber, child: handle }).pipe(Effect.as(output))),
+              ),
+            })
+          }),
+        )
       })
+      yield* Effect.addFinalizer(() => Effect.sync(() => observeReader.mockRestore()))
 
       const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
-      yield* llm.wait(1)
-      yield* pollWithTimeout(
-        Effect.gen(function* () {
-          const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
-          const assistant = msgs.findLast((item) => item.info.role === "assistant")
-          const tool = assistant ? toolPart(assistant.parts) : undefined
-          if (tool?.state.status === "running" && tool.state.metadata?.output.includes("truncation-ready")) return true
-        }),
+      const pendingReader = yield* awaitWithTimeout(Deferred.await(reader), "Bash output reader never started", "10 seconds")
+      yield* awaitWithTimeout(Fiber.join(pendingReader.fiber), "Bash output reader never drained")
+      if (mixed) yield* awaitWithTimeout(Deferred.await(readStarted), "Unrelated read never started")
+      const ready = yield* pollWithTimeout(
+        sessions.messages({ sessionID: chat.id }).pipe(
+          Effect.map((messages) => {
+            const assistant = messages.findLast((item) => item.info.role === "assistant")
+            const parts = assistant?.parts.filter((part) => part.type === "tool")
+            const bash = parts?.find((part) => part.tool === "bash")
+            if (bash?.state.status !== "running") return
+            const output: unknown = bash.state.metadata?.output
+            if (typeof output !== "string" || !output.includes("truncation-ready")) return
+            const other = parts?.find((part) => part.tool === "read" && part.state.status === "running")
+            if (mixed && !other) return
+            return { bash, other }
+          }),
+        ),
         "timed out waiting for truncated shell output",
       )
       yield* prompt.cancel(chat.id)
 
       const exit = yield* Fiber.await(run)
+      const childRunning = yield* pendingReader.child.isRunning
+      if (childRunning) yield* pendingReader.child.kill({ killSignal: "SIGKILL" })
       expect(Exit.isSuccess(exit)).toBe(true)
       if (Exit.isFailure(exit)) return
 
       const tool = completedTool(exit.value.parts)
-      if (!tool) return
+      if (!tool) throw new Error("cancel did not retain the completed Bash result")
+      expect(tool.tool).toBe("bash")
+      expect(tool.callID).toBe(ready.bash.callID)
+      expect(childRunning).toBe(false)
 
       expect(tool.state.metadata.truncated).toBe(true)
-      expect(typeof tool.state.metadata.outputPath).toBe("string")
+      const outputPath: unknown = tool.state.metadata.outputPath
+      expect(typeof outputPath).toBe("string")
+      if (typeof outputPath !== "string") throw new Error("cancel did not retain the Bash output path")
       expect(tool.state.output).toMatch(/\.\.\.output truncated\.\.\./)
       expect(tool.state.output).toMatch(/Full output saved to:\s+\S+/)
+      expect(tool.state.output).toContain("User aborted the command")
       expect(tool.state.output).not.toContain("Tool execution aborted")
-    }),
+      const full = yield* Effect.promise(() => Bun.file(outputPath).text())
+      expect(full).toContain(" 00000\n")
+      expect(full).toEndWith(" 03999\ntruncation-ready")
+      if (mixed) {
+        if (!ready.other) throw new Error("Unrelated read was not present before cancellation")
+        expect(terminal).toEqual([
+          { callID: ready.other.callID, status: "error", error: "Tool execution aborted" },
+          { callID: ready.bash.callID, status: "completed" },
+        ])
+      }
+    })
+}
+
+unix(
+  "cancel finalizes interrupted bash tool output through normal truncation",
+  cancelDrainedBash(false),
   { git: true },
   30_000,
 )
+
+unix("cancel stores the unrelated abort before the foreground Bash result", cancelDrainedBash(true), 30_000)
+
+for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry without reuse", "normal reused result"] as const) {
+  unix(`cancel preserves the exact foreground result across ${scenario}`, () =>
+    Effect.gen(function* () {
+      yield* useServerConfig((url) => ({ ...providerCfg(url), shell: "/bin/sh" }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const llm = yield* LLM.Service
+      const plugin = yield* Plugin.Service
+      const enteredHook = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      const aborting = yield* Deferred.make<void>()
+      const outputReady = yield* Deferred.make<void>()
+      const first = defer<Exit.Exit<void, unknown>>()
+      const callID = "same-provider-id"
+      const normalRetry = scenario === "retry without reuse" || scenario === "normal reused result"
+      const retry = normalRetry || scenario === "retry ID reuse"
+      const trigger = plugin.trigger
+      const observeHook = spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
+        trigger(name, input, output).pipe(
+          Effect.tap(() => Effect.gen(function* () {
+            if (name !== "tool.execute.after" || typeof output !== "object" || output === null || !("output" in output))
+              return
+            if (typeof output.output !== "string") return
+            const initial = output.output.includes("attempt-A")
+            output.output = `${output.output}post-hook`
+            if (initial && scenario !== "post-hook gap") {
+              yield* Deferred.succeed(enteredHook, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          })),
+        ),
+      )
+      let attempts = 0
+      const stream = spyOn(llm, "stream").mockImplementation(({ tools }) => {
+        const execute = tools.bash?.execute
+        if (!execute) throw new Error("Built-in Bash was not resolved")
+        const attempt = ++attempts
+        if (attempt === 3 && normalRetry) {
+          return Stream.make(
+            LLMEvent.textStart({ id: "final" }),
+            LLMEvent.textDelta({ id: "final", text: "Tool result received" }),
+            LLMEvent.textEnd({ id: "final" }),
+            LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+          )
+        }
+        if (attempt > 2) throw new Error(`Unexpected additional model dispatch: ${attempt}`)
+        const ctrl = new AbortController()
+        const args = { command: `printf attempt-${attempt === 1 ? "A" : "B"}` }
+        const invoke = () => Promise.resolve(execute(args, { toolCallId: callID, messages: [], abortSignal: ctrl.signal }))
+        const finish = Effect.gen(function* () {
+          yield* Deferred.succeed(releaseHook, undefined)
+          const stale = yield* Effect.promise(() => first.promise)
+          yield* stale
+          return LLMEvent.stepFinish({ index: 0, reason: "stop" })
+        })
+        const run = Effect.gen(function* () {
+          if (retry && attempt === 1) {
+            void invoke().then(() => first.resolve(Exit.void), (error) => first.resolve(Exit.fail(error)))
+            yield* Deferred.await(enteredHook)
+            return yield* Effect.fail(new APICallError({
+              message: "provider overloaded",
+              url: "http://localhost/test",
+              requestBodyValues: {},
+              statusCode: 503,
+              isRetryable: true,
+              responseHeaders: { "retry-after-ms": "0" },
+            }))
+          }
+          yield* Effect.promise(invoke)
+          if (scenario === "retry ID reuse") {
+            yield* Deferred.succeed(releaseHook, undefined)
+            const stale = yield* Effect.promise(() => first.promise)
+            yield* stale
+          }
+          yield* Deferred.succeed(outputReady, undefined)
+          return yield* Effect.never
+        })
+        const input = LLMEvent.toolInputStart({ id: callID, name: "BASH" })
+        const call = LLMEvent.toolCall({
+          id: callID,
+          name: "bash",
+          input: args,
+          providerMetadata: { fixture: { attempt } },
+        })
+        const retryResponse: Stream.Stream<LLMEvent> =
+          scenario === "normal reused result"
+            ? Stream.concat(
+                Stream.make(input, call),
+                Stream.fromEffect(
+                  Effect.promise(invoke).pipe(
+                    Effect.map((value) => LLMEvent.toolResult({ id: callID, name: "bash", result: { type: "json", value } })),
+                  ),
+                ),
+              )
+            : Stream.make(
+                LLMEvent.textStart({ id: "retry" }),
+                LLMEvent.textDelta({ id: "retry", text: "text-only retry" }),
+                LLMEvent.textEnd({ id: "retry" }),
+              )
+        const stream: Stream.Stream<LLMEvent, unknown> =
+          normalRetry && attempt === 2
+            ? Stream.concat(retryResponse, Stream.fromEffect(finish))
+            : Stream.concat(Stream.make(...(normalRetry ? [input, call] : [input])), Stream.fromEffect(run))
+        return stream.pipe(Stream.ensuring(Effect.sync(() => ctrl.abort()).pipe(
+          Effect.andThen(Deferred.succeed(aborting, undefined)),
+        )))
+      })
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseHook, undefined).pipe(Effect.andThen(Effect.sync(() => {
+        stream.mockRestore()
+        observeHook.mockRestore()
+      }))))
+      yield* user(chat.id, "run bash")
+      const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+      if (scenario === "early abort") {
+        yield* awaitWithTimeout(Deferred.await(enteredHook), "Bash never reached the after hook", "10 seconds")
+        const cancel = yield* prompt.cancel(chat.id).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(Deferred.await(aborting), "Provider stream did not abort")
+        yield* Deferred.succeed(releaseHook, undefined)
+        yield* Fiber.join(cancel)
+      } else if (!normalRetry) {
+        yield* awaitWithTimeout(Deferred.await(outputReady), "Bash did not return before cancellation", "10 seconds")
+        yield* prompt.cancel(chat.id)
+      }
+      yield* Fiber.join(run)
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      const part = completedTool(messages.flatMap((message) => message.parts))
+      if (!part) throw new Error("Bash result was not preserved")
+      const expected = scenario === "retry ID reuse" || scenario === "normal reused result" ? "B" : "A"
+      expect(part.state.output).toContain(`attempt-${expected}post-hook`)
+      expect(part.tool).toBe("bash")
+      expect(part.callID).toBe(callID)
+      expect(part.state.input).toMatchObject({ command: `printf attempt-${expected}` })
+      expect(part.state.metadata.engine).toMatchObject({ phase: "running" })
+      if (normalRetry) expect(part.metadata).toEqual({ fixture: { attempt: expected === "A" ? 1 : 2 } })
+      expect(attempts).toBe(normalRetry ? 3 : retry ? 2 : 1)
+    }), 30_000)
+}
 
 unixNoLLMServer(
   "cancel interrupts loop queued behind shell",
