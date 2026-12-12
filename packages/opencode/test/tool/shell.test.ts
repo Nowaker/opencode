@@ -1,6 +1,7 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { describe, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Npm } from "@opencode-ai/core/npm"
 import { Cause, Effect, Exit, Layer } from "effect"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import type * as Scope from "effect/Scope"
@@ -24,22 +25,22 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceStore } from "@/project/instance-store"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
+import { NpmTest } from "../fake/npm"
 
-const shellLayer = Layer.mergeAll(
-  LayerNode.compile(
-    LayerNode.group([
-      CrossSpawnSpawner.node,
-      FSUtil.node,
-      Plugin.node,
-      Truncate.node,
-      Config.node,
-      Agent.node,
-      RuntimeFlags.node,
-      BackgroundJob.node,
-      EventV2Bridge.node,
-    ]),
-  ),
-  testInstanceStoreLayer,
+const shellNodes = LayerNode.group([
+  CrossSpawnSpawner.node,
+  FSUtil.node,
+  Plugin.node,
+  Truncate.node,
+  Config.node,
+  Agent.node,
+  RuntimeFlags.node,
+  BackgroundJob.node,
+  EventV2Bridge.node,
+])
+const shellLayer = Layer.mergeAll(LayerNode.compile(shellNodes), testInstanceStoreLayer)
+const localPluginTest = testEffect(
+  Layer.mergeAll(LayerNode.compile(shellNodes, [[Npm.node, NpmTest.noop]]), testInstanceStoreLayer),
 )
 const it = testEffect(shellLayer)
 type ShellTestServices =
@@ -224,7 +225,7 @@ describe("tool.shell", () => {
   )
 
   if (process.platform !== "win32") {
-    it.live("passes the call's session, message and call ids and the tool source to shell.env", () =>
+    localPluginTest.live("passes the call's session, message and call ids and the tool source to shell.env", () =>
       Effect.gen(function* () {
         const plugin = pathToFileURL(path.join(import.meta.dir, "..", "fixture", "shell-env-plugin.ts")).href
         const tmp = yield* tmpdirScoped({ config: { plugin: [plugin] } })
