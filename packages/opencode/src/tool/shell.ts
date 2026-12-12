@@ -829,7 +829,7 @@ export const ShellTool = Tool.define(
         canReportCancellation: Effect.suspend(() =>
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,
         ),
-        run: runProcess,
+        run: OwnerQuiescence.shellJob(runProcess),
         // A running command is real work even while its session waits for an unpause.
       }).pipe(OwnerQuiescence.subject(undefined))
 

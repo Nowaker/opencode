@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { make } from "@opencode-ai/core/background-job"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -20,6 +21,7 @@ import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { BackgroundJob } from "@/background/job"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { Server } from "@/server/server"
 import { ExperimentalPaths } from "@/server/routes/instance/httpapi/groups/experimental"
 import { Tool } from "@/tool/tool"
@@ -117,6 +119,123 @@ const cancelViaRoute = Effect.fnUntraced(function* (jobID: string, toolResultFor
 Shell.acceptable.reset()
 
 describe.skipIf(process.platform === "win32")("tool.shell background", () => {
+  for (const registry of ["core", "native"] as const) {
+    it.live(
+      `strict acquire refuses native Bash from before Started through Exited without OMO (${registry} registry)`,
+      () =>
+        inProject(
+          { shell: "/bin/bash" },
+          Effect.gen(function* () {
+            const dir = yield* InstanceState.directory
+            const owner = OwnerQuiescence.control
+            yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const slot = OwnerQuiescence.openOmoIdleSlot()
+                const registration = slot.participant.register(() => ({
+                  queuedTasks: 0,
+                  runningTasks: 0,
+                  pendingParentWakes: 0,
+                  monitors: 0,
+                }))
+                slot.ready()
+                return { slot, registration }
+              }),
+              ({ slot, registration }) =>
+                Effect.sync(() => {
+                  slot.beginClose()
+                  registration[Symbol.dispose]()
+                  slot.close(true)
+                }),
+            )
+            const acquire = (strict: boolean) => {
+              const result = strict ? owner.acquireOmoIdle() : owner.acquire()
+              if (result.status !== "acquired") return result
+              using lease = result.lease
+              return { status: result.status, proof: owner.status().omoIdle?.counts.shellJobs }
+            }
+            // The native wrapper has a generic fork admission that would mask missing Bash-specific accounting.
+            const jobs = yield* (registry === "core" ? make : BackgroundJob.Service)
+            const preparingStart = yield* Deferred.make<void>()
+            const publishStart = yield* Deferred.make<void>()
+            const publishingExit = yield* Deferred.make<void>()
+            const publishExit = yield* Deferred.make<void>()
+            const allowExit = Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
+            const events = yield* EventV2Bridge.Service
+            const seen = yield* watch()
+            const unsubscribe = yield* events.listen((event) =>
+              event.type === ShellBackgroundEvent.Exited.type && event.location?.directory === dir
+                ? Deferred.succeed(publishingExit, undefined).pipe(Effect.andThen(Deferred.await(publishExit)))
+                : Effect.void,
+            )
+            yield* Effect.addFinalizer(() => unsubscribe)
+            const trunc = yield* Truncate.Service
+
+            yield* OwnerQuiescence.park(
+              ctx.sessionID,
+              Effect.gen(function* () {
+                const call = yield* runShell({
+                  command: "printf 'first\\n'; : >running; until test -f release; do sleep 0.02; done; printf 'last\\n'",
+                  run_in_background: true,
+                }).pipe(
+                  Effect.provideService(BackgroundJob.Service, jobs),
+                  Effect.provideService(Truncate.Service, {
+                    ...trunc,
+                    write: (text) =>
+                      Deferred.succeed(preparingStart, undefined).pipe(
+                        Effect.andThen(Deferred.await(publishStart)),
+                        Effect.andThen(trunc.write(text)),
+                      ),
+                  }),
+                  Effect.provide(Layer.mock(Plugin.Service, { trigger: (_name, _input, output) => Effect.succeed(output) })),
+                  OwnerQuiescence.subject(ctx.sessionID),
+                  Effect.forkScoped({ startImmediately: true }),
+                )
+                yield* awaitWithTimeout(Deferred.await(preparingStart), "Bash did not prepare its start event")
+                yield* pollWithTimeout(
+                  Effect.promise(async () => ((await Bun.file(path.join(dir, "running")).exists()) ? true : undefined)),
+                  "Bash did not start before its start event was released",
+                )
+                expect(acquire(false).status).toBe(registry === "core" ? "acquired" : "busy")
+                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+
+                yield* Deferred.succeed(publishStart, undefined)
+                const { id, outputPath } = yield* seen.started
+                const result = yield* awaitWithTimeout(Fiber.join(call), "Bash did not return its background job")
+                expect(result.metadata).toMatchObject({ background: true, jobId: id })
+                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+
+                yield* allowExit
+                yield* awaitWithTimeout(Deferred.await(publishingExit), "Bash did not enter native exit publication")
+                expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe("first\nlast\n")
+                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+
+                yield* Deferred.succeed(publishExit, undefined)
+                expect(yield* seen.exited).toMatchObject({ id, status: "completed", exitCode: 0 })
+                const settled = yield* awaitWithTimeout(jobs.wait({ id }), "Bash job did not settle")
+                expect(settled.info?.status).toBe("completed")
+                const idle = yield* pollWithTimeout(
+                  Effect.sync(() => {
+                    const result = acquire(true)
+                    return result.status === "busy" ? undefined : result
+                  }),
+                  "Bash job kept the owner busy after settlement",
+                )
+                expect(idle).toEqual({ status: "acquired", proof: 0 })
+              }).pipe(
+                Effect.ensuring(
+                  Deferred.succeed(publishExit, undefined).pipe(
+                    Effect.andThen(Deferred.succeed(publishStart, undefined)),
+                    Effect.andThen(allowExit),
+                  ),
+                ),
+              ),
+            )
+          }),
+        ),
+      20_000,
+    )
+  }
+
   it.live(
     "hands off the same foreground job and PID, including output on both sides of a duplicate request",
     () =>
