@@ -246,7 +246,8 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
           ? MeridianRefusal.unverifiedMarkedChatgptRefusal(response)
           : undefined)
       if (!error) return response
-      await response.body?.cancel()
+      // A broken response stream must not replace the selected refusal with a transport error.
+      await response.body?.cancel().catch(() => undefined)
       throw error
     }
     return fence ? fence.dispatch(send) : send()

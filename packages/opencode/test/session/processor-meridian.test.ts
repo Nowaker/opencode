@@ -341,7 +341,7 @@ for (const reply of [
 
 for (const reply of [
   "stops on marked overflow", "stops on marked overflow without a managed proxy witness", "stops on marked 429 overflow",
-  "compacts on unmarked overflow", "retries ordinary unmarked 503",
+  "stops on a marked 503 with a broken body stream", "compacts on unmarked overflow", "retries ordinary unmarked 503",
 ] as const) {
   owner.live(`the owning prompt loop ${reply} on an exact GPT transport`, () =>
     Effect.gen(function* () {
@@ -362,6 +362,11 @@ for (const reply of [
         const ordinary = reply === "retries ordinary unmarked 503"
         if (!ordinary && posts.length > 1) return Response.json({ error: { message: "End the compaction attempt" } }, { status: 400 })
         if (reply.startsWith("stops")) headers.set("x-meridian-route-refusal", "1")
+        if (reply === "stops on a marked 503 with a broken body stream") {
+          headers.set("content-type", "application/json")
+          const body = new ReadableStream({ start: (stream) => stream.error(new TypeError("fixture response stream broke")) })
+          return Object.defineProperty(new Response(body, { status, headers }), "url", { value: endpoint })
+        }
         const error = ordinary
           ? { type: "overloaded_error", code: null, message: "Service unavailable" }
           : { type: "invalid_request_error", code: "context_length_exceeded", message: "Private provider detail", request_id: id }
