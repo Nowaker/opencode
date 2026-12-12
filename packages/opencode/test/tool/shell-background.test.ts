@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { make } from "@opencode-ai/core/background-job"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -118,10 +118,37 @@ const cancelViaRoute = Effect.fnUntraced(function* (jobID: string, toolResultFor
 
 Shell.acceptable.reset()
 
+const strictShellRegistry = process.env.OPENCODE_TEST_STRICT_SHELL_REGISTRY
+
 describe.skipIf(process.platform === "win32")("tool.shell background", () => {
   for (const registry of ["core", "native"] as const) {
+    const contract = "strict acquire refuses native Bash from before Started through Exited without OMO"
+    const name = `${contract} (${registry} registry)`
+    if (strictShellRegistry === undefined) {
+      test(name, async () => {
+        const child = Bun.spawn([process.execPath, "test", "test/tool/shell-background.test.ts", "-t", contract], {
+          cwd: path.resolve(import.meta.dir, "../.."),
+          env: { ...process.env, OPENCODE_TEST_STRICT_SHELL_REGISTRY: registry },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        try {
+          const [code, output, errors] = await Promise.all([
+            child.exited,
+            new Response(child.stdout).text(),
+            new Response(child.stderr).text(),
+          ])
+          if (code !== 0) throw new Error(`${output}${errors}`)
+        } finally {
+          if (child.exitCode === null) child.kill("SIGTERM")
+          await child.exited
+        }
+      }, 20_000)
+      continue
+    }
+    if (strictShellRegistry !== registry) continue
     it.live(
-      `strict acquire refuses native Bash from before Started through Exited without OMO (${registry} registry)`,
+      name,
       () =>
         inProject(
           { shell: "/bin/bash" },
@@ -151,8 +178,34 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
               const result = strict ? owner.acquireOmoIdle() : owner.acquire()
               if (result.status !== "acquired") return result
               using lease = result.lease
-              return { status: result.status, proof: owner.status().omoIdle?.counts.shellJobs }
+              const status = owner.status()
+              if (strict) {
+                expect(status).toMatchObject({ sealed: true, committed: false, active: 0 })
+                expect(status.omoIdle).toEqual({
+                  version: 1,
+                  ownerID: lease.ownerID,
+                  generation: lease.generation,
+                  counts: { queuedTasks: 0, runningTasks: 0, pendingParentWakes: 0, monitors: 0, shellJobs: 0 },
+                  reservations: 0,
+                })
+              }
+              return { status: result.status }
             }
+            const assertBusy = (phase: string) => pollWithTimeout(
+              Effect.sync(() => {
+                const ordinary = acquire(false)
+                if (registry === "core") {
+                  if (ordinary.status === "busy") return
+                  expect(ordinary.status).toBe("acquired")
+                  expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                } else {
+                  expect(ordinary.status).toBe("busy")
+                  expect(acquire(true)).toEqual(ordinary)
+                }
+                return true
+              }),
+              `Generic activity masked Bash-specific accounting ${phase}`,
+            )
             // The native wrapper has a generic fork admission that would mask missing Bash-specific accounting.
             const jobs = yield* (registry === "core" ? make : BackgroundJob.Service)
             const preparingStart = yield* Deferred.make<void>()
@@ -195,19 +248,18 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
                   Effect.promise(async () => ((await Bun.file(path.join(dir, "running")).exists()) ? true : undefined)),
                   "Bash did not start before its start event was released",
                 )
-                expect(acquire(false).status).toBe(registry === "core" ? "acquired" : "busy")
-                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                yield* assertBusy("before Started")
 
                 yield* Deferred.succeed(publishStart, undefined)
                 const { id, outputPath } = yield* seen.started
                 const result = yield* awaitWithTimeout(Fiber.join(call), "Bash did not return its background job")
                 expect(result.metadata).toMatchObject({ background: true, jobId: id })
-                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                yield* assertBusy("while running")
 
                 yield* allowExit
                 yield* awaitWithTimeout(Deferred.await(publishingExit), "Bash did not enter native exit publication")
                 expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe("first\nlast\n")
-                expect(acquire(true)).toEqual({ status: "busy", active: 1 })
+                yield* assertBusy("during Exited publication")
 
                 yield* Deferred.succeed(publishExit, undefined)
                 expect(yield* seen.exited).toMatchObject({ id, status: "completed", exitCode: 0 })
@@ -220,7 +272,7 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
                   }),
                   "Bash job kept the owner busy after settlement",
                 )
-                expect(idle).toEqual({ status: "acquired", proof: 0 })
+                expect(idle).toEqual({ status: "acquired" })
               }).pipe(
                 Effect.ensuring(
                   Deferred.succeed(publishExit, undefined).pipe(
@@ -235,6 +287,7 @@ describe.skipIf(process.platform === "win32")("tool.shell background", () => {
       20_000,
     )
   }
+  if (strictShellRegistry !== undefined) return
 
   it.live(
     "hands off the same foreground job and PID, including output on both sides of a duplicate request",
