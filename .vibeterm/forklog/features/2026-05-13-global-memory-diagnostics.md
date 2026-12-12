@@ -87,6 +87,8 @@ The response combines `process.memoryUsage()`, `bun:jsc.heapStats()`, and
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
 
+- 2026-12-11 [Worker history-cache session](../sessions/2026-12-11-bound-worker-history-cache.md) - compared worker heap and whole-process PSS in a controlled portless TUI history workload; no diagnostic route change.
+
 ## Current maintenance notes
 
 - Preserve the route when upstream changes global `HttpApi` composition.

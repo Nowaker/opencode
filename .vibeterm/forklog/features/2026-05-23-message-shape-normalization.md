@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker` (`master-nowaker` until 2026-09-22)
 - Development branch(es): direct work on `master-nowaker`
 - First local commit: `af19b7db7`
-- Current local commit(s): `af19b7db7`
+- Current local commit(s): `af19b7db7`; part-cache weight bound `2cff1ec469`.
 - Upstream base when introduced: `a85d8d23aa` (`v1.18.5`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 
@@ -33,13 +33,14 @@ TBD - no surviving original prompt found. The recovered session title is:
   Structures in long retained sessions.
 - Explicit discriminator-specific key lists keep one stable shape per message
   role and part type.
-- Caches are bounded at 200,000 info rows and 400,000 part rows.
+- The info cache is bounded at 200,000 rows. The decoded-part cache has a 32 MiB budget, charging serialized SQLite data bytes and 256 bytes of overhead per entry; the previous 400,000-row limit did not bound large payloads. A part heavier than the whole budget is returned but not cached.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `af19b7db7` | 2026-05-23 | Normalize hydrated objects and add bounded caches | `MessageV2.info()`, `MessageV2.part()` |
+| `2cff1ec469` | 2026-12-11 | Bound decoded-part cache by bytes and entry overhead while preserving invalidation | `message-part-cache.ts`, `MessageV2.parts()`, paginated hydration |
 
 ## Verification
 
@@ -90,6 +91,7 @@ TBD - no surviving original prompt found. The recovered session title is:
 - 2026-10-11 [`ses_ed5f9f826ffeno6fI51rL96d5Q`](../sessions/2026-10-11-upstream-v1-19.md) -
   rebased unchanged onto upstream `v1` `dfb56f76c7` (`v1.19.0`).
   Evidence: patch-identical in `git range-diff`; that session's gates.
+- 2026-12-11 [Worker history-cache session](../sessions/2026-12-11-bound-worker-history-cache.md) - replaced the part row limit and verified UTF-8 byte eviction, unchanged row reuse and same-timestamp write invalidation.
 
 ## Current maintenance notes
 
