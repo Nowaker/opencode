@@ -230,6 +230,9 @@ for (const row of [
         const original = globalThis.fetch
         globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
           const request = new Request(input, init)
+          if (request.method === "GET" && request.url === "https://models.opencode.ai/api.json") {
+            return Response.json(await Bun.file(path.join(import.meta.dir, "../tool/fixtures/models-api.json")).json())
+          }
           if (request.method === "GET" && request.url === `${row.baseURL}/models`) {
             return Response.json({ data: [{ id: wireModel }] })
           }
