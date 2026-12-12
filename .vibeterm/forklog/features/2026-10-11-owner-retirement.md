@@ -35,6 +35,8 @@ temporary seal defers plugin events; release starts them with reserved admission
 Commitment discards deferred starts and cannot be undone by release or disposal.
 Explicit shutdown cleanup remains available without reopening ordinary work.
 
+The optional plugin-only `ownerQuiescence.acquireOmoIdle()` uses the same lease for automatic retirement that must also prove no OMO work is pending. It requires a positive synchronous OMO reporter for every live native plugin scope, counts outstanding detached reservations and actual native Bash work, and blocks new detached starts until release or retirement. The optional `status().omoIdle` proof names that exact owner and lease generation; it is absent for ordinary leases, unknown coverage, and after commit. Stock `/global/quiescence` and ordinary acquire retain their existing behavior.
+
 The composer refuses busy work. An open dialog is sealed over and left open: the
 seal blocks every input that could act in it and never runs its `onClose`, so
 nothing the dialog was doing is committed. While sealed, input is visibly
@@ -63,6 +65,7 @@ An accepted retirement response is not proof of OS process death.
   fast-forward integration; host install evidence is in the session record.
 - 2026-11-30 [Foreground idle parking](../sessions/2026-11-30-foreground-idle-parking.md): expose both busy sources without taking a seal; the old retirement behavior remains unchanged.
 - 2026-12-01 [Retire through an open dialog and shell mode](../sessions/2026-12-01-retire-through-dialog.md): seal over an open dialog, restore shell-mode drafts, report `syncing` first; vt-743 on both hosts.
+- 2026-12-12 [Strict OMO owner idle proof](../sessions/2026-12-12-omo-owner-idle-proof.md): require complete OMO admission coverage under the same native lease for opt-in automatic retirement.
 
 ## Maintenance
 
