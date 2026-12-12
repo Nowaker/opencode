@@ -44,6 +44,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import type { SessionAbort } from "./abort"
+import { createPartCache } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -110,9 +111,8 @@ export const cursor = {
 // pushes synthetic parts) but never mutate the cached Info / Part
 // objects themselves; confirmed via grep.
 const INFO_CACHE_MAX = 200_000
-const PART_CACHE_MAX = 400_000
 const infoCache = new Map<MessageID, { time_updated: number; info: Info }>()
-const partCache = new Map<PartID, { time_updated: number; part: Part }>()
+const partCache = createPartCache(buildPart)
 // Hooks receive mutable history; keep the admitted origin separate from the object they can edit.
 const promptOrigins = new WeakMap<User, SessionV1.PromptOrigin>()
 
@@ -123,7 +123,7 @@ export function storedPromptOrigin(user: User): SessionV1.PromptOrigin | undefin
 // time_updated has millisecond resolution, so a second write within the millisecond of a cached read would be
 // served stale. Every write from this process drops its row from the cache.
 export function forgetPart(id: PartID) {
-  partCache.delete(id)
+  partCache.forget(id)
 }
 
 export function forgetInfo(id: MessageID) {
@@ -335,15 +335,6 @@ function buildPart(row: typeof PartTable.$inferSelect): Part {
   }
 }
 
-const part = (row: typeof PartTable.$inferSelect): Part => {
-  const cached = partCache.get(row.id)
-  if (cached && cached.time_updated === row.time_updated) return cached.part
-  const fresh = buildPart(row)
-  partCache.set(row.id, { time_updated: row.time_updated, part: fresh })
-  evictOldest(partCache, PART_CACHE_MAX)
-  return fresh
-}
-
 const older = (row: Cursor) =>
   or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
 
@@ -351,6 +342,10 @@ const newer = (row: Cursor) =>
   or(gt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), gt(MessageTable.id, row.id)))
 
 const messageColumns = getColumns(MessageTable)
+const partColumns = {
+  ...getColumns(PartTable),
+  dataBytes: sql<number>`length(cast(${PartTable.data} as blob))`,
+}
 // Strip diff bodies before decoding. The scalar subquery can lose its JSON subtype; json() restores it before json_set().
 const projectedMessageColumns = {
   ...messageColumns,
@@ -378,14 +373,14 @@ function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$infer
   return Effect.gen(function* () {
     if (ids.length > 0) {
       const partRows = yield* db
-        .select()
+        .select(partColumns)
         .from(PartTable)
         .where(inArray(PartTable.message_id, ids))
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
       for (const row of partRows) {
-        const next = part(row)
+        const next = partCache.read(row)
         const list = partByMessage.get(row.message_id)
         if (list) list.push(next)
         else partByMessage.set(row.message_id, [next])
@@ -858,13 +853,13 @@ export function parts(messageID: MessageID) {
   return Effect.gen(function* () {
     const { db } = yield* Database.Service
     const rows = yield* db
-      .select()
+      .select(partColumns)
       .from(PartTable)
       .where(eq(PartTable.message_id, messageID))
       .orderBy(PartTable.id)
       .all()
       .pipe(Effect.orDie)
-    return rows.map(part)
+    return rows.map(partCache.read)
   })
 }
 
