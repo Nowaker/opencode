@@ -137,6 +137,64 @@ test("loading below then above fills the gap from both edges", async () => {
   }
 })
 
+test.each([
+  { name: "recovers an unfinished prefix", text: "", time: { start: 1 }, expected: "live prefix" },
+  {
+    name: "keeps completed text over a buffered prefix",
+    text: "live prefix with the rest of the persisted text",
+    time: { start: 1, end: 2 },
+    expected: "live prefix with the rest of the persisted text",
+  },
+])("a gap page $name", async ({ text, time, expected }) => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/kv.json`, "{}")
+  const messageID = id(57)
+  const part = { id: "prt_paging", sessionID, messageID, type: "text", text: "", time: { start: 1 } } as const
+  const sibling = { ...part, id: "prt_sibling", text: "persisted sibling" }
+  const persisted = { ...part, text, time, metadata: { source: "history" } }
+  const stale = json([{ info: message(57), parts: [persisted, sibling] }], { headers: { "x-total-count": "61" } })
+  const requested = Promise.withResolvers<void>()
+  const response = Promise.withResolvers<Response>()
+  const history = serve(60)
+  const { app, emit, sync } = await mount(
+    (url) => {
+      if (url.searchParams.get("before") !== id(58)) return history(url)
+      requested.resolve()
+      return response.promise
+    },
+    tmp.path,
+    { transcript: { max_messages: 3 } },
+  )
+  try {
+    await sync.session.sync(sessionID)
+    emit(global({ id: "evt_new", type: "message.updated", properties: { sessionID, info: message(60) } }))
+    await wait(() => sync.data.message[sessionID].at(-1)?.id === id(60))
+    const load = sync.session.load(sessionID, "below", 1)
+    await requested.promise
+
+    emit(global({ id: "evt_part", type: "message.part.updated", properties: { sessionID, time: 2, part } }))
+    emit(
+      global({
+        id: "evt_delta",
+        type: "message.part.delta",
+        properties: { sessionID, messageID, partID: part.id, field: "text", delta: "live prefix" },
+      }),
+    )
+    await wait(() => sync.data.part[messageID]?.[0]?.type === "text" && sync.data.part[messageID][0].text === "live prefix")
+    response.resolve(stale)
+    await load
+
+    expect(ids(sync.data.message[sessionID])).toEqual([0, 57, 58, 59, 60])
+    expect(sync.data.part[messageID].map((item) => (item.type === "text" ? item.text : item.type))).toEqual([
+      expected,
+      "persisted sibling",
+    ])
+    expect(sync.data.part[messageID][0]).toMatchObject({ time, metadata: { source: "history" } })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("a 100-message page loads 100 from the edge it names", async () => {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")

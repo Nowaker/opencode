@@ -180,6 +180,7 @@ export const {
     const fullSyncedSessions = new Set<string>()
     const syncingSessions = new Map<string, Promise<void>>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
+    const pagingTextChanges = new Map<string, Set<string>>()
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
@@ -440,7 +441,9 @@ export const {
           break
         }
         case "message.part.updated": {
-          touchPart(event.properties.part.sessionID, event.properties.part.id)
+          const part = event.properties.part
+          touchPart(part.sessionID, part.id)
+          if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
           const parts = store.part[event.properties.part.messageID]
           if (!parts) {
             setStore("part", event.properties.part.messageID, [event.properties.part])
@@ -467,6 +470,9 @@ export const {
           const result = search(parts, event.properties.partID, (part) => part.id)
           if (!result.found) break
           touchPart(event.properties.sessionID, event.properties.partID)
+          const part = parts[result.index]
+          if (event.properties.field === "text" && (part.type === "text" || part.type === "reasoning"))
+            pagingTextChanges.get(event.properties.sessionID)?.add(part.id)
           setStore(
             "part",
             event.properties.messageID,
@@ -768,6 +774,8 @@ export const {
           const messages = store.message[sessionID] ?? []
           const before = messages[hidden.head]?.id
           const after = hidden.head > 0 ? messages[hidden.head - 1]?.id : undefined
+          const changed = new Set<string>()
+          pagingTextChanges.set(sessionID, changed)
           setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
           const result = await (
             edge === "all"
@@ -777,7 +785,10 @@ export const {
                 : after
                   ? sdk.client.session.messages({ sessionID, limit: size, after })
                   : sdk.client.session.messages({ sessionID, limit: size, order: "asc" })
-          ).finally(() => setStore("hidden", sessionID, "loading", undefined))
+          ).finally(() => {
+            if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
+            setStore("hidden", sessionID, "loading", undefined)
+          })
           if (!result.data) return
           const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
           setStore(
@@ -787,7 +798,19 @@ export const {
               const fresh = result.data.filter((message) => !known.has(message.info.id))
               for (const message of fresh) {
                 list.splice(search(list, messageKey(message.info), messageKey).index, 0, message.info)
-                draft.part[message.info.id] = message.parts
+                const live = draft.part[message.info.id]
+                draft.part[message.info.id] =
+                  live && changed.size > 0
+                    ? message.parts.map((part) => {
+                        if (!changed.has(part.id) || (part.type !== "text" && part.type !== "reasoning")) return part
+                        if (part.text !== "" || part.time?.start === undefined || part.time.end !== undefined) return part
+                        const current = live.find((item) => item.id === part.id && item.type === part.type)
+                        if (!current || (current.type !== "text" && current.type !== "reasoning")) return part
+                        if (current.text === "" || current.time?.start !== part.time.start || current.time.end !== undefined)
+                          return part
+                        return { ...part, text: current.text }
+                      })
+                    : message.parts
               }
               draft.message[sessionID] = list
               const current = draft.hidden[sessionID] ?? hidden
