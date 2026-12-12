@@ -72,6 +72,7 @@ From coordinator `ses_ef8235798ffejGr4sa22eXmVNv`'s brief:
 
 - 2026-10-18 [`ses_eac9cdf26ffeEPtXV2TXi0WMOu`](../sessions/2026-10-18-fork-hook-seams.md) -
   added optional `source`, requested by `ses_eaca897c8ffeIYP6pE4WlO6Iu4` for OMO's agent-bash env defaults (fork-only). Evidence: that session's verification.
+- 2026-12-11 [Bash cancellation follow-up](../sessions/2026-12-11-pause-child-fence.md#follow-up-retain-foreground-bash-output-on-cancellation) - `c3321eb826` makes the local shell hook fixture independent of npm registry availability without changing the hook or its provenance assertions.
 
 ## Current maintenance notes
 

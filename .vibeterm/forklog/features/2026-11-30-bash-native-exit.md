@@ -18,6 +18,7 @@ TBD - no surviving prompt found. Routed by coordinator `ses_ef8235798ffejGr4sa22
 
 - A foreground Bash call completes once the shell itself exits, even while a descendant still holds inherited stdout/stderr.
 - Output that is cut off (abort, registry cancellation, scope disposal, forced cutoff) is reported as `truncated`; a clean drain is not.
+- Cancelling a started foreground Bash call retains its valid post-hook output, including the saved-output path when truncated. Other tools retain their own 250 ms abort fallback.
 
 ## Non-goals
 
@@ -38,6 +39,7 @@ TBD - no surviving prompt found. Routed by coordinator `ses_ef8235798ffejGr4sa22
 |---|---|---|---|
 | `4d19f1f8bc` | 2026-11-30 | Native exit vs close receipts, bounded post-SIGKILL wait, cutoff marker, settled receipt snapshot | `packages/core/src/cross-spawn-spawner.ts` (`wasOutputCut`, exit/close receipts), `packages/opencode/src/tool/shell.ts` |
 | `42e4134fc9` | 2026-12-01 | Merge into `dev-nowaker` | - |
+| `cc5181fc1f` | 2026-12-11 | Preserve the exact foreground Bash result across cancellation and provider retry | `SessionProcessor` cleanup, `SessionTools` result staging, native spawn in `ShellTool` |
 
 ## Verification
 
@@ -52,6 +54,7 @@ TBD - no surviving prompt found. Routed by coordinator `ses_ef8235798ffejGr4sa22
 |---|---|---|
 | 2026-11-30 | `ses_dd0960be7ffekBImy4Z9WAd86i` | Reproduction, fix and four reworks |
 | 2026-11-30 | `ses_ef8235798ffejGr4sa22eXmVNv` | Review routing, merge `42e4134fc9` |
+| 2026-12-11 | [Bash cancellation follow-up](../sessions/2026-12-11-pause-child-fence.md#follow-up-retain-foreground-bash-output-on-cancellation) | Reproduced the TERM-to-KILL race and verified saved output, independent abort settlement and retry ownership |
 
 ## Current maintenance notes
 

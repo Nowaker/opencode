@@ -30,3 +30,11 @@
 
 - [Pause a session](../features/2026-11-14-session-pause.md)
 - [Park no-routable-account refusals](../features/2026-11-16-park-no-routable-account.md)
+
+## Follow-up: retain foreground Bash output on cancellation
+
+- The cancellation regression exposed a real ordering bug after its readiness check was fixed: generic cleanup wrote `Tool execution aborted` about 258 ms after TERM; Bash returned valid full output and a saved path after KILL at about 3 seconds. The child was reaped, but its late result could not replace the stored error.
+- `cc5181fc1f` keeps the post-hook result for the exact started foreground Bash invocation. Cleanup can consume that result if the stream closes before delivery. Another tool's abort keeps its independent 250 ms deadline; Bash waits at most 5 seconds. A retry that never reuses the tool call leaves its receipt intact; reuse displaces the old receipt and preserves the new command, metadata and output together.
+- `c3321eb826` keeps the separate local `shell.env` test independent of npm registry availability by substituting only the dependency installer. It still imports the real local plugin, runs the actual shell and checks the provenance it received. The unmodified test timed out after about 150 seconds on the control; the repaired fixture passed with offline environment variables unset.
+- Verification on hania-arch: the real TERM-to-KILL regression went red to green; mixed generic abort, post-hook delivery and same-ID retry cases passed; prompt/processor suites had 141 pass, one skip, zero failures, and the shell/background/promotion suites had 55 pass, zero failures. The package typecheck passed. The suite reruns used `npm_config_offline=true`; the standalone repaired fixture did not require it. Provider retry tests control the stream rather than sending a request to a live provider.
+- Feature records: [Foreground Bash finishes on native shell exit](../features/2026-11-30-bash-native-exit.md), [shell.env hook provenance](../features/2026-10-08-shell-env-message-id.md). No production restart or Portal change was part of this follow-up.
