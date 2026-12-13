@@ -8,7 +8,15 @@ const RULES: Array<Rule> = [
   { method: "GET", path: "/session", action: "local" },
 ]
 
+export function isExactLocalWorkspaceRoute(method: string, path: string) {
+  return (
+    ((method === "GET" || method === "POST") && /^\/session\/[^/\r\n]+\/exact-abort(?![\s\S])/.test(path)) ||
+    (method === "POST" && /^\/question\/[^/\r\n]+\/settle-exact(?![\s\S])/.test(path))
+  )
+}
+
 export function isLocalWorkspaceRoute(method: string, path: string) {
+  if (isExactLocalWorkspaceRoute(method, path)) return true
   if (method === "PUT" && /^\/session\/[^/]+\/(?:auto-switch|cybersec-preservation)\/?$/.test(path)) return true
   for (const rule of RULES) {
     if (rule.method && rule.method !== method) continue

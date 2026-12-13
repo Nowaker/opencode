@@ -1,13 +1,15 @@
 import { afterEach, expect } from "bun:test"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Cause, Effect, Exit, Fiber, Layer, Queue } from "effect"
 import { Question } from "../../src/question"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { InstanceStore } from "../../src/project/instance-store"
 import { QuestionID } from "../../src/question/schema"
 import { disposeAllInstances, provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
-import { SessionID } from "../../src/session/schema"
-import { testEffect } from "../lib/effect"
+import { MessageID, SessionID } from "../../src/session/schema"
+import { Session } from "../../src/session/session"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 
@@ -455,5 +457,182 @@ lifecycle.live("pending question rejects on instance reload", () =>
     const exit = yield* Fiber.await(fiber)
     expect(Exit.isFailure(exit)).toBe(true)
     if (Exit.isFailure(exit)) expect(Cause.squash(exit.cause)).toBeInstanceOf(Question.RejectedError)
+  }),
+)
+
+const exact = testEffect(
+  LayerNode.compile(
+    LayerNode.group([Question.node, EventV2Bridge.node, Session.node, SessionProjector.node, CrossSpawnSpawner.node]),
+  ),
+)
+const exactFence = {
+  machineId: "question-test-owner",
+  authority: { kind: "execution", epoch: 0 },
+  deadlineMs: Number.MAX_SAFE_INTEGER,
+} as const
+const exactQuestions = [
+  { question: "What should run?", header: "Action", options: [{ label: "Build", description: "Build it" }] },
+  { question: "Any notes?", header: "Notes", options: [], custom: true },
+]
+
+const exactFixture = Effect.gen(function* () {
+  const previous = process.env.VIBETERM_MACHINE_ID
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+      else process.env.VIBETERM_MACHINE_ID = previous
+    }),
+  )
+  process.env.VIBETERM_MACHINE_ID = exactFence.machineId
+
+  const events = yield* EventV2Bridge.Service
+  const settled: { type: string; data: unknown }[] = []
+  const off = yield* events.listen((event) =>
+    Effect.sync(() => {
+      if (event.type === Question.Event.Replied.type || event.type === Question.Event.Rejected.type)
+        settled.push({ type: event.type, data: event.data })
+    }),
+  )
+  yield* Effect.addFinalizer(() => off)
+  return settled
+})
+
+const createQuestionOwner = Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  const session = yield* sessions.create()
+  yield* sessions.recordExecution(session.id)
+  return session.id
+})
+
+const startQuestion = (sessionID: SessionID, tool?: Question.Tool) =>
+  askEffect({ sessionID, questions: exactQuestions, tool }).pipe(Effect.forkScoped)
+
+exact.instance("exact reply delivers structured answers and leaves another request pending", () =>
+  Effect.gen(function* () {
+    const settled = yield* exactFixture
+    const question = yield* Question.Service
+    const sessionID = yield* createQuestionOwner
+    const tool = { messageID: MessageID.ascending(), callID: "call_exact" }
+    const target = yield* startQuestion(sessionID, tool)
+    const [pending] = yield* waitForPending(1)
+    yield* startQuestion(sessionID, tool)
+    const others = (yield* waitForPending(2)).filter((entry) => entry.id !== pending.id)
+
+    const answers = [["Build"], ["Keep the two lines\nseparate", "café"]]
+    const result = yield* question.settleExact({
+      requestID: pending.id,
+      sessionID,
+      expectedCallID: tool.callID,
+      fence: exactFence,
+      action: "reply",
+      answers,
+    })
+
+    expect(result).toEqual({ kind: "accepted" })
+    expect(yield* awaitWithTimeout(Fiber.join(target), "exact reply did not release the ask")).toEqual(answers)
+    expect(yield* question.list()).toEqual(others)
+    expect(settled).toEqual([
+      { type: Question.Event.Replied.type, data: { sessionID, requestID: pending.id, answers } },
+    ])
+  }),
+)
+
+exact.instance("exact reject publishes rejection and fails the captured ask", () =>
+  Effect.gen(function* () {
+    const settled = yield* exactFixture
+    const question = yield* Question.Service
+    const sessionID = yield* createQuestionOwner
+    const tool = { messageID: MessageID.ascending(), callID: "call_reject" }
+    const target = yield* startQuestion(sessionID, tool)
+    const [pending] = yield* waitForPending(1)
+
+    const result = yield* question.settleExact({
+      requestID: pending.id,
+      sessionID,
+      expectedCallID: tool.callID,
+      fence: exactFence,
+      action: "reject",
+    })
+
+    expect(result).toEqual({ kind: "accepted" })
+    const exit = yield* awaitWithTimeout(Fiber.await(target), "exact reject did not release the ask")
+    expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBeInstanceOf(Question.RejectedError)
+    expect(settled).toEqual([{ type: Question.Event.Rejected.type, data: { sessionID, requestID: pending.id } }])
+  }),
+)
+
+exact.instance("exact refusals leave both tool-backed and tool-less asks pending without events", () =>
+  Effect.gen(function* () {
+    const settled = yield* exactFixture
+    const question = yield* Question.Service
+    const sessionID = yield* createQuestionOwner
+    const otherSessionID = yield* createQuestionOwner
+    const tool = { messageID: MessageID.ascending(), callID: "call_target" }
+    yield* startQuestion(sessionID, tool)
+    const [pending] = yield* waitForPending(1)
+    yield* startQuestion(sessionID)
+    const before = yield* waitForPending(2)
+    const toolLess = before.find((entry) => entry.tool === undefined)
+    if (!toolLess) return yield* Effect.die(new Error("tool-less fixture did not ask"))
+    const input = {
+      requestID: pending.id,
+      sessionID,
+      expectedCallID: tool.callID,
+      fence: exactFence,
+      action: "reject",
+    } as const
+
+    const results = yield* Effect.all([
+      question.settleExact({ ...input, sessionID: otherSessionID }),
+      question.settleExact({ ...input, action: "reply", answers: [["Build"]], expectedCallID: "call_old" }),
+      question.settleExact({ ...input, requestID: QuestionID.ascending() }),
+      question.settleExact({ ...input, requestID: toolLess.id }),
+      question.settleExact({ ...input, fence: { ...exactFence, machineId: "another-machine" } }),
+      question.settleExact({ ...input, fence: { ...exactFence, deadlineMs: 0 } }),
+    ])
+
+    expect(results).toEqual([
+      { kind: "refused", code: "stale" },
+      { kind: "refused", code: "stale" },
+      { kind: "refused", code: "stale" },
+      { kind: "refused", code: "unverified" },
+      { kind: "refused", code: "wrong-home" },
+      { kind: "refused", code: "expired" },
+    ])
+    expect(yield* question.list()).toEqual(before)
+    expect(settled).toEqual([])
+  }),
+)
+
+exact.instance("racing exact reply and reject consume a request once", () =>
+  Effect.gen(function* () {
+    const settled = yield* exactFixture
+    const question = yield* Question.Service
+    const sessionID = yield* createQuestionOwner
+    const tool = { messageID: MessageID.ascending(), callID: "call_race" }
+    const target = yield* startQuestion(sessionID, tool)
+    const [pending] = yield* waitForPending(1)
+    const input = { requestID: pending.id, sessionID, expectedCallID: tool.callID, fence: exactFence }
+    const answers = [["Build"], []]
+
+    const [reply, reject] = yield* Effect.all(
+      [question.settleExact({ ...input, action: "reply", answers }), question.settleExact({ ...input, action: "reject" })],
+      { concurrency: 2 },
+    )
+
+    const exit = yield* awaitWithTimeout(Fiber.await(target), "the winning settlement did not release the ask")
+    if (reply.kind === "accepted") {
+      expect(reject).toEqual({ kind: "refused", code: "stale" })
+      expect(Exit.isSuccess(exit) && exit.value).toEqual(answers)
+      expect(settled).toEqual([
+        { type: Question.Event.Replied.type, data: { sessionID, requestID: pending.id, answers } },
+      ])
+    } else {
+      expect(reply).toEqual({ kind: "refused", code: "stale" })
+      expect(reject).toEqual({ kind: "accepted" })
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBeInstanceOf(Question.RejectedError)
+      expect(settled).toEqual([{ type: Question.Event.Rejected.type, data: { sessionID, requestID: pending.id } }])
+    }
+    expect(yield* question.list()).toEqual([])
   }),
 )

@@ -5,6 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
 import { AutoSwitchSchema } from "@/session/auto-switch-schema"
 import { CybersecPreservation } from "@/session/cybersec-preservation"
+import { ExactOwnerFence } from "@/session/exact-owner-fence"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
@@ -82,6 +83,23 @@ export const AbortQuery = Schema.Struct({
       "Who asked for the cancel, recorded as error.data.requester on the aborted assistant message: 'tui' (prompt interrupt), 'tui-revert' (undo/revert) or 'api' (default when omitted)",
   }),
 })
+const ExactAbortTarget = Schema.Struct({
+  ownerGeneration: Schema.NonEmptyString,
+  admissionID: Schema.NonEmptyString,
+  messageID: MessageID,
+})
+export const ExactAbortPayload = Schema.Struct({
+  version: Schema.Literal(1),
+  ...ExactAbortTarget.fields,
+  fence: ExactOwnerFence,
+})
+const ExactAbortResult = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("accepted") }),
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    code: Schema.Literals(["stale", "wrong-home", "expired", "unverified"]),
+  }),
+])
 export const StatusMap = Schema.Record(Schema.String, SessionStatus.Info)
 export const UpdatePayload = Schema.Struct({
   title: Schema.optional(Schema.String),
@@ -134,6 +152,7 @@ export const SessionPaths = {
   update: `${root}/:sessionID`,
   fork: `${root}/:sessionID/fork`,
   abort: `${root}/:sessionID/abort`,
+  exactAbort: `${root}/:sessionID/exact-abort`,
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
@@ -370,6 +389,31 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.abort",
             summary: "Abort session",
             description: "Abort an active session and stop any ongoing AI processing or command execution.",
+          }),
+        ),
+        HttpApiEndpoint.get("exactAbortTarget", SessionPaths.exactAbort, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: Schema.Struct({ version: Schema.Literal(1), target: Schema.NullOr(ExactAbortTarget) }),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.exactAbortTarget",
+            summary: "Read the process-local exact abort target",
+            description: "Returns the selected input's current admission, or null, without waking the session.",
+          }),
+        ),
+        HttpApiEndpoint.post("exactAbort", SessionPaths.exactAbort, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: ExactAbortPayload,
+          success: ExactAbortResult,
+          error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.exactAbort",
+            summary: "Abort only the named admission",
+            description: "Accepted means this exact turn was claimed for interruption, not that it has settled.",
           }),
         ),
         HttpApiEndpoint.post("init", SessionPaths.init, {

@@ -80,6 +80,7 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Runner } from "@/effect/runner"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -1490,11 +1491,14 @@ const layer = Layer.effect(
     }
     const runs = new Map<SessionID, Run>()
 
-    const tracked = (sessionID: SessionID, work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>) =>
+    const tracked = (
+      sessionID: SessionID,
+      work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
+    ) =>
       Effect.suspend(() => {
         const run: Run = { started: Date.now(), seen: new Set(), withdrawn: new Set() }
         runs.set(sessionID, run)
-        return work.pipe(
+        return work(run).pipe(
           Effect.ensuring(
             Effect.sync(() => {
               if (runs.get(sessionID) === run) runs.delete(sessionID)
@@ -1503,9 +1507,7 @@ const layer = Layer.effect(
         )
       })
 
-    const pickUp = (sessionID: SessionID, msgs: SessionV1.WithParts[]) => {
-      const run = runs.get(sessionID)
-      if (!run) return
+    const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
       for (const msg of msgs) if (msg.info.role === "user") run.seen.add(msg.info.id)
     }
 
@@ -2099,6 +2101,8 @@ const layer = Layer.effect(
      * running it, and an ended child turn would hand the parent a half-done answer as the task's result.
      */
     const waitForUnpause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+      const input = yield* Runner.CurrentInput
+      yield* input?.advance(true) ?? Effect.void
       if (!(yield* stopForPause(sessionID, pause))) return
       const signal = yield* Deferred.make<void>()
       waiting.set(sessionID, signal)
@@ -2438,17 +2442,19 @@ const layer = Layer.effect(
     })
 
     const runLoop = Effect.fn("SessionPrompt.run")(
-      function* (sessionID: SessionID) {
+      function* (sessionID: SessionID, run: Run) {
         const ctx = yield* InstanceState.context
+        const input = yield* Runner.CurrentInput
         let structured: unknown
         let step = 0
         let nextInput: MessageID | undefined
+        let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
-        const run = runs.get(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
 
         turnLoop: while (true) {
+          yield* input?.advance() ?? Effect.void
           yield* sessions.requireExecutionHome(sessionID)
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
@@ -2463,7 +2469,7 @@ const layer = Layer.effect(
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID)
-          if (!paused && !resume) pickUp(sessionID, msgs)
+          if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
           const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
@@ -2498,11 +2504,12 @@ const layer = Layer.effect(
             continue
           }
 
-          if (run && resume) {
+          if (resume) {
             const committed = yield* Deferred.await(resume.committed)
             if (run.resume !== resume) continue
             run.resume = undefined
             if (committed && resume.eligible.has(lastUser.id)) {
+              yield* input?.advance(true) ?? Effect.void
               yield* live
                 .guard(
                   sessionID,
@@ -2530,13 +2537,17 @@ const layer = Layer.effect(
             }
             continue
           }
+          const resumed = released !== undefined && released !== activeRelease
+          activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
+            if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
             if (outcome === "stop") break
             continue
           }
 
+          input?.select(lastUser.id, resumed)
           step++
           if (step === 1)
             yield* title({
@@ -3043,7 +3054,10 @@ const layer = Layer.effect(
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
           nextInput = undefined
-          if (released && releasedInput.get(sessionID) === released) releasedInput.delete(sessionID)
+          if (released && releasedInput.get(sessionID) === released) {
+            releasedInput.delete(sessionID)
+            activeRelease = undefined
+          }
           const { outcome, handle, sourceRequestChanged, projectionReason } = yield* runAttempt({
             agent: selectedAgent,
             model,
@@ -3330,7 +3344,8 @@ const layer = Layer.effect(
           continue
         }
 
-        if (run) run.drained = true
+        yield* input?.advance() ?? Effect.void
+        run.drained = true
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.
         yield* settleForPause(sessionID)
@@ -3374,7 +3389,7 @@ const layer = Layer.effect(
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, runLoop(sessionID).pipe(
+        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider), Effect.ensuring(processor.settle(sessionID)),
         )),
         again ?? (messageID ? unread(sessionID, messageID) : undefined),

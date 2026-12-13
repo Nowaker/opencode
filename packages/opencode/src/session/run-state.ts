@@ -1,10 +1,13 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Database } from "@opencode-ai/core/database/database"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
 import { ShellID } from "@/tool/shell/id"
+import type { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import { Effect, Latch, Layer, Scope, Context } from "effect"
+import type { SqlError } from "effect/unstable/sql/SqlError"
 import { Session } from "./session"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
@@ -13,10 +16,21 @@ import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
 import { AutoSwitch } from "./auto-switch"
 import type { MachineProvenance } from "./machine-provenance"
+import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
+
+type ExactAbortResult =
+  | { readonly kind: "accepted" }
+  | { readonly kind: "refused"; readonly code: "stale" | "wrong-home" | "expired" | "unverified" }
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
   readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  readonly exactTarget: (sessionID: SessionID) => Effect.Effect<Runner.ExactTarget | null>
+  readonly exactAbort: (
+    sessionID: SessionID,
+    target: Runner.ExactTarget,
+    fence: ExactOwnerFence,
+  ) => Effect.Effect<ExactAbortResult, EffectDrizzleQueryError | SqlError>
   readonly ensureRunning: (
     sessionID: SessionID,
     onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -39,6 +53,7 @@ const layer = Layer.effect(
     const background = yield* BackgroundJob.Service
     const status = yield* SessionStatus.Service
     const sessions = yield* Session.Service
+    const database = yield* Database.Service
 
     const state = yield* InstanceState.make(
       Effect.fn("SessionRunState.state")(function* (ctx) {
@@ -126,6 +141,50 @@ const layer = Layer.effect(
       Effect.uninterruptible,
     )
 
+    const exactTarget = Effect.fn("SessionRunState.exactTarget")(function* (sessionID: SessionID) {
+      if (!(yield* InstanceState.has(state))) return null
+      return yield* InstanceState.use(state, (data) =>
+        data.disposal.metadata ? null : (data.runners.get(sessionID)?.runner.exactTarget() ?? null),
+      )
+    })
+
+    const exactAbort: Interface["exactAbort"] = Effect.fn("SessionRunState.exactAbort")(
+      function* (sessionID, target, fence) {
+        const data = yield* InstanceState.get(state)
+        return yield* Effect.suspend(() => {
+          let reserved: Runner.ClaimedRun | null = null
+          const claim = claimExactOwner(database.db, sessionID, fence, (checkDeadline) =>
+            Effect.sync(() => {
+              const entry = data.disposal.metadata ? undefined : data.runners.get(sessionID)
+              if (!entry) return { kind: "claimed", value: null } as const
+              const abort = entry.abort
+              const result = entry.runner.claimExact(target, checkDeadline, () => {
+                abort.metadata ??= { cause: "cancel", requester: "api" }
+              })
+              if (result.kind === "claimed") reserved = result.value
+              return result
+            }),
+          )
+          return claim.pipe(
+            // A read-only reservation can fail to finalize after the local CAS. Dispatch its captured fiber
+            // outside SQLite on every exit; a post-claim error is unknown to the caller, not a safe retry.
+            Effect.ensuring(Effect.sync(() => reserved?.())),
+            Effect.map((claim): ExactAbortResult => {
+              if (claim.kind !== "claimed") return { kind: "refused", code: claim.kind }
+              if (!claim.value) return { kind: "refused", code: "stale" }
+              return { kind: "accepted" }
+            }),
+            Effect.catch((error) => {
+              if (reserved) return Effect.fail(error)
+              return Effect.logWarning("exact abort could not verify session authority", { sessionID, error }).pipe(
+                Effect.as({ kind: "refused", code: "unverified" } as const),
+              )
+            }),
+          )
+        })
+      },
+    )
+
     const ensureRunning = Effect.fn("SessionRunState.ensureRunning")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -156,6 +215,8 @@ const layer = Layer.effect(
     return Service.of({
       assertNotBusy,
       cancel,
+      exactTarget,
+      exactAbort,
       ensureRunning: (...args) => OwnerQuiescence.activity(ensureRunning(...args)).pipe(OwnerQuiescence.subject(args[0])),
       startShell: (...args) => OwnerQuiescence.activity(startShell(...args)).pipe(OwnerQuiescence.subject(args[0])),
     })
@@ -203,6 +264,6 @@ function busyError(sessionID: SessionID) {
   return new Session.BusyError({ sessionID })
 }
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, SessionStatus.node, Session.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node] })
 
 export * as SessionRunState from "./run-state"
