@@ -2089,7 +2089,9 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
           <text marginTop={1} fg={theme.textMuted}>
             <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
               {" "}
-              {props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
+              {props.entry.state === "readback-exhausted"
+                ? "ACCEPTED · TRANSCRIPT NOT LOADED"
+                : props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
             </span>
           </text>
         </box>

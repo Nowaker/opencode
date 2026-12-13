@@ -204,17 +204,17 @@ export const {
       touchPromptRead(sessionID, messageID, partID)
     }
 
-    function upsertMessage(info: Message) {
+    function upsertMessage(info: Message): "visible" | "paged-out" | "unplaced" {
       touchMessage(info.sessionID, info.id)
       const messages = store.message[info.sessionID]
       if (!messages) {
         setStore("message", info.sessionID, [info])
-        return
+        return "visible"
       }
       const found = findPosition(messages, (message) => compareMessage(message, info))
       if (found.found) {
         setStore("message", info.sessionID, found.index, reconcile(info))
-        return
+        return "visible"
       }
       const sessionID = info.sessionID
       // A prompt sent again with the same message ID is stored again with a new creation time, so it moves
@@ -235,7 +235,10 @@ export const {
       const result = stale === -1 ? found : findPosition(store.message[sessionID], (message) => compareMessage(message, info))
       const hidden = hiddenOf(sessionID)
       // An update to a message inside the gap must not pull it back into view.
-      if (hidden.count > 0 && result.index === hidden.head) return
+      if (hidden.count > 0 && result.index === hidden.head) {
+        // Without a recent row bounding the gap, this may be a new message rather than hidden history.
+        return store.message[sessionID][hidden.head] ? "paged-out" : "unplaced"
+      }
       setStore(
         "message",
         sessionID,
@@ -264,7 +267,9 @@ export const {
           )
           setStore("hidden", sessionID, { head, count: hidden.count + 1, limit: hidden.limit })
         })
+        if (oldest.id === info.id) return "paged-out"
       }
+      return "visible"
     }
 
     function upsertPart(part: Part) {
@@ -812,9 +817,11 @@ export const {
               // An updated part already in sync wins; a touched part absent from sync cannot be restored by this GET.
               if (read.parts.has(textPartID) && !known.some((part) => isPromptText(part, textPartID)))
                 return { type: "error", message: "Prompt changed during readback" } as const
-              batch(() => {
-                if (!store.message[sessionID]?.some((item) => item.id === messageID)) upsertMessage(message.info)
-                if (!store.message[sessionID]?.some((item) => item.id === messageID)) return
+              return batch(() => {
+                const placement = store.message[sessionID]?.some((item) => item.id === messageID)
+                  ? "visible" : upsertMessage(message.info)
+                if (placement === "paged-out") return { type: "paged-out" } as const
+                if (placement === "unplaced") return { type: "stored" } as const
                 for (const part of parts) {
                   if (read.parts.has(part.id)) continue
                   if (known.some((item) => item.id === part.id && (part.id !== textPartID || isPromptText(item, textPartID))))
@@ -822,8 +829,10 @@ export const {
                   hydratingSessions.get(sessionID)?.parts.add(part.id)
                   upsertPart(part)
                 }
+                return {
+                  type: store.part[messageID]?.some((part) => isPromptText(part, textPartID)) ? "visible" : "stored",
+                } as const
               })
-              return { type: "found", partIDs: parts.map((part) => part.id) } as const
             }
             return { type: "found", partIDs: parts.filter((part) => part.id !== textPartID).map((part) => part.id) } as const
           } catch (error) {

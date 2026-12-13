@@ -42,7 +42,7 @@ export type Admission<Body> = {
   time: { created: number }
   prompt: PromptInfo
   body: Body
-  state: "sending" | "checking" | "unknown" | "confirmed" | "rejected"
+  state: "sending" | "checking" | "unknown" | "confirmed" | "readback-exhausted" | "rejected"
   slow: boolean
   error?: string
   archive?: SessionArchive.Details
@@ -68,6 +68,7 @@ export type AdmissionSend =
 
 export type AdmissionLookup =
   | { type: "found"; partIDs: string[] }
+  | { type: "visible" | "paged-out" | "stored" }
   | { type: "missing" }
   | { type: "superseded" }
   | { type: "error"; message: string }
@@ -124,12 +125,11 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     })
     watch(messageID, 0)
     const result = await io.send(entry.body)
-    if (find(messageID) !== entry) return
+    // A readback while the request was open may already have proven it stored; its late answer then changes nothing.
+    if (find(messageID) !== entry || entry.state !== "sending") return
     if (result.type === "ok") {
       if (entry.delivery) return remove(messageID)
-      update(messageID, { state: "confirmed", slow: false, error: undefined })
-      await readback(messageID, 0, startChain(messageID))
-      return
+      return confirm(messageID)
     }
     // Both refusals are the server's final answer, so the message is not looked up. A delivery's sender finds it
     // missing by ID and reports it.
@@ -149,6 +149,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     const found = await lookup(entry)
     if (find(messageID) !== entry) return
     if (settled(entry, found)) return remove(messageID)
+    if (found.type === "stored") return confirm(messageID, false)
     if (entry.delivery) return remove(messageID)
     if (found.type === "found")
       return update(messageID, { state: "rejected", error: `${cause.message} (only partly saved)`, partial: true })
@@ -158,7 +159,8 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   }
 
   function settled(entry: Admission<Body>, found: AdmissionLookup) {
-    return found.type === "superseded" || (found.type === "found" && found.partIDs.includes(entry.textPartID))
+    return found.type === "visible" || found.type === "paged-out" || found.type === "superseded" ||
+      (found.type === "found" && found.partIDs.includes(entry.textPartID))
   }
 
   function startChain(messageID: string) {
@@ -168,16 +170,28 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   }
 
   function watch(messageID: string, count: number, chain = startChain(messageID)) {
-    if (find(messageID)?.state !== "confirmed" && count >= (io.pollLimit ?? 24)) return
+    if (count >= (io.pollLimit ?? 24)) {
+      chains.delete(messageID)
+      if (find(messageID)?.state === "confirmed") update(messageID, { state: "readback-exhausted" })
+      return
+    }
     later(io.pollMs ?? 5000, () => void readback(messageID, count, chain))
+  }
+
+  function confirm(messageID: string, readNow = true) {
+    update(messageID, { state: "confirmed", slow: false, error: undefined })
+    if (readNow) return readback(messageID, 0, startChain(messageID))
+    watch(messageID, 0)
   }
 
   async function readback(messageID: string, count: number, chain: number) {
     const entry = find(messageID)
-    if (chains.get(messageID) !== chain || !entry || entry.state === "checking" || entry.state === "rejected") return
+    if (chains.get(messageID) !== chain || !entry) return
+    if (entry.state !== "sending" && entry.state !== "unknown" && entry.state !== "confirmed") return
     const found = await lookup(entry)
     if (chains.get(messageID) !== chain || find(messageID) !== entry) return
     if (settled(entry, found)) return remove(messageID)
+    if (found.type === "stored" && entry.state !== "confirmed") return confirm(messageID, false)
     watch(messageID, count + 1, chain)
   }
 
@@ -205,6 +219,10 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     acknowledge(messageID: string, partID: string) {
       if (find(messageID)?.textPartID === partID) remove(messageID)
     },
+    retireSession(sessionID: string) {
+      for (const entry of store.entries) if (entry.sessionID === sessionID) chains.delete(entry.messageID)
+      setStore("entries", (entries) => entries.filter((entry) => entry.sessionID !== sessionID))
+    },
     /** Look the submission up by ID, and send it again with the same IDs only if it is not there. */
     async resend(messageID: string) {
       const entry = find(messageID)
@@ -213,13 +231,14 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       const found = await lookup(entry)
       if (find(messageID) !== entry) return
       if (settled(entry, found)) return remove(messageID)
+      if (found.type === "stored") return confirm(messageID, false)
       if (found.type === "error") return update(messageID, { state: "unknown", error: found.message })
       await attempt(messageID)
     },
     /** Stop tracking a submission and hand its draft back. */
     release(messageID: string) {
       const entry = find(messageID)
-      if (!entry) return
+      if (entry?.state !== "unknown" && entry?.state !== "rejected") return
       const prompt = structuredClone(unwrap(entry.prompt))
       remove(messageID)
       return prompt
@@ -289,6 +308,7 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       const entry = admission.entries(properties.sessionID).find((item) => !item.delivery && item.messageID === properties.messageID)
       if (entry) admission.acknowledge(entry.messageID, properties.partID)
     }))
+    onCleanup(event.on("session.deleted", ({ properties }) => admission.retireSession(properties.info.id)))
     return admission
   },
 })
