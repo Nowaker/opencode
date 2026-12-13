@@ -1,6 +1,6 @@
-import { mock, spyOn } from "bun:test"
+import { mock } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
-import type { Event } from "@opencode-ai/sdk/v2"
+import type { Event, GlobalEvent } from "@opencode-ai/sdk/v2"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -9,7 +9,7 @@ import { createTuiResolvedConfig } from "./tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./tui-sdk"
 
 export const sessionID = "ses_prompt_footer"
-const session = {
+export const session = {
   id: sessionID,
   title: "Prompt footer",
   slug: sessionID,
@@ -24,8 +24,15 @@ const model = { providerID: "test", modelID: "model" }
 export const SLOW_SUBMIT_MS = 400
 /** How long an accepted prompt whose exact readback failed waits before reading it again. */
 export const READBACK_RETRY_MS = 5_000
-// Timers at least this long wait for `advance`; shorter ones (render frames, spinners, the SDK's 100 ms event batch,
-// the home screen's 50 ms navigation) stay real, and none of them decides what happens to a submitted prompt.
+/** How many exact readbacks an accepted prompt gets, the first one included, before it stops reading. */
+export const READBACK_LIMIT = 24
+/** How long the SDK waits before it attaches again after its event stream first ends. */
+export const SSE_RETRY_MS = 1_000
+// While a test body runs, no timer fires on elapsed time. Timers at least HELD_FROM_MS long wait for `advance`. Timers
+// from GATED_FROM_MS (the home screen's 50 ms navigation, scroll settling) and the SDK's event batch, whatever its
+// delay, fire only when the rig waits on the app. Shorter ones (render frames) stay real; none of them decides what
+// happens to a submitted prompt.
+const GATED_FROM_MS = 50
 const HELD_FROM_MS = 300
 
 export type Sent = { messageID: string; parts: { id?: string; type: string; text?: string; synthetic?: boolean }[] }
@@ -59,17 +66,25 @@ export type Held = {
 }
 export type HeldPrompt = Held & { sent: Sent }
 export type HeldRead = Held & { messageID: string }
-type MessageEvent = Extract<
+type Pushed = Extract<
   Event,
-  { type: "message.updated" | "message.removed" | "message.part.updated" | "message.part.removed" }
+  {
+    type:
+      | "message.updated"
+      | "message.removed"
+      | "message.part.updated"
+      | "message.part.removed"
+      | "session.deleted"
+      | "session.status"
+  }
 >
 
 export type Rig = {
   api: TuiPluginApi
   /** Renders until the frame stops changing and returns it. */
   show(): Promise<string>
-  /** Resolves once the app has handled the event. */
-  emit(payload: MessageEvent): Promise<void>
+  /** Publishes the event (over the HTTP event stream with `sse`) and resolves once the app has handled it. */
+  emit(payload: Pushed): Promise<void>
   /** Fires the held timers due within `ms` and lets what they started run up to its next request. */
   advance(ms: number): Promise<void>
   submit(text: string): void
@@ -79,18 +94,26 @@ export type Rig = {
   read(): Promise<HeldRead>
   /** The next session history load, held; only with `hydrate`. */
   history(): Promise<Held>
+  /** With `sse`: the server ends the open event stream; resolves once the SDK is waiting to attach again. */
+  disconnect(): Promise<void>
+  /** With `sse`: resolves once the next `/global/event` request has attached a fresh, empty stream. */
+  attached(): Promise<void>
   prompts: Sent[]
   lookups: string[]
+  /** Every `/global/event` request, with `sse`. */
+  streams: URL[]
 }
 
 // Runs the TUI in a session whose turn is running, or on the home screen with `home`. Every prompt POST, exact
-// readback and, with `hydrate`, history load waits for the test to answer it.
+// readback and, with `hydrate`, history load waits for the test to answer it. With `sse` no event source is injected:
+// the SDK subscribes to `/global/event` itself and the fake server streams events over that response.
 export async function whileRunning(
   options: {
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
     hydrate?: boolean
     height?: number
+    sse?: boolean
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -102,10 +125,31 @@ export async function whileRunning(
   const events = createEventSource()
   const prompts: Sent[] = []
   const lookups: string[] = []
+  const streams: URL[] = []
   const posts = queue<HeldPrompt>()
   const reads = queue<HeldRead>()
   const loads = queue<Held>()
+  const attaches = queue<URL>()
+  const live = { stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined }
   const calls = createFetch(async (url, request) => {
+    if (options.sse && url.pathname === "/global/event") {
+      streams.push(url)
+      attaches.put(url)
+      // Each attach starts empty: nothing published while no stream was open is replayed.
+      const own = { stream: undefined as ReadableStreamDefaultController<Uint8Array> | undefined }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            own.stream = controller
+            live.stream = controller
+          },
+          cancel() {
+            if (live.stream === own.stream) live.stream = undefined
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      )
+    }
     if (url.pathname === "/session") return json(request.method === "POST" ? session : [session])
     if (url.pathname === "/session/status") return json({ [sessionID]: { type: "busy" } })
     if (url.pathname === `/session/${sessionID}`) return json(session)
@@ -147,6 +191,12 @@ export async function whileRunning(
         default: { [model.providerID]: model.modelID },
       })
   })
+  const publish = (payload: Pushed) => {
+    const event: GlobalEvent = { directory, project: "proj_test", payload }
+    if (!options.sse) return events.emit(event)
+    if (!live.stream) throw new Error("no event stream is attached")
+    live.stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+  }
   const started = Promise.withResolvers<TuiPluginApi>()
   const { run } = await import("../../src/app")
   const show = async (passes = 8): Promise<string> => {
@@ -156,6 +206,24 @@ export async function whileRunning(
     const after = setup.captureCharFrame()
     return before === after || passes === 0 ? after : show(passes - 1)
   }
+  // Installed before the app starts, so the SDK's event batch keeps this clock's timer functions.
+  using timers = controlTimers()
+  // Turns the host loop, firing the gated timers and event batches due at each turn, until `done` settles.
+  const until = async <T>(done: Promise<T>, what: string): Promise<T> => {
+    const state = { settled: false }
+    const watched = done.finally(() => {
+      state.settled = true
+    })
+    const spin = async (turns: number): Promise<void> => {
+      if (state.settled) return
+      if (turns === 0) throw new Error(`${what} never happened`)
+      timers.pump()
+      await turn()
+      return spin(turns - 1)
+    }
+    await spin(1_000)
+    return watched
+  }
 
   try {
     const task = Effect.runPromise(
@@ -164,7 +232,7 @@ export async function whileRunning(
         directory,
         config: createTuiResolvedConfig({ plugin_enabled: {}, ...options.config }),
         fetch: calls.fetch,
-        events: events.source,
+        events: options.sse ? undefined : events.source,
         args: options.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
@@ -200,7 +268,8 @@ export async function whileRunning(
       return ready(turns - 1)
     }
     await ready(1_000)
-    using timers = controlTimers()
+    if (options.sse) await until(attaches.take(), "the SDK's event stream to attach")
+    timers.hold()
     try {
       await body({
         api,
@@ -209,16 +278,17 @@ export async function whileRunning(
           // The app's own handlers subscribed first, so they have run when this one sees the event.
           const handled = new Promise<void>((resolve) => {
             const off = api.event.on(payload.type, (event) => {
-              if (event !== payload) return
+              if (event !== payload && !(options.sse && sameEvent(event, payload))) return
               off()
               resolve()
             })
           })
-          events.emit({ directory, project: "proj_test", payload })
-          return handled
+          publish(payload)
+          return until(handled, `the app to handle ${payload.type} ${payload.id}`)
         },
         async advance(ms) {
           timers.advance(ms)
+          timers.pump()
           await turn()
         },
         submit(text) {
@@ -232,13 +302,27 @@ export async function whileRunning(
           })
           if (submitted.status !== "submitted") throw new Error(`the composer refused "${text}": ${submitted.status}`)
         },
-        post: posts.take,
-        read: reads.take,
-        history: loads.take,
+        async disconnect() {
+          const stream = live.stream
+          if (!stream) throw new Error("no event stream is attached")
+          // The SDK reads the end of its stream, then waits its first backoff before attaching again.
+          const waiting = timers.armed(SSE_RETRY_MS)
+          live.stream = undefined
+          stream.close()
+          await until(waiting, "the SDK to wait before attaching its event stream again")
+        },
+        async attached() {
+          await until(attaches.take(), "the SDK to attach its event stream again")
+        },
+        post: () => until(posts.take(), "a prompt POST"),
+        read: () => until(reads.take(), "an exact readback"),
+        history: () => until(loads.take(), "a history load"),
         prompts,
         lookups,
+        streams,
       })
     } finally {
+      timers.release()
       api.keymap.dispatchCommand("app.exit")
       await task
     }
@@ -247,6 +331,10 @@ export async function whileRunning(
     mock.restore()
   }
 }
+
+// An event read from the HTTP stream is parsed from JSON, so it is a copy of the published payload, never the object.
+const sameEvent = (event: unknown, payload: Pushed) =>
+  typeof event === "object" && event !== null && "id" in event && event.id === payload.id
 
 // Every promise continuation already queued runs before the host's next macrotask.
 const turn = () => new Promise((resolve) => setImmediate(resolve))
@@ -291,28 +379,51 @@ function queue<Item>() {
   }
 }
 
-// Holds the timers armed while a test body runs that are at least HELD_FROM_MS long, so prompt deadlines fire only
-// when the test advances this clock, in due order, each timer they arm included.
+type Timer = { handle: ReturnType<typeof setTimeout>; delay: number; due: number; run: () => void }
+
+// The test's clock. It is installed before the app starts because the SDK's event batch keeps the setTimeout and
+// clearTimeout it finds when it initializes; `hold` then installs the gate every later global lookup reaches. Through
+// startup both pass every timer to the real clock. While the body runs, held timers fire on `advance` in due order (the
+// ones they arm included), and gated timers, which include every short timer the event batch arms, fire on `pump`.
+// The batch itself reads the real Date.now, so a pushed event either flushes at once or arms a gated timer; either way
+// it reaches the app by the end of the next pump. From `release` (app exit) gated timers run on the real clock again.
 function controlTimers() {
   const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout }
-  const held = new Map<unknown, { handle: ReturnType<typeof setTimeout>; due: number; run: () => void }>()
+  const phase = { current: "startup" as "startup" | "body" | "exit" }
   const clock = { now: 0 }
-  const set = spyOn(globalThis, "setTimeout").mockImplementation(
+  const gated = new Map<unknown, Timer>()
+  const held = new Map<unknown, Timer>()
+  const waits = new Set<{ delay: number; resolve: () => void }>()
+  // Timers shorter than `floor` run on the real clock; the event batch's timer functions gate every delay.
+  const lane = (floor: number) => (delay: number) => {
+    if (phase.current === "startup") return undefined
+    if (delay >= HELD_FROM_MS) return held
+    if (phase.current === "body" && delay >= floor) return gated
+    return undefined
+  }
+  const timer = (choose: (delay: number) => Map<unknown, Timer> | undefined) =>
     Object.assign((...args: Parameters<typeof setTimeout>) => {
       const [handler, delay = 0, ...rest] = args
-      if (typeof handler !== "function" || delay < HELD_FROM_MS) return real.set(...args)
+      if (typeof handler !== "function") return real.set(...args)
+      const target = choose(delay)
+      if (!target) return real.set(...args)
       // A real timer that never fires stands in as the handle, so clearTimeout, unref and refresh work on it as usual.
       const handle = real.set(() => {}, 2_147_483_647)
-      held.set(handle, { handle, due: clock.now + delay, run: () => handler(...rest) })
+      target.set(handle, { handle, delay, due: clock.now + delay, run: () => handler(...rest) })
+      if (target === held)
+        waits.forEach((wait) => {
+          if (wait.delay !== delay) return
+          waits.delete(wait)
+          wait.resolve()
+        })
       return handle
-    }, real.set),
-  )
-  const clear = spyOn(globalThis, "clearTimeout").mockImplementation(
-    Object.assign((...args: Parameters<typeof clearTimeout>) => {
-      held.delete(args[0])
-      real.clear(...args)
-    }, real.clear),
-  )
+    }, real.set)
+  const clear = Object.assign((...args: Parameters<typeof clearTimeout>) => {
+    gated.delete(args[0])
+    held.delete(args[0])
+    real.clear(...args)
+  }, real.clear)
+  Object.assign(globalThis, { setTimeout: timer(lane(0)), clearTimeout: clear })
   const fire = (until: number) => {
     const next = [...held.values()].filter((timer) => timer.due <= until).sort((a, b) => a.due - b.due)[0]
     if (!next) return
@@ -322,17 +433,46 @@ function controlTimers() {
     next.run()
     fire(until)
   }
+  const drop = (pending: Map<unknown, Timer>) => {
+    pending.forEach((timer) => real.clear(timer.handle))
+    pending.clear()
+  }
   return {
+    /** From here on the body runs: global lookups reach the gate, and the event batch's timers wait for `pump`. */
+    hold() {
+      phase.current = "body"
+      Object.assign(globalThis, { setTimeout: timer(lane(GATED_FROM_MS)) })
+    },
+    /** Fires the gated timers armed so far, shortest first; the ones they arm wait for the next pump. */
+    pump() {
+      if (phase.current !== "body") return
+      ;[...gated.values()]
+        .sort((a, b) => a.delay - b.delay)
+        .forEach((timer) => {
+          if (!gated.delete(timer.handle)) return
+          real.clear(timer.handle)
+          timer.run()
+        })
+    },
     advance(ms: number) {
       const until = clock.now + ms
       fire(until)
       clock.now = until
     },
+    /** Resolves once a held timer of exactly `delay` is armed. */
+    armed(delay: number) {
+      const armed = Promise.withResolvers<void>()
+      waits.add({ delay, resolve: armed.resolve })
+      return armed.promise
+    },
+    release() {
+      phase.current = "exit"
+      drop(gated)
+    },
     [Symbol.dispose]() {
-      set.mockRestore()
-      clear.mockRestore()
-      for (const timer of held.values()) real.clear(timer.handle)
-      held.clear()
+      Object.assign(globalThis, { setTimeout: real.set, clearTimeout: real.clear })
+      drop(gated)
+      drop(held)
     },
   }
 }
