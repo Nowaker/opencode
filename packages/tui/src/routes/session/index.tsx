@@ -20,7 +20,7 @@ import path from "node:path"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
 import { useProject } from "../../context/project"
-import { useSync, type HiddenEdge } from "../../context/sync"
+import { compareMessage, useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
 import { HistoryErrorRow } from "./history-error"
 import { BashBackgroundAction } from "./bash-background-action"
@@ -381,19 +381,27 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     })
   })
 
-  // A prompt the composer submitted shows at the end of the transcript until its stored row can draw it, which
-  // takes the message and its submitted text part both synced: a bare message event draws nothing yet. A delivery
-  // is its sender's, and a rejected prompt goes back to the composer.
   const admission = usePromptAdmission()
-  const submitting = createMemo(() =>
-    admission.entries(route.sessionID).filter((entry) => {
-      if (entry.delivery || entry.state === "rejected") return false
-      const stored = (sync.data.part[entry.messageID] ?? []).some(
-        (part) => part.id === entry.textPartID && part.type === "text" && part.text,
-      )
-      return !stored || !messages().some((message) => message.id === entry.messageID)
-    }),
-  )
+  const submitting = createMemo(() => {
+    const entries = admission.entries(route.sessionID).filter((entry) => !entry.delivery && entry.state !== "rejected")
+    const positions = new Map<string | undefined, SubmittingEntry[]>()
+    const pending = new Set(entries.map((entry) => entry.messageID))
+    if (!entries.length) return { positions, pending }
+    const byID = new Map(messages().map((message) => [message.id, message]))
+    const position = (entry: SubmittingEntry) => byID.get(entry.messageID) ?? { id: entry.messageID, time: entry.time }
+    const visible = messagesBeforeRevert()
+    for (const entry of entries) {
+      const message = byID.get(entry.messageID)
+      if (message && !visible.includes(message)) continue
+      const key = position(entry)
+      const before = message ?? visible.find((item) => compareMessage(key, item) < 0)
+      const group = positions.get(before?.id)
+      if (group) group.push(entry)
+      if (!group) positions.set(before?.id, [entry])
+    }
+    for (const group of positions.values()) group.sort((a, b) => compareMessage(position(a), position(b)))
+    return { positions, pending }
+  })
 
   const lastAssistant = createMemo(() => {
     return messages().findLast((x) => x.role === "assistant")
@@ -1741,6 +1749,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                       <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
                         {(activity) => <ApprovedActionRow activity={activity()} />}
                       </Show>
+                      <For each={submitting().positions.get(message.id)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
                       <Switch>
                         <Match when={message.id === revert()?.messageID}>
                           {(function () {
@@ -1860,7 +1869,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                         >
                           <></>
                         </Match>
-                        <Match when={message.role === "user"}>
+                        <Match when={message.role === "user" && !submitting().pending.has(message.id)}>
                           <UserMessage
                             index={index()}
                             onMouseUp={(event) => {
@@ -1919,7 +1928,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                 <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
                   {(activity) => <ApprovedActionRow activity={activity()} />}
                 </Show>
-                <For each={submitting()}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
+                <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
               </scrollbox>
               <box flexShrink={0}>
                 <Show when={permissions().length > 0}>
@@ -2039,7 +2048,9 @@ function ApprovedActionRow(props: { activity: ApprovedActionActivity }) {
 
 // Drawn like the stored row it becomes, from what was sent rather than the composer's current text. It has no id
 // and no click action, so navigation, message actions and exports never see it.
-function SubmittingPrompt(props: { entry: ReturnType<ReturnType<typeof usePromptAdmission>["entries"]>[number] }) {
+type SubmittingEntry = ReturnType<ReturnType<typeof usePromptAdmission>["entries"]>[number]
+
+function SubmittingPrompt(props: { entry: SubmittingEntry }) {
   const ctx = use()
   const local = useLocal()
   const { theme } = useTheme()
@@ -2078,7 +2089,7 @@ function SubmittingPrompt(props: { entry: ReturnType<ReturnType<typeof usePrompt
           <text marginTop={1} fg={theme.textMuted}>
             <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
               {" "}
-              {props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
+              {props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
             </span>
           </text>
         </box>

@@ -1,10 +1,9 @@
 import { createStore, produce, unwrap } from "solid-js/store"
-import { onCleanup } from "solid-js"
+import { createComputed, onCleanup, untrack } from "solid-js"
 import { createSimpleContext } from "../context/helper"
 import { useSDK } from "../context/sdk"
 import { useEvent } from "../context/event"
-import { useSync } from "../context/sync"
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import { isPromptText, useSync } from "../context/sync"
 import { errorMessage } from "../util/error"
 import type { PromptInfo } from "./history"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
@@ -20,10 +19,10 @@ import type { TuiComposerAdmissionRequest } from "@opencode-ai/plugin/tui"
  * Every submission carries a client-generated message ID, and its leading text
  * parts carry client-generated part IDs. The server upserts messages and parts
  * by ID, so sending the same submission twice stores it once. Admission is
- * acknowledged by the message's text part arriving over the event stream, or
- * by finding it with a lookup by ID; the prompt request itself only returns
- * when the whole turn ends. A lookup that finds it enters the stored message
- * into the transcript, in case its events were missed.
+ * visible when sync has both the message and its exact text part, whether from
+ * events, history, or a read by ID. A successful POST (which may wait for the
+ * whole turn) confirms admission even if the row is still missing. In that
+ * case only the read is retried; the accepted prompt is not resendable.
  *
  * When the request fails, the message is looked up by ID before anything else:
  *  - found with its text part: it was stored, so the error is not a send
@@ -40,9 +39,10 @@ export type Admission<Body> = {
   messageID: string
   sessionID: string
   textPartID: string
+  time: { created: number }
   prompt: PromptInfo
   body: Body
-  state: "sending" | "checking" | "unknown" | "rejected"
+  state: "sending" | "checking" | "unknown" | "confirmed" | "rejected"
   slow: boolean
   error?: string
   archive?: SessionArchive.Details
@@ -69,11 +69,12 @@ export type AdmissionSend =
 export type AdmissionLookup =
   | { type: "found"; partIDs: string[] }
   | { type: "missing" }
+  | { type: "superseded" }
   | { type: "error"; message: string }
 
 export type AdmissionIO<Body> = {
   send(body: Body): Promise<AdmissionSend>
-  lookup(sessionID: string, messageID: string): Promise<AdmissionLookup>
+  lookup(sessionID: string, messageID: string, entry: Admission<Body>): Promise<AdmissionLookup>
   pollMs?: number
   pollLimit?: number
   slowMs?: number
@@ -84,6 +85,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   const timers = new Set<ReturnType<typeof setTimeout>>()
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
+  const reads = new Map<Admission<Body>, Promise<AdmissionLookup>>()
+  let generation = 0
+  let disposed = false
 
   const find = (messageID: string) => store.entries.find((entry) => entry.messageID === messageID)
   const update = (messageID: string, patch: Partial<Admission<Body>>) =>
@@ -93,11 +97,22 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     setStore("entries", (entries) => entries.filter((entry) => entry.messageID !== messageID))
   }
   const later = (ms: number, fn: () => void) => {
+    if (disposed) return
     const timer = setTimeout(() => {
       timers.delete(timer)
       fn()
     }, ms)
     timers.add(timer)
+  }
+
+  function lookup(entry: Admission<Body>) {
+    const current = reads.get(entry)
+    if (current) return current
+    const pending = io.lookup(entry.sessionID, entry.messageID, entry).finally(() => {
+      reads.delete(entry)
+    })
+    reads.set(entry, pending)
+    return pending
   }
 
   async function attempt(messageID: string) {
@@ -109,8 +124,13 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     })
     watch(messageID, 0)
     const result = await io.send(entry.body)
-    if (!find(messageID)) return
-    if (result.type === "ok") return remove(messageID)
+    if (find(messageID) !== entry) return
+    if (result.type === "ok") {
+      if (entry.delivery) return remove(messageID)
+      update(messageID, { state: "confirmed", slow: false, error: undefined })
+      await readback(messageID, 0, startChain(messageID))
+      return
+    }
     // Both refusals are the server's final answer, so the message is not looked up. A delivery's sender finds it
     // missing by ID and reports it.
     if (result.type === "rejected" && (result.archive || result.divergence)) {
@@ -126,9 +146,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     const entry = find(messageID)
     if (!entry) return
     update(messageID, { state: "checking", error: cause.message })
-    const found = await io.lookup(entry.sessionID, messageID)
-    if (!find(messageID)) return
-    if (found.type === "found" && found.partIDs.includes(entry.textPartID)) return remove(messageID)
+    const found = await lookup(entry)
+    if (find(messageID) !== entry) return
+    if (settled(entry, found)) return remove(messageID)
     if (entry.delivery) return remove(messageID)
     if (found.type === "found")
       return update(messageID, { state: "rejected", error: `${cause.message} (only partly saved)`, partial: true })
@@ -137,24 +157,35 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     watch(messageID, 0)
   }
 
-  // Looks a pending submission up by ID now and then. While it is sending this
-  // covers a missed event; once it is unknown, the server can still store it
-  // for as long as its database write keeps retrying.
-  function watch(messageID: string, count: number, chain = (chains.get(messageID) ?? 0) + 1) {
-    chains.set(messageID, chain)
-    if (count >= (io.pollLimit ?? 24)) return
-    later(io.pollMs ?? 5000, async () => {
-      const current = () => chains.get(messageID) === chain && find(messageID)
-      const entry = current()
-      if (!entry || (entry.state !== "unknown" && entry.state !== "sending")) return
-      const found = await io.lookup(entry.sessionID, messageID)
-      if (!current()) return
-      if (found.type === "found" && found.partIDs.includes(entry.textPartID)) return remove(messageID)
-      watch(messageID, count + 1, chain)
-    })
+  function settled(entry: Admission<Body>, found: AdmissionLookup) {
+    return found.type === "superseded" || (found.type === "found" && found.partIDs.includes(entry.textPartID))
   }
 
-  onCleanup(() => timers.forEach((timer) => clearTimeout(timer)))
+  function startChain(messageID: string) {
+    const chain = ++generation
+    chains.set(messageID, chain)
+    return chain
+  }
+
+  function watch(messageID: string, count: number, chain = startChain(messageID)) {
+    if (find(messageID)?.state !== "confirmed" && count >= (io.pollLimit ?? 24)) return
+    later(io.pollMs ?? 5000, () => void readback(messageID, count, chain))
+  }
+
+  async function readback(messageID: string, count: number, chain: number) {
+    const entry = find(messageID)
+    if (chains.get(messageID) !== chain || !entry || entry.state === "checking" || entry.state === "rejected") return
+    const found = await lookup(entry)
+    if (chains.get(messageID) !== chain || find(messageID) !== entry) return
+    if (settled(entry, found)) return remove(messageID)
+    watch(messageID, count + 1, chain)
+  }
+
+  onCleanup(() => {
+    disposed = true
+    chains.clear()
+    timers.forEach((timer) => clearTimeout(timer))
+  })
 
   return {
     entries(sessionID?: string) {
@@ -165,7 +196,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (find(entry.messageID)) return
       setStore(
         produce((draft) => {
-          draft.entries.push({ ...entry, state: "sending", slow: false })
+          draft.entries.push({ ...entry, time: { created: Date.now() }, state: "sending", slow: false })
         }),
       )
       void attempt(entry.messageID)
@@ -179,9 +210,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       const entry = find(messageID)
       if (entry?.state !== "unknown") return
       update(messageID, { state: "checking" })
-      const found = await io.lookup(entry.sessionID, messageID)
-      if (!find(messageID)) return
-      if (found.type === "found" && found.partIDs.includes(entry.textPartID)) return remove(messageID)
+      const found = await lookup(entry)
+      if (find(messageID) !== entry) return
+      if (settled(entry, found)) return remove(messageID)
       if (found.type === "error") return update(messageID, { state: "unknown", error: found.message })
       await attempt(messageID)
     },
@@ -203,47 +234,16 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
     const event = useEvent()
     const sync = useSync()
     type Body = Parameters<typeof sdk.client.session.prompt>[0]
-    const composerTextPart = (sessionID: string, messageID: string) =>
-      admission.entries(sessionID).find((entry) => !entry.delivery && entry.messageID === messageID)?.textPartID
-
-    async function lookup(sessionID: string, messageID: string): Promise<AdmissionLookup> {
-      const result = await sdk.client.session
-        .message({ sessionID, messageID })
-        .catch((error: unknown) => ({ thrown: error }))
-      if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
-      if (result.data) {
-        adopt(sessionID, messageID, result.data)
-        return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
-      }
-      if (result.response?.status === 404) return { type: "missing" }
-      return { type: "error", message: errorMessage(result.error) }
-    }
-
-    // A submission found stored enters the transcript as the server stored it, so a missed event leaves no gap
-    // between its preview and its row. Only the exact message, with the text part it was sent with, is taken.
-    function adopt(sessionID: string, messageID: string, message: { info: Message; parts: Part[] }) {
-      const textPartID = composerTextPart(sessionID, messageID)
-      if (message.info.role !== "user" || message.info.sessionID !== sessionID || message.info.id !== messageID) return
-      if (!message.parts.some((part) => part.id === textPartID && part.type === "text" && !part.synthetic)) return
-      sync.session.adopt(message)
-    }
+    let mounted = true
+    onCleanup(() => {
+      mounted = false
+    })
 
     const admission = createPromptAdmission<Body>({
       async send(body) {
         const result = await sdk.client.session.prompt(body).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
-        if (!result.error) {
-          // The request returns only when the turn ends. A stream that missed the prompt's own events never drew
-          // it, so it is read back once; a failed read changes nothing, since the prompt was received.
-          const messageID = body.messageID
-          const textPartID = messageID ? composerTextPart(body.sessionID, messageID) : undefined
-          if (!messageID || !textPartID) return { type: "ok" }
-          const drawn =
-            sync.data.message[body.sessionID]?.some((message) => message.id === messageID) &&
-            (sync.data.part[messageID] ?? []).some((part) => part.id === textPartID)
-          if (!drawn) await lookup(body.sessionID, messageID)
-          return { type: "ok" }
-        }
+        if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
         const archive = archiveError(result.error)
         if (archive) return { type: "rejected", message, archive }
@@ -255,20 +255,40 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         if (!status || status === 502 || status === 503 || status === 504) return { type: "ambiguous", message }
         return { type: "rejected", message }
       },
-      lookup,
+      async lookup(sessionID, messageID, entry): Promise<AdmissionLookup> {
+        if (!entry.delivery) return sync.session.readPrompt(entry, () => mounted && admission.entries().includes(entry))
+        const result = await sdk.client.session
+          .message({ sessionID, messageID })
+          .catch((error: unknown) => ({ thrown: error }))
+        if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
+        if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
+        if (result.response?.status === 404) return { type: "missing" }
+        return { type: "error", message: errorMessage(result.error) }
+      },
+    })
+    createComputed(() => {
+      const stored = admission.entries().filter((entry) =>
+        !entry.delivery &&
+        sync.data.message[entry.sessionID]?.some((message) => message.id === entry.messageID && message.role === "user") &&
+        sync.data.part[entry.messageID]?.some((part) => isPromptText(part, entry.textPartID)),
+      )
+      untrack(() => stored.forEach((entry) => admission.acknowledge(entry.messageID, entry.textPartID)))
     })
     onCleanup(
       event.on("message.part.updated", (evt) => {
         const part = evt.properties.part
-        // A late subscription may have missed message.updated before seeing its part. Keep the preview
-        // tracked so the existing exact lookup can supply the missing persisted row.
-        if (
-          composerTextPart(part.sessionID, part.messageID) === part.id &&
-          !sync.data.message[part.sessionID]?.some((message) => message.id === part.messageID)
-        ) return
-        admission.acknowledge(part.messageID, part.id)
+        const entry = admission.entries(part.sessionID).find((item) => item.messageID === part.messageID)
+        if (entry?.delivery) admission.acknowledge(part.messageID, part.id)
       }),
     )
+    onCleanup(event.on("message.removed", ({ properties }) => {
+      const entry = admission.entries(properties.sessionID).find((item) => !item.delivery && item.messageID === properties.messageID)
+      if (entry) admission.acknowledge(entry.messageID, entry.textPartID)
+    }))
+    onCleanup(event.on("message.part.removed", ({ properties }) => {
+      const entry = admission.entries(properties.sessionID).find((item) => !item.delivery && item.messageID === properties.messageID)
+      if (entry) admission.acknowledge(entry.messageID, properties.partID)
+    }))
     return admission
   },
 })

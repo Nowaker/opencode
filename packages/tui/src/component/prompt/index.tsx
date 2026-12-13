@@ -1321,7 +1321,7 @@ export function Prompt(props: PromptProps) {
   )
   const unconfirmed = createMemo(() => admissions().filter((entry) => entry.state === "unknown"))
   const [unsent, setUnsent] = createSignal<string>()
-  const admissionBusy = createMemo(() => admissions().find((entry) => entry.state === "checking" || entry.slow))
+  const admissionBusy = createMemo(() => admissions().find((entry) => entry.state === "checking" || entry.state === "confirmed" || entry.slow))
   const admissionShown = createMemo(() => Boolean(unconfirmed()[0] || admissionBusy() || unsent()))
   // Shown on its own in the status row, or after the running turn's "esc interrupt", separated like the
   // footer's other items.
@@ -1340,7 +1340,9 @@ export function Prompt(props: PromptProps) {
       <Match when={admissionBusy()}>
         {(entry) => (
           <Spinner color={theme.accent}>
-            {entry().state === "checking" ? "Checking whether the prompt was received" : "Submitting prompt"}
+            {entry().state === "confirmed"
+              ? "Prompt accepted · syncing transcript"
+              : entry().state === "checking" ? "Checking whether the prompt was received" : "Submitting prompt"}
           </Spinner>
         )}
       </Match>
