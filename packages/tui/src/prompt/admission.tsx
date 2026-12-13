@@ -184,7 +184,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     watch(messageID, 0)
   }
 
-  async function readback(messageID: string, count: number, chain: number) {
+  async function readback(messageID: string, count: number, chain: number): Promise<void> {
     const entry = find(messageID)
     if (chains.get(messageID) !== chain || !entry) return
     if (entry.state !== "sending" && entry.state !== "unknown" && entry.state !== "confirmed") return
