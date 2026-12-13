@@ -406,7 +406,7 @@ export const SessionApi = HttpApi.make("session")
         HttpApiEndpoint.post("exactAbort", SessionPaths.exactAbort, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
-          payload: ExactAbortPayload,
+          payload: ExactAbortPayload.annotate({ identifier: "ExactAbortPayload" }),
           success: ExactAbortResult,
           error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
         }).annotateMerge(
