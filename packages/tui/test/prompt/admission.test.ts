@@ -232,6 +232,60 @@ describe("prompt admission", () => {
     t.dispose()
   })
 
+  test.each([
+    { outcome: "succeeds", result: { type: "ok" } as const },
+    { outcome: "is lost", result: { type: "ambiguous", message: "bad gateway" } as const },
+  ])("a slow send that $outcome after its readbacks ran out leaves the prompt exhausted, unread and unsent", async ({ result }) => {
+    const send = Promise.withResolvers<AdmissionSend>()
+    const sends: string[] = []
+    const lookups: ((found: AdmissionLookup) => void)[] = []
+    const waiting: (() => void)[] = []
+    const { admission, dispose } = createRoot((dispose) => ({
+      dispose,
+      admission: createPromptAdmission<Body>({
+        pollMs: 0,
+        pollLimit: 3,
+        slowMs: 0,
+        send: (body) => (sends.push(body.messageID), send.promise),
+        lookup: () =>
+          new Promise<AdmissionLookup>((resolve) => {
+            lookups.push(resolve)
+            waiting.shift()?.()
+          }),
+      }),
+    }))
+    // Resolves once lookup number `n` has been asked for.
+    const asked = (n: number) =>
+      lookups.length >= n ? Promise.resolve() : new Promise<void>((resolve) => waiting.push(resolve))
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    admission.submit({
+      messageID: "msg_1",
+      sessionID: "ses_1",
+      textPartID: "prt_1",
+      prompt: { input: "late answer", parts: [], mode: "normal" },
+      body: { messageID: "msg_1", textPartID: "prt_1", text: "late answer" },
+    })
+    const state = () => admission.entries()[0]?.state
+
+    // The read made while the send is open finds it stored but not placed, and so does every confirmed read after it.
+    await asked(1)
+    lookups[0]({ type: "stored" })
+    for (const n of [2, 3, 4]) {
+      await asked(n)
+      expect(state()).toBe("confirmed")
+      lookups[n - 1]({ type: "stored" })
+    }
+    await turn()
+    expect(state()).toBe("readback-exhausted")
+
+    send.resolve(result)
+    await turn()
+    expect(state()).toBe("readback-exhausted")
+    expect(lookups).toHaveLength(4)
+    expect(sends).toEqual(["msg_1"])
+    dispose()
+  })
+
   test("submitting an ID it already tracks sends nothing more", async () => {
     const t = setup()
     const gate = t.server.hold()

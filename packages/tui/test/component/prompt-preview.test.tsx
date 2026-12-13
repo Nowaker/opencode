@@ -3,8 +3,11 @@ import {
   footer,
   notFound,
   occurrences,
+  READBACK_LIMIT,
   READBACK_RETRY_MS,
+  session,
   sessionID,
+  SSE_RETRY_MS,
   stored,
   storedInfo,
   storedText,
@@ -18,6 +21,13 @@ const locked = () => json({ name: "UnknownError", data: { message: "database is 
 const rows = (rig: Rig, messageID: string) =>
   rig.api.state.session.messages(sessionID).filter((message) => message.id === messageID)
 const partIDs = (rig: Rig, messageID: string) => rig.api.state.part(messageID).map((part) => part.id)
+const messageIDs = (rig: Rig) => rig.api.state.session.messages(sessionID).map((message) => message.id)
+const busy = (id: string) => ({
+  id,
+  type: "session.status" as const,
+  properties: { sessionID, status: { type: "busy" as const } },
+})
+const exhausted = "ACCEPTED · TRANSCRIPT NOT LOADED"
 
 // Submits `text` and answers its POST: the server accepted it, and its first exact readback is held.
 async function accepted(rig: Rig, text: string) {
@@ -300,5 +310,180 @@ test("two prompts confirmed out of order keep one exact row each and end in the 
     expect(partIDs(rig, second.sent.messageID)).toEqual([storedText(second.sent).id])
     expect(rig.lookups).toEqual([second.sent.messageID, first.sent.messageID])
     expect(rig.prompts).toHaveLength(2)
+  })
+})
+
+test("an accepted prompt whose events were lost while the SDK's event stream reattached is read back by ID, not sent again", async () => {
+  const text = "omicron reattached stream prompt"
+  await whileRunning({ sse: true }, async (rig) => {
+    // The SDK's own `/global/event` subscription carries events over HTTP.
+    expect(rig.streams).toHaveLength(1)
+    await rig.emit(busy("evt_busy"))
+    rig.submit(text)
+    const post = await rig.post()
+    // The server ends the stream while the prompt is in flight, so its stored events never reach the app.
+    await rig.disconnect()
+    await post.answer(json({}))
+    const first = await rig.read()
+    expect(first.messageID).toBe(post.sent.messageID)
+    await first.answer(locked())
+    expect(await rig.show()).toContain("ACCEPTED")
+
+    await rig.advance(SSE_RETRY_MS - 1)
+    expect(rig.streams).toHaveLength(1)
+    await rig.advance(1)
+    await rig.attached()
+    expect(rig.streams).toHaveLength(2)
+    // The new stream is live but replays nothing, so the prompt is still only the accepted preview.
+    await rig.emit(busy("evt_busy_again"))
+    const reattached = await rig.show()
+    expect(reattached).toContain("ACCEPTED")
+    expect(occurrences(reattached, text)).toBe(1)
+    expect(rows(rig, post.sent.messageID)).toEqual([])
+    expect(rig.lookups).toEqual([post.sent.messageID])
+
+    await rig.advance(READBACK_RETRY_MS - SSE_RETRY_MS - 1)
+    expect(rig.lookups).toEqual([post.sent.messageID])
+    await rig.advance(1)
+    const retry = await rig.read()
+    expect(retry.messageID).toBe(post.sent.messageID)
+    await retry.answer(json(stored(post.sent)))
+    const recovered = await rig.show()
+    expect(recovered).not.toContain("ACCEPTED")
+    expect(occurrences(recovered, text)).toBe(1)
+    expect(rows(rig, post.sent.messageID)).toHaveLength(1)
+    expect(partIDs(rig, post.sent.messageID)).toEqual([storedText(post.sent).id])
+    expect(rig.lookups).toEqual([post.sent.messageID, post.sent.messageID])
+    expect(rig.prompts).toHaveLength(1)
+    expect(rig.streams).toHaveLength(2)
+  })
+})
+
+test("a session deleted between readbacks retires its accepted prompt: it is neither read again nor sent again", async () => {
+  const text = "sigma deleted session prompt"
+  await whileRunning({}, async (rig) => {
+    const { sent, read } = await accepted(rig, text)
+    await read.answer(locked())
+    expect(await rig.show()).toContain("ACCEPTED")
+    await rig.emit({ id: "evt_deleted", type: "session.deleted", properties: { sessionID, info: session } })
+    expect(await rig.show()).not.toContain("ACCEPTED")
+    await rig.advance(READBACK_RETRY_MS * READBACK_LIMIT)
+    expect(occurrences(await rig.show(), text)).toBe(0)
+    expect(rig.lookups).toEqual([sent.messageID])
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test(`an accepted prompt whose ${READBACK_LIMIT} readbacks all fail stops reading and shows ${exhausted}`, async () => {
+  const text = "tau exhausted readback prompt"
+  await whileRunning({}, async (rig) => {
+    const { sent, read } = await accepted(rig, text)
+    await read.answer(locked())
+    const retry = async (left: number): Promise<void> => {
+      if (left === 0) return
+      const waiting = await rig.show()
+      expect(waiting).toContain("ACCEPTED")
+      expect(waiting).not.toContain(exhausted)
+      await rig.advance(READBACK_RETRY_MS)
+      const next = await rig.read()
+      expect(next.messageID).toBe(sent.messageID)
+      await next.answer(locked())
+      return retry(left - 1)
+    }
+    await retry(READBACK_LIMIT - 1)
+    expect(rig.lookups).toEqual(Array.from({ length: READBACK_LIMIT }, () => sent.messageID))
+    const frame = await rig.show()
+    expect(frame).toContain(exhausted)
+    expect(occurrences(frame, text)).toBe(1)
+
+    await rig.advance(READBACK_RETRY_MS * 3)
+    const later = await rig.show()
+    expect(later).toContain(exhausted)
+    expect(occurrences(later, text)).toBe(1)
+    expect(rig.lookups).toHaveLength(READBACK_LIMIT)
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+const at = (index: number) => session.time.created + index * 1_000
+const earlier = (index: number) =>
+  stored(
+    {
+      messageID: `msg_earlier_${index}`,
+      parts: [{ id: `prt_earlier_${index}`, type: "text", text: `earlier prompt ${index}` }],
+    },
+    at(index),
+  )
+const cropped = { home: true, hydrate: true, height: 40, config: { transcript: { max_messages: 2 } } }
+
+// On the home screen, sends `text` and opens its session cropped to two recent rows: earlier prompt 0 stays pinned
+// above seven hidden messages, then come earlier prompts 8 and 9. The POST is accepted and the first readback held.
+async function acceptedBesideGap(rig: Rig, text: string) {
+  rig.submit(text)
+  const [post, recent] = await Promise.all([rig.post(), rig.history()])
+  expect(recent.url.searchParams.get("limit")).toBe("2")
+  await recent.answer(json([earlier(8), earlier(9)], { headers: { "x-total-count": "10" } }))
+  const first = await rig.history()
+  expect(first.url.searchParams.get("order")).toBe("asc")
+  await first.answer(json([earlier(0)], { headers: { "x-total-count": "10" } }))
+  await rig.show()
+  expect(messageIDs(rig)).toEqual([earlier(0).info.id, earlier(8).info.id, earlier(9).info.id])
+  await post.answer(json({}))
+  const read = await rig.read()
+  expect(read.messageID).toBe(post.sent.messageID)
+  const frame = await rig.show()
+  expect(frame).toContain("ACCEPTED")
+  expect(occurrences(frame, text)).toBe(1)
+  return { sent: post.sent, read }
+}
+
+test("an accepted prompt read back into the known hidden gap drops its preview and draws no row or part", async () => {
+  const text = "pi paged out prompt"
+  await whileRunning(cropped, async (rig) => {
+    const { sent, read } = await acceptedBesideGap(rig, text)
+    // Stored after the pinned prompt and before the oldest recent row, so it is proven to sit in the hidden gap.
+    await read.answer(json(stored(sent, at(4))))
+    const frame = await rig.show()
+    expect(frame).not.toContain("ACCEPTED")
+    expect(frame).not.toContain("SUBMITTING")
+    expect(occurrences(frame, text)).toBe(0)
+    expect(messageIDs(rig)).toEqual([earlier(0).info.id, earlier(8).info.id, earlier(9).info.id])
+    expect(partIDs(rig, sent.messageID)).toEqual([])
+    await rig.advance(READBACK_RETRY_MS)
+    expect(rig.lookups).toEqual([sent.messageID])
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test("an accepted prompt read back where no recent row bounds the hidden gap stays ACCEPTED and is read again", async () => {
+  const text = "rho unbounded gap prompt"
+  await whileRunning(cropped, async (rig) => {
+    const { sent, read } = await acceptedBesideGap(rig, text)
+    // With both recent rows gone, a row at the gap's edge may be new rather than hidden.
+    await rig.emit({
+      id: "evt_removed_8",
+      type: "message.removed",
+      properties: { sessionID, messageID: earlier(8).info.id },
+    })
+    await rig.emit({
+      id: "evt_removed_9",
+      type: "message.removed",
+      properties: { sessionID, messageID: earlier(9).info.id },
+    })
+    expect(messageIDs(rig)).toEqual([earlier(0).info.id])
+    await read.answer(json(stored(sent, at(4))))
+    const frame = await rig.show()
+    expect(frame).toContain("ACCEPTED")
+    expect(occurrences(frame, text)).toBe(1)
+    expect(messageIDs(rig)).toEqual([earlier(0).info.id])
+    expect(partIDs(rig, sent.messageID)).toEqual([])
+
+    await rig.advance(READBACK_RETRY_MS)
+    const again = await rig.read()
+    expect(again.messageID).toBe(sent.messageID)
+    await again.answer(json(stored(sent, at(4))))
+    expect(await rig.show()).toContain("ACCEPTED")
+    expect(rig.lookups).toEqual([sent.messageID, sent.messageID])
+    expect(rig.prompts).toHaveLength(1)
   })
 })

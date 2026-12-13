@@ -1073,7 +1073,7 @@ export function Prompt(props: PromptProps) {
           !!auto()?.visible ||
           workspace.creating() ||
           move.creating() ||
-          admission.entries().length > 0 ||
+          admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
         caret: readCaret,
