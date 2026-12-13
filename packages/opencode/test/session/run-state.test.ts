@@ -10,6 +10,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
 import { SessionAbort } from "@/session/abort"
 import { SessionRunState } from "@/session/run-state"
+import { Runner } from "@/effect/runner"
 import { BackgroundJob } from "@/background/job"
 import { ShellID } from "@/tool/shell/id"
 import { SessionStatus } from "@/session/status"
@@ -198,5 +199,63 @@ it.instance("cancel leaves a background bash command running and stops the sessi
     expect((yield* background.get("bash_cancel_test"))?.status).toBe("running")
     expect((yield* background.get("task_cancel_test"))?.status).toBe("cancelled")
     yield* background.cancel("bash_cancel_test")
+  }),
+)
+
+it.instance("exact abort claims a turn without waiting for settlement or cancelling its background jobs", () =>
+  Effect.gen(function* () {
+    const runners = yield* SessionRunState.Service
+    const background = yield* BackgroundJob.Service
+    const machineId = "exact-abort-test-owner"
+    const previous = process.env.VIBETERM_MACHINE_ID
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+      else process.env.VIBETERM_MACHINE_ID = previous
+    }))
+    process.env.VIBETERM_MACHINE_ID = machineId
+    const { session, message } = yield* setup
+    const started = yield* Deferred.make<void>()
+    const interrupted = yield* Deferred.make<SessionAbort.Metadata | undefined>()
+    const settle = yield* Deferred.make<void>()
+    yield* background.start({
+      id: "task_exact_abort_test",
+      type: "task",
+      metadata: { parentSessionId: session.id, background: true },
+      run: Effect.never,
+    })
+
+    yield* Effect.gen(function* () {
+      expect(yield* runners.exactTarget(session.id)).toBeNull()
+      const running = yield* runners.ensureRunning(session.id, Effect.succeed(message), Effect.gen(function* () {
+        const input = yield* Runner.CurrentInput
+        input?.select(message.info.id)
+        yield* Deferred.succeed(started, undefined)
+        return yield* Effect.never
+      }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
+        yield* Deferred.succeed(interrupted, yield* SessionAbort.metadata)
+        yield* Deferred.await(settle)
+      })))).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      const target = yield* runners.exactTarget(session.id)
+      if (!target) throw new Error("the selected input had no exact target")
+
+      const result = yield* runners.exactAbort(session.id, target, {
+        machineId,
+        authority: { kind: "execution", epoch: 0 },
+        deadlineMs: Date.now() + 5_000,
+      }).pipe(Effect.timeout("2 seconds"))
+
+      expect(result).toEqual({ kind: "accepted" })
+      expect(yield* Deferred.await(interrupted)).toEqual({ cause: "cancel", requester: "api" })
+      expect(yield* runners.exactTarget(session.id)).toBeNull()
+      expect((yield* runners.assertNotBusy(session.id).pipe(Effect.result))._tag).toBe("Failure")
+      expect((yield* background.get("task_exact_abort_test"))?.status).toBe("running")
+      yield* Deferred.succeed(settle, undefined)
+      yield* Fiber.join(running)
+      yield* runners.assertNotBusy(session.id)
+    }).pipe(Effect.ensuring(Effect.all([
+      Deferred.succeed(settle, undefined),
+      background.cancel("task_exact_abort_test"),
+    ], { discard: true })))
   }),
 )

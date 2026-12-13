@@ -2,10 +2,18 @@ import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import type { Target } from "@/control-plane/types"
 import { Workspace } from "@/control-plane/workspace"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
+import { WorkspaceContext } from "@/control-plane/workspace-context"
+import { WorkspaceRef } from "@/effect/instance-ref"
+import type { SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { HttpApiProxy } from "./proxy"
 import * as Fence from "@/server/shared/fence"
-import { getWorkspaceRouteSessionID, isLocalWorkspaceRoute, workspaceProxyURL } from "@/server/shared/workspace-routing"
+import {
+  getWorkspaceRouteSessionID,
+  isExactLocalWorkspaceRoute,
+  isLocalWorkspaceRoute,
+  workspaceProxyURL,
+} from "@/server/shared/workspace-routing"
 import { NotFoundError } from "@/storage/storage"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Context, Data, Effect, Layer, Option, Schema } from "effect"
@@ -47,8 +55,27 @@ export class WorkspaceRouteContext extends Context.Service<
   {
     readonly directory: string
     readonly workspaceID?: WorkspaceV2.ID
+    readonly exactControl?: {
+      readonly sessionID?: SessionID
+      readonly workspaceOverride: boolean
+    }
   }
 >()("@opencode/ExperimentalHttpApiWorkspaceRouteContext") {}
+
+export const localExactControl = Effect.map(WorkspaceRouteContext, (route) => {
+  if (route.workspaceID !== undefined || route.exactControl?.workspaceOverride || !process.env.VIBETERM_MACHINE_ID?.trim())
+    return undefined
+  return route.exactControl
+})
+
+export const readWorkspaceRouteSession = (sessions: Session.Interface, sessionID: SessionID) =>
+  sessions.get(sessionID).pipe(
+    Effect.catchIf(
+      (error): error is NotFoundError => NotFoundError.isInstance(error),
+      () => Effect.succeed(undefined),
+    ),
+    Effect.catchDefect(() => Effect.succeed(undefined)),
+  )
 
 export class WorkspaceRoutingMiddleware extends HttpApiMiddleware.Service<
   WorkspaceRoutingMiddleware,
@@ -219,16 +246,26 @@ function routeHttpApiWorkspace<E>(
 > {
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
-    const sessionID = getWorkspaceRouteSessionID(requestURL(request))
+    const url = requestURL(request)
+    const sessionID = getWorkspaceRouteSessionID(url)
     const session = sessionID
-      ? yield* Session.Service.use((svc) => svc.get(sessionID)).pipe(
-          Effect.catchIf(
-            (error): error is NotFoundError => NotFoundError.isInstance(error),
-            () => Effect.succeed(undefined),
-          ),
-          Effect.catchDefect(() => Effect.succeed(undefined)),
-        )
+      ? yield* Session.Service.use((svc) => readWorkspaceRouteSession(svc, sessionID))
       : undefined
+    if (isExactLocalWorkspaceRoute(request.method, url.pathname)) {
+      const currentWorkspace = (yield* WorkspaceRef) ?? WorkspaceContext.workspaceID
+      const requested = url.searchParams.get("workspace") ?? request.headers["x-opencode-workspace"]
+      const configured = Flag.OPENCODE_WORKSPACE_ID
+      const route = WorkspaceRouteContext.of({
+        directory: session?.directory || defaultDirectory(request, url),
+        workspaceID: session?.workspaceID ?? currentWorkspace ??
+          Option.getOrUndefined(Schema.decodeUnknownOption(WorkspaceV2.ID)(configured ?? requested)),
+        exactControl: {
+          sessionID: session?.id,
+          workspaceOverride: configured !== undefined || requested !== undefined,
+        },
+      })
+      return yield* effect.pipe(Effect.provideService(WorkspaceRouteContext, route))
+    }
     const plan = yield* planRequest(request, session)
     return yield* routeWorkspace(client, effect, plan)
   })

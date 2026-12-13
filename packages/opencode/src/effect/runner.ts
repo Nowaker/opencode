@@ -1,11 +1,14 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, SynchronizedRef } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema, Scope, SynchronizedRef } from "effect"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import type { MessageID } from "@/session/schema"
 
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
   readonly busy: boolean
   readonly ensureRunning: (work: Effect.Effect<A, E>, again?: () => boolean) => Effect.Effect<A, E>
   readonly startShell: (work: Effect.Effect<A, E>, ready?: Latch.Latch) => Effect.Effect<A, E | Busy>
+  readonly exactTarget: () => ExactTarget | null
+  readonly claimExact: (target: ExactTarget, checkDeadline: () => boolean, beforeInterrupt?: () => void) => ExactClaim
   readonly cancel: Effect.Effect<void>
   readonly cancelWith: (beforeInterrupt: () => void) => Effect.Effect<void>
 }
@@ -13,12 +16,74 @@ export interface Runner<A, E = never> {
 export class Cancelled extends Schema.TaggedErrorClass<Cancelled>()("RunnerCancelled", {}) {}
 export class Busy extends Schema.TaggedErrorClass<Busy>()("RunnerBusy", {}) {}
 
+export interface ExactTarget {
+  readonly ownerGeneration: string
+  readonly admissionID: string
+  readonly messageID: MessageID
+}
+
+export type ClaimedRun = () => void
+
+type ExactClaim = { readonly kind: "claimed"; readonly value: ClaimedRun | null } | { readonly kind: "expired" }
+
+interface InputSelection {
+  readonly advance: (reset?: boolean) => Effect.Effect<void>
+  readonly select: (messageID: MessageID, reset?: boolean) => void
+}
+
+export const CurrentInput = Context.Reference<InputSelection | undefined>("~opencode/Runner/CurrentInput", {
+  defaultValue: () => undefined,
+})
+
+type Selection =
+  | { readonly kind: "selecting"; readonly previous?: ExactTarget }
+  | { readonly kind: "selected"; readonly target: ExactTarget }
+  | { readonly kind: "claiming"; readonly ready: Latch.Latch }
+  | { readonly kind: "claimed" }
+  | { readonly kind: "closed" }
+
+// A fiber may serve several successive inputs. Selection and exact claim update this per-fiber cell synchronously;
+// the claim must not wait on the runner lock (which can span effects) while holding SQLite's writer reservation.
+function makeInputSelection() {
+  const cell: { value: Selection } = { value: { kind: "selecting" } }
+  const advance = (reset = false): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const current = cell.value
+      switch (current.kind) {
+        case "claiming":
+          return current.ready.await.pipe(Effect.andThen(advance(reset)))
+        case "claimed":
+        case "closed":
+          return Effect.interrupt
+        case "selected":
+        case "selecting": {
+          const previous = current.kind === "selected" ? current.target : current.previous
+          cell.value = { kind: "selecting", previous: reset ? undefined : previous }
+          return Effect.void
+        }
+      }
+    })
+  const select = (messageID: MessageID, reset = false) => {
+    const current = cell.value
+    if (current.kind !== "selecting") return
+    const target =
+      !reset && current.previous?.messageID === messageID
+        ? current.previous
+        : { ownerGeneration, admissionID: crypto.randomUUID(), messageID }
+    cell.value = { kind: "selected", target }
+  }
+  return { cell, advance, select }
+}
+
+const ownerGeneration = crypto.randomUUID()
+
 interface RunHandle<A, E> {
-  id: number
-  done: Deferred.Deferred<A, E | Cancelled>
-  fiber: Fiber.Fiber<A, E>
+  readonly selection: ReturnType<typeof makeInputSelection>["cell"]
+  readonly id: number
+  readonly done: Deferred.Deferred<A, E | Cancelled>
+  readonly fiber: Fiber.Fiber<A, E>
   // Checks from callers that joined this run. Any that holds when the run succeeds runs the work again.
-  again: ReadonlyArray<() => boolean>
+  readonly again: ReadonlyArray<() => boolean>
 }
 
 interface ShellHandle<A, E> {
@@ -72,6 +137,14 @@ export const make = <A, E = never>(
   const idleIfCurrent = () =>
     SynchronizedRef.modify(ref, (st) => [st._tag === "Idle" ? idle : Effect.void, st] as const).pipe(Effect.flatten)
 
+  const closeInput = (selection: RunHandle<A, E>["selection"]): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const current = selection.value
+      if (current.kind === "claiming") return current.ready.await.pipe(Effect.andThen(closeInput(selection)))
+      selection.value = { kind: "closed" }
+      return Effect.void
+    })
+
   /*
    * A caller joins a running run when it has new input for it, and the run reads that input only if it has not
    * yet made its last read. One that already has would end without it, so the run's joined checks are asked under
@@ -82,25 +155,29 @@ export const make = <A, E = never>(
     id: number,
     done: Deferred.Deferred<A, E | Cancelled>,
     work: Effect.Effect<A, E>,
+    selection: RunHandle<A, E>["selection"],
     exit: Exit.Exit<A, E>,
   ): Effect.Effect<void> =>
-    SynchronizedRef.modifyEffect(
-      ref,
-      Effect.fnUntraced(function* (st) {
-        const current = st._tag === "Running" && st.run.id === id
-        if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
-          const run = yield* startRun(work, done)
-          return [Effect.void, { _tag: "Running", run } as State<A, E>] as const
-        }
-        return [
-          Effect.gen(function* () {
-            if (current) yield* idle
-            yield* complete(done, exit)
-          }),
-          current ? ({ _tag: "Idle" } as const) : st,
-        ] as const
-      }),
-    ).pipe(Effect.flatten)
+    Effect.gen(function* () {
+      yield* closeInput(selection)
+      yield* SynchronizedRef.modifyEffect(
+        ref,
+        Effect.fnUntraced(function* (st) {
+          const current = st._tag === "Running" && st.run.id === id
+          if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
+            const run = yield* startRun(work, done)
+            return [Effect.void, { _tag: "Running", run } as State<A, E>] as const
+          }
+          return [
+            Effect.gen(function* () {
+              if (current) yield* idle
+              yield* complete(done, exit)
+            }),
+            current ? ({ _tag: "Idle" } as const) : st,
+          ] as const
+        }),
+      ).pipe(Effect.flatten)
+    })
 
   const startRun = (
     work: Effect.Effect<A, E>,
@@ -108,11 +185,13 @@ export const make = <A, E = never>(
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
+      const input = makeInputSelection()
       const fiber = yield* (opts?.prepare?.(work) ?? work).pipe(
-        Effect.onExit((exit) => finishRun(id, done, work, exit)),
+        Effect.provideService(CurrentInput, input),
+        Effect.onExit((exit) => finishRun(id, done, work, input.cell, exit)),
         (work) => OwnerQuiescence.fork(work, scope, false, true),
       )
-      return { id, done, fiber, again: [] } satisfies RunHandle<A, E>
+      return { id, done, fiber, again: [], selection: input.cell } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
@@ -200,13 +279,50 @@ export const make = <A, E = never>(
       }),
     ).pipe(Effect.flatten)
 
+  const exactTarget = () => {
+    const st = state()
+    if (st._tag !== "Running") return null
+    const current = st.run.selection.value
+    return current.kind === "selected" ? current.target : null
+  }
+
+  const claimExact: Runner<A, E>["claimExact"] = (target, checkDeadline, beforeInterrupt) => {
+    const st = state()
+    if (st._tag !== "Running") return { kind: "claimed", value: null }
+    const run = st.run
+    const selected = run.selection.value
+    if (
+      selected.kind !== "selected" ||
+      selected.target.ownerGeneration !== target.ownerGeneration ||
+      selected.target.admissionID !== target.admissionID ||
+      selected.target.messageID !== target.messageID
+    )
+      return { kind: "claimed", value: null }
+
+    const reservation = { kind: "claiming", ready: Latch.makeUnsafe() } as const
+    if (!checkDeadline()) return { kind: "expired" }
+    beforeInterrupt?.()
+    run.selection.value = reservation
+    return {
+      kind: "claimed",
+      value: () => {
+        if (run.selection.value !== reservation) return
+        run.selection.value = { kind: "claimed" }
+        run.fiber.interruptUnsafe()
+        reservation.ready.openUnsafe()
+      },
+    }
+  }
+
   const cancelWith = (beforeInterrupt: () => void) =>
     SynchronizedRef.modify(ref, (st) => {
       if (st._tag !== "Idle") beforeInterrupt()
       switch (st._tag) {
         case "Idle":
           return [Effect.void, st] as const
-        case "Running":
+        case "Running": {
+          const selection = st.run.selection.value
+          if (selection.kind === "selected" || selection.kind === "selecting") st.run.selection.value = { kind: "closed" }
           return [
             Effect.gen(function* () {
               yield* Fiber.interrupt(st.run.fiber)
@@ -215,6 +331,7 @@ export const make = <A, E = never>(
             }),
             { _tag: "Idle" } as const,
           ] as const
+        }
         case "Shell":
           return [
             Effect.gen(function* () {
@@ -244,6 +361,8 @@ export const make = <A, E = never>(
     },
     ensureRunning,
     startShell,
+    exactTarget,
+    claimExact,
     cancel: cancelWith(() => {}),
     cancelWith,
   }

@@ -1,7 +1,9 @@
+import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Deferred, Effect, Layer, Schema, Context } from "effect"
 import { InstanceState } from "@/effect/instance-state"
+import { claimExactOwner, type ExactOwnerFence } from "@/session/exact-owner-fence"
 import { SessionID } from "@/session/schema"
 import { QuestionID } from "./schema"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -44,6 +46,17 @@ interface State {
   pending: Map<QuestionID, PendingEntry>
 }
 
+type ExactSettlement = {
+  readonly requestID: QuestionID
+  readonly sessionID: SessionID
+  readonly expectedCallID: string
+  readonly fence: ExactOwnerFence
+} & ({ readonly action: "reply"; readonly answers: ReadonlyArray<Answer> } | { readonly action: "reject" })
+
+type ExactSettlementResult =
+  | { readonly kind: "accepted" }
+  | { readonly kind: "refused"; readonly code: "stale" | "wrong-home" | "expired" | "unverified" }
+
 // Service
 
 export interface Interface {
@@ -57,6 +70,7 @@ export interface Interface {
     answers: ReadonlyArray<Answer>
   }) => Effect.Effect<void, NotFoundError>
   readonly reject: (requestID: QuestionID) => Effect.Effect<void, NotFoundError>
+  readonly settleExact: (input: ExactSettlement) => Effect.Effect<ExactSettlementResult>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
 }
 
@@ -66,6 +80,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const events = yield* EventV2Bridge.Service
+    const { db } = yield* Database.Service
     const state = yield* InstanceState.make<State>(
       Effect.fn("Question.state")(function* () {
         const state = {
@@ -112,6 +127,25 @@ const layer = Layer.effect(
       )
     })
 
+    const finishReply = Effect.fnUntraced(function* (existing: PendingEntry, answers: ReadonlyArray<Answer>) {
+      yield* Effect.logInfo("replied", { requestID: existing.info.id, answers })
+      yield* events.publish(Event.Replied, {
+        sessionID: existing.info.sessionID,
+        requestID: existing.info.id,
+        answers: answers.map((a) => [...a]),
+      })
+      yield* Deferred.succeed(existing.deferred, answers)
+    })
+
+    const finishReject = Effect.fnUntraced(function* (existing: PendingEntry) {
+      yield* Effect.logInfo("rejected", { requestID: existing.info.id })
+      yield* events.publish(Event.Rejected, {
+        sessionID: existing.info.sessionID,
+        requestID: existing.info.id,
+      })
+      yield* Deferred.fail(existing.deferred, new RejectedError())
+    })
+
     const reply = Effect.fn("Question.reply")(function* (input: {
       requestID: QuestionID
       answers: ReadonlyArray<Answer>
@@ -123,13 +157,7 @@ const layer = Layer.effect(
         return yield* new NotFoundError({ requestID: input.requestID })
       }
       pending.delete(input.requestID)
-      yield* Effect.logInfo("replied", { requestID: input.requestID, answers: input.answers })
-      yield* events.publish(Event.Replied, {
-        sessionID: existing.info.sessionID,
-        requestID: existing.info.id,
-        answers: input.answers.map((a) => [...a]),
-      })
-      yield* Deferred.succeed(existing.deferred, input.answers)
+      yield* finishReply(existing, input.answers)
     })
 
     const reject = Effect.fn("Question.reject")(function* (requestID: QuestionID) {
@@ -140,12 +168,41 @@ const layer = Layer.effect(
         return yield* new NotFoundError({ requestID })
       }
       pending.delete(requestID)
-      yield* Effect.logInfo("rejected", { requestID })
-      yield* events.publish(Event.Rejected, {
-        sessionID: existing.info.sessionID,
-        requestID: existing.info.id,
-      })
-      yield* Deferred.fail(existing.deferred, new RejectedError())
+      yield* finishReject(existing)
+    })
+
+    const settleExact: Interface["settleExact"] = Effect.fn("Question.settleExact")(function* (input: ExactSettlement) {
+      const pending = (yield* InstanceState.get(state)).pending
+      let captured: PendingEntry | undefined
+      const claim = yield* claimExactOwner<"accepted" | "stale" | "unverified", never, never>(db, input.sessionID, input.fence, (checkDeadline) =>
+        Effect.sync(() => {
+          const entry = pending.get(input.requestID)
+          if (!entry || entry.info.sessionID !== input.sessionID) return { kind: "claimed", value: "stale" } as const
+          if (!entry.info.tool?.callID) return { kind: "claimed", value: "unverified" } as const
+          if (entry.info.tool.callID !== input.expectedCallID) return { kind: "claimed", value: "stale" } as const
+          if (!checkDeadline()) return { kind: "expired" } as const
+          pending.delete(input.requestID)
+          captured = entry
+          return { kind: "claimed", value: "accepted" } as const
+        }),
+      ).pipe(
+        // Even on interruption or a post-CAS SQL failure, release the captured ask after the writer exits.
+        Effect.ensuring(
+          Effect.suspend(() => {
+            if (!captured) return Effect.void
+            switch (input.action) {
+              case "reply":
+                return finishReply(captured, input.answers)
+              case "reject":
+                return finishReject(captured)
+            }
+          }),
+        ),
+        Effect.orDie,
+      )
+      if (claim.kind !== "claimed") return { kind: "refused", code: claim.kind } as const
+      if (claim.value !== "accepted") return { kind: "refused", code: claim.value } as const
+      return { kind: "accepted" } as const
     })
 
     const list = Effect.fn("Question.list")(function* () {
@@ -153,10 +210,10 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (x) => x.info)
     })
 
-    return Service.of({ ask: (input) => OwnerQuiescence.activity(ask(input)), reply, reject, list })
+    return Service.of({ ask: (input) => OwnerQuiescence.activity(ask(input)), reply, reject, settleExact, list })
   }),
 )
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [EventV2Bridge.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [EventV2Bridge.node, Database.node] })
 
 export * as Question from "."

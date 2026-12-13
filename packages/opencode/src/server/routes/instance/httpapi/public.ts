@@ -165,6 +165,10 @@ function matchLegacyOpenApi(input: Record<string, unknown>) {
         normalizeLegacyErrorResponses(operation)
       }
       normalizeLegacyOperation(operation, path, method)
+      if (method === "get" && path === "/session/{sessionID}/exact-abort") {
+        const success = operation.responses?.["200"]?.content?.["application/json"]
+        if (success?.schema) success.schema = exactAbortSuccessSchema(success.schema, spec.components?.schemas)
+      }
       if ((path === "/event" || path === "/global/event" || path === "/api/event") && method === "get") {
         // HttpApi has no first-class SSE response schema, and these handlers are
         // raw/streaming routes. Document the actual wire protocol explicitly.
@@ -323,6 +327,26 @@ function makePropertiesNullable(properties: Record<string, OpenApiSchema>) {
 function nullable(schema: OpenApiSchema): OpenApiSchema {
   if (flattenOptions(schema.anyOf ?? schema.oneOf)?.some((item) => item.type === "null")) return schema
   return { anyOf: [schema, { type: "null" }] }
+}
+
+function exactAbortSuccessSchema(
+  response: OpenApiSchema,
+  components: Record<string, OpenApiSchema> | undefined,
+): OpenApiSchema {
+  const prefix = "#/components/schemas/"
+  const seen = new Set<string>()
+  let schema = response
+  while (schema.$ref) {
+    const ref = schema.$ref
+    if (!ref.startsWith(prefix) || seen.has(ref)) return response
+    const component = components?.[ref.slice(prefix.length)]
+    if (!component) return response
+    seen.add(ref)
+    schema = component
+  }
+  const properties = schema.properties
+  if (!properties?.target) return response
+  return { ...schema, properties: { ...properties, target: nullable(properties.target) } }
 }
 
 function stableSchema(input: unknown, schemas: Record<string, OpenApiSchema>): string {

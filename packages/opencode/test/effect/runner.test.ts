@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Fiber, Latch, Ref, Scope } from "effect"
 import { Runner } from "@/effect/runner"
+import { MessageID } from "@/session/schema"
 import { it } from "../lib/effect"
 
 const waitForState = <A, E>(runner: Runner.Runner<A, E>, tag: Runner.State<A, E>["_tag"]) =>
@@ -114,6 +115,99 @@ describe("Runner", () => {
   )
 
   // --- cancel semantics ---
+
+  for (const resume of [false, true]) it.live(`a stale admission cannot interrupt ${resume ? "the resumed input" : "the newer input"} on the same fiber`, () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.Scope
+      const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("interrupted") })
+      const firstReady = yield* Latch.make()
+      const advance = yield* Latch.make()
+      const secondReady = yield* Latch.make()
+      const finish = yield* Latch.make()
+      const first = MessageID.ascending()
+      const second = resume ? first : MessageID.ascending()
+      const work = yield* runner.ensureRunning(Effect.gen(function* () {
+        const input = yield* Runner.CurrentInput
+        input?.select(first)
+        yield* firstReady.open
+        yield* advance.await
+        yield* input?.advance(resume) ?? Effect.void
+        input?.select(second)
+        yield* secondReady.open
+        yield* finish.await
+        return "second finished"
+      })).pipe(Effect.forkChild)
+      yield* firstReady.await
+      const old = runner.exactTarget()
+      if (!old) throw new Error("first input was not published")
+      expect(old.messageID).toBe(first)
+      yield* advance.open
+      yield* secondReady.await
+
+      const claim = runner.claimExact(old, () => true)
+      if (claim.kind === "claimed") claim.value?.()
+      yield* finish.open
+
+      expect(claim).toEqual({ kind: "claimed", value: null })
+      expect(yield* Fiber.join(work)).toBe("second finished")
+    }),
+  )
+
+  it.live("an exact claim blocks a fiber's next input until it can interrupt only that fiber", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.Scope
+      const runner = Runner.make<string>(scope, { onInterrupt: Effect.succeed("interrupted") })
+      const selected = yield* Latch.make()
+      const attemptAdvance = yield* Latch.make()
+      const advancing = yield* Latch.make()
+      const settled = yield* Latch.make()
+      const messageID = MessageID.ascending()
+      const next = MessageID.ascending()
+      const old = yield* runner.ensureRunning(Effect.gen(function* () {
+        const input = yield* Runner.CurrentInput
+        input?.select(messageID)
+        yield* selected.open
+        yield* attemptAdvance.await
+        yield* advancing.open
+        yield* input?.advance() ?? Effect.void
+        input?.select(next)
+        return "crossed into next input"
+      }).pipe(Effect.onInterrupt(() => settled.open))).pipe(Effect.forkChild)
+      yield* selected.await
+      const target = runner.exactTarget()
+      if (!target) throw new Error("the selected input was not published")
+      expect(runner.claimExact(target, () => false)).toEqual({ kind: "expired" })
+      const claim = runner.claimExact(target, () => true)
+      if (claim.kind !== "claimed" || !claim.value) throw new Error("the selected input was not claimed")
+      const reserved = claim.value
+      yield* Effect.gen(function* () {
+        yield* attemptAdvance.open
+        yield* advancing.await
+        yield* Effect.yieldNow
+        reserved()
+        yield* settled.await
+        expect(yield* Fiber.join(old)).toBe("interrupted")
+      }).pipe(Effect.ensuring(Effect.sync(reserved)))
+
+      const replacementReady = yield* Latch.make()
+      const finish = yield* Latch.make()
+      const replacement = yield* runner.ensureRunning(Effect.gen(function* () {
+        const input = yield* Runner.CurrentInput
+        input?.select(messageID)
+        yield* replacementReady.open
+        yield* finish.await
+        return "replacement finished"
+      })).pipe(Effect.forkChild)
+      yield* replacementReady.await
+      expect(runner.exactTarget()?.messageID).toBe(messageID)
+      const replay = runner.claimExact(target, () => true)
+      if (replay.kind === "claimed") replay.value?.()
+      yield* finish.open
+
+      expect(replay).toEqual({ kind: "claimed", value: null })
+      expect(yield* Fiber.join(replacement)).toBe("replacement finished")
+    }),
+  )
 
   it.live(
     "prepares only admitted work and stamps only the selected active cancellation",

@@ -36,6 +36,7 @@ import {
   AbortQuery,
   CommandPayload,
   DiffQuery,
+  ExactAbortPayload,
   ForkPayload,
   InitPayload,
   ListQuery,
@@ -61,12 +62,15 @@ import {
 } from "../errors"
 import * as SessionError from "./session-errors"
 import { makePartHandlers } from "./session-parts"
+import { localExactControl } from "../middleware/workspace-routing"
 
 const tryParseJson = (text: string) =>
   Effect.try({
     try: () => JSON.parse(text) as unknown,
     catch: () => new HttpApiError.BadRequest({}),
   })
+
+const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExcessProperty: "error" })
 
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
@@ -326,6 +330,32 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       yield* promptSvc.cancel(ctx.params.sessionID, { requester: ctx.query.requester ?? "api" })
       return true
+    })
+
+    const exactAbortTarget = Effect.fn("SessionHttpApi.exactAbortTarget")(function* (sessionID: SessionID) {
+      const unavailable = { version: 1, target: null } as const
+      const route = yield* localExactControl
+      if (route?.sessionID !== sessionID) return unavailable
+      const local = yield* session.requireExecutionHome(sessionID).pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.catchDefect(() => Effect.succeed(undefined)),
+      )
+      if (!local || local.workspaceID !== undefined || local.time.archived !== undefined) return unavailable
+      return { version: 1 as const, target: yield* runState.exactTarget(sessionID) }
+    })
+
+    const exactAbort = Effect.fn("SessionHttpApi.exactAbort")(function* (ctx: {
+      params: { sessionID: SessionID }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      const body = yield* ctx.request.text.pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      const payload = decodeExactAbort(yield* tryParseJson(body))
+      if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
+      const route = yield* localExactControl
+      if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      return yield* runState.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
+        Effect.mapError(() => new HttpApiError.InternalServerError({})),
+      )
     })
 
     const init = Effect.fn("SessionHttpApi.init")(function* (ctx: {
@@ -681,6 +711,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("update", update)
       .handleRaw("fork", forkRaw)
       .handle("abort", abort)
+      .handle("exactAbortTarget", (ctx) => exactAbortTarget(ctx.params.sessionID))
+      .handleRaw("exactAbort", exactAbort)
       .handle("init", init)
       .handle("share", share)
       .handle("unshare", unshare)
