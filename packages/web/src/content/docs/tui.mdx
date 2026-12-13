@@ -31,10 +31,11 @@ When the terminal reports that OpenCode has lost focus, spinner updates and cont
 
 ### When a prompt fails to send
 
-The prompt clears as soon as you press Enter. The transcript shows what you sent with a **SUBMITTING** badge until OpenCode confirms it was stored, when the ordinary prompt row takes its place. If submission takes longer than a moment, the status line below the prompt shows **Submitting prompt**.
+The prompt clears as soon as you press Enter. In the transcript, a **SUBMITTING** preview stands in for the prompt until its stored message and text are available. If submission takes longer than a moment, the status line below the prompt shows **Submitting prompt**.
 
 - **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt.
 - **The outcome is unknown.** When the connection drops or a proxy answers with a gateway error, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click the status line, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
+- **The server accepted it, but the transcript has not caught up.** If the live updates were missed, the preview reads **ACCEPTED** and the status line shows **Prompt accepted · syncing transcript**. If the exact message read fails, OpenCode retries the read, not the submission. The stored row replaces the preview once its message and text are available.
 
 A resend looks the message up first and reuses the same message ID, so a prompt that did arrive is never stored or answered twice. The server treats a prompt whose message ID it already has as the same prompt: it waits for the first send if that is still in progress, and otherwise returns the reply it already has instead of starting another turn, even when that turn failed or was interrupted.
 
@@ -59,8 +60,8 @@ Click a prompt in the conversation to act on it:
 | **Revert messages** | Removes this prompt and everything after it, and puts the prompt back in the prompt box. Files stay as they are. |
 | **Revert messages and files** | The same, and also reverts the file changes those messages made. |
 | **Copy** | Copies the prompt's text. |
-| **Expand provenance** / **Collapse provenance** | Opens or closes the prompt's [delivery provenance](#delivery-provenance). Listed only for a prompt that has one. |
-| **Copy provenance** | Copies the prompt's full delivery text. Listed only for a prompt that has [delivery provenance](#delivery-provenance). |
+| **Expand provenance** / **Collapse provenance** | Opens or closes the prompt's [delivery provenance](#delivery-provenance) when the full record reveals more than the inline section already shows. |
+| **Copy provenance** | Copies the prompt's full delivery text when it has a valid stored record, even if there is nothing to expand. |
 | **Fork** | Starts a new session from the conversation before this prompt. |
 
 The two Revert actions are listed with [`revert.files`](#options)'s choice first. The conversation shows the revert at once; if the server refuses it, for example because a turn is running, it comes back and a notice says why.
@@ -81,7 +82,7 @@ A prompt that starts with one or more `[vibeterm_metadata]` blocks is drawn as o
 
 The Vibeterm section shows what the model reads. It offers **Click to expand** only when the full record adds or changes visible fields, or includes a different delivered message body. A click in that section opens the full record, including any `*_local` times. Click again to collapse it, use the prompt's [message actions](#message-actions), or press `ctrl+x p` to toggle expandable sections in the session. A click in the Vibeterm section never opens the message actions; IDs keep their normal copy or navigation behavior. A right click copies the blocks, the full ones when the record is stored.
 
-**Copy provenance** in the message actions copies the full text: `displayText` when the record has it, otherwise the prompt with its short block swapped for the full one. A prompt without a record, with a record the TUI cannot read (another `schema`, or fields that disagree with the block), or whose text is no longer exactly the record's `modelText` still gets its Vibeterm section with the fields it carries, but nothing to expand, so an edited prompt never shows a stale record.
+**Copy provenance** in the message actions copies the full text: `displayText` when the record has it, otherwise the prompt with its short block swapped for the full one. This is available even when a valid record changes nothing in the inline section. A prompt without a valid record still shows the fields in its text, but has no full record to expand or copy. Editing the text invalidates a record bound to the previous `modelText`.
 
 ## File references
 
