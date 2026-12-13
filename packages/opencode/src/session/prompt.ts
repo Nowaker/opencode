@@ -1612,9 +1612,10 @@ const layer = Layer.effect(
       })
 
     const canInheritPauseChange = (child: Session.Info) =>
-      MessageHistoryState.assertWritable(child).pipe(
-        Effect.as(true),
-        Effect.catchTag("ProtectedMessageHistoryError", () => Effect.succeed(false)),
+      sessions.requireExecutionHome(child.id).pipe(
+        Effect.flatMap(MessageHistoryState.assertWritable),
+        Effect.match({ onSuccess: () => true, onFailure: () => false }),
+        Effect.catchDefect((error) => NotFoundError.isInstance(error) ? Effect.succeed(false) : Effect.die(error)),
       )
 
     const deferredParts = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -1723,12 +1724,10 @@ const layer = Layer.effect(
             // left its subagents holding the pause they inherited, with nothing that would ever clear them. Its
             // unpause releases them as it would have with its own.
             const orphaned = yield* inheritedFrom(input.sessionID)
-            for (const item of orphaned) yield* sessions.requireExecutionHome(item.sessionID)
             for (const item of orphaned) yield* pauses.write(item.sessionID, undefined)
             return orphaned
           }
           const inherited = yield* inheritedFrom(input.sessionID)
-          for (const item of inherited) yield* sessions.requireExecutionHome(item.sessionID)
           const selection = input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {

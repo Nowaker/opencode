@@ -5,6 +5,7 @@ import type { ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { eq } from "drizzle-orm"
 import { Deferred, Effect } from "effect"
 import { SessionPrompt } from "@/session/prompt"
+import { SessionPause } from "@/session/pause"
 import { MessageID, type SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
@@ -112,20 +113,52 @@ it.live("an approved receipt is neither stored nor woken on a last-execution rep
   })),
 )
 
-it.live("orphan recovery leaves the inherited pause intact when the child lives elsewhere", () =>
-  withSession(({ sessionID }) => Effect.gen(function* () {
+it.live("tree pause skips a foreign child but still pauses its local descendant", () =>
+  withSession(({ llm, sessionID }) => Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
-    const { db } = yield* Database.Service
+    const pauses = yield* SessionPause.Service
     const child = yield* sessions.create({ parentID: sessionID })
-    yield* prompt.pause({ sessionID })
+    const grandchild = yield* sessions.create({ parentID: child.id })
     yield* fence(child.id)
     const before = yield* sessions.get(child.id)
-    yield* db.update(SessionTable).set({ metadata: null }).where(eq(SessionTable.id, sessionID)).run()
 
-    expect(yield* prompt.unpause({ sessionID }).pipe(Effect.result)).toMatchObject({
-      _tag: "Failure", failure: { _tag: "WrongExecutionHome", sessionId: child.id },
-    })
+    expect((yield* prompt.pause({ sessionID })).changed).toBe(true)
+
     expect(yield* sessions.get(child.id)).toEqual(before)
+    expect((yield* pauses.get(grandchild.id))?.root).toBe(sessionID)
+    expect(yield* llm.calls).toBe(0)
   })),
 )
+
+for (const rootCleared of [false, true]) {
+  it.live(`tree unpause releases local rows with a foreign replica and ${rootCleared ? "an orphaned" : "an intact"} root pause`, () =>
+    withSession(({ llm, sessionID }) => Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const pauses = yield* SessionPause.Service
+      const foreign = yield* sessions.create({ parentID: sessionID })
+      const local = yield* sessions.create({ parentID: foreign.id })
+      const preserved = yield* sessions.create({ parentID: sessionID })
+      const independent = yield* prompt.pause({ sessionID: preserved.id, source: { kind: "tui" } })
+      const original = yield* prompt.pause({ sessionID })
+      expect((yield* pauses.get(foreign.id))?.root).toBe(sessionID)
+      yield* fence(foreign.id)
+      const before = yield* sessions.get(foreign.id)
+      const history = yield* sessions.messages({ sessionID: foreign.id })
+      if (rootCleared) yield* pauses.write(sessionID, undefined)
+
+      const result = yield* prompt.unpause(rootCleared ? { sessionID } : {
+        sessionID, expectedPauseAt: original.pause.at, expectedPauseSource: original.pause.source,
+      }).pipe(Effect.result)
+
+      expect(result).toMatchObject({ _tag: "Success", success: { changed: true } })
+      expect(yield* pauses.get(sessionID)).toBeUndefined()
+      expect(yield* pauses.get(local.id)).toBeUndefined()
+      expect(yield* pauses.get(preserved.id)).toEqual(independent.pause)
+      expect(yield* sessions.get(foreign.id)).toEqual(before)
+      expect(yield* sessions.messages({ sessionID: foreign.id })).toEqual(history)
+      expect(yield* llm.calls).toBe(0)
+    })),
+  )
+}
