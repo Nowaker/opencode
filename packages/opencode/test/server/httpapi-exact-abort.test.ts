@@ -56,6 +56,13 @@ test("public exact-abort GET requires a target that is either an admission or nu
   }
 })
 
+test("public exact-abort POST requires a JSON request body", async () => {
+  const spec = await Server.openapi()
+  const body = spec.paths["/session/{sessionID}/exact-abort"]?.post?.requestBody
+  expect(body?.content["application/json"]?.schema).toBeDefined()
+  expect(body?.required).toBe(true)
+})
+
 const it = testEffect(TestLLMServer.layer)
 const routing = testEffect(NodeHttpServer.layerTest)
 

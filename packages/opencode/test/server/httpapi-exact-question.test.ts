@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
@@ -18,6 +18,13 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpApiLayer, requestInDirectory } from "./httpapi-layer"
 
 const it = testEffect(httpApiLayer)
+
+test("public exact-question settlement POST requires a JSON request body", async () => {
+  const spec = await Server.openapi()
+  const body = spec.paths["/question/{requestID}/settle-exact"]?.post?.requestBody
+  expect(body?.content["application/json"]?.schema).toBeDefined()
+  expect(body?.required).toBe(true)
+})
 
 it.live("exact question capability is local even when workspace routing would fail", () =>
   Effect.gen(function* () {
