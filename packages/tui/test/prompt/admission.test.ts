@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, jest, test } from "bun:test"
 import { createRoot } from "solid-js"
 import { createPromptAdmission, type AdmissionLookup, type AdmissionSend } from "../../src/prompt/admission"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
@@ -236,54 +236,87 @@ describe("prompt admission", () => {
     { outcome: "succeeds", result: { type: "ok" } as const },
     { outcome: "is lost", result: { type: "ambiguous", message: "bad gateway" } as const },
   ])("a slow send that $outcome after its readbacks ran out leaves the prompt exhausted, unread and unsent", async ({ result }) => {
+    const pollMs = 100
+    const slowMs = 30
+    jest.useFakeTimers()
     const send = Promise.withResolvers<AdmissionSend>()
     const sends: string[] = []
     const lookups: ((found: AdmissionLookup) => void)[] = []
-    const waiting: (() => void)[] = []
     const { admission, dispose } = createRoot((dispose) => ({
       dispose,
       admission: createPromptAdmission<Body>({
-        pollMs: 0,
+        pollMs,
         pollLimit: 3,
-        slowMs: 0,
+        slowMs,
         send: (body) => (sends.push(body.messageID), send.promise),
-        lookup: () =>
-          new Promise<AdmissionLookup>((resolve) => {
-            lookups.push(resolve)
-            waiting.shift()?.()
-          }),
+        lookup: () => new Promise<AdmissionLookup>((resolve) => lookups.push(resolve)),
       }),
     }))
-    // Resolves once lookup number `n` has been asked for.
-    const asked = (n: number) =>
-      lookups.length >= n ? Promise.resolve() : new Promise<void>((resolve) => waiting.push(resolve))
-    const turn = () => new Promise((resolve) => setImmediate(resolve))
-    admission.submit({
-      messageID: "msg_1",
-      sessionID: "ses_1",
-      textPartID: "prt_1",
-      prompt: { input: "late answer", parts: [], mode: "normal" },
-      body: { messageID: "msg_1", textPartID: "prt_1", text: "late answer" },
-    })
-    const state = () => admission.entries()[0]?.state
+    try {
+      const entry = () => admission.entries()[0]
+      // Promise turns only: no timer runs here, so the admission moves on only as far as the answer it was given.
+      const settled = async (ready: () => boolean, turns = 100): Promise<void> => {
+        if (ready()) return
+        if (turns === 0) throw new Error("the admission never settled")
+        await Promise.resolve()
+        return settled(ready, turns - 1)
+      }
+      const due = (n: number) => {
+        jest.advanceTimersByTime(pollMs - 1)
+        expect(lookups).toHaveLength(n - 1)
+        jest.advanceTimersByTime(1)
+        expect(lookups).toHaveLength(n)
+      }
+      // Answers lookup `n`: stored, but not placed in the transcript. Resolves once the next poll is armed.
+      const stored = async (n: number) => {
+        const armed = jest.getTimerCount()
+        lookups[n - 1]({ type: "stored" })
+        await settled(() => jest.getTimerCount() > armed)
+      }
+      admission.submit({
+        messageID: "msg_1",
+        sessionID: "ses_1",
+        textPartID: "prt_1",
+        prompt: { input: "late answer", parts: [], mode: "normal" },
+        body: { messageID: "msg_1", textPartID: "prt_1", text: "late answer" },
+      })
+      expect(sends).toEqual(["msg_1"])
 
-    // The read made while the send is open finds it stored but not placed, and so does every confirmed read after it.
-    await asked(1)
-    lookups[0]({ type: "stored" })
-    for (const n of [2, 3, 4]) {
-      await asked(n)
-      expect(state()).toBe("confirmed")
-      lookups[n - 1]({ type: "stored" })
+      jest.advanceTimersByTime(slowMs - 1)
+      expect(entry()?.slow).toBe(false)
+      jest.advanceTimersByTime(1)
+      expect(entry()?.slow).toBe(true)
+      jest.advanceTimersByTime(pollMs - slowMs - 1)
+      expect(lookups).toHaveLength(0)
+      jest.advanceTimersByTime(1)
+      expect(lookups).toHaveLength(1)
+      await stored(1)
+      expect(entry()?.state).toBe("confirmed")
+      for (const n of [2, 3]) {
+        due(n)
+        await stored(n)
+        expect(entry()?.state).toBe("confirmed")
+      }
+      due(4)
+      lookups[3]({ type: "stored" })
+      await settled(() => entry()?.state === "readback-exhausted")
+
+      send.resolve(result)
+      // The admission awaited this promise first, so it has handled the late answer when this await resumes.
+      await send.promise
+      expect(entry()?.state).toBe("readback-exhausted")
+      jest.advanceTimersByTime(pollMs * 3)
+      expect(lookups).toHaveLength(4)
+
+      void admission.resend("msg_1")
+      expect(admission.release("msg_1")).toBeUndefined()
+      expect(admission.entries().map((item) => [item.messageID, item.state])).toEqual([["msg_1", "readback-exhausted"]])
+      expect(lookups).toHaveLength(4)
+      expect(sends).toEqual(["msg_1"])
+    } finally {
+      dispose()
+      jest.useRealTimers()
     }
-    await turn()
-    expect(state()).toBe("readback-exhausted")
-
-    send.resolve(result)
-    await turn()
-    expect(state()).toBe("readback-exhausted")
-    expect(lookups).toHaveLength(4)
-    expect(sends).toEqual(["msg_1"])
-    dispose()
   })
 
   test("submitting an ID it already tracks sends nothing more", async () => {
