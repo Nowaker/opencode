@@ -54,24 +54,34 @@ export type HiddenMessages = {
 export type HiddenEdge = "above" | "below" | "all"
 export type HiddenLoad = { edge: HiddenEdge; size?: number }
 
-function search<T>(items: T[], target: string, key: (item: T) => string) {
+function findPosition<T>(items: T[], compare: (item: T) => number) {
   let left = 0
   let right = items.length - 1
   while (left <= right) {
     const middle = Math.floor((left + right) / 2)
-    const value = key(items[middle])
-    if (value === target) return { found: true, index: middle }
-    if (value < target) left = middle + 1
+    const order = compare(items[middle])
+    if (order === 0) return { found: true, index: middle }
+    if (order < 0) left = middle + 1
     else right = middle - 1
   }
   return { found: false, index: left }
 }
 
-function compareMessage(a: Message, b: Message) {
-  return a.time.created - b.time.created || a.id.localeCompare(b.id)
+function search<T>(items: T[], target: string, key: (item: T) => string) {
+  return findPosition(items, (item) => {
+    const value = key(item)
+    return value < target ? -1 : value > target ? 1 : 0
+  })
 }
 
-const messageKey = (message: Message) => message.time.created + message.id
+type MessagePosition = Pick<Message, "time" | "id">
+export function compareMessage(a: MessagePosition, b: MessagePosition) {
+  return a.time.created - b.time.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
+
+export function isPromptText(part: Part, id: string) {
+  return part.id === id && part.type === "text" && !part.synthetic && part.text.length > 0
+}
 
 export const {
   context: SyncContext,
@@ -181,11 +191,14 @@ export const {
     const syncingSessions = new Map<string, Promise<void>>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     const pagingTextChanges = new Map<string, Set<string>>()
+    const promptReads = new Set<{ sessionID: string; messageID: string; removed: boolean; parts: Set<string>; removedParts: Set<string> }>()
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
-    const touchPart = (sessionID: string, partID: string) => {
+    const touchPart = (sessionID: string, messageID: string, partID: string) => {
       hydratingSessions.get(sessionID)?.parts.add(partID)
+      for (const read of promptReads)
+        if (read.sessionID === sessionID && read.messageID === messageID) read.parts.add(partID)
     }
 
     function upsertMessage(info: Message) {
@@ -195,7 +208,7 @@ export const {
         setStore("message", info.sessionID, [info])
         return
       }
-      const found = search(messages, messageKey(info), messageKey)
+      const found = findPosition(messages, (message) => compareMessage(message, info))
       if (found.found) {
         setStore("message", info.sessionID, found.index, reconcile(info))
         return
@@ -216,7 +229,7 @@ export const {
           const gap = store.hidden[sessionID]
           if (gap && stale < gap.head) setStore("hidden", sessionID, "head", gap.head - 1)
         })
-      const result = stale === -1 ? found : search(store.message[sessionID], messageKey(info), messageKey)
+      const result = stale === -1 ? found : findPosition(store.message[sessionID], (message) => compareMessage(message, info))
       const hidden = hiddenOf(sessionID)
       // An update to a message inside the gap must not pull it back into view.
       if (hidden.count > 0 && result.index === hidden.head) return
@@ -252,7 +265,6 @@ export const {
     }
 
     function upsertPart(part: Part) {
-      touchPart(part.sessionID, part.id)
       const parts = store.part[part.messageID]
       if (!parts) {
         setStore("part", part.messageID, [part])
@@ -386,6 +398,8 @@ export const {
           break
 
         case "session.deleted": {
+          for (const read of promptReads)
+            if (read.sessionID === event.properties.info.id) read.removed = true
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore(
@@ -440,8 +454,11 @@ export const {
         }
         case "message.removed": {
           touchMessage(event.properties.sessionID, event.properties.messageID)
+          for (const read of promptReads)
+            if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
+              read.removed = true
           const messages = store.message[event.properties.sessionID]
-          const index = messages.findIndex((message) => message.id === event.properties.messageID)
+          const index = messages?.findIndex((message) => message.id === event.properties.messageID) ?? -1
           const hidden = store.hidden[event.properties.sessionID]
           if (index !== -1) {
             batch(() => {
@@ -464,17 +481,18 @@ export const {
         }
         case "message.part.updated": {
           const part = event.properties.part
+          touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
           upsertPart(part)
           break
         }
 
         case "message.part.delta": {
+          touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
           if (!parts) break
           const result = search(parts, event.properties.partID, (part) => part.id)
           if (!result.found) break
-          touchPart(event.properties.sessionID, event.properties.partID)
           const part = parts[result.index]
           if (event.properties.field === "text" && (part.type === "text" || part.type === "reasoning"))
             pagingTextChanges.get(event.properties.sessionID)?.add(part.id)
@@ -492,8 +510,12 @@ export const {
         }
 
         case "message.part.removed": {
-          touchPart(event.properties.sessionID, event.properties.partID)
+          touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
+          for (const read of promptReads)
+            if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
+              read.removedParts.add(event.properties.partID)
           const parts = store.part[event.properties.messageID]
+          if (!parts) break
           const result = search(parts, event.properties.partID, (part) => part.id)
           if (result.found) {
             setStore(
@@ -768,14 +790,43 @@ export const {
           syncingSessions.set(sessionID, task)
           return task
         },
-        // A message read back by ID enters as its events would have; what the stream already delivered stays.
-        adopt(message: { info: Message; parts: Part[] }) {
-          batch(() => {
-            if (!store.message[message.info.sessionID]?.some((item) => item.id === message.info.id))
-              upsertMessage(message.info)
-            const known = store.part[message.info.id] ?? []
-            message.parts.filter((part) => !known.some((item) => item.id === part.id)).forEach(upsertPart)
-          })
+        async readPrompt(input: { sessionID: string; messageID: string; textPartID: string }, pending: () => boolean) {
+          const { sessionID, messageID, textPartID } = input
+          const read = { sessionID, messageID, removed: false, parts: new Set<string>(), removedParts: new Set<string>() }
+          promptReads.add(read)
+          try {
+            const result = await sdk.client.session.message({ sessionID, messageID }, { signal: AbortSignal.timeout(5000) })
+            if (read.removed || read.removedParts.has(textPartID) || !pending()) return { type: "superseded" } as const
+            if (result.response?.status === 404) return { type: "missing" } as const
+            const message = result.data
+            if (!message) return { type: "error", message: errorMessage(result.error) } as const
+            if (message.info.id !== messageID || message.info.sessionID !== sessionID || message.info.role !== "user")
+              return { type: "error", message: "Prompt readback returned a different message" } as const
+            const parts = message.parts.filter((part) => part.messageID === messageID && part.sessionID === sessionID)
+            if (parts.some((part) => isPromptText(part, textPartID))) {
+              const known = store.part[messageID] ?? []
+              // An updated part already in sync wins; a touched part absent from sync cannot be restored by this GET.
+              if (read.parts.has(textPartID) && !known.some((part) => isPromptText(part, textPartID)))
+                return { type: "error", message: "Prompt changed during readback" } as const
+              batch(() => {
+                if (!store.message[sessionID]?.some((item) => item.id === messageID)) upsertMessage(message.info)
+                if (!store.message[sessionID]?.some((item) => item.id === messageID)) return
+                for (const part of parts) {
+                  if (read.parts.has(part.id)) continue
+                  if (known.some((item) => item.id === part.id && (part.id !== textPartID || isPromptText(item, textPartID))))
+                    continue
+                  hydratingSessions.get(sessionID)?.parts.add(part.id)
+                  upsertPart(part)
+                }
+              })
+              return { type: "found", partIDs: parts.map((part) => part.id) } as const
+            }
+            return { type: "found", partIDs: parts.filter((part) => part.id !== textPartID).map((part) => part.id) } as const
+          } catch (error) {
+            return { type: "error", message: errorMessage(error) } as const
+          } finally {
+            promptReads.delete(read)
+          }
         },
         hidden(sessionID: string) {
           return store.hidden[sessionID]
@@ -811,7 +862,7 @@ export const {
               const known = new Set(list.map((message) => message.id))
               const fresh = result.data.filter((message) => !known.has(message.info.id))
               for (const message of fresh) {
-                list.splice(search(list, messageKey(message.info), messageKey).index, 0, message.info)
+                list.splice(findPosition(list, (item) => compareMessage(item, message.info)).index, 0, message.info)
                 const live = draft.part[message.info.id]
                 draft.part[message.info.id] =
                   live && changed.size > 0
