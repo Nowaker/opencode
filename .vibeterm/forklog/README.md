@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
 - [Unconfirmed prompts in the transcript and a truthful provenance expander](./features/2026-12-02-tui-prompt-acceptance-provenance.md)
 - [Generated session titles: no leading label, no markup, the prompt as fallback](./features/2026-12-11-session-title-labels.md)
 - [Homebrew's SQLite on macOS](./features/2026-12-08-homebrew-sqlite.md)
