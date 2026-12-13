@@ -25,8 +25,8 @@ export function provenanceExpanded(partID: string) {
   return overrides()[partID] ?? all()
 }
 
-export function setProvenance(partIDs: string[], open: boolean) {
-  setOverrides((prev) => ({ ...prev, ...Object.fromEntries(partIDs.map((id) => [id, open])) }))
+export function setProvenance(partID: string, open: boolean) {
+  setOverrides((prev) => ({ ...prev, [partID]: open }))
 }
 
 export function toggleAllProvenance() {
@@ -70,6 +70,14 @@ export function vibetermHead(parts: Part[]) {
   }
 }
 
+// What a click on the section reveals: the stored record, when it renders other field lines or
+// carries a body of its own. A record that shows nothing more offers no expander, in the section or
+// in the message's actions, yet it still supplies the blocks a right click copies.
+export function provenanceExpansion(head: VibetermHead) {
+  const full = head.full
+  if (full && (full.fields !== head.fields || full.body !== undefined)) return full
+}
+
 const BLOCK = /\[vibeterm_metadata\]\r?\n[\s\S]*?\r?\n\[\/vibeterm_metadata\]/g
 
 // What wrote a delivery: the `call:` of its opening block, else its `source:`, as Tools' transcript
@@ -107,19 +115,14 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
   const clipboard = useClipboard()
   const toast = useToast()
   const [hover, setHover] = createSignal(false)
-  // A stored record that renders the same field lines and carries no other body has nothing to
-  // reveal, so it offers no expander; it still supplies the blocks a right click copies.
-  const expansion = createMemo(() => {
-    const full = props.head.full
-    if (full && (full.fields !== props.head.fields || full.body !== undefined)) return full
-  })
+  const expansion = createMemo(() => provenanceExpansion(props.head))
   const expanded = () => provenanceExpanded(props.head.id) ? expansion() : undefined
   const fields = createMemo(() => yamlSegments(expanded()?.fields ?? props.head.fields))
   const colors = createMemo(() => toolInputColors(theme))
   const click = onClick((event: MouseEvent) => {
     if (idUnder(renderer.currentRenderBuffer, event)) return
     event.stopPropagation()
-    if (expansion()) setProvenance([props.head.id], !expanded())
+    if (expansion()) setProvenance(props.head.id, !expanded())
   })
   return (
     <box border={["left"]} borderColor={vibeterm()} customBorderChars={SplitBorder.customBorderChars}>

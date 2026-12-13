@@ -5,6 +5,7 @@ import path from "node:path"
 import { MouseButton } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import type { Part } from "@opencode-ai/sdk/v2"
+import { onMount } from "solid-js"
 import { TuiConfigProvider } from "../../../src/config"
 import { ClipboardProvider } from "../../../src/context/clipboard"
 import { KVProvider } from "../../../src/context/kv"
@@ -64,12 +65,12 @@ test("messageProvenance keeps only text parts with a valid record and a leading 
 })
 
 test("expansion: one section at a time, the session-wide toggle resets them", () => {
-  setProvenance(["prt_1"], true)
+  setProvenance("prt_1", true)
   expect(provenanceExpanded("prt_1")).toBe(true)
   expect(provenanceExpanded("prt_2")).toBe(false)
   toggleAllProvenance()
   expect(provenanceExpanded("prt_2")).toBe(true)
-  setProvenance(["prt_2"], false)
+  setProvenance("prt_2", false)
   expect(provenanceExpanded("prt_2")).toBe(false)
   toggleAllProvenance()
   expect(provenanceExpanded("prt_1")).toBe(false)
@@ -121,7 +122,18 @@ async function render(root: string, head: VibetermHead) {
   await mkdir(state, { recursive: true })
   await Bun.write(path.join(state, "kv.json"), "{}")
   const copied: string[] = []
+  const receipts: ((text: string) => void)[] = []
+  const mounted = Promise.withResolvers<void>()
   let below = 0
+  // The providers draw their children only once the stored state and theme loaded; this mounts last.
+  function Mounted() {
+    onMount(() => mounted.resolve())
+    return null
+  }
+  const write = async (text: string) => {
+    copied.push(text)
+    receipts.splice(0).forEach((receive) => receive(text))
+  }
   const app = await testRender(
     () => (
       <TestTuiContexts paths={{ state }}>
@@ -129,7 +141,7 @@ async function render(root: string, head: VibetermHead) {
           <KVProvider>
             <ThemeProvider mode="dark">
               <ToastProvider>
-                <ClipboardProvider value={{ write: async (text) => void copied.push(text) }}>
+                <ClipboardProvider value={{ write }}>
                   <box>
                     <VibetermSection head={head}>
                       <text>{head.full?.body ?? ""}</text>
@@ -137,6 +149,7 @@ async function render(root: string, head: VibetermHead) {
                     <box onMouseUp={() => below++}>
                       <text>agent section</text>
                     </box>
+                    <Mounted />
                   </box>
                 </ClipboardProvider>
               </ToastProvider>
@@ -147,36 +160,45 @@ async function render(root: string, head: VibetermHead) {
     ),
     { width: 80, height: 20 },
   )
-  const frame = async (expected: string) => {
-    const start = Date.now()
-    while (!app.captureCharFrame().includes(expected)) {
-      if (Date.now() - start > 2000) throw new Error(`never rendered: ${expected}\n${app.captureCharFrame()}`)
+  await mounted.promise
+  // State changes land synchronously; a frame is final once a render draws what the one before it drew.
+  const frame = async () => {
+    let last = ""
+    for (let pass = 0; pass < 5; pass++) {
       await app.renderOnce()
-      await Bun.sleep(10)
+      const next = app.captureCharFrame()
+      if (next === last)
+        return next
+          .split("\n")
+          .map((line) => line.trimEnd())
+          .filter((line) => line.length > 0)
+      last = next
     }
-    return app
-      .captureCharFrame()
-      .split("\n")
-      .map((line) => line.trimEnd())
-      .filter((line) => line.length > 0)
+    throw new Error(`the frame never settled:\n${last}`)
   }
-  return { app, frame, copied, below: () => below }
+  // Mouse input is dispatched as it is written, so a click has been handled once it resolves.
+  const click = (x: number, y: number, button?: Parameters<typeof app.mockMouse.click>[2]) =>
+    app.mockMouse.click(x, y, button, { delayMs: 0 })
+  // Resolves with the next text written to the clipboard; take it before the action that copies.
+  const nextCopy = () => new Promise<string>((resolve) => receipts.push(resolve))
+  return { app, frame, click, nextCopy, copied, below: () => below }
 }
 
 test("renders the compact fields without tags; a click anywhere in the section opens the full record", async () => {
   await using tmp = await tmpdir()
   const view = await render(tmp.path, vibetermHead([textPart("prt_render", compact, record())])!)
   try {
-    expect(await view.frame("Click to expand")).toEqual([
+    const closed = [
       "┃",
       "┃  call: vibeterm_prompt_session",
       "┃  ▸ 3 fields in the full record · Click to expand",
       "┃",
       "agent section",
-    ])
+    ]
+    expect(await view.frame()).toEqual(closed)
     // Row 0 is the section's top padding: a click there still belongs to the section.
-    await view.app.mockMouse.click(30, 0)
-    expect(await view.frame("Click to collapse")).toEqual([
+    await view.click(30, 0)
+    expect(await view.frame()).toEqual([
       "┃",
       "┃  call: vibeterm_prompt_session",
       "┃  sent_at_local: 2026-10-19T03:58:07-05:00",
@@ -188,14 +210,15 @@ test("renders the compact fields without tags; a click anywhere in the section o
       "agent section",
     ])
     // Row 7 is the bottom padding, right above the agent section.
-    await view.app.mockMouse.click(30, 7)
-    await view.frame("Click to expand")
+    await view.click(30, 7)
+    expect(await view.frame()).toEqual(closed)
     expect(view.below()).toBe(0)
-    await view.app.mockMouse.click(5, 1, MouseButton.RIGHT)
-    await Bun.sleep(20)
+    const copy = view.nextCopy()
+    await view.click(5, 1, MouseButton.RIGHT)
+    expect(await copy).toBe(block)
     expect(view.copied).toEqual([block])
     expect(view.below()).toBe(0)
-    await view.app.mockMouse.click(2, 4)
+    await view.click(2, 4)
     expect(view.below()).toBe(1)
   } finally {
     view.app.renderer.destroy()
@@ -206,11 +229,10 @@ test("a section without a stored record shows the compact fields and does not ex
   await using tmp = await tmpdir()
   const view = await render(tmp.path, vibetermHead([textPart("prt_plain", compact)])!)
   try {
-    const before = await view.frame("call:")
+    const before = await view.frame()
     expect(before).toEqual(["┃", "┃  call: vibeterm_prompt_session", "┃", "agent section"])
-    await view.app.mockMouse.click(10, 1)
-    await view.app.renderOnce()
-    expect(await view.frame("call:")).toEqual(before)
+    await view.click(10, 1)
+    expect(await view.frame()).toEqual(before)
     expect(view.below()).toBe(0)
   } finally {
     view.app.renderer.destroy()
@@ -237,15 +259,15 @@ test("a stored record that shows nothing more offers no expander, yet a right cl
     await using tmp = await tmpdir()
     const view = await render(tmp.path, item.head)
     try {
-      expect(await view.frame("call:")).toEqual(item.lines)
-      await view.app.mockMouse.click(10, 1)
-      await view.app.renderOnce()
-      expect(await view.frame("call:")).toEqual(item.lines)
+      expect(await view.frame()).toEqual(item.lines)
+      await view.click(10, 1)
+      expect(await view.frame()).toEqual(item.lines)
       toggleAllProvenance()
-      await view.app.renderOnce()
-      expect(await view.frame("call:")).toEqual(item.lines)
+      expect(await view.frame()).toEqual(item.lines)
       expect(view.below()).toBe(0)
-      await view.app.mockMouse.click(5, 1, MouseButton.RIGHT)
+      const copy = view.nextCopy()
+      await view.click(5, 1, MouseButton.RIGHT)
+      expect(await copy).toBe(item.copied)
       expect(view.copied).toEqual([item.copied])
     } finally {
       toggleAllProvenance()
@@ -261,7 +283,7 @@ test("a record that adds nested detail under the same fields still expands", asy
   await using tmp = await tmpdir()
   const view = await render(tmp.path, vibetermHead([textPart("prt_nested", text, record(text, undefined, long))])!)
   try {
-    expect(await view.frame("Click to expand")).toEqual([
+    expect(await view.frame()).toEqual([
       "┃",
       "┃  call: vibeterm_prompt_session",
       "┃  records:",
@@ -270,8 +292,8 @@ test("a record that adds nested detail under the same fields still expands", asy
       "┃",
       "agent section",
     ])
-    await view.app.mockMouse.click(30, 0)
-    expect(await view.frame("Click to collapse")).toEqual([
+    await view.click(30, 0)
+    expect(await view.frame()).toEqual([
       "┃",
       "┃  call: vibeterm_prompt_session",
       "┃  records:",
@@ -293,12 +315,15 @@ test("a record whose only difference is the delivered body still expands to show
   ])!
   const view = await render(tmp.path, head)
   try {
-    expect(await view.frame("Click to expand")).toContain("┃  ▸ 1 field in the full record · Click to expand")
-    await view.app.mockMouse.click(30, 0)
-    const open = await view.frame("Click to collapse")
+    expect(await view.frame()).toContain("┃  ▸ 1 field in the full record · Click to expand")
+    await view.click(30, 0)
+    const open = await view.frame()
     expect(open).toContain("┃  Full message as delivered")
     expect(open).toContain("┃  the whole question")
-    await view.app.mockMouse.click(5, 1, MouseButton.RIGHT)
+    expect(open).toContain("┃  ▾ Click to collapse")
+    const copy = view.nextCopy()
+    await view.click(5, 1, MouseButton.RIGHT)
+    expect(await copy).toBe(compactBlock)
     expect(view.copied).toEqual([compactBlock])
   } finally {
     view.app.renderer.destroy()

@@ -90,10 +90,7 @@ import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { messageSegments, yamlSegments, type MessageSegment } from "../../util/message-blocks"
 import {
-  messageProvenance,
   provenanceAll,
-  provenanceExpanded,
-  setProvenance,
   toggleAllProvenance,
   machineDelivery,
   vibetermHead,
@@ -1870,7 +1867,6 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                               if (textClick.onMouseUp(event)) return
                               if (renderer.getSelection()?.getSelectedText()) return
                               if (idUnder(renderer.currentRenderBuffer, event)) return
-                              const views = messageProvenance(sync.data.part[message.id] ?? [])
                               // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
                               const humanPrompt = () => {
                                 const parts = sync.data.part[message.id] ?? []
@@ -1880,15 +1876,6 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                                 <DialogMessage
                                   messageID={message.id}
                                   sessionID={route.sessionID}
-                                  provenance={
-                                    views.length
-                                      ? {
-                                          text: views.map((view) => view.fullText).join("\n\n"),
-                                          expanded: views.every((view) => provenanceExpanded(view.id)),
-                                          set: (open) => setProvenance(views.map((view) => view.id), open),
-                                        }
-                                      : undefined
-                                  }
                                   queued={
                                     // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
                                     (deliveries().get(message.id)?.state === "queued" ||

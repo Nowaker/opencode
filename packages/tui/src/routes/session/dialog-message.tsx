@@ -10,13 +10,19 @@ import { TuiConfig, useTuiConfig } from "../../config"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
+import {
+  messageProvenance,
+  provenanceExpanded,
+  provenanceExpansion,
+  setProvenance,
+  vibetermHead,
+} from "./provenance"
 
 export function DialogMessage(props: {
   messageID: string
   sessionID: string
   queued?: boolean
   sendable?: boolean
-  provenance?: { text: string; expanded: boolean; set: (open: boolean) => void }
   setPrompt?: (prompt: PromptInfo) => void
   restorePrompt?: (prompt: PromptInfo) => void
 }) {
@@ -91,29 +97,45 @@ export function DialogMessage(props: {
     },
   }
 
-  const provenance = props.provenance
-  const provenanceOptions = provenance
-    ? [
-        {
-          title: provenance.expanded ? "Collapse provenance" : "Expand provenance",
-          value: "message.provenance.toggle",
-          description: "the full delivery record in the Vibeterm section",
-          onSelect: (dialog: DialogContext) => {
-            provenance.set(!provenance.expanded)
-            dialog.clear()
-          },
-        },
-        {
-          title: "Copy provenance",
-          value: "message.provenance.copy",
-          description: "full delivery text to clipboard",
-          onSelect: async (dialog: DialogContext) => {
-            await clipboard.write?.(provenance.text)
-            dialog.clear()
-          },
-        },
-      ]
-    : []
+  const parts = createMemo(() => sync.data.part[props.messageID] ?? [])
+  // Copy takes every stored record the message carries. The toggle exists only while the section drawn
+  // above the prompt has more to reveal, and it opens or closes that section alone.
+  const records = createMemo(() => messageProvenance(parts()))
+  const expandable = createMemo(() => {
+    const head = vibetermHead(parts())
+    return head && provenanceExpansion(head) ? head.id : undefined
+  })
+  const provenanceOptions = () => {
+    const id = expandable()
+    return [
+      ...(id
+        ? [
+            {
+              title: provenanceExpanded(id) ? "Collapse provenance" : "Expand provenance",
+              value: "message.provenance.toggle",
+              description: "the full delivery record in the Vibeterm section",
+              onSelect: (dialog: DialogContext) => {
+                setProvenance(id, !provenanceExpanded(id))
+                dialog.clear()
+              },
+            },
+          ]
+        : []),
+      ...(records().length
+        ? [
+            {
+              title: "Copy provenance",
+              value: "message.provenance.copy",
+              description: "full delivery text to clipboard",
+              onSelect: async (dialog: DialogContext) => {
+                await clipboard.write?.(records().map((view) => view.fullText).join("\n\n"))
+                dialog.clear()
+              },
+            },
+          ]
+        : []),
+    ]
+  }
 
   return (
     <DialogSelect
@@ -141,7 +163,7 @@ export function DialogMessage(props: {
             dialog.clear()
           },
         },
-        ...provenanceOptions,
+        ...provenanceOptions(),
         {
           title: "Fork",
           value: "session.fork",
