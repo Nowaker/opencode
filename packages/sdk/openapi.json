@@ -5556,6 +5556,355 @@
         ]
       }
     },
+    "/question/{requestID}/settle-exact": {
+      "post": {
+        "tags": ["question"],
+        "operationId": "question.settleExact",
+        "parameters": [
+          {
+            "name": "requestID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^que",
+              "maxLength": 512
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact question settlement decision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["accepted"]
+                        }
+                      },
+                      "required": ["kind"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["refused"]
+                        },
+                        "code": {
+                          "type": "string",
+                          "enum": ["stale", "wrong-home", "expired", "unverified"]
+                        }
+                      },
+                      "required": ["kind", "code"],
+                      "additionalProperties": false
+                    }
+                  ],
+                  "description": "Exact question settlement decision"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Reply or reject only when the pending session, tool call, and owner fence match.",
+        "summary": "Settle an exact pending question",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "version": {
+                        "type": "number",
+                        "enum": [1]
+                      },
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses",
+                        "maxLength": 512
+                      },
+                      "expectedCallID": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "fence": {
+                        "type": "object",
+                        "properties": {
+                          "machineId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 512
+                          },
+                          "authority": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": ["execution"]
+                                  },
+                                  "epoch": {
+                                    "type": "number",
+                                    "enum": [0]
+                                  }
+                                },
+                                "required": ["kind", "epoch"],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": ["transfer"]
+                                  },
+                                  "epoch": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "jobId": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  }
+                                },
+                                "required": ["kind", "epoch", "jobId"],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "deadlineMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": ["machineId", "authority", "deadlineMs"],
+                        "additionalProperties": false
+                      },
+                      "action": {
+                        "type": "string",
+                        "enum": ["reply"]
+                      },
+                      "answers": {
+                        "type": "array",
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 8192
+                          },
+                          "maxItems": 32
+                        },
+                        "maxItems": 32
+                      }
+                    },
+                    "required": ["version", "sessionID", "expectedCallID", "fence", "action", "answers"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "version": {
+                        "type": "number",
+                        "enum": [1]
+                      },
+                      "sessionID": {
+                        "type": "string",
+                        "pattern": "^ses",
+                        "maxLength": 512
+                      },
+                      "expectedCallID": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      },
+                      "fence": {
+                        "type": "object",
+                        "properties": {
+                          "machineId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 512
+                          },
+                          "authority": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": ["execution"]
+                                  },
+                                  "epoch": {
+                                    "type": "number",
+                                    "enum": [0]
+                                  }
+                                },
+                                "required": ["kind", "epoch"],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": ["transfer"]
+                                  },
+                                  "epoch": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "jobId": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 512
+                                  }
+                                },
+                                "required": ["kind", "epoch", "jobId"],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "deadlineMs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": ["machineId", "authority", "deadlineMs"],
+                        "additionalProperties": false
+                      },
+                      "action": {
+                        "type": "string",
+                        "enum": ["reject"]
+                      }
+                    },
+                    "required": ["version", "sessionID", "expectedCallID", "fence", "action"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.question.settleExact({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/question/exact-control": {
+      "get": {
+        "tags": ["question"],
+        "operationId": "question.exactControl",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact question control capability",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "number",
+                      "enum": [1]
+                    }
+                  },
+                  "required": ["version"],
+                  "additionalProperties": false,
+                  "description": "Exact question control capability"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Report this process's exact question settlement protocol without loading an instance.",
+        "summary": "Get exact question control capability",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.question.exactControl({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/permission": {
       "get": {
         "tags": ["permission"],
@@ -8018,6 +8367,225 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.abort({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/exact-abort": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.exactAbortTarget",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "number",
+                      "enum": [1]
+                    },
+                    "target": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "ownerGeneration": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "admissionID": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "messageID": {
+                              "type": "string",
+                              "pattern": "^msg"
+                            }
+                          },
+                          "required": ["ownerGeneration", "admissionID", "messageID"],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": ["version", "target"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "description": "Returns the selected input's current admission, or null, without waking the session.",
+        "summary": "Read the process-local exact abort target",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.exactAbortTarget({\n  ...\n})"
+          }
+        ]
+      },
+      "post": {
+        "tags": ["session"],
+        "operationId": "session.exactAbort",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["accepted"]
+                        }
+                      },
+                      "required": ["kind"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": ["refused"]
+                        },
+                        "code": {
+                          "type": "string",
+                          "enum": ["stale", "wrong-home", "expired", "unverified"]
+                        }
+                      },
+                      "required": ["kind", "code"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "InternalServerError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/effect_HttpApiError_InternalServerError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Accepted means this exact turn was claimed for interruption, not that it has settled.",
+        "summary": "Abort only the named admission",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExactAbortPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.exactAbort({\n  ...\n})"
           }
         ]
       }
@@ -26751,6 +27319,86 @@
           }
         },
         "required": ["_tag", "sessionID", "message"],
+        "additionalProperties": false
+      },
+      "ExactAbortPayload": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "ownerGeneration": {
+            "type": "string",
+            "minLength": 1
+          },
+          "admissionID": {
+            "type": "string",
+            "minLength": 1
+          },
+          "messageID": {
+            "type": "string",
+            "pattern": "^msg"
+          },
+          "fence": {
+            "type": "object",
+            "properties": {
+              "machineId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "authority": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": ["execution"]
+                      },
+                      "epoch": {
+                        "type": "number",
+                        "enum": [0]
+                      }
+                    },
+                    "required": ["kind", "epoch"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": ["transfer"]
+                      },
+                      "epoch": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "jobId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      }
+                    },
+                    "required": ["kind", "epoch", "jobId"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "deadlineMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": ["machineId", "authority", "deadlineMs"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
         "additionalProperties": false
       },
       "SessionArchiveActor": {

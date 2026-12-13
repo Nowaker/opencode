@@ -30,6 +30,7 @@ import type {
   EventTuiPromptAppend,
   EventTuiSessionSelect,
   EventTuiToastShow,
+  ExactAbortPayload,
   ExperimentalBackgroundCancelErrors,
   ExperimentalBackgroundCancelResponses,
   ExperimentalCapabilitiesGetErrors,
@@ -181,12 +182,16 @@ import type {
   PtyUpdateErrors,
   PtyUpdateResponses,
   QuestionAnswer,
+  QuestionExactControlErrors,
+  QuestionExactControlResponses,
   QuestionListErrors,
   QuestionListResponses,
   QuestionRejectErrors,
   QuestionRejectResponses,
   QuestionReplyErrors,
   QuestionReplyResponses,
+  QuestionSettleExactErrors,
+  QuestionSettleExactResponses,
   QuestionV2Reply,
   SessionAbortErrors,
   SessionAbortResponses,
@@ -214,6 +219,10 @@ import type {
   SessionDiffResponses,
   SessionDiscardErrors,
   SessionDiscardResponses,
+  SessionExactAbortErrors,
+  SessionExactAbortResponses,
+  SessionExactAbortTargetErrors,
+  SessionExactAbortTargetResponses,
   SessionForkErrors,
   SessionForkResponses,
   SessionGetErrors,
@@ -3241,6 +3250,122 @@ export class Question extends HeyApiClient {
       ...params,
     })
   }
+
+  /**
+   * Settle an exact pending question
+   *
+   * Reply or reject only when the pending session, tool call, and owner fence match.
+   */
+  public settleExact<ThrowOnError extends boolean = false>(
+    parameters: {
+      requestID: string
+      directory?: string
+      workspace?: string
+      body:
+        | {
+            version: 1
+            sessionID: string
+            expectedCallID: string
+            fence: {
+              machineId: string
+              authority:
+                | {
+                    kind: "execution"
+                    epoch: 0
+                  }
+                | {
+                    kind: "transfer"
+                    epoch: number
+                    jobId: string
+                  }
+              deadlineMs: number
+            }
+            action: "reply"
+            answers: Array<Array<string>>
+          }
+        | {
+            version: 1
+            sessionID: string
+            expectedCallID: string
+            fence: {
+              machineId: string
+              authority:
+                | {
+                    kind: "execution"
+                    epoch: 0
+                  }
+                | {
+                    kind: "transfer"
+                    epoch: number
+                    jobId: string
+                  }
+              deadlineMs: number
+            }
+            action: "reject"
+          }
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "requestID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "body", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<QuestionSettleExactResponses, QuestionSettleExactErrors, ThrowOnError>(
+      {
+        url: "/question/{requestID}/settle-exact",
+        ...options,
+        ...params,
+        headers: {
+          "Content-Type": "application/json",
+          ...options?.headers,
+          ...params.headers,
+        },
+      },
+    )
+  }
+
+  /**
+   * Get exact question control capability
+   *
+   * Report this process's exact question settlement protocol without loading an instance.
+   */
+  public exactControl<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      QuestionExactControlResponses,
+      QuestionExactControlErrors,
+      ThrowOnError
+    >({
+      url: "/question/exact-control",
+      ...options,
+      ...params,
+    })
+  }
 }
 
 export class Permission extends HeyApiClient {
@@ -4279,6 +4404,81 @@ export class Session2 extends HeyApiClient {
       url: "/session/{sessionID}/abort",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Read the process-local exact abort target
+   *
+   * Returns the selected input's current admission, or null, without waking the session.
+   */
+  public exactAbortTarget<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      SessionExactAbortTargetResponses,
+      SessionExactAbortTargetErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/exact-abort",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Abort only the named admission
+   *
+   * Accepted means this exact turn was claimed for interruption, not that it has settled.
+   */
+  public exactAbort<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      exactAbortPayload: ExactAbortPayload
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "exactAbortPayload", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionExactAbortResponses, SessionExactAbortErrors, ThrowOnError>({
+      url: "/session/{sessionID}/exact-abort",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 

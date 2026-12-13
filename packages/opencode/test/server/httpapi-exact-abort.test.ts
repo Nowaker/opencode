@@ -5,6 +5,7 @@ import { WorkspaceTable } from "@opencode-ai/core/control-plane/workspace.sql"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
+import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { eq } from "drizzle-orm"
 import { Effect, Fiber, Layer, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpRouter } from "effect/unstable/http"
@@ -61,6 +62,50 @@ test("public exact-abort POST requires a JSON request body", async () => {
   const body = spec.paths["/session/{sessionID}/exact-abort"]?.post?.requestBody
   expect(body?.content["application/json"]?.schema).toBeDefined()
   expect(body?.required).toBe(true)
+  expect(body?.content["application/json"]?.schema.$ref).toBe("#/components/schemas/ExactAbortPayload")
+  const payload = spec.components.schemas.ExactAbortPayload
+  const fields = ["admissionID", "fence", "messageID", "ownerGeneration", "version"]
+  expect(Object.keys(openApiNode(payload?.properties)).sort()).toEqual(fields)
+  expect(Schema.decodeUnknownSync(Schema.Array(Schema.String))(payload?.required).toSorted()).toEqual(fields)
+})
+
+test("generated exact-abort client sends the named payload as the root JSON body", async () => {
+  const requests: Request[] = []
+  const fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(input instanceof Request ? input : new Request(input, init))
+      return Response.json({ kind: "accepted" })
+    },
+    { preconnect: globalThis.fetch.preconnect },
+  ) satisfies typeof globalThis.fetch
+  const sdk = createOpencodeClient({ baseUrl: "http://exact-abort.fixture.invalid", fetch })
+  type ParametersOfExactAbort = Parameters<typeof sdk.session.exactAbort>[0]
+  type Rejects<T extends never> = T
+  type _RejectsIncompleteExactAbort = Rejects<Extract<
+    | { sessionID: string }
+    | { sessionID: string; exactAbortPayload: { version: 1 } }
+    | { sessionID: string; version: 1 },
+    ParametersOfExactAbort
+  >>
+  const sessionID = SessionID.create()
+  const directory = "/fixture/project"
+  const workspace = "wrk_fixture"
+  const payload = {
+    version: 1,
+    ownerGeneration: "owner-generation-fixture",
+    admissionID: "admission-fixture",
+    messageID: MessageID.ascending(),
+    fence: { machineId: "fixture-owner", authority: { kind: "execution", epoch: 0 }, deadlineMs: 123456789 },
+  } as const
+  await sdk.session.exactAbort({ sessionID, directory, workspace, exactAbortPayload: payload })
+
+  expect(requests).toHaveLength(1)
+  const [request] = requests
+  expect(request.method).toBe("POST")
+  const url = new URL(request.url)
+  expect(url.pathname).toBe(`/session/${sessionID}/exact-abort`)
+  expect(Object.fromEntries(url.searchParams)).toEqual({ directory, workspace })
+  expect(await request.json()).toEqual(payload)
 })
 
 const it = testEffect(TestLLMServer.layer)

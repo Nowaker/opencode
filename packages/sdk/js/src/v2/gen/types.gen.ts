@@ -2957,6 +2957,27 @@ export type SessionTransferPendingError = {
   message: string
 }
 
+export type ExactAbortPayload = {
+  version: 1
+  ownerGeneration: string
+  admissionID: string
+  messageID: string
+  fence: {
+    machineId: string
+    authority:
+      | {
+          kind: "execution"
+          epoch: 0
+        }
+      | {
+          kind: "transfer"
+          epoch: number
+          jobId: string
+        }
+    deadlineMs: number
+  }
+}
+
 export type SessionArchiveActor = {
   kind: "tui" | "tool" | "api" | "system"
   sessionID?: string
@@ -10091,6 +10112,114 @@ export type QuestionRejectResponses = {
 
 export type QuestionRejectResponse = QuestionRejectResponses[keyof QuestionRejectResponses]
 
+export type QuestionSettleExactData = {
+  body:
+    | {
+        version: 1
+        sessionID: string
+        expectedCallID: string
+        fence: {
+          machineId: string
+          authority:
+            | {
+                kind: "execution"
+                epoch: 0
+              }
+            | {
+                kind: "transfer"
+                epoch: number
+                jobId: string
+              }
+          deadlineMs: number
+        }
+        action: "reply"
+        answers: Array<Array<string>>
+      }
+    | {
+        version: 1
+        sessionID: string
+        expectedCallID: string
+        fence: {
+          machineId: string
+          authority:
+            | {
+                kind: "execution"
+                epoch: 0
+              }
+            | {
+                kind: "transfer"
+                epoch: number
+                jobId: string
+              }
+          deadlineMs: number
+        }
+        action: "reject"
+      }
+  path: {
+    requestID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/question/{requestID}/settle-exact"
+}
+
+export type QuestionSettleExactErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type QuestionSettleExactError = QuestionSettleExactErrors[keyof QuestionSettleExactErrors]
+
+export type QuestionSettleExactResponses = {
+  /**
+   * Exact question settlement decision
+   */
+  200:
+    | {
+        kind: "accepted"
+      }
+    | {
+        kind: "refused"
+        code: "stale" | "wrong-home" | "expired" | "unverified"
+      }
+}
+
+export type QuestionSettleExactResponse = QuestionSettleExactResponses[keyof QuestionSettleExactResponses]
+
+export type QuestionExactControlData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/question/exact-control"
+}
+
+export type QuestionExactControlErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type QuestionExactControlError = QuestionExactControlErrors[keyof QuestionExactControlErrors]
+
+export type QuestionExactControlResponses = {
+  /**
+   * Exact question control capability
+   */
+  200: {
+    version: 1
+  }
+}
+
+export type QuestionExactControlResponse = QuestionExactControlResponses[keyof QuestionExactControlResponses]
+
 export type PermissionListData = {
   body?: never
   path?: never
@@ -11068,6 +11197,84 @@ export type SessionAbortResponses = {
 }
 
 export type SessionAbortResponse = SessionAbortResponses[keyof SessionAbortResponses]
+
+export type SessionExactAbortTargetData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/exact-abort"
+}
+
+export type SessionExactAbortTargetErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type SessionExactAbortTargetError = SessionExactAbortTargetErrors[keyof SessionExactAbortTargetErrors]
+
+export type SessionExactAbortTargetResponses = {
+  /**
+   * Success
+   */
+  200: {
+    version: 1
+    target: {
+      ownerGeneration: string
+      admissionID: string
+      messageID: string
+    } | null
+  }
+}
+
+export type SessionExactAbortTargetResponse = SessionExactAbortTargetResponses[keyof SessionExactAbortTargetResponses]
+
+export type SessionExactAbortData = {
+  body: ExactAbortPayload
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/exact-abort"
+}
+
+export type SessionExactAbortErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * InternalServerError
+   */
+  500: EffectHttpApiErrorInternalServerError
+}
+
+export type SessionExactAbortError = SessionExactAbortErrors[keyof SessionExactAbortErrors]
+
+export type SessionExactAbortResponses = {
+  /**
+   * Success
+   */
+  200:
+    | {
+        kind: "accepted"
+      }
+    | {
+        kind: "refused"
+        code: "stale" | "wrong-home" | "expired" | "unverified"
+      }
+}
+
+export type SessionExactAbortResponse = SessionExactAbortResponses[keyof SessionExactAbortResponses]
 
 export type SessionInitData = {
   body?: {
