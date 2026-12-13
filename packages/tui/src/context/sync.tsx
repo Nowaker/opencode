@@ -195,10 +195,13 @@ export const {
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
-    const touchPart = (sessionID: string, messageID: string, partID: string) => {
-      hydratingSessions.get(sessionID)?.parts.add(partID)
+    const touchPromptRead = (sessionID: string, messageID: string, partID: string) => {
       for (const read of promptReads)
         if (read.sessionID === sessionID && read.messageID === messageID) read.parts.add(partID)
+    }
+    const touchPart = (sessionID: string, messageID: string, partID: string) => {
+      hydratingSessions.get(sessionID)?.parts.add(partID)
+      touchPromptRead(sessionID, messageID, partID)
     }
 
     function upsertMessage(info: Message) {
@@ -488,11 +491,12 @@ export const {
         }
 
         case "message.part.delta": {
-          touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
+          touchPromptRead(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
           if (!parts) break
           const result = search(parts, event.properties.partID, (part) => part.id)
           if (!result.found) break
+          hydratingSessions.get(event.properties.sessionID)?.parts.add(event.properties.partID)
           const part = parts[result.index]
           if (event.properties.field === "text" && (part.type === "text" || part.type === "reasoning"))
             pagingTextChanges.get(event.properties.sessionID)?.add(part.id)
