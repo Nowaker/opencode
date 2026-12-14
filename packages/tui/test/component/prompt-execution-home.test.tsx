@@ -1,7 +1,8 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiComposerExecutionHomeRefusal, TuiComposerSnapshot } from "@opencode-ai/plugin/tui"
+import { createSignal, For } from "solid-js"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
-import { json } from "../fixture/tui-sdk"
+import { directory, json } from "../fixture/tui-sdk"
 
 setDefaultTimeout(30_000)
 
@@ -40,6 +41,23 @@ function refuseSends(body: unknown, sends: Record<string, unknown>[] = [], gate?
     await gate
     return json(body, { status: 409 })
   }
+}
+
+function afterRestore(rig: PromptRig, run: (draftID: string) => void) {
+  const observe = rig.api.prompt.observeTyping
+  if (!observe) throw new Error("Native typing observer unavailable")
+  let queued = false
+  const stop = observe({
+    event(event) {
+      if (queued || event.kind !== "restored") return
+      queued = true
+      queueMicrotask(() => {
+        stop()
+        run(event.draftID)
+      })
+    },
+    async beforeSubmit() {},
+  })
 }
 
 test("a typed prompt refused for a foreign home comes back whole and names the home and the transfer", async () => {
@@ -93,6 +111,142 @@ test("a typed prompt refused for a foreign home comes back whole and names the h
     },
     { height: 30, fetch: refuseSends(elsewhere({ machine: "m4max", hostname: "nwkr-m4max" }), sends) },
   )
+})
+
+test("the refusal snapshot still identifies the unchanged restored composer when a choice is made", async () => {
+  await withPrompt(
+    async (rig) => {
+      const seen = listen(rig)
+      await type(rig, "send to home")
+      await rig.press("\r")
+      await wait(() => seen.events.length === 1)
+      const [{ event }] = seen.events
+      const current = rig.api.prompt.snapshot()
+
+      expect(rig.api.prompt.read()).toMatchObject({ input: "send to home", draftID: event.draft.draftID })
+      expect(current).toMatchObject({
+        generation: event.snapshot.generation,
+        sha256: event.snapshot.sha256,
+        partsSha256: event.snapshot.partsSha256,
+        revision: event.snapshot.revision,
+      })
+      seen.stop()
+    },
+    { fetch: refuseSends(elsewhere({ machine: "m4max", hostname: "nwkr-m4max" })) },
+  )
+})
+
+test("a queued edit and return to the same bytes invalidates the restored refusal revision", async () => {
+  await withPrompt(
+    async (rig) => {
+      const seen = listen(rig)
+      await type(rig, "original")
+      const changes: TuiComposerSnapshot[] = []
+      const statuses: string[] = []
+      afterRestore(rig, (draftID) => {
+        changes.push(rig.api.prompt.snapshot())
+        for (const text of ["original!", "original"]) {
+          const result = rig.api.prompt.replace({
+            ...rig.api.prompt.snapshot(), correlationId: text, draftID, text,
+          })
+          statuses.push(result.status)
+          changes.push(rig.api.prompt.snapshot())
+        }
+      })
+      await rig.press("\r")
+      await wait(() => seen.events.length === 1)
+      const [{ event }] = seen.events
+      expect(statuses).toEqual(["accepted", "accepted"])
+      const [restored, edited, returned] = changes
+
+      expect(edited.revision).toBeGreaterThan(restored.revision)
+      expect(returned.revision).toBeGreaterThan(edited.revision)
+      expect(returned).toMatchObject({
+        generation: event.snapshot.generation,
+        sha256: event.snapshot.sha256,
+        partsSha256: event.snapshot.partsSha256,
+      })
+      expect(rig.api.prompt.read()).toMatchObject({ input: "original", draftID: event.draft.draftID })
+      expect(event.snapshot.revision).toBe(restored.revision)
+      expect(returned.revision).not.toBe(event.snapshot.revision)
+      seen.stop()
+    },
+    { fetch: refuseSends(elsewhere({ machine: "m4max", hostname: "nwkr-m4max" })) },
+  )
+})
+
+test.each(["remount", "switch session"])("publishes the originating refusal before a queued %s", async (change) => {
+  const [mount, setMount] = createSignal(1)
+  const destination = "ses_prompt_destination"
+  const sends: Record<string, unknown>[] = []
+  const refuse = refuseSends(elsewhere({ machine: "m4max", hostname: null }), sends)
+  await withPrompt(async (rig) => {
+    const seen = listen(rig)
+    await type(rig, "original")
+    const original = rig.api.prompt.read()
+    afterRestore(rig, () => {
+      if (change === "remount") setMount(2)
+      else rig.api.route.navigate("session", { sessionID: destination })
+    })
+
+    await rig.press("\r")
+    const target = change === "remount" ? sessionID : destination
+    const current = rig.api.prompt.snapshot()
+    expect(current.sessionID).toBe(target)
+    expect(current.generation).not.toBe(original.generation)
+    expect(sends).toHaveLength(1)
+    expect(seen.events.map(({ event }) => event)).toMatchObject([{
+      messageID: sends[0].messageID,
+      refusal: { sessionId: sessionID },
+      snapshot: { sessionID, generation: original.generation },
+      draft: { input: "original", draftID: original.draftID },
+    }])
+    seen.stop()
+  }, {
+    plugins: [{ id: "refusal-remount", async tui(api) {
+      api.slots.register({ slots: { session_prompt(_context, props) {
+        return <For each={[mount()]}>{() => (
+          <api.ui.Prompt sessionID={props.session_id} ref={props.ref} disabled={props.disabled} />
+        )}</For>
+      } } })
+    } }],
+    fetch: (url, request) => {
+      if (url.pathname === `/session/${destination}`)
+        return json({ id: destination, title: "Destination", directory, time: { created: 1, updated: 1 } })
+      if (url.pathname.startsWith(`/session/${destination}/`)) return json([])
+      return refuse(url, request)
+    },
+  })
+})
+
+test("overlapping refusals publish their own message IDs and drafts exactly once", async () => {
+  const first = Promise.withResolvers<void>()
+  const second = Promise.withResolvers<void>()
+  const sends: Record<string, unknown>[] = []
+  const refuse = (gate: Promise<void>) => refuseSends(elsewhere({ machine: "m4max", hostname: null }), sends, gate)
+  await withPrompt(async (rig) => {
+    const seen = listen(rig)
+    await type(rig, "first")
+    await rig.press("\r")
+    await wait(() => sends.length === 1 && !rig.text())
+    await type(rig, "second")
+    await rig.press("\r")
+    await wait(() => sends.length === 2 && !rig.text())
+    const firstID = sends[0].messageID
+    const secondID = sends[1].messageID
+    if (typeof firstID !== "string" || typeof secondID !== "string") throw new Error("Missing wire message ID")
+    expect(firstID).not.toBe(secondID)
+
+    second.resolve()
+    await wait(() => rig.text() === "second")
+    first.resolve()
+    await wait(() => rig.text() === "first\n\n--\n\nsecond")
+    expect(seen.events.map(({ event, text }) => [event.messageID, event.draft.input, event.restored, text])).toEqual([
+      [secondID, "second", "restored", "second"],
+      [firstID, "first", "merged", "first\n\n--\n\nsecond"],
+    ])
+    seen.stop()
+  }, { fetch: (url, request) => refuse(sends.length === 0 ? first.promise : second.promise)(url, request) })
 })
 
 test("text typed while the refused prompt was pending stays, below the returned draft", async () => {

@@ -17,7 +17,7 @@ import type {
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
 } from "@opencode-ai/plugin/tui"
-import { createComputed, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -272,9 +272,10 @@ export function Prompt(props: PromptProps) {
   const renderer = useRenderer()
   const exit = useExit()
   const composerSeal = useComposerSeal()
-  const typingObservers = usePromptRef().typing
-  const admissionGuard = usePromptRef().admissionGuard
-  const executionHomeRefusals = usePromptRef().executionHomeRefusals
+  const promptRef = usePromptRef()
+  const typingObservers = promptRef.typing
+  const admissionGuard = promptRef.admissionGuard
+  const executionHomeRefusals = promptRef.executionHomeRefusals
   const [recordingSubmit, setRecordingSubmit] = createSignal(false)
   const sealed = () => composerSeal?.sealed() === true
   const disabled = () => props.disabled === true || sealed() || recordingSubmit()
@@ -1003,7 +1004,6 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.get("session.abort"),
   }))
 
-  let handoffRevision = 0
   // Reads every property the prompt holds, which is what a solid store
   // subscribes on - but WITHOUT serializing them. This computation reruns on
   // each keystroke, and a single pasted part can be megabytes, so
@@ -1019,11 +1019,13 @@ export function Prompt(props: PromptProps) {
       for (const key of Object.keys(value)) trackPrompt((value as Record<string, unknown>)[key])
     }
   }
-  createComputed(() => {
+  // A snapshot read inside the admission effect must see the revision of the
+  // draft it just restored, even before the pending computations flush.
+  const handoffRevision = createMemo<number>((previous) => {
     trackPrompt(store.prompt)
     store.mode
-    handoffRevision++
-  })
+    return previous + 1
+  }, 0)
   // The edit buffer counts its caret in terminal cells, so a wide glyph or a tab
   // is several offsets. Plugins hold `input` as a string, so the caret crosses
   // this boundary as the UTF-16 length of the text before it, and comes back as
@@ -1033,13 +1035,14 @@ export function Prompt(props: PromptProps) {
     if (!input || input.isDestroyed) return { offset: 0 }
     const selection = input.getSelection()
     const cells = JSON.stringify([input.cursorOffset, selection])
-    if (caretRead?.revision === handoffRevision && caretRead.cells === cells) return caretRead.caret
+    const revision = untrack(handoffRevision)
+    if (caretRead?.revision === revision && caretRead.cells === cells) return caretRead.caret
     const offset = (cell: number) => input.getTextRange(0, cell).length
     const caret = {
       offset: offset(input.cursorOffset),
       ...(selection ? { selection: { start: offset(selection.start), end: offset(selection.end) } } : {}),
     }
-    caretRead = { revision: handoffRevision, cells, caret }
+    caretRead = { revision, cells, caret }
     return caret
   }
   function placeCaret(caret: TuiComposerCaret) {
@@ -1062,7 +1065,7 @@ export function Prompt(props: PromptProps) {
   const ref: PromptRef = {
     get handoff() {
       return {
-        revision: handoffRevision,
+        revision: untrack(handoffRevision),
         visible: props.visible !== false,
         disabled: disabled(),
         ready: !!input && !input.isDestroyed && sync.ready && local.model.ready
@@ -1394,7 +1397,7 @@ export function Prompt(props: PromptProps) {
     const notice = sent.typed ? divergenceNotice(refusal, where) : `Not sent (${refusal.message}) - ${where}`
     setUnsent(notice)
     toast.show({ title: "Failed to send prompt", message: notice, variant: "error" })
-    if (!sent.typed || !executionHomeRefusals.observed) return
+    if (!sent.typed || !executionHomeRefusals.observed || input.isDestroyed || promptRef.current !== ref) return
     executionHomeRefusals.emit({
       refusal: structuredClone(refusal),
       messageID: sent.messageID,
@@ -1985,7 +1988,7 @@ export function Prompt(props: PromptProps) {
     }
     if (currentMode !== "shell" && typingObservers.observed && !retry?.recorded) {
       typing.start(timeMs)
-      const revision = handoffRevision
+      const revision = untrack(handoffRevision)
       setRecordingSubmit(true)
       try {
         await typingObservers.beforeSubmit({ draftID: typing.draftID, sessionID, messageID, timeMs })
@@ -1996,7 +1999,7 @@ export function Prompt(props: PromptProps) {
       } finally {
         setRecordingSubmit(false)
       }
-      if (input.isDestroyed || handoffRevision !== revision) {
+      if (input.isDestroyed || untrack(handoffRevision) !== revision) {
         toast.show({ message: "Draft changed while recording submission. Prompt was not sent.", variant: "error" })
         if (finishMoveProgress) move.finishSubmit()
         return false
