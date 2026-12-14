@@ -113,3 +113,66 @@ test("Message Actions expands the section above the prompt when its record shows
     await closeActions(rig)
   })
 })
+
+test("a prompt a person queued through vibeterm-api reads as theirs under INBOX until a turn reads it", async () => {
+  const queueFields = ["call: vibeterm_api_queue_prompt", "delivery_id: dlv_fixture0queue7Q3", "vibeterm: fixture-origin"]
+  const queueBlock = ["[vibeterm_metadata]", ...queueFields, "[/vibeterm_metadata]"].join("\n")
+  const body = ["queued fixture body", "second queued fixture line"]
+  const raw = ["[vibeterm_metadata]", "vibeterm_api_queue_prompt", "dlv_fixture0queue7Q3", "fixture-origin"]
+  await withApp({ width: 100 }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0301", [{ text: `${queueBlock}\n\n---\n\n${body.join("\n")}`, block: queueBlock }])
+    await rig.until(
+      "the queued prompt under its badge",
+      () => rig.frame().includes(body[1]) && rig.frame().includes("INBOX") && rig.frame().includes("Click to expand"),
+    )
+    const closed = rig.frame()
+    expect(closed).toContain(body[0])
+    for (const line of raw) expect(closed).not.toContain(line)
+
+    const menu = await openActions(rig, body[0])
+    expect(menu).toContain("Copy provenance")
+    await rig.click("Expand provenance")
+    await rig.until(
+      "the section to open and the menu to close",
+      () => rig.frame().includes(queueFields[1]) && !rig.frame().includes("Message Actions"),
+    )
+    const open = rig.frame()
+    for (const line of queueFields) expect(open).toContain(line)
+    expect(open).toContain("Click to collapse")
+    expect(open).toContain(body[1])
+
+    expect(await openActions(rig, body[0])).toContain("Collapse provenance")
+    await rig.click("Collapse provenance")
+    await rig.until(
+      "the section to close again",
+      () => !rig.frame().includes(queueFields[1]) && rig.frame().includes("Click to expand"),
+    )
+    for (const line of raw) expect(rig.frame()).not.toContain(line)
+
+    // The next step answers it, so the turn has read it.
+    rig.emit({
+      id: "evt_msg_0302",
+      type: "message.updated",
+      properties: {
+        sessionID,
+        info: {
+          id: "msg_0302",
+          sessionID,
+          role: "assistant",
+          parentID: "msg_0301",
+          mode: "build",
+          agent: "build",
+          providerID: "test",
+          modelID: "model",
+          path: { cwd: "/", root: "/" },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: created + 20, completed: created + 21 },
+          finish: "stop",
+        },
+      },
+    })
+    await rig.until("the badge to clear", () => !rig.frame().includes("INBOX") && rig.frame().includes(body[1]))
+  })
+})

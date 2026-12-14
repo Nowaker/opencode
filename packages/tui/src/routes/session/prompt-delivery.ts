@@ -79,12 +79,30 @@ export function promptDeliveries(
   return result
 }
 
+// opencode-tools `vibeterm-api/prompt-accepted.ts`: what a person queued for the next turn through vibeterm-api
+// (the composer's queue shortcut) is stored as wake=never under one block of exactly these fields, `vibeterm:` only
+// from newer producers, then the `---` rule and the person's text exactly as written.
+const QUEUED_PROMPT_FIELDS = /^call: vibeterm_api_queue_prompt\ndelivery_id: \S+(?:\nvibeterm: .+)?$/
+const QUEUED_PROMPT_SEPARATOR = "\n\n---\n\n"
+
+// The person's text of a prompt queued through vibeterm-api, byte for byte, or undefined when the text does not
+// start with its exact envelope. The text follows the fixed separator, so blank lines or a `---` it starts with stay.
+export function queuedPromptBody(text: string, split = splitVibetermHead(text)) {
+  if (!split || !QUEUED_PROMPT_FIELDS.test(split.fields)) return
+  if (split.head !== `[vibeterm_metadata]\n${split.fields}\n[/vibeterm_metadata]`) return
+  if (!text.startsWith(QUEUED_PROMPT_SEPARATOR, split.head.length)) return
+  return text.slice(split.head.length + QUEUED_PROMPT_SEPARATOR.length)
+}
+
 // The wake a Vibeterm delivery asked for, from the `[vibeterm_metadata]` block its text starts with: `wake: later` or
-// `wake: never` from vibeterm_prompt_session, or the queued-note `delivery:` of vibeterm_notify_session and other
-// notes. Anything else, a typed prompt, a wake=now delivery or a question answer, starts or continues a turn.
+// `wake: never` from vibeterm_prompt_session, the queued-note `delivery:` of vibeterm_notify_session and other
+// notes, or a prompt queued through vibeterm-api. Anything else, a typed prompt, a wake=now delivery or a question
+// answer, starts or continues a turn.
 export function inboxWake(parts: readonly Part[]): InboxWake | undefined {
   const first = parts.find((part) => part.type === "text" && !part.synthetic)
-  const fields = first?.type === "text" ? splitVibetermHead(first.text)?.fields.split("\n") : undefined
+  if (first?.type !== "text") return
+  if (queuedPromptBody(first.text) !== undefined) return "never"
+  const fields = splitVibetermHead(first.text)?.fields.split("\n")
   if (!fields) return
   if (fields.includes("wake: later")) return "later"
   if (fields.includes("wake: never")) return "never"

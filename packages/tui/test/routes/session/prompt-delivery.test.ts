@@ -6,6 +6,7 @@ import {
   deliveryBadge,
   inboxWake,
   promptDeliveries,
+  queuedPromptBody,
   type InboxWake,
 } from "../../../src/routes/session/prompt-delivery"
 
@@ -144,6 +145,40 @@ describe("inboxWake", () => {
     expect(inboxWake([delivered(["effect: delivered as a user message"])])).toBeUndefined()
     expect(inboxWake([delivered(["delivery: delivered, and a turn was started so you would read it now"])])).toBeUndefined()
     expect(inboxWake([delivered(["continuation_dispatch: {}"])])).toBeUndefined()
+  })
+
+  // msg_26d19da5f001TuZwepssnLwYOL, as vibeterm-api's queue-only prompt stored it: no wake field.
+  const queued = (fields: string[], body = "testing c-s-enter") =>
+    ["[vibeterm_metadata]", ...fields, "[/vibeterm_metadata]", "", "---", "", body].join("\n")
+  const envelope = ["call: vibeterm_api_queue_prompt", "delivery_id: dlv_000000000001S54TgyMsmPz5KZ"]
+
+  test("a prompt queued through vibeterm-api waits for the next turn, with or without its origin line", () => {
+    expect(inboxWake([text(queued([...envelope, "vibeterm: m4max"]))])).toBe("never")
+    expect(inboxWake([text(queued(envelope))])).toBe("never")
+    for (const body of ["testing c-s-enter", "> quoted\nsecond line", "\n\n  \nafter blank lines  \n\n", "---\nrule first", " \t"]) {
+      expect(queuedPromptBody(queued([...envelope, "vibeterm: m4max"], body))).toBe(body)
+      expect(inboxWake([text(queued(envelope, body))])).toBe("never")
+    }
+  })
+
+  test("only the exact leading queue envelope counts as one", () => {
+    const exact = queued([...envelope, "vibeterm: m4max"])
+    const notQueued = [
+      `pasted:\n${exact}`,
+      ` ${exact}`,
+      `plain prompt\n\n---\n\n${exact}`,
+      queued(["call: vibeterm_prompt_session", "delivery_id: dlv_1"]),
+      queued([envelope[0]]),
+      queued([...envelope, "vibeterm: m4max", "wake: now"]),
+      queued([envelope[1], envelope[0]]),
+      exact.replace("\n\n---\n\n", "\n\n"),
+      `[vibeterm_metadata]\nprofile_override: p\n[/vibeterm_metadata]\n\n${exact}`,
+      `${queued(["call: vibeterm_prompt_session"])}\n\n${exact}`,
+    ]
+    for (const body of notQueued) {
+      expect(queuedPromptBody(body)).toBeUndefined()
+      expect(inboxWake([text(body)])).toBeUndefined()
+    }
   })
 })
 

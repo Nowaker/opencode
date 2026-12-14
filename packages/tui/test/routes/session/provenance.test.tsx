@@ -11,8 +11,10 @@ import { ClipboardProvider } from "../../../src/context/clipboard"
 import { KVProvider } from "../../../src/context/kv"
 import { ThemeProvider } from "../../../src/context/theme"
 import {
+  machineDelivery,
   messageProvenance,
   provenanceExpanded,
+  provenanceExpansion,
   setProvenance,
   toggleAllProvenance,
   vibetermHead,
@@ -305,6 +307,74 @@ test("a record that adds nested detail under the same fields still expands", asy
     ])
   } finally {
     view.app.renderer.destroy()
+  }
+})
+
+const queueBlock = (origin = true) =>
+  [
+    "[vibeterm_metadata]",
+    "call: vibeterm_api_queue_prompt",
+    "delivery_id: dlv_000000000001S54TgyMsmPz5KZ",
+    ...(origin ? ["vibeterm: m4max"] : []),
+    "[/vibeterm_metadata]",
+  ].join("\n")
+const queued = (origin = true, body = "testing c-s-enter") => `${queueBlock(origin)}\n\n---\n\n${body}`
+
+test("a prompt queued through vibeterm-api shows no fields until opened, bound to its record or not", () => {
+  const fields = queueBlock().split("\n").slice(1, -1).join("\n")
+  for (const body of ['> "quoted" reply\nsecond line', "\n \t\n---\nkept as typed  \n"]) {
+    for (const head of [
+      vibetermHead([textPart("prt_q", queued(true, body))])!,
+      vibetermHead([textPart("prt_q", queued(true, body), record(queued(true, body), undefined, queueBlock()))])!,
+    ]) {
+      expect(head).toEqual({
+        id: "prt_q",
+        head: queueBlock(),
+        fields: "",
+        body,
+        full: { head: queueBlock(), fields, count: 3, body: undefined },
+      })
+      expect(provenanceExpansion(head)).toBe(head.full)
+      expect(machineDelivery(head)).toBe(false)
+    }
+  }
+  expect(vibetermHead([textPart("prt_old", queued(false))])?.full?.count).toBe(2)
+})
+
+test("a queued prompt's section shows only its expander, and opens to every field", async () => {
+  const cases = [
+    { origin: true, record: false, count: 3 },
+    { origin: true, record: true, count: 3 },
+    { origin: false, record: false, count: 2 },
+  ]
+  for (const item of cases) {
+    const text = queued(item.origin)
+    const block = queueBlock(item.origin)
+    await using tmp = await tmpdir()
+    const view = await render(
+      tmp.path,
+      vibetermHead([textPart(`prt_queue_${item.count}_${item.record}`, text, item.record ? record(text, undefined, block) : undefined)])!,
+    )
+    try {
+      const closed = ["┃", `┃  ▸ ${item.count} fields in the full record · Click to expand`, "┃", "agent section"]
+      expect(await view.frame()).toEqual(closed)
+      await view.click(30, 0)
+      expect(await view.frame()).toEqual([
+        "┃",
+        ...block.split("\n").slice(1, -1).map((line) => `┃  ${line}`),
+        "┃  ▾ Click to collapse",
+        "┃",
+        "agent section",
+      ])
+      await view.click(30, 0)
+      expect(await view.frame()).toEqual(closed)
+      expect(view.below()).toBe(0)
+      const copy = view.nextCopy()
+      await view.click(5, 1, MouseButton.RIGHT)
+      expect(await copy).toBe(block)
+    } finally {
+      view.app.renderer.destroy()
+    }
   }
 })
 

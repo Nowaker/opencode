@@ -13,6 +13,7 @@ import { useToast } from "../../ui/toast"
 import { yamlSegments } from "../../util/message-blocks"
 import { isAutomatedVtCall, isTransportVtCall } from "../../util/content-class/deliveries"
 import { parseProvenanceBlock, provenanceView } from "../../util/vibeterm-provenance"
+import { queuedPromptBody } from "./prompt-delivery"
 
 // What the session-wide toggle last chose, and the sections opened or closed one at a time since, by
 // text part ID. They last until opencode exits.
@@ -48,25 +49,40 @@ export type VibetermHead = NonNullable<ReturnType<typeof vibetermHead>>
 // the first text part the user sees; `body` is everything else that message shows. `full` is the
 // stored delivery record, present only while it still describes the part: its fields, and the full
 // message body when the record's text differs from what the model was sent by more than line endings.
+// A prompt a person queued through vibeterm-api reads as their prompt: the section shows no fields
+// until opened, and opens to the stored record or, without one, to its own block.
 export function vibetermHead(parts: Part[]) {
   const texts = parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part] : []))
   const first = texts[0]
   if (!first) return
   const split = splitVibetermHead(first.text)
   if (!split) return
+  const queued = queuedPromptBody(first.text, split)
+  const body = queued ?? split.body
   const view = provenanceView(first)
   const full = view && splitVibetermHead(view.fullText)
+  const fullBody = full && ((queued === undefined ? undefined : queuedPromptBody(view.fullText, full)) ?? full.body)
+  const record = full && {
+    head: full.head,
+    fields: full.fields,
+    count: view.provenance.entries.length,
+    body: fullBody?.replace(/\r\n/g, "\n") === body.replace(/\r\n/g, "\n") ? undefined : fullBody,
+  }
   return {
     id: first.id,
     head: split.head,
-    fields: split.fields,
-    body: [split.body, ...texts.slice(1).map((part) => part.text)].filter(Boolean).join("\n\n"),
-    full: full && {
-      head: full.head,
-      fields: full.fields,
-      count: view.provenance.entries.length,
-      body: full.body.replace(/\r\n/g, "\n") === split.body.replace(/\r\n/g, "\n") ? undefined : full.body,
-    },
+    fields: queued === undefined ? split.fields : "",
+    body: [body, ...texts.slice(1).map((part) => part.text)].filter(Boolean).join("\n\n"),
+    full:
+      record ??
+      (queued !== undefined
+        ? {
+            head: split.head,
+            fields: split.fields,
+            count: parseProvenanceBlock(split.head)?.length ?? 0,
+            body: undefined,
+          }
+        : undefined),
   }
 }
 
@@ -143,9 +159,11 @@ export function VibetermSection(props: { head: VibetermHead; children?: JSX.Elem
         backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
         flexShrink={0}
       >
-        <text fg={theme.text}>
-          <For each={fields()}>{(segment) => <span style={{ fg: colors()[segment.kind] }}>{segment.text}</span>}</For>
-        </text>
+        <Show when={fields().length}>
+          <text fg={theme.text}>
+            <For each={fields()}>{(segment) => <span style={{ fg: colors()[segment.kind] }}>{segment.text}</span>}</For>
+          </text>
+        </Show>
         <Show when={expanded()?.body !== undefined}>
           <text fg={theme.textMuted} marginTop={1}>
             Full message as delivered
