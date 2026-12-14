@@ -182,6 +182,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-14 composer queue transcript](./sessions/composer-queue-inbox.md) - unread API-queued prompts show INBOX and keep raw provenance behind expansion; exact Mini receipt at `8d9e1a4145`.
 - [2026-12-11 session titles from the prompt when the answer is only markup](./sessions/2026-12-11-session-title-markup.md) - the tool-less title model wrote tool calls as text (`<invoke_tool>`, `<function_calls>`); `c52657c024` skips markup-only lines and names the session from the first prompt line after its Vibeterm head; three sessions renamed.
 - [2026-12-11 generated session titles without a leading label](./sessions/2026-12-11-session-title-labels.md) - `e45de5ba816` strips `Title:`-style labels and wrappers from title model output; 12 sessions renamed.
 - [2026-12-10 prevent divergent v1 session histories](./sessions/2026-12-10-execution-home-guard.md) - bound execution home at pre-write admission, structured HTTP refusals, and the draft-preserving TUI plugin hook; baseline and candidate evidence recorded separately.
