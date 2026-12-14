@@ -436,6 +436,10 @@
                     "cybersecPreservation": {
                       "type": "number",
                       "enum": [1]
+                    },
+                    "inbox.admission.unpaused-guard.v1": {
+                      "type": "boolean",
+                      "enum": [true]
                     }
                   },
                   "required": ["healthy", "version", "sessionUnpauseSelection"],

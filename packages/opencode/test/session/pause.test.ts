@@ -7,7 +7,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
 import os from "os"
 import { Agent as AgentSvc } from "../../src/agent/agent"
@@ -48,7 +48,7 @@ import { Format } from "../../src/format"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { TestInstance } from "../fixture/fixture"
+import { TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, raw, reply, TestLLMServer, type Item } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -320,18 +320,23 @@ const root = LayerNode.group([
   LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
 ])
 
-const it = testEffect(
-  LayerNode.compile(root, [
-    [SessionSummary.node, summary],
-    [LSP.node, lsp],
-    [MCP.node, mcp],
-    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
-    [SessionProcessor.node, heldSettle],
-    [Snapshot.node, gatedSnapshot],
-    [Plugin.node, flakyPlugin],
-    [Session.node, heldTouch],
-  ]),
-)
+const replacements = [
+  [SessionSummary.node, summary],
+  [LSP.node, lsp],
+  [MCP.node, mcp],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
+  [SessionProcessor.node, heldSettle],
+  [Snapshot.node, gatedSnapshot],
+  [Plugin.node, flakyPlugin],
+  [Session.node, heldTouch],
+] as const
+const it = testEffect(LayerNode.compile(root, replacements))
+const fileBacked = testEffect(LayerNode.compile(root, [
+  ...replacements,
+  [Database.node, Layer.unwrap(tmpdirScoped().pipe(
+    Effect.map((dir) => Database.layerFromPath(path.join(dir, "admission.sqlite"))),
+  )).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)), Layer.orDie)],
+]))
 
 const ref = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
 const other = { ...ref, modelID: ModelV2.ID.make("other-model") }
@@ -1784,6 +1789,140 @@ for (const scenario of ["exact park", "released park", "another message", "absen
     }),
   )
 }
+
+const manualPause = {
+  at: 1, mode: "soft", state: "paused", source: { kind: "api", client: "test" },
+} as const satisfies SessionPause.Info
+
+function unpausedPrompt(sessionID: SessionID) {
+  const partID = PartID.ascending()
+  const input = {
+    sessionID, messageID: MessageID.ascending(), agent: "build", model: ref, noReply: true,
+    parts: [{ type: "text", text: "answer", id: partID }],
+  } satisfies SessionPrompt.PromptInput
+  const receipt: SessionV1.TextPart = {
+    id: PartID.ascending(), sessionID, messageID: input.messageID,
+    type: "text", text: "", ignored: true, synthetic: true,
+    metadata: {
+      vibetermInboxReceipt: { version: 1, partIds: [partID] },
+      vibetermInboxRouteGuard: {
+        version: 1, sessionID, messageID: input.messageID, expected: { kind: "unpaused" },
+      },
+    },
+  }
+  return { input, stamp: (parts: unknown[]) => Effect.sync(() => { parts.push(receipt) }) }
+}
+
+const pausedAdmission = {
+  _tag: "Failure",
+  failure: { _tag: "PromptAdmissionRejected", message: "Session paused before admission" },
+}
+
+for (const [name, pause] of [["never paused", undefined], ["explicitly cleared", null], ["paused", manualPause]] as const) {
+  it.instance(`unpaused inbox guard checks admission when ${name}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      if (pause !== undefined) yield* ctx.pauses.write(sessionID, pause ?? undefined)
+      expect((yield* ctx.sessions.get(sessionID)).metadata?.pause).toEqual(pause)
+      const { input, stamp } = unpausedPrompt(sessionID)
+      const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+
+      const result = yield* ctx.prompt.prompt(input, admission).pipe(
+        Effect.provideService(ChatMessageFixture, stamp),
+        Effect.result,
+      )
+
+      const history = yield* ctx.sessions.messages({ sessionID })
+      const accepted = yield* Deferred.await(admission).pipe(Effect.result)
+      if (pause) {
+        expect(history).toEqual([])
+        expect(result).toMatchObject(pausedAdmission)
+        expect(accepted).toMatchObject(pausedAdmission)
+        expect(yield* ctx.pauses.get(sessionID)).toEqual(manualPause)
+      } else {
+        expect(result._tag).toBe("Success")
+        expect(accepted._tag).toBe("Success")
+        expect(history.map(({ info }) => info.id)).toEqual([input.messageID])
+      }
+    }),
+  )
+}
+
+it.instance("a prompt without an inbox guard is still admitted and held while paused", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.pauses.write(sessionID, manualPause)
+    const input = { ...text(sessionID, "held answer"), messageID: MessageID.ascending() }
+
+    yield* ctx.prompt.prompt(input)
+
+    expect((yield* ctx.sessions.messages({ sessionID })).map(({ info }) => info.id)).toEqual([input.messageID])
+    expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([input.messageID])
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+fileBacked.instance("unpaused inbox guard refuses a pause committed while admission waits for the writer lock", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const { db } = yield* Database.Service
+    const paths = yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
+    const filename = paths.find((entry) => entry.name === "main")?.file
+    if (!filename) throw new Error("expected a file-backed admission database")
+    // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
+    yield* db.run("PRAGMA busy_timeout = 0")
+    const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
+    using writer = new SqliteDatabase(filename, { create: false })
+    const prepared = yield* Deferred.make<void>()
+    const enter = yield* Deferred.make<void>()
+    const waiting = yield* Deferred.make<void>()
+    const committed = yield* Deferred.make<void>()
+    const clock = yield* Clock.Clock
+    const { input, stamp } = unpausedPrompt(sessionID)
+    const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+
+    const prompt = yield* ctx.prompt.prompt(input, admission).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) => stamp(parts).pipe(
+        Effect.andThen(Deferred.succeed(prepared, undefined)),
+        Effect.andThen(Deferred.await(enter)),
+      )),
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: clock.currentTimeMillis,
+        currentTimeNanos: clock.currentTimeNanos,
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        sleep: (duration) => Effect.currentSpan.pipe(Effect.matchEffect({
+          onFailure: () => clock.sleep(duration),
+          onSuccess: (span) => writer.inTransaction && span.name === "SessionPrompt.createUserMessage"
+            ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Deferred.await(committed)))
+            : clock.sleep(duration),
+        })),
+      }),
+      Effect.result,
+      Effect.forkChild,
+    )
+    yield* awaitWithTimeout(Deferred.await(prepared), "the receipt hook never prepared admission")
+    writer.run("BEGIN IMMEDIATE")
+    writer.run(
+      "UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.pause', json(?)) WHERE id = ?",
+      [JSON.stringify(manualPause), sessionID],
+    )
+    yield* Deferred.succeed(enter, undefined)
+    yield* awaitWithTimeout(Deferred.await(waiting), "admission never waited for the pause writer")
+    writer.run("COMMIT")
+    yield* Deferred.succeed(committed, undefined)
+
+    const result = yield* Fiber.join(prompt)
+    expect(yield* ctx.sessions.messages({ sessionID })).toEqual([])
+    expect(result).toMatchObject(pausedAdmission)
+    expect(yield* Deferred.await(admission).pipe(Effect.result)).toMatchObject(pausedAdmission)
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(manualPause)
+  }),
+)
 
 const streamChunk = (delta: Record<string, unknown>) => ({
   id: "chatcmpl-test",

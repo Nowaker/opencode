@@ -1413,7 +1413,12 @@ const layer = Layer.effect(
           if (routeGuard !== undefined && (
             routeGuard === "invalid" || admittedInfo.sessionID !== current.id ||
             !AutoSwitchAdmission.routeMatches(routeGuard, current.metadata)
-          )) return yield* new AdmissionRejected({ message: "Vibeterm inbox route park changed before admission" })
+          )) {
+            const paused = routeGuard !== "invalid" && routeGuard.kind === "unpaused" && admittedInfo.sessionID === current.id
+            return yield* new AdmissionRejected({
+              message: paused ? "Session paused before admission" : "Vibeterm inbox route park changed before admission",
+            })
+          }
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const

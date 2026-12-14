@@ -13,6 +13,9 @@ const RouteGuard = Schema.Struct({
   messageID: MessageID,
   expected: Schema.Union([
     Schema.Struct({ kind: Schema.Literal("cleared") }),
+    Schema.Struct({ kind: Schema.Literal("unpaused") }).annotate({
+      description: "Admit only if metadata.pause is absent or null, checked in the admission transaction.",
+    }),
     Schema.Struct({
       kind: Schema.Literal("park"),
       at: SessionPause.Info.fields.at,
@@ -84,6 +87,10 @@ export function routeMatches(expected: typeof RouteGuard.Type.expected, metadata
   switch (expected.kind) {
     case "cleared":
       return metadata?.pause === null
+    case "unpaused": {
+      const pause = metadata?.pause
+      return pause === undefined || pause === null
+    }
     case "park": {
       const pause = SessionPause.read(metadata)
       return pause?.at === expected.at && pause.root === undefined &&

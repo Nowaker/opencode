@@ -110,6 +110,8 @@ The opencode server exposes the following APIs.
 | `GET`  | `/global/health` | Get server health and version  | `{ healthy: true, version: string, sessionUnpauseSelection: true }` |
 | `GET`  | `/global/event`  | Get global events (SSE stream) | Event stream                         |
 
+When the owning engine's `GET /global/health` reports `"inbox.admission.unpaused-guard.v1": true`, trusted `chat.message` hooks can opt their inbox receipt into `metadata.vibetermInboxRouteGuard.expected: { kind: "unpaused" }`. The receipt must bind the session ID, message ID, and linked input parts. The guard admits only when `metadata.pause` is absent or `null`, checked in the same transaction as the message write. Otherwise `/session/:sessionID/prompt_async` returns HTTP 400 `PromptAdmissionError` with `data.message: "Session paused before admission"` and `data.possiblyAccepted: false`; it does not write the prompt, lift the pause, or start a turn. Request-supplied guard metadata is stripped before hooks run. Unguarded prompts retain their existing behavior.
+
 #### Idle Owner Quiescence
 
 The v1 engine exposes a process-wide admission seal, independent of directory

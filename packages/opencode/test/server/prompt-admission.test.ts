@@ -3,17 +3,27 @@ import { Database } from "bun:sqlite"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { tmpdir } from "../fixture/fixture"
-import { MessageID } from "../../src/session/schema"
+import { MessageID, PartID } from "../../src/session/schema"
 
 // Boot the production routes with a real plugin and private HOME/database.
 // The optional binary runs the same proof against the installed artifact.
-async function fixture() {
+async function fixture(guardedAnswerID?: MessageID) {
   const tmp = await tmpdir({ git: true })
   const plugin = path.join(tmp.path, "admission.js")
   await Bun.write(plugin, `export default async () => {
     let attempts = 0
     return {
     "chat.message": async (input, output) => {
+      if (input.messageID && input.messageID === ${JSON.stringify(guardedAnswerID)}) {
+        output.parts.push({ id: ${JSON.stringify(PartID.ascending())}, sessionID: input.sessionID,
+          messageID: input.messageID, type: "text", text: "", ignored: true, synthetic: true, metadata: {
+            vibetermInboxReceipt: { version: 1, partIds: output.parts.map(part => part.id) },
+            vibetermInboxRouteGuard: {
+              version: 1, sessionID: input.sessionID, messageID: input.messageID, expected: { kind: "unpaused" },
+            },
+          },
+        })
+      }
       if (output.parts.some(part => part.text === "reject"))
         throw new Error("Admission fixture rejected the selected profile")
       if (output.parts.some(part => part.text === "reject-once") && attempts++ === 0) {
@@ -113,6 +123,7 @@ async function fixture() {
       databasePath,
       directory: tmp.path,
       request: (suffix: string, body?: unknown) => request(`/session/${session.id}${suffix}`, body),
+      health: () => request("/global/health"),
       quiescence: () => request("/global/quiescence"),
       async [Symbol.asyncDispose]() {
         await Bun.write(path.join(tmp.path, "release"), "")
@@ -185,6 +196,48 @@ test("async noReply acknowledgement stores the user and all parts", async () => 
   expect(await (await server.request("/message")).json()).toMatchObject([
     { info: { id: messageID, role: "user" }, parts: [{ text: "first" }, { text: "second" }] },
   ])
+}, 60_000)
+
+for (const kind of ["manual pause", "route park"] as const) {
+  test(`guarded waking answer refuses a ${kind} without admitting or unpausing`, async () => {
+    const messageID = MessageID.ascending()
+    await using server = await fixture(messageID)
+    expect((await server.request("/prompt_async", { parts: [{ type: "text", text: "seed profile" }], noReply: true })).status)
+      .toBe(204)
+    const before = await (await server.request("/message")).json()
+    const pause = {
+      at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: "fixture" },
+      ...(kind === "route park" && {
+        error: {
+          code: "no_routable_account", message: "parked another route", api_error: {},
+          model: { providerID: "test", modelID: "other-route" },
+        },
+      }),
+    }
+    using db = new Database(server.databasePath)
+    db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.pause', json(?)) WHERE id = ?", [
+      JSON.stringify(pause), server.sessionID,
+    ])
+
+    const response = await server.request("/prompt_async", {
+      messageID, parts: [{ type: "text", text: "waking answer" }],
+    })
+
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({
+      name: "PromptAdmissionError",
+      data: { message: "Session paused before admission", possiblyAccepted: false },
+    })
+    expect(await (await server.request("/message")).json()).toEqual(before)
+    expect((await (await server.request("")).json()).metadata.pause).toEqual(pause)
+  }, 60_000)
+}
+
+test("owner health advertises the atomic unpaused admission capability", async () => {
+  await using server = await fixture()
+  const response = await server.health()
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({ healthy: true, "inbox.admission.unpaused-guard.v1": true })
 }, 60_000)
 
 test("async admission reports a staged transfer as rejected while history is readable", async () => {

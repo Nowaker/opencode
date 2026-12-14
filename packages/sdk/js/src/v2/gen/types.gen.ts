@@ -8031,6 +8031,7 @@ export type GlobalHealthResponses = {
     sessionUnpauseSelection: true
     autoSwitch?: 1
     cybersecPreservation?: 1
+    "inbox.admission.unpaused-guard.v1"?: true
   }
 }
 
