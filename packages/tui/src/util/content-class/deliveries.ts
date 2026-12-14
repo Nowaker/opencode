@@ -43,10 +43,14 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   /* The same forward delivered to a session: the instruction is the person's. */
   vibeterm_question_help: { human: "paste" },
   vibeterm_api_prompt: { human: "typed", transport: true },
+  vibeterm_api_queue_prompt: { human: "typed" },
+  vibeterm_send_there: { human: "typed", transport: true },
   voice: { human: "typed", transport: false },
 
   vibeterm_spawn_session: { tag: "vtss" },
   vibeterm_prompt_session: { tag: "vtps" },
+  vibeterm_system_question_auto_forward: { tag: "vt-system-question" },
+  vibeterm_ask_session: { tag: "vt-side-question" },
   vibeterm_omo_task_resume: { tag: "vt-task-resume" },
   vibeterm_notify_session: { tag: "vtns" },
   /* Machine notices to one session from one source, combined (`../vibeterm-orchestration/notice-outbox.ts`). */
@@ -68,10 +72,16 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   vibeterm_user_message: { tag: "vtum" },
   vibeterm_session_move_request: { tag: "vt-move" },
   vibeterm_session_move_completed: { tag: "vt-move" },
+  vibeterm_session_move_not_moved: { tag: "vt-move" },
+  vibeterm_transfer_session: { tag: "vt-transfer" },
+  vibeterm_session_revival: { tag: "vt-revival" },
   vibeterm_restore_reping: { tag: "vt-reping" },
+  /* The note left when a cyber-flagged turn is retried on anthropic-cybersec (`../cyber-escalation`). */
+  vibeterm_cyber_escalation: { tag: "vt-cyber-escalation" },
   vibeterm_permission_timeout: { tag: "vt-permission-timeout" },
   vibeterm_permission_outcome: { tag: "vt-permission-outcome" },
   "vibeterm restart": { tag: "vt-restart" },
+  "vibeterm outage watchdog": { tag: "vt-outage-watchdog" },
   "vibeterm rate-limit rescue": { tag: "vt-rate-limit" },
   "vibeterm ff-merge unblock": { tag: "vt-ff-merge" },
   "vibeterm stalled-loop recovery": { tag: "vt-stalled-loop" },
@@ -95,6 +105,7 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   /* `source:` rather than `call:` */
   "vibeterm meridian restart": { tag: "vt-meridian-restart" },
   "vibeterm tmux restart": { tag: "vt-tmux-restart" },
+  "vibeterm session priority": { tag: "vt-priority" },
   "vibeterm-unstucker": { tag: "vt-unstucker" },
   /* A note a settings master relayed from a restricted companion whose own text carried no block (`../machine-routing/restricted-poll.ts`). */
   vibeterm_restricted_relay: { tag: "vt-relayed" },
