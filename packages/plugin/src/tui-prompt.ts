@@ -3,6 +3,7 @@ import type {
   AmbiguousSessionAuthorityError,
   ExecutionHomeElsewhereError,
   FilePartInput,
+  PromptOptions,
   SubtaskPartInput,
   TextPartInput,
 } from "@opencode-ai/sdk/v2"
@@ -25,6 +26,8 @@ export type TuiComposerSnapshot = {
   mode: "normal" | "shell"
   /** Whether composer work is still outstanding. Absent when the host cannot prove either state. */
   readonly busy?: boolean
+  /** The mounted composer honors `replace({ promptOptions })` for its next submit. */
+  readonly acceptsPromptOptions?: true
 }
 
 export type TuiComposerGuard = {
@@ -267,6 +270,7 @@ export type TuiComposerApi = {
     caret?: TuiComposerCaret
     draftID?: string
     mode?: "normal" | "shell"
+    promptOptions?: PromptOptions
   }): TuiComposerResult
   /** A submitted receipt acknowledges invocation, not server admission. */
   submit(request: TuiComposerGuard): TuiComposerResult

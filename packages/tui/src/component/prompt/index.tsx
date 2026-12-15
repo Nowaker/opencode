@@ -145,6 +145,7 @@ export type PromptRef = {
     readonly ready: boolean
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }): void
+    presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
   }
@@ -158,8 +159,10 @@ export type PromptRef = {
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
+type TakePromptOptions = () => import("@opencode-ai/sdk/v2").PromptOptions | undefined
 type PromptSubmission = {
   readonly expected?: ExpectedPrompt
+  readonly promptOptions?: ReturnType<TakePromptOptions>
   readonly unarchive?: boolean
   readonly initialSessionTitle?: string
   /** A local key gesture. Used for refusal presentation only, never sent to the server. */
@@ -1062,6 +1065,8 @@ export function Prompt(props: PromptProps) {
     input.cursorOffset = cell(caret.offset)
     if (caret.selection) input.setSelection(cell(caret.selection.start), cell(caret.selection.end))
   }
+  let takePromptOptions: TakePromptOptions | undefined
+  createEffect(on(() => props.sessionID, () => { takePromptOptions = undefined }, { defer: true }))
   const ref: PromptRef = {
     get handoff() {
       return {
@@ -1079,6 +1084,7 @@ export function Prompt(props: PromptProps) {
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
+        presetPromptOptions(take: TakePromptOptions) { takePromptOptions = take },
         caret: readCaret,
         place: placeCaret,
       }
@@ -1885,6 +1891,9 @@ export function Prompt(props: PromptProps) {
       return false
     }
 
+    const preset = takePromptOptions?.()
+    takePromptOptions = undefined
+    if (preset) options = { ...options, promptOptions: preset }
     const variant = local.model.variant.current()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
@@ -2069,6 +2078,7 @@ export function Prompt(props: PromptProps) {
           agent: agent.name,
           model: selectedModel,
           variant,
+          ...(options.promptOptions === undefined ? {} : { promptOptions: options.promptOptions }),
           parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,

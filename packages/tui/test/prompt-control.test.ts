@@ -6,12 +6,14 @@ function fixture() {
   let revision = 0
   let current: TuiPromptInfo = { input: "", parts: [], mode: "normal" }
   let submits = 0
+  let takeOptions: (() => unknown) | undefined
+  const submittedOptions: unknown[] = []
   const flags: { dialog: boolean; ready: boolean; sessionID: string | null; held?: { disabled: boolean } } = { dialog: false, ready: true, sessionID: null }
   const handoff = { visible: true, disabled: false, ready: true }
   const ref: TuiPromptRef = {
     focused: true,
     get current() { return current },
-    get handoff() { return { revision, ...handoff, submit: () => { submits++ } } },
+    get handoff() { return { revision, ...handoff, presetPromptOptions: (take: () => unknown) => { takeOptions = take }, submit: () => { submits++; submittedOptions.push(takeOptions?.()) } } },
     set(prompt) { current = prompt; revision++ },
     reset() {}, blur() {}, focus() {},
     submit() { submits++ },
@@ -20,10 +22,27 @@ function fixture() {
   const sent: Parameters<PromptSend>[0][] = []
   const send: PromptSend = (request) => (sent.push(request), { status: "submitted", messageID: request.messageID, partID: request.partID })
   const control = createPromptControl(() => active, () => flags, undefined, send)
-  return { control, ref, flags, handoff, sent, bind: (next?: TuiPromptRef) => { active = next }, edit: (text: string) => ref.set({ input: text, parts: [] }), settle: () => { revision++ }, submits: () => submits }
+  return { control, ref, flags, handoff, sent, submittedOptions, bind: (next?: TuiPromptRef) => { active = next }, edit: (text: string) => ref.set({ input: text, parts: [] }), settle: () => { revision++ }, submits: () => submits }
 }
 
 describe("prompt compare and set", () => {
+  test("presets options for one submit without carrying them to a different draft or session", () => {
+    const f = fixture()
+    const promptOptions = { priority: "P2", autoSwitch: "inherit", autoReturn: "off" } as const
+    expect(f.control.snapshot().acceptsPromptOptions).toBe(true)
+    const replace = (correlationId: string) => f.control.replace({ ...f.control.snapshot(), correlationId, text: "incoming", promptOptions })
+    const submit = (correlationId: string) => f.control.submit({ ...f.control.snapshot(), correlationId })
+    expect(replace("first").status).toBe("accepted")
+    expect(submit("submit-first").status).toBe("submitted")
+    expect(submit("submit-again").status).toBe("submitted")
+    expect(replace("edited").status).toBe("accepted")
+    f.edit("another draft")
+    expect(submit("submit-edited").status).toBe("submitted")
+    expect(replace("switched").status).toBe("accepted")
+    f.flags.sessionID = "another-session"
+    expect(submit("submit-switched").status).toBe("submitted")
+    expect(f.submittedOptions).toEqual([promptOptions, undefined, undefined, undefined])
+  })
   test("accepts complete Unicode and multiline input", () => {
     const f = fixture()
     const before = f.control.snapshot()
