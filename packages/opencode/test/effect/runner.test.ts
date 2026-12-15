@@ -465,6 +465,60 @@ describe("Runner", () => {
     }),
   )
 
+  it.live(
+    "a run that dies with joined input it never read runs again once for every caller",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const idles = yield* Ref.make(0)
+      const runner = Runner.make<number>(s, { onIdle: Ref.update(idles, (n) => n + 1) })
+      const calls = yield* Ref.make(0)
+      const run = yield* joinRun(
+        runner,
+        (gate) =>
+          Effect.gen(function* () {
+            const n = yield* Ref.updateAndGet(calls, (n) => n + 1)
+            if (n > 1) return n
+            yield* Deferred.await(gate)
+            return yield* Effect.die(new Error("database is locked"))
+          }),
+        () => true,
+      )
+
+      yield* Deferred.succeed(run.gate, undefined)
+      expect(yield* Fiber.join(run.joined)).toEqual(Exit.succeed(2))
+      expect(yield* Fiber.join(run.first)).toEqual(Exit.succeed(2))
+      expect(yield* Ref.get(calls)).toBe(2)
+      expect(yield* Ref.get(idles)).toBe(1)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
+  it.live(
+    "a run that dies again after its fresh run reports the defect instead of looping",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const runner = Runner.make<number>(s)
+      const calls = yield* Ref.make(0)
+      const run = yield* joinRun(
+        runner,
+        (gate) =>
+          Effect.gen(function* () {
+            const n = yield* Ref.updateAndGet(calls, (n) => n + 1)
+            if (n === 1) yield* Deferred.await(gate)
+            return yield* Effect.die(new Error(`defect ${n}`))
+          }),
+        () => true,
+      )
+
+      yield* Deferred.succeed(run.gate, undefined)
+      const exit = yield* Fiber.join(run.joined)
+      expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true)
+      expect(Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : "").toContain("defect 2")
+      expect(yield* Ref.get(calls)).toBe(2)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
   // --- shell semantics ---
 
   it.live(

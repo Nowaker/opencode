@@ -82,8 +82,10 @@ interface RunHandle<A, E> {
   readonly id: number
   readonly done: Deferred.Deferred<A, E | Cancelled>
   readonly fiber: Fiber.Fiber<A, E>
-  // Checks from callers that joined this run. Any that holds when the run succeeds runs the work again.
+  // Checks from callers that joined this run. Any that holds when the run succeeds or first dies runs the work again.
   readonly again: ReadonlyArray<() => boolean>
+  // Set on a run started because the previous one died; it is not run again after another defect.
+  readonly recovery: boolean
 }
 
 interface ShellHandle<A, E> {
@@ -149,7 +151,8 @@ export const make = <A, E = never>(
    * A caller joins a running run when it has new input for it, and the run reads that input only if it has not
    * yet made its last read. One that already has would end without it, so the run's joined checks are asked under
    * the state lock as it succeeds: if any still holds, the same work runs again for the same callers. A caller
-   * arriving after this decision finds the runner idle and starts a run of its own.
+   * arriving after this decision finds the runner idle and starts a run of its own. A run that dies is run again
+   * the same way, once: a defect such as a lock timeout in a finalizer must not fail input the run never read.
    */
   const finishRun = (
     id: number,
@@ -164,8 +167,14 @@ export const make = <A, E = never>(
         ref,
         Effect.fnUntraced(function* (st) {
           const current = st._tag === "Running" && st.run.id === id
-          if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
-            const run = yield* startRun(work, done)
+          const died = Exit.isFailure(exit) && Cause.hasDies(exit.cause) && !Cause.hasInterrupts(exit.cause)
+          if (
+            current &&
+            (Exit.isSuccess(exit) || (died && !st.run.recovery)) &&
+            st.run.again.some((check) => check())
+          ) {
+            if (died) yield* Effect.logError("run died with joined input it never read; running again", { cause: exit.cause })
+            const run = yield* startRun(work, done, died || st.run.recovery)
             return [Effect.void, { _tag: "Running", run } as State<A, E>] as const
           }
           return [
@@ -182,6 +191,7 @@ export const make = <A, E = never>(
   const startRun = (
     work: Effect.Effect<A, E>,
     done: Deferred.Deferred<A, E | Cancelled>,
+    recovery = false,
   ): Effect.Effect<RunHandle<A, E>> =>
     Effect.gen(function* () {
       const id = next()
@@ -191,7 +201,7 @@ export const make = <A, E = never>(
         Effect.onExit((exit) => finishRun(id, done, work, input.cell, exit)),
         (work) => OwnerQuiescence.fork(work, scope, false, true),
       )
-      return { id, done, fiber, again: [], selection: input.cell } satisfies RunHandle<A, E>
+      return { id, done, fiber, again: [], recovery, selection: input.cell } satisfies RunHandle<A, E>
     })
 
   const finishShell = (id: number) =>
