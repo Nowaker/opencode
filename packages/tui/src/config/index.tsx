@@ -640,6 +640,12 @@ export const Transcript = Schema.Struct({
   keep_first_prompt: Schema.optional(Schema.Boolean).annotate({
     description: "Keep the session's first prompt at the top when older messages are hidden (default: true)",
   }),
+  jump_to_bottom: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "While the transcript is scrolled up, show a clickable '⇊ go to bottom ⇊' line on the row above the prompt,",
+      "which reads 'new output below' once the session writes more (default: true)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Session transcript loading" })
 
 export const RevertFilesDefault = false

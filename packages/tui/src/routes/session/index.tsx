@@ -739,6 +739,38 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     toBottom()
   }
 
+  function jumpToLast() {
+    scrollReturn = rememberScroll(scrollReturn, {
+      sessionID: route.sessionID,
+      atBottom: viewAtBottom(),
+      top: viewTop(),
+    })
+    scroll.scrollTo(scroll.scrollHeight)
+    dialog.clear()
+  }
+
+  // The "go to bottom" line under a scrolled-up transcript, marked once the session writes anything
+  // after the reader left the bottom. The position is read once per drawn frame, so the wheel, keys,
+  // drags and streamed output all reach it without a listener of their own.
+  const [scrolledUp, setScrolledUp] = createSignal(false)
+  const [unseen, setUnseen] = createSignal(false)
+  const jumpToBottomShown = () => (tuiConfig.transcript?.jump_to_bottom ?? true) && scrolledUp()
+  const readScroll = async () => {
+    if (!scroll || scroll.isDestroyed) return
+    const up = !viewAtBottom()
+    if (up === scrolledUp()) return
+    setScrolledUp(up)
+    if (!up) setUnseen(false)
+  }
+  onMount(() => renderer.setFrameCallback(readScroll))
+  onCleanup(() => renderer.removeFrameCallback(readScroll))
+  createEffect(on(() => route.sessionID, () => setUnseen(false)))
+  const markUnseen = (sessionID: string) => {
+    if (sessionID === route.sessionID && scrolledUp()) setUnseen(true)
+  }
+  onCleanup(event.on("message.part.delta", (evt) => markUnseen(evt.properties.sessionID)))
+  onCleanup(event.on("message.part.updated", (evt) => markUnseen(evt.properties.part.sessionID)))
+
   const local = useLocal()
 
   function enterChild(sessionID: string) {
@@ -1216,15 +1248,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       value: "session.last",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = rememberScroll(scrollReturn, {
-          sessionID: route.sessionID,
-          atBottom: viewAtBottom(),
-          top: viewTop(),
-        })
-        scroll.scrollTo(scroll.scrollHeight)
-        dialog.clear()
-      },
+      run: jumpToLast,
     },
     {
       title: "Jump to last user message",
@@ -1702,234 +1726,239 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
             }}
           >
             <Show when={session()}>
-              <scrollbox
-                onMouseDown={textClick.onMouseDown}
-                onMouseDrag={textClick.onMouseDrag}
-                onMouseUp={textClick.onMouseUp}
-                ref={(r) => {
-                  scroll = r
-                  keepScrollAnchor(renderer, r)
-                }}
-                viewportOptions={{
-                  paddingRight: showScrollbar() ? 1 : 0,
-                }}
-                verticalScrollbarOptions={{
-                  paddingLeft: 1,
-                  visible: showScrollbar(),
-                  trackOptions: {
-                    backgroundColor: theme.backgroundElement,
-                    foregroundColor: theme.border,
-                  },
-                }}
-                onMouseScroll={() => (scrollReturn = undefined)}
-                stickyScroll={true}
-                stickyStart="bottom"
-                flexGrow={1}
-                scrollAcceleration={scrollAcceleration()}
-              >
-                <box height={TuiLayout.Session.logPaddingTop} />
-                <Show when={historyError()}>
-                  {(error) => (
-                    <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />
-                  )}
-                </Show>
-                <For each={messages()}>
-                  {(message, index) => (
-                    <>
-                      <Show when={hidden()?.head === index() ? hidden() : undefined}>
-                        {(value) => (
-                          <HiddenMessagesDivider
-                            hidden={value()}
-                            width={contentWidth()}
-                            first={index() === 0}
-                            onLoad={loadHidden}
-                          />
-                        )}
-                      </Show>
-                      <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
-                        {(activity) => <ApprovedActionRow activity={activity()} />}
-                      </Show>
-                      <For each={submitting().positions.get(message.id)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
-                      <Switch>
-                        <Match when={message.id === revert()?.messageID}>
-                          {(function () {
-                            const redoShortcut = useCommandShortcut("session.redo")
-                            const [hover, setHover] = createSignal(false)
-                            const [applyHover, setApplyHover] = createSignal(false)
-                            const dialog = useDialog()
-                            const apply = onClick(() => applyRevert())
-                            const applyHint = () => {
-                              if (applyingRevert()) return ""
-                              if (!sessionIdle()) return "available once the session is idle"
-                              if (revertApplyFailed()) return "the last apply failed"
-                              return "remove the reverted messages for good"
-                            }
-                            const applyColor = () => {
-                              if (!canApplyRevert()) return theme.textMuted
-                              if (applyHover()) return theme.selectedListItemText
-                              if (revertApplyFailed()) return theme.warning
-                              return theme.primary
-                            }
-
-                            const handleUnrevert = async () => {
-                              if (applyingRevert()) return
-                              const confirmed = await DialogConfirm.show(
-                                dialog,
-                                "Confirm Redo",
-                                revertInfo()?.snapshot
-                                  ? "Are you sure you want to restore the reverted messages? Files go back to how they were when you reverted, overwriting any change made since."
-                                  : "Are you sure you want to restore the reverted messages? Files are not touched.",
-                              )
-                              if (confirmed) {
-                                keymap.dispatchCommand("session.redo")
+              <box flexGrow={1} minHeight={0}>
+                <scrollbox
+                  onMouseDown={textClick.onMouseDown}
+                  onMouseDrag={textClick.onMouseDrag}
+                  onMouseUp={textClick.onMouseUp}
+                  ref={(r) => {
+                    scroll = r
+                    keepScrollAnchor(renderer, r)
+                  }}
+                  viewportOptions={{
+                    paddingRight: showScrollbar() ? 1 : 0,
+                  }}
+                  verticalScrollbarOptions={{
+                    paddingLeft: 1,
+                    visible: showScrollbar(),
+                    trackOptions: {
+                      backgroundColor: theme.backgroundElement,
+                      foregroundColor: theme.border,
+                    },
+                  }}
+                  onMouseScroll={() => (scrollReturn = undefined)}
+                  stickyScroll={true}
+                  stickyStart="bottom"
+                  flexGrow={1}
+                  scrollAcceleration={scrollAcceleration()}
+                >
+                  <box height={TuiLayout.Session.logPaddingTop} />
+                  <Show when={historyError()}>
+                    {(error) => (
+                      <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />
+                    )}
+                  </Show>
+                  <For each={messages()}>
+                    {(message, index) => (
+                      <>
+                        <Show when={hidden()?.head === index() ? hidden() : undefined}>
+                          {(value) => (
+                            <HiddenMessagesDivider
+                              hidden={value()}
+                              width={contentWidth()}
+                              first={index() === 0}
+                              onLoad={loadHidden}
+                            />
+                          )}
+                        </Show>
+                        <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
+                          {(activity) => <ApprovedActionRow activity={activity()} />}
+                        </Show>
+                        <For each={submitting().positions.get(message.id)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
+                        <Switch>
+                          <Match when={message.id === revert()?.messageID}>
+                            {(function () {
+                              const redoShortcut = useCommandShortcut("session.redo")
+                              const [hover, setHover] = createSignal(false)
+                              const [applyHover, setApplyHover] = createSignal(false)
+                              const dialog = useDialog()
+                              const apply = onClick(() => applyRevert())
+                              const applyHint = () => {
+                                if (applyingRevert()) return ""
+                                if (!sessionIdle()) return "available once the session is idle"
+                                if (revertApplyFailed()) return "the last apply failed"
+                                return "remove the reverted messages for good"
                               }
-                            }
+                              const applyColor = () => {
+                                if (!canApplyRevert()) return theme.textMuted
+                                if (applyHover()) return theme.selectedListItemText
+                                if (revertApplyFailed()) return theme.warning
+                                return theme.primary
+                              }
 
-                            return (
-                              <box
-                                onMouseOver={() => setHover(true)}
-                                onMouseOut={() => setHover(false)}
-                                onMouseUp={(event) => {
-                                  if (!textClick.onMouseUp(event)) void handleUnrevert()
-                                }}
-                                marginTop={1}
-                                flexShrink={0}
-                                border={["left"]}
-                                customBorderChars={SplitBorder.customBorderChars}
-                                borderColor={theme.backgroundPanel}
-                              >
+                              const handleUnrevert = async () => {
+                                if (applyingRevert()) return
+                                const confirmed = await DialogConfirm.show(
+                                  dialog,
+                                  "Confirm Redo",
+                                  revertInfo()?.snapshot
+                                    ? "Are you sure you want to restore the reverted messages? Files go back to how they were when you reverted, overwriting any change made since."
+                                    : "Are you sure you want to restore the reverted messages? Files are not touched.",
+                                )
+                                if (confirmed) {
+                                  keymap.dispatchCommand("session.redo")
+                                }
+                              }
+
+                              return (
                                 <box
-                                  paddingTop={1}
-                                  paddingBottom={1}
-                                  paddingLeft={2}
-                                  backgroundColor={
-                                    hover() && !applyHover() ? theme.backgroundElement : theme.backgroundPanel
-                                  }
+                                  onMouseOver={() => setHover(true)}
+                                  onMouseOut={() => setHover(false)}
+                                  onMouseUp={(event) => {
+                                    if (!textClick.onMouseUp(event)) void handleUnrevert()
+                                  }}
+                                  marginTop={1}
+                                  flexShrink={0}
+                                  border={["left"]}
+                                  customBorderChars={SplitBorder.customBorderChars}
+                                  borderColor={theme.backgroundPanel}
                                 >
-                                  <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
-                                  <text fg={theme.textMuted}>
-                                    <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
-                                  </text>
-                                  <Show when={revert()!.diffFiles?.length}>
-                                    <box marginTop={1}>
-                                      <For each={revert()!.diffFiles}>
-                                        {(file) => (
-                                          <text fg={theme.text}>
-                                            {file.filename}
-                                            <Show when={file.additions > 0}>
-                                              <span style={{ fg: theme.diffAdded }}> +{file.additions}</span>
-                                            </Show>
-                                            <Show when={file.deletions > 0}>
-                                              <span style={{ fg: theme.diffRemoved }}> -{file.deletions}</span>
-                                            </Show>
-                                          </text>
-                                        )}
-                                      </For>
+                                  <box
+                                    paddingTop={1}
+                                    paddingBottom={1}
+                                    paddingLeft={2}
+                                    backgroundColor={
+                                      hover() && !applyHover() ? theme.backgroundElement : theme.backgroundPanel
+                                    }
+                                  >
+                                    <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
+                                    <text fg={theme.textMuted}>
+                                      <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
+                                    </text>
+                                    <Show when={revert()!.diffFiles?.length}>
+                                      <box marginTop={1}>
+                                        <For each={revert()!.diffFiles}>
+                                          {(file) => (
+                                            <text fg={theme.text}>
+                                              {file.filename}
+                                              <Show when={file.additions > 0}>
+                                                <span style={{ fg: theme.diffAdded }}> +{file.additions}</span>
+                                              </Show>
+                                              <Show when={file.deletions > 0}>
+                                                <span style={{ fg: theme.diffRemoved }}> -{file.deletions}</span>
+                                              </Show>
+                                            </text>
+                                          )}
+                                        </For>
+                                      </box>
+                                    </Show>
+                                    <box marginTop={1} flexDirection="row" gap={2}>
+                                      <box
+                                        minWidth={20}
+                                        paddingLeft={1}
+                                        paddingRight={1}
+                                        flexShrink={0}
+                                        backgroundColor={applyHover() && canApplyRevert() ? theme.primary : undefined}
+                                        onMouseOver={() => setApplyHover(true)}
+                                        onMouseOut={() => setApplyHover(false)}
+                                        onMouseDown={apply.onMouseDown}
+                                        onMouseUp={(event: MouseEvent) => {
+                                          // Every release here belongs to the action, never to the card's Redo.
+                                          event.stopPropagation()
+                                          apply.onMouseUp(event)
+                                        }}
+                                      >
+                                        <Switch>
+                                          <Match when={applyingRevert()}>
+                                            <Spinner color={theme.textMuted}>Applying revert</Spinner>
+                                          </Match>
+                                          <Match when={true}>
+                                            <text
+                                              attributes={TextAttributes.BOLD}
+                                              fg={applyColor()}
+                                            >
+                                              {revertApplyFailed() ? "Retry apply revert" : "Apply revert"}
+                                            </text>
+                                          </Match>
+                                        </Switch>
+                                      </box>
+                                      <text fg={theme.textMuted}>{applyHint()}</text>
                                     </box>
-                                  </Show>
-                                  <box marginTop={1} flexDirection="row" gap={2}>
-                                    <box
-                                      minWidth={20}
-                                      paddingLeft={1}
-                                      paddingRight={1}
-                                      flexShrink={0}
-                                      backgroundColor={applyHover() && canApplyRevert() ? theme.primary : undefined}
-                                      onMouseOver={() => setApplyHover(true)}
-                                      onMouseOut={() => setApplyHover(false)}
-                                      onMouseDown={apply.onMouseDown}
-                                      onMouseUp={(event: MouseEvent) => {
-                                        // Every release here belongs to the action, never to the card's Redo.
-                                        event.stopPropagation()
-                                        apply.onMouseUp(event)
-                                      }}
-                                    >
-                                      <Switch>
-                                        <Match when={applyingRevert()}>
-                                          <Spinner color={theme.textMuted}>Applying revert</Spinner>
-                                        </Match>
-                                        <Match when={true}>
-                                          <text
-                                            attributes={TextAttributes.BOLD}
-                                            fg={applyColor()}
-                                          >
-                                            {revertApplyFailed() ? "Retry apply revert" : "Apply revert"}
-                                          </text>
-                                        </Match>
-                                      </Switch>
-                                    </box>
-                                    <text fg={theme.textMuted}>{applyHint()}</text>
                                   </box>
                                 </box>
-                              </box>
-                            )
-                          })()}
-                        </Match>
-                        <Match
-                          when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
-                        >
-                          <></>
-                        </Match>
-                        <Match when={message.role === "user" && !submitting().pending.has(message.id)}>
-                          <UserMessage
-                            index={index()}
-                            onMouseUp={(event) => {
-                              if (textClick.onMouseUp(event)) return
-                              if (renderer.getSelection()?.getSelectedText()) return
-                              if (idUnder(renderer.currentRenderBuffer, event)) return
-                              // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
-                              const humanPrompt = () => {
-                                const parts = sync.data.part[message.id] ?? []
-                                return TranscriptFilter.userKind(parts) === "prompts" && !parts.some(isReceipt)
-                              }
-                              dialog.replace(() => (
-                                <DialogMessage
-                                  messageID={message.id}
-                                  sessionID={route.sessionID}
-                                  queued={
-                                    // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
-                                    (deliveries().get(message.id)?.state === "queued" ||
-                                      (deliveries().get(message.id)?.state === "paused" &&
-                                        (sync.data.session_status?.[route.sessionID]?.type ?? "idle") !== "idle")) &&
-                                    humanPrompt()
-                                  }
-                                  sendable={
-                                    (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle" &&
-                                    messages().findLastIndex((x) => x.role === "assistant") <
-                                      messages().findIndex((x) => x.id === message.id) &&
-                                    humanPrompt()
-                                  }
-                                  setPrompt={(promptInfo) => prompt?.set(promptInfo)}
-                                  restorePrompt={restorePrompt}
-                                />
-                              ))
-                            }}
-                            message={message as UserMessage}
-                            parts={sync.data.part[message.id] ?? []}
-                            delivery={deliveries().get(message.id)}
-                          />
-                        </Match>
-                        <Match when={message.role === "assistant"}>
-                          <AssistantMessage
-                            last={lastAssistant()?.id === message.id}
-                            message={message as AssistantMessage}
-                            parts={sync.data.part[message.id] ?? []}
-                          />
-                        </Match>
-                      </Switch>
-                    </>
-                  )}
-                </For>
-                <Show when={everythingHidden()}>
-                  <FilteredNotice
-                    selection={filter()}
-                    onOpen={() => dialog.replace(() => <DialogTranscriptFilter sessionID={route.sessionID} />)}
-                  />
+                              )
+                            })()}
+                          </Match>
+                          <Match
+                            when={revert()?.messageID && revertMessageIndex() !== -1 && index() >= revertMessageIndex()}
+                          >
+                            <></>
+                          </Match>
+                          <Match when={message.role === "user" && !submitting().pending.has(message.id)}>
+                            <UserMessage
+                              index={index()}
+                              onMouseUp={(event) => {
+                                if (textClick.onMouseUp(event)) return
+                                if (renderer.getSelection()?.getSelectedText()) return
+                                if (idUnder(renderer.currentRenderBuffer, event)) return
+                                // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
+                                const humanPrompt = () => {
+                                  const parts = sync.data.part[message.id] ?? []
+                                  return TranscriptFilter.userKind(parts) === "prompts" && !parts.some(isReceipt)
+                                }
+                                dialog.replace(() => (
+                                  <DialogMessage
+                                    messageID={message.id}
+                                    sessionID={route.sessionID}
+                                    queued={
+                                      // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
+                                      (deliveries().get(message.id)?.state === "queued" ||
+                                        (deliveries().get(message.id)?.state === "paused" &&
+                                          (sync.data.session_status?.[route.sessionID]?.type ?? "idle") !== "idle")) &&
+                                      humanPrompt()
+                                    }
+                                    sendable={
+                                      (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle" &&
+                                      messages().findLastIndex((x) => x.role === "assistant") <
+                                        messages().findIndex((x) => x.id === message.id) &&
+                                      humanPrompt()
+                                    }
+                                    setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+                                    restorePrompt={restorePrompt}
+                                  />
+                                ))
+                              }}
+                              message={message as UserMessage}
+                              parts={sync.data.part[message.id] ?? []}
+                              delivery={deliveries().get(message.id)}
+                            />
+                          </Match>
+                          <Match when={message.role === "assistant"}>
+                            <AssistantMessage
+                              last={lastAssistant()?.id === message.id}
+                              message={message as AssistantMessage}
+                              parts={sync.data.part[message.id] ?? []}
+                            />
+                          </Match>
+                        </Switch>
+                      </>
+                    )}
+                  </For>
+                  <Show when={everythingHidden()}>
+                    <FilteredNotice
+                      selection={filter()}
+                      onOpen={() => dialog.replace(() => <DialogTranscriptFilter sessionID={route.sessionID} />)}
+                    />
+                  </Show>
+                  <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
+                    {(activity) => <ApprovedActionRow activity={activity()} />}
+                  </Show>
+                  <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
+                </scrollbox>
+                <Show when={jumpToBottomShown()}>
+                  <JumpToBottom unseen={unseen()} onJump={jumpToLast} />
                 </Show>
-                <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
-                  {(activity) => <ApprovedActionRow activity={activity()} />}
-                </Show>
-                <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
-              </scrollbox>
+              </box>
               <box flexShrink={0}>
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
@@ -2012,6 +2041,29 @@ function FilteredNotice(props: { selection: TranscriptFilter.Selection; onOpen: 
       <text fg={theme.textMuted} wrapMode="none">
         Everything here is hidden by the transcript filter ({hidden()}).{" "}
         <span style={{ fg: theme.text }}>{shortcut() || "/filter"}</span> changes it
+      </text>
+    </box>
+  )
+}
+
+// Drawn on the empty row between the transcript and the prompt, so it covers no message.
+function JumpToBottom(props: { unseen: boolean; onJump: () => void }) {
+  const { theme } = useTheme()
+  const shortcut = useCommandShortcut("session.last")
+  return (
+    <box
+      position="absolute"
+      left={0}
+      bottom={-1}
+      height={1}
+      zIndex={10}
+      paddingRight={1}
+      backgroundColor={theme.background}
+      {...onClick(props.onJump)}
+    >
+      <text fg={props.unseen ? theme.accent : theme.textMuted} wrapMode="none">
+        {props.unseen ? "⇊ new output below · go to bottom ⇊" : "⇊ go to bottom ⇊"}
+        <span style={{ fg: theme.textMuted }}>{shortcut() ? `  ${shortcut()}` : ""}</span>
       </text>
     </box>
   )
