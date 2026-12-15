@@ -158,6 +158,7 @@ import type {
   ProjectUpdateErrors,
   ProjectUpdateResponses,
   PromptInput,
+  PromptOptions,
   PromptOrigin,
   ProviderAuthErrors,
   ProviderAuthResponses,
@@ -4221,6 +4222,7 @@ export class Session2 extends HeyApiClient {
         [key: string]: boolean
       }
       format?: OutputFormat
+      promptOptions?: PromptOptions
       promptOrigin?: PromptOrigin
       system?: string
       variant?: string
@@ -4244,6 +4246,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "unpause" },
             { in: "body", key: "tools" },
             { in: "body", key: "format" },
+            { in: "body", key: "promptOptions" },
             { in: "body", key: "promptOrigin" },
             { in: "body", key: "system" },
             { in: "body", key: "variant" },
@@ -4669,6 +4672,7 @@ export class Session2 extends HeyApiClient {
         [key: string]: boolean
       }
       format?: OutputFormat
+      promptOptions?: PromptOptions
       promptOrigin?: PromptOrigin
       system?: string
       variant?: string
@@ -4692,6 +4696,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "unpause" },
             { in: "body", key: "tools" },
             { in: "body", key: "format" },
+            { in: "body", key: "promptOptions" },
             { in: "body", key: "promptOrigin" },
             { in: "body", key: "system" },
             { in: "body", key: "variant" },

@@ -351,10 +351,19 @@ export const PromptOrigin = Schema.Struct({
   purpose: Schema.Literals(["subagent", "helper", "review"]),
 }).annotate({ identifier: "PromptOrigin" })
 
+const TurnPreference = Schema.Literals(["inherit", "on", "off"])
+export const PromptOptions = Schema.Struct({
+  priority: Schema.optionalKey(Schema.Literals(["now", "P0", "P1", "P2", "P3"])),
+  autoSwitch: Schema.optionalKey(TurnPreference),
+  autoReturn: Schema.optionalKey(TurnPreference),
+}).annotate({ identifier: "PromptOptions" })
+export type PromptOptions = typeof PromptOptions.Type
+
 export const User = Schema.Struct({
   ...messageBase,
   role: Schema.Literal("user"),
   promptOrigin: Schema.optional(PromptOrigin),
+  promptOptions: Schema.optionalKey(PromptOptions),
   time: Schema.Struct({
     created: Timestamp,
   }),
