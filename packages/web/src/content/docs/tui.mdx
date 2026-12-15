@@ -66,7 +66,7 @@ Click a prompt in the conversation to act on it:
 
 The two Revert actions are listed with [`revert.files`](#options)'s choice first. The conversation shows the revert at once; if the server refuses it, for example because a turn is running, it comes back and a notice says why.
 
-A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**. A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Click a queued prompt and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
+A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**, followed by when the turn read it and how long it waited, such as `read mid-turn 10:21 PM after 3m 9s` ([`entry_details.read_time` and `read_wait`](#entry-details)). A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Click a queued prompt and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
 
 A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Click it and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
 
@@ -821,12 +821,17 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 
 | Key | Entry | What it shows |
 |---|---|---|
+| `read_time` | A prompt marked **read mid-turn** | When the turn read it: the start of the step that took it in, as in `read mid-turn 10:21 PM` |
+| `read_wait` | A prompt marked **read mid-turn** | How long it waited between being sent and being read, as in `after 3m 9s` |
+| `submitted_time` | Notes and notices delivered by Vibeterm or a plugin, prompts marked **QUEUED**, **PAUSED** or **INBOX**, and **SUBMITTING** previews | When it was sent. Without it these entries show no time unless [`footer.time`](#footer) selects prompts, and a badge used to take the time's place |
+| `refusal_time` | A **NOT SENT** row | When the server refused the prompt |
 | `background_jobs` | A Bash call sent to the background | **IN BACKGROUND** with its `bash_` job ID, when it moved, its output file, a **stop** action and the `background_cancel` call an agent uses; once its exit notice arrives, **BACKGROUND DONE** with the outcome and a link that scrolls to that notice |
 
 ```json title="tui.json"
 {
   "$schema": "https://opencode.ai/tui.json",
   "entry_details": {
+    "read_wait": false,
     "background_jobs": false
   }
 }

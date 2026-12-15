@@ -23,12 +23,12 @@ function user(id: string, created = 0): Message {
   }
 }
 
-function assistant(id: string, parentID: string, finish?: string): Message {
+function assistant(id: string, parentID: string, finish?: string, created = 0): Message {
   return {
     id,
     sessionID,
     role: "assistant",
-    time: finish ? { created: 0, completed: 1 } : { created: 0 },
+    time: finish ? { created, completed: created + 1 } : { created },
     parentID,
     modelID: "test",
     providerID: "test",
@@ -70,6 +70,11 @@ describe("promptDeliveries", () => {
   test("a prompt read by the next step after tool calls was read mid-turn", () => {
     const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), assistant("a2", "q")]
     expect(states(messages, true)).toEqual({ q: "mid-turn" })
+  })
+
+  test("a prompt read mid-turn carries when the step that read it started", () => {
+    const messages = [user("p"), assistant("a1", "p", "tool-calls", 1_000), user("q", 2_000), assistant("a2", "q", undefined, 191_000)]
+    expect(deliveries(messages, true).get("q")).toEqual({ state: "mid-turn", readAt: 191_000 })
   })
 
   test("two prompts read at the same tool boundary were both read mid-turn", () => {

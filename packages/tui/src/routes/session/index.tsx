@@ -2111,6 +2111,9 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
                 ? "ACCEPTED · TRANSCRIPT NOT LOADED"
                 : props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
             </span>
+            <Show when={ctx.tui.entry_details?.submitted_time !== false}>
+              <span> {Locale.todayTimeOrDateTime(props.entry.time.created, ctx.tui.datetime_format)}</span>
+            </Show>
           </text>
         </box>
       </box>
@@ -2129,7 +2132,9 @@ function RefusedPrompt(props: { refusal: Refusal }) {
         <box paddingTop={1} paddingBottom={1} paddingLeft={2} backgroundColor={theme.backgroundPanel} flexShrink={0}>
           <text fg={theme.textMuted}>
             <span style={{ bg: theme.error, fg: selectedForeground(theme, theme.error), bold: true }}> NOT SENT </span>
-            <span> {Locale.todayTimeOrDateTime(props.refusal.time.refused, ctx.tui.datetime_format)}</span>
+            <Show when={ctx.tui.entry_details?.refusal_time !== false}>
+              <span> {Locale.todayTimeOrDateTime(props.refusal.time.refused, ctx.tui.datetime_format)}</span>
+            </Show>
             <span> · draft returned to the prompt</span>
           </text>
           <text marginTop={1} fg={theme.error}>
@@ -2172,14 +2177,8 @@ function UserMessage(props: {
   const midTurn = createMemo(() => props.delivery?.state === "mid-turn" && prompt())
   const color = createMemo(() => local.agent.color(props.message.agent))
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
-  const time = createMemo(() => ctx.footer("time", "user", props.message.id))
-  const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
-  const metadataVisible = createMemo(() => badge() || midTurn() || time() || messageID())
-
-  const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
-  const shown = createMemo(() => ctx.filter()[TranscriptFilter.userKind(props.parts)].shown)
+  const details = () => ctx.tui.entry_details
   const head = createMemo(() => vibetermHead(props.parts))
-  const body = createMemo(() => head()?.body ?? text())
   // Times convert only in what no person typed: a notice opencode or a plugin wrote, an approved
   // action's outcome, or one of Vibeterm's machine deliveries. A typed prompt, a person's answer or
   // paste, and a delivery the shared list does not know, stay exactly as written.
@@ -2187,6 +2186,26 @@ function UserMessage(props: {
     const found = head()
     return !prompt() || props.parts.some(isReceipt) || (found !== undefined && machineDelivery(found))
   })
+  // A badge used to take the time's place, and deliveries and notices show none unless footer.time selects prompts.
+  const submittedTime = createMemo(() => details()?.submitted_time !== false && (Boolean(badge()) || written()))
+  const time = createMemo(() => (badge() ? submittedTime() : ctx.footer("time", "user", props.message.id) || submittedTime()))
+  const readAt = createMemo(() => (midTurn() ? props.delivery?.readAt : undefined))
+  const readTime = createMemo(() => {
+    const at = readAt()
+    if (at === undefined || details()?.read_time === false) return
+    return Locale.todayTimeOrDateTime(at, ctx.tui.datetime_format)
+  })
+  const readWait = createMemo(() => {
+    const at = readAt()
+    if (at === undefined || details()?.read_wait === false) return
+    return Locale.duration(Math.max(0, at - props.message.time.created))
+  })
+  const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
+  const metadataVisible = createMemo(() => badge() || midTurn() || time() || messageID())
+
+  const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const shown = createMemo(() => ctx.filter()[TranscriptFilter.userKind(props.parts)].shown)
+  const body = createMemo(() => head()?.body ?? text())
 
   return (
     <>
@@ -2251,20 +2270,20 @@ function UserMessage(props: {
                   marginTop={body() && userFooterGap(body(), files().length, time() || midTurn() || messageID()) ? 1 : 0}
                   fg={theme.textMuted}
                 >
-                  <Show
-                    when={badge()}
-                    fallback={
-                      <Show when={time()}>
-                        <span style={{ fg: theme.textMuted }}>
-                          {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
-                        </span>
-                      </Show>
-                    }
-                  >
+                  <Show when={badge()}>
                     <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
                   </Show>
+                  <Show when={time()}>
+                    <span style={{ fg: theme.textMuted }}>
+                      {badge() ? " " : ""}
+                      {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
+                    </span>
+                  </Show>
                   <Show when={midTurn()}>
-                    <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
+                    <span style={{ fg: theme.textMuted }}>
+                      {time() ? " · " : ""}read mid-turn{readTime() ? ` ${readTime()}` : ""}
+                      {readWait() ? ` after ${readWait()}` : ""}
+                    </span>
                   </Show>
                   <Show when={messageID()}>
                     <span style={{ fg: theme.textMuted }}>

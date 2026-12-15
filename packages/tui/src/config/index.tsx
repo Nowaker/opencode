@@ -41,6 +41,21 @@ export const VibetermColor = Schema.Union([
 })
 
 export const EntryDetails = Schema.Struct({
+  read_time: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A prompt read mid-turn shows when the turn read it, the start of the step that took it in: 'read mid-turn 10:21 PM' (default: true)",
+  }),
+  read_wait: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A prompt read mid-turn shows how long it waited from being sent to being read: 'after 3m 9s' (default: true)",
+  }),
+  submitted_time: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "When it was sent, on entries that otherwise show no time while footer.time does not select prompts: notes and notices delivered by Vibeterm or a plugin, prompts marked QUEUED, PAUSED or INBOX, and SUBMITTING previews (default: true)",
+  }),
+  refusal_time: Schema.optional(Schema.Boolean).annotate({
+    description: "A NOT SENT row shows when the server refused the prompt (default: true)",
+  }),
   background_jobs: Schema.optional(Schema.Boolean).annotate({
     description:
       "A Bash call sent to the background shows IN BACKGROUND with its bash_ job ID, since when, its output file and a stop action, then BACKGROUND DONE with the outcome and a link to its exit notice (default: true)",

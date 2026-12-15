@@ -471,3 +471,44 @@ test("stop on a backgrounded Bash call cancels exactly its job for this session"
     },
   )
 })
+
+const midTurn = [
+  transcript[0],
+  { info: { ...assistantInfo("msg_0002", "tool-calls"), time: { created: created + 2, completed: created + 5_000 } }, parts: [] },
+  {
+    info: { id: "msg_0003", sessionID, role: "user", agent: "build", model, time: { created: created + 10_000 } },
+    parts: [part("msg_0003", 0, { type: "text", text: "also check the docs" })],
+  },
+  {
+    info: { ...assistantInfo("msg_0004", "stop"), parentID: "msg_0003", time: { created: created + 200_000, completed: created + 201_000 } },
+    parts: [part("msg_0004", 0, { type: "text", text: "Checked the docs too", time: { start: created, end: created } })],
+  },
+]
+
+test("a prompt read mid-turn says when the turn read it and how long it waited", async () => {
+  await withSession(
+    async ({ frame }) => {
+      const shown = frame().replace(/\s+/g, " ")
+      expect(shown).toMatch(/read mid-turn \d{1,2}:\d\d/)
+      expect(shown).toContain("after 3m 10s")
+    },
+    { width: 160, height: 50, messages: midTurn as typeof transcript },
+  )
+})
+
+test("entry_details turns the mid-turn read time and wait off", async () => {
+  await withSession(
+    async ({ frame }) => {
+      const shown = frame().replace(/\s+/g, " ")
+      expect(shown).toContain("read mid-turn")
+      expect(shown).not.toMatch(/read mid-turn \d/)
+      expect(shown).not.toContain("after 3m 10s")
+    },
+    {
+      width: 160,
+      height: 50,
+      messages: midTurn as typeof transcript,
+      config: { entry_details: { read_time: false, read_wait: false, submitted_time: false } },
+    },
+  )
+})

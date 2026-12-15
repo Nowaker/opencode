@@ -1,7 +1,8 @@
 import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 
-export type PromptDelivery = { state: "queued" | "paused" | "inbox" | "mid-turn"; wakesAt?: number }
+// `readAt` is when the step that read a mid-turn prompt started: the moment the turn took it in.
+export type PromptDelivery = { state: "queued" | "paused" | "inbox" | "mid-turn"; wakesAt?: number; readAt?: number }
 
 /** How a delivery that starts no turn by itself gets read: `later` also arms one fallback wake. */
 export type InboxWake = "later" | "never"
@@ -69,8 +70,8 @@ export function promptDeliveries(
       continue
     }
     const readFirst = next && (position.get(next.parentID) ?? -1) >= index
-    if (readFirst && (before?.finish === "tool-calls" || before?.finish === "unknown"))
-      result.set(message.id, { state: "mid-turn" })
+    if (next && readFirst && (before?.finish === "tool-calls" || before?.finish === "unknown"))
+      result.set(message.id, { state: "mid-turn", readAt: next.time.created })
   }
   if (earliestLater === undefined || input.paused) return result
   const wakesAt = earliestLater + LATER_WAKE_DELAY_MS
