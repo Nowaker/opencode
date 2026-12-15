@@ -112,6 +112,26 @@ test("a rejected prompt leaves the transcript and comes back to the composer abo
   })
 })
 
+test("a prompt a plugin refused leaves an error row in the transcript with the refusal's own message", async () => {
+  const text = "delta refused prompt"
+  const refusal = "Hephaestus requires a GPT-family model (got claude-opus-5-5). Use Sisyphus for non-GPT models."
+  await whileRunning({}, async (rig) => {
+    rig.submit(text)
+    const post = await rig.post()
+    await post.answer(json({ name: "PromptAdmissionError", data: { message: refusal, possiblyAccepted: false } }, { status: 400 }))
+    const read = await rig.read()
+    await read.answer(notFound())
+    await rig.advance(15_000)
+    const frame = (await rig.show()).replace(/\s+/g, " ")
+    expect(frame).not.toContain("Failed to send prompt")
+    expect(frame).toContain("NOT SENT")
+    expect(frame).toContain(`Hephaestus requires a GPT-family model (got claude-opus-5-5).`)
+    expect(frame).toMatch(/NOT SENT \d{1,2}:\d\d/)
+    // The draft went back to the composer; the row carries the reason, not a second copy of the prompt.
+    expect(occurrences(frame, text)).toBe(1)
+  })
+})
+
 test("a prompt that may not have been received shows once as UNCONFIRMED", async () => {
   const text = "delta unconfirmed prompt"
   await whileRunning({}, async (rig) => {

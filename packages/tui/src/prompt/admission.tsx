@@ -61,6 +61,12 @@ export type Admission<Body> = {
   partial?: boolean
 }
 
+/** A submission the server definitely did not store, kept so the transcript can say so after its draft went back. */
+export type Refusal = { messageID: string; sessionID: string; time: { created: number; refused: number }; error: string }
+
+// Enough to see every recent refusal in a long session without the list growing for the life of the process.
+const REFUSALS_KEPT = 20
+
 export type AdmissionSend =
   | { type: "ok" }
   | { type: "rejected"; message: string; archive?: SessionArchive.Details; divergence?: ExecutionHomeDivergence }
@@ -82,7 +88,7 @@ export type AdmissionIO<Body> = {
 }
 
 export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
-  const [store, setStore] = createStore({ entries: [] as Admission<Body>[] })
+  const [store, setStore] = createStore({ entries: [] as Admission<Body>[], refusals: [] as Refusal[] })
   const timers = new Set<ReturnType<typeof setTimeout>>()
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
@@ -219,9 +225,13 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     acknowledge(messageID: string, partID: string) {
       if (find(messageID)?.textPartID === partID) remove(messageID)
     },
+    refusals(sessionID: string) {
+      return store.refusals.filter((refusal) => refusal.sessionID === sessionID)
+    },
     retireSession(sessionID: string) {
       for (const entry of store.entries) if (entry.sessionID === sessionID) chains.delete(entry.messageID)
       setStore("entries", (entries) => entries.filter((entry) => entry.sessionID !== sessionID))
+      setStore("refusals", (refusals) => refusals.filter((refusal) => refusal.sessionID !== sessionID))
     },
     /** Look the submission up by ID, and send it again with the same IDs only if it is not there. */
     async resend(messageID: string) {
@@ -240,6 +250,15 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       const entry = find(messageID)
       if (entry?.state !== "unknown" && entry?.state !== "rejected") return
       const prompt = structuredClone(unwrap(entry.prompt))
+      if (entry.state === "rejected") {
+        const refusal = {
+          messageID,
+          sessionID: entry.sessionID,
+          time: { created: entry.time.created, refused: Date.now() },
+          error: entry.error ?? "unknown error",
+        }
+        setStore("refusals", (refusals) => [...refusals, refusal].slice(-REFUSALS_KEPT))
+      }
       remove(messageID)
       return prompt
     },

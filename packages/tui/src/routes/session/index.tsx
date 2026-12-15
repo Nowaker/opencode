@@ -183,7 +183,7 @@ import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
-import { usePromptAdmission } from "../../prompt/admission"
+import { usePromptAdmission, type Refusal } from "../../prompt/admission"
 
 addDefaultParsers(parsers.parsers)
 
@@ -401,6 +401,17 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     }
     for (const group of positions.values()) group.sort((a, b) => compareMessage(position(a), position(b)))
     return { positions, pending }
+  })
+
+  // A refused prompt sits where it would have been stored: before the first message that came after it was sent.
+  const refused = createMemo(() => {
+    const positions = new Map<string | undefined, Refusal[]>()
+    const visible = messagesBeforeRevert()
+    for (const refusal of admission.refusals(route.sessionID)) {
+      const before = visible.find((item) => item.time.created > refusal.time.created)
+      positions.set(before?.id, [...(positions.get(before?.id) ?? []), refusal])
+    }
+    return positions
   })
 
   const lastAssistant = createMemo(() => {
@@ -1749,6 +1760,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                       <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
                         {(activity) => <ApprovedActionRow activity={activity()} />}
                       </Show>
+                      <For each={refused().get(message.id)}>{(refusal) => <RefusedPrompt refusal={refusal} />}</For>
                       <For each={submitting().positions.get(message.id)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
                       <Switch>
                         <Match when={message.id === revert()?.messageID}>
@@ -1928,6 +1940,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                 <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
                   {(activity) => <ApprovedActionRow activity={activity()} />}
                 </Show>
+                <For each={refused().get(undefined)}>{(refusal) => <RefusedPrompt refusal={refusal} />}</For>
                 <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
               </scrollbox>
               <box flexShrink={0}>
@@ -2093,6 +2106,29 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
                 ? "ACCEPTED · TRANSCRIPT NOT LOADED"
                 : props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
             </span>
+          </text>
+        </box>
+      </box>
+    </box>
+  )
+}
+
+// The server's own reason a prompt was not stored: a plugin's refusal, a pause, a conflict. The draft is back in the
+// composer, so the row carries the reason and the time, never a second copy of the prompt.
+function RefusedPrompt(props: { refusal: Refusal }) {
+  const ctx = use()
+  const { theme } = useTheme()
+  return (
+    <box visible={ctx.filter().errors.shown} marginTop={1} flexShrink={0}>
+      <box border={["left"]} borderColor={theme.error} customBorderChars={SplitBorder.customBorderChars}>
+        <box paddingTop={1} paddingBottom={1} paddingLeft={2} backgroundColor={theme.backgroundPanel} flexShrink={0}>
+          <text fg={theme.textMuted}>
+            <span style={{ bg: theme.error, fg: selectedForeground(theme, theme.error), bold: true }}> NOT SENT </span>
+            <span> {Locale.todayTimeOrDateTime(props.refusal.time.refused, ctx.tui.datetime_format)}</span>
+            <span> · draft returned to the prompt</span>
+          </text>
+          <text marginTop={1} fg={theme.error}>
+            {props.refusal.error}
           </text>
         </box>
       </box>
