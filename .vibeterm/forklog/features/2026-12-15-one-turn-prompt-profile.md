@@ -1,0 +1,53 @@
+# One-turn agent, model and variant in prompt options
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `one-turn-profile` (stacked on `feat/composer-lists-and-options`, which holds `per-turn-options`)
+- First local commit: `bab9d83403`
+- Current local commit(s): `bab9d83403`
+- Upstream base when introduced: TBD
+- Last checked against upstream: TBD
+
+## Original request
+
+Damian, relayed by coordinator `ses_d887e9c9affebQndlW8hi6e2s4`:
+
+> Portal's composer gets an advanced-options button (priority, auto-switch, auto-return, model/agent for this one prompt).
+
+## Goals
+
+- A prompt can name an agent, model and variant for its own turn only, in `promptOptions`.
+- The session's own agent and model are unchanged afterwards, for every client: a second tab, Portal on another device, after a transfer, a compaction, a resend or a successor.
+
+## Non-goals
+
+- A TUI control to pick a one-turn model. The TUI only skips one-turn messages when it follows the session's selection.
+
+## Rationale and constraints
+
+- A prompt's top-level `agent`/`model`/`variant` are the session's choice: the engine writes them to the session row (`setAgentModel`) and clients adopt the newest user message's. Portal's client-side marking failed 9 oracle rounds because the mark did not survive other clients, transfers, compaction, resend or successors.
+- The mark is the stored user message's `promptOptions`, so it travels with the message. No parallel field.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `bab9d83403` | 2026-12-15 | `promptOptions.agent/model/variant` run the turn; selection readers skip one-turn messages | `SessionV1.PromptOptions`, `MessageV2.isOneTurn`, `SessionPrompt.createUserMessage`, `currentModel`, `applyResumeSelection`, TUI `lastSelectionMessage`, ACP `restoreFromMessages` |
+
+## Verification
+
+- `bun test test/session/auto-switch-v1-matrix.test.ts test/session/compaction.test.ts` (packages/opencode) - 79 pass, 0 fail; the new matrix case runs a one-turn GPT prompt in a Claude session, checks the session row stays on Claude, and the next plain prompt answers on Claude.
+- `bun test test/session/prompt.test.ts test/acp` (packages/opencode) - 259 pass, 1 fail ("concurrent loop callers get same result", 107 s under load); the same test alone passes on this branch (7 s) and on the base 976f19842a (9 s).
+- `bun test test/routes/session/adopt-latest-selection.test.tsx test/prompt-control.test.ts` (packages/tui) - 48 pass, 0 fail; the new case fails with the skip disabled.
+- `bun typecheck` in packages/opencode and packages/tui - clean.
+
+## Timeline
+
+- 2026-12-15 `ses_d8872c791ffehsT555OVZ9EzO3` - initial build.
+
+## Current maintenance notes
+
+- The log line `applying one-turn prompt profile` in `createUserMessage` is a contract: Vibeterm's `_lib/opencode-binary/one-turn-profile.ts` scans the binary for it to advertise `prompts.options` version 2. Keep the text when moving it.
+- Regenerate the SDK with `bun run build` in `packages/sdk/js` after a schema change.

@@ -36,6 +36,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [Markdown list editing in the prompt: backspace, tab and shift+tab](./features/2026-12-15-prompt-list-editing.md)
 - [Priority and auto-switch behind an advanced prompt row](./features/2026-12-15-prompt-options-row.md)
+- [One-turn agent, model and variant in prompt options](./features/2026-12-15-one-turn-prompt-profile.md)
 - [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
 - [Unconfirmed prompts in the transcript and a truthful provenance expander](./features/2026-12-02-tui-prompt-acceptance-provenance.md)
 - [Generated session titles: no leading label, no markup, the prompt as fallback](./features/2026-12-11-session-title-labels.md)
