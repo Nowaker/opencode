@@ -582,6 +582,7 @@ const layer = Layer.effect(
             tools: original.tools,
             system: original.system,
             promptOrigin: MessageV2.storedPromptOrigin(original),
+            ...(original.promptOptions === undefined ? {} : { promptOptions: original.promptOptions }),
           })
           for (const part of replay.parts) {
             if (part.type === "compaction") continue
@@ -628,6 +629,9 @@ const layer = Layer.effect(
               agent: continueAs.agent,
               model: continueAs.model,
               promptOrigin: continuationOrigin,
+              ...(continuationUser?.role === "user" && continuationUser.promptOptions !== undefined
+                ? { promptOptions: continuationUser.promptOptions }
+                : {}),
             })
             const text =
               (overflow
