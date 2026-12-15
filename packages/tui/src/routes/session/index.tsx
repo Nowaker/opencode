@@ -23,7 +23,7 @@ import { useProject } from "../../context/project"
 import { compareMessage, useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
 import { HistoryErrorRow } from "./history-error"
-import { BashBackgroundAction } from "./bash-background-action"
+import { BackgroundJobRow, BashBackgroundAction, backgroundExit, backgroundJob } from "./bash-background-action"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
@@ -292,6 +292,7 @@ const context = createContext<{
   providers: () => ReadonlyMap<string, Provider>
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
+  reveal: (messageID: string) => void
 }>()
 
 function use() {
@@ -1698,6 +1699,10 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
           providers,
           sync,
           tui: tuiConfig,
+          reveal(messageID: string) {
+            const target = scroll.getChildren().find((child) => child.visible && child.id === messageID)
+            if (target) scroll.scrollBy(target.y - (scroll.y + 1))
+          },
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -3491,6 +3496,14 @@ function Shell(props: ToolProps) {
     ctx.tui.syntax?.file_output === true && !isRunning() ? bashOutputModel(command(), output()) : undefined,
   )
 
+  const job = createMemo(() => (ctx.tui.entry_details?.background_jobs === false ? undefined : backgroundJob(props.metadata)))
+  const exit = createMemo(() => {
+    const current = job()
+    if (!current) return
+    return backgroundExit(ctx.sync.data.message[ctx.sessionID] ?? [], (id) => ctx.sync.data.part[id] ?? [], current.id)
+  })
+  const movedAt = () => (props.part.state.status === "completed" ? props.part.state.time.end : undefined)
+
   const workdirDisplay = createMemo(() => {
     const workdir = stringValue(props.input.workdir)
     if (!workdir || workdir === ".") return undefined
@@ -3530,6 +3543,17 @@ function Shell(props: ToolProps) {
             </ClippedRows>
             <Show when={limited()}>
               <FileOutput model={fileModel()} shown={limited()} />
+            </Show>
+            <Show when={job()}>
+              {(current) => (
+                <BackgroundJobRow
+                  job={current()}
+                  sessionID={ctx.sessionID}
+                  since={movedAt() ? Locale.todayTimeOrDateTime(movedAt()!, ctx.tui.datetime_format) : undefined}
+                  exit={exit()}
+                  onReveal={ctx.reveal}
+                />
+              )}
             </Show>
           </box>
         </BlockTool>

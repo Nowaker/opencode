@@ -113,6 +113,7 @@ async function withSession(
     kv?: Record<string, unknown>
     until?: string
     messages?: typeof transcript
+    request?: (url: URL, request: Request) => Response | undefined
   },
 ) {
   await using tmp = await tmpdir()
@@ -120,7 +121,9 @@ async function withSession(
   const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
-  const calls = createFetch((url) => {
+  const calls = createFetch((url, request) => {
+    const answered = options.request?.(url, request)
+    if (answered) return answered
     if (url.pathname === "/session") return json([session])
     if (url.pathname === `/session/${sessionID}`) return json(session)
     if (url.pathname === `/session/${sessionID}/message`) return json(options.messages ?? transcript)
@@ -364,6 +367,106 @@ test("a session the filter hides entirely says so in one line", async () => {
             footers: false,
           },
         },
+      },
+    },
+  )
+})
+
+const jobID = "bash_233e9af210010T1KzcmD8YP9Tn"
+const backgrounded = (status: "running" | "completed") => [
+  transcript[0],
+  {
+    info: assistantInfo("msg_0002", "tool-calls"),
+    parts: [
+      part("msg_0002", 0, {
+        type: "tool",
+        callID: "call_nmap",
+        tool: "bash",
+        state: {
+          status,
+          input: { command: "ssh m4max nmap 10.5.111.253" },
+          output: `== 10.5.111.253\n\n<shell_metadata>\nThe user moved the command to the background as ${jobID}.\n</shell_metadata>`,
+          title: "nmap",
+          metadata: { output: "== 10.5.111.253\n", exit: null, background: true, jobId: jobID, outputPath: "/tmp/tool_nmap" },
+          time: { start: created, end: created + 1 },
+        },
+      }),
+    ],
+  },
+]
+const exitNotice = (id: string, job: string) => ({
+  info: { id, sessionID, role: "user", agent: "build", model, time: { created: created + 400_000 } },
+  parts: [
+    part(id, 0, {
+      type: "text",
+      text: [
+        "[vibeterm_metadata]",
+        "call: vibeterm_bash_exit",
+        "[/vibeterm_metadata]",
+        "",
+        "<task-notification>",
+        `<task-id>${job}</task-id>`,
+        "<status>completed</status>",
+        "<exit-code>0</exit-code>",
+        "<summary>Background command completed with exit code 0 after 6m 47s</summary>",
+        "</task-notification>",
+      ].join("\n"),
+    }),
+  ],
+})
+
+test("a Bash call sent to the background says so, with its job ID and how to stop it", async () => {
+  await withSession(
+    async ({ frame }) => {
+      const shown = frame()
+      expect(shown).toContain("IN BACKGROUND")
+      expect(shown).toContain(jobID)
+      expect(shown).toContain("background_cancel")
+      expect(shown).toContain("/tmp/tool_nmap")
+    },
+    { width: 160, height: 50, messages: backgrounded("completed") as typeof transcript },
+  )
+})
+
+test("a backgrounded Bash call links the exit notice of its own job, not another's", async () => {
+  await withSession(
+    async ({ frame }) => {
+      const shown = frame()
+      expect(shown).toContain("BACKGROUND DONE")
+      expect(shown).toContain("exit 0 after 6m 47s")
+      expect(shown).toContain("result msg_0004")
+      expect(shown).not.toContain("IN BACKGROUND")
+    },
+    {
+      width: 160,
+      height: 60,
+      messages: [
+        ...backgrounded("completed"),
+        exitNotice("msg_0003", "bash_someotherjob0000000000"),
+        exitNotice("msg_0004", jobID),
+      ] as typeof transcript,
+    },
+  )
+})
+
+test("stop on a backgrounded Bash call cancels exactly its job for this session", async () => {
+  const cancels: URL[] = []
+  await withSession(
+    async ({ frame, click }) => {
+      await click("stop")
+      await wait(() => cancels.length > 0)
+      expect(cancels[0].pathname).toBe(`/experimental/background/${jobID}/cancel`)
+      expect(cancels[0].searchParams.get("toolResultForSessionID")).toBe(sessionID)
+      await wait(() => frame().includes("stop requested"))
+    },
+    {
+      width: 160,
+      height: 50,
+      messages: backgrounded("completed") as typeof transcript,
+      request: (url, request) => {
+        if (!url.pathname.startsWith("/experimental/background/") || request.method !== "POST") return
+        cancels.push(url)
+        return json(true)
       },
     },
   )

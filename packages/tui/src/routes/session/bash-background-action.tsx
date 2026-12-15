@@ -1,9 +1,9 @@
 import { createMemo, createResource, createSignal, Show } from "solid-js"
-import type { MouseEvent } from "@opentui/core"
-import type { ToolPart } from "@opencode-ai/sdk/v2"
+import type { MouseEvent, RGBA } from "@opentui/core"
+import type { Part, ToolPart } from "@opencode-ai/sdk/v2"
 import { useProject } from "../../context/project"
 import { useSDK } from "../../context/sdk"
-import { useTheme } from "../../context/theme"
+import { selectedForeground, useTheme } from "../../context/theme"
 import { useBindings } from "../../keymap"
 import { onClick } from "../../ui/click"
 
@@ -18,6 +18,111 @@ export type BashBackgroundTarget = {
 export type BashBackgroundOwner = {
   readonly available: (target: BashBackgroundTarget) => Promise<boolean>
   readonly move: (target: BashBackgroundTarget) => Promise<string | undefined>
+}
+
+export type BackgroundJob = { readonly id: string; readonly outputPath?: string }
+
+export type BackgroundExit = {
+  readonly messageID: string
+  readonly status: string
+  readonly exitCode?: string
+  readonly summary?: string
+}
+
+// The shell tool returns as soon as a call moves to the background, so the part is "completed" while the job runs on.
+export function backgroundJob(metadata: Record<string, unknown> | undefined): BackgroundJob | undefined {
+  if (metadata?.background !== true || typeof metadata.jobId !== "string") return
+  return { id: metadata.jobId, outputPath: typeof metadata.outputPath === "string" ? metadata.outputPath : undefined }
+}
+
+export function backgroundExit(
+  messages: readonly { id: string; role: string }[],
+  partsOf: (messageID: string) => readonly Part[],
+  jobID: string,
+): BackgroundExit | undefined {
+  const tag = (text: string, name: string) => text.match(new RegExp(`<${name}>([^<]*)</${name}>`))?.[1]?.trim()
+  for (const message of messages) {
+    if (message.role !== "user") continue
+    const text = partsOf(message.id).flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
+    if (!text.includes("call: vibeterm_bash_exit") || tag(text, "task-id") !== jobID) continue
+    return {
+      messageID: message.id,
+      status: tag(text, "status") ?? "ended",
+      exitCode: tag(text, "exit-code"),
+      summary: tag(text, "summary"),
+    }
+  }
+}
+
+export function BackgroundJobRow(props: {
+  readonly job: BackgroundJob
+  readonly sessionID: string
+  readonly since?: string
+  readonly exit?: BackgroundExit
+  readonly onReveal: (messageID: string) => void
+}) {
+  const { theme } = useTheme()
+  const sdk = useSDK()
+  const [stop, setStop] = createSignal<"stopping" | "stop requested" | "not running in this OpenCode" | "stop failed">()
+  const stopClick = onClick((event: MouseEvent) => {
+    event.stopPropagation()
+    if (stop()) return
+    setStop("stopping")
+    void sdk.client.experimental.background
+      .cancel({ jobID: props.job.id, toolResultForSessionID: props.sessionID })
+      .then((result) => setStop(result.error ? "stop failed" : result.data ? "stop requested" : "not running in this OpenCode"))
+      .catch(() => setStop("stop failed"))
+  })
+  const revealClick = onClick((event: MouseEvent) => {
+    event.stopPropagation()
+    const exit = props.exit
+    if (exit) props.onReveal(exit.messageID)
+  })
+  const outcome = (exit: BackgroundExit) => {
+    const ran = exit.summary?.match(/after (.+)$/)?.[1]
+    return [exit.status, exit.exitCode !== undefined ? `exit ${exit.exitCode}` : undefined].filter(Boolean).join(", ") +
+      (ran ? ` after ${ran}` : "")
+  }
+  const badge = (label: string, color: RGBA) => (
+    <span style={{ bg: color, fg: selectedForeground(theme, color), bold: true }}> {label} </span>
+  )
+  return (
+    <Show
+      when={props.exit}
+      fallback={
+        <box>
+          <box flexDirection="row">
+            <text fg={theme.textMuted} flexShrink={1}>
+              {badge("IN BACKGROUND", theme.warning)}
+              <span style={{ fg: theme.text }}> {props.job.id}</span>
+              <Show when={props.since}>{(since) => <span> since {since()}</span>}</Show>
+              <span> · </span>
+            </text>
+            <text
+              flexShrink={0}
+              wrapMode="none"
+              fg={stop() ? theme.textMuted : theme.primary}
+              onMouseDown={stopClick.onMouseDown}
+              onMouseUp={stopClick.onMouseUp}
+            >
+              {stop() ?? "stop"}
+            </text>
+          </box>
+          <Show when={props.job.outputPath}>{(path) => <text fg={theme.textMuted}>output: {path()}</text>}</Show>
+          <text fg={theme.textMuted}>agents stop it with background_cancel {props.job.id}</text>
+        </box>
+      }
+    >
+      {(exit) => (
+        <text fg={theme.textMuted} onMouseDown={revealClick.onMouseDown} onMouseUp={revealClick.onMouseUp}>
+          {badge("BACKGROUND DONE", exit().status === "completed" && (exit().exitCode ?? "0") === "0" ? theme.success : theme.error)}
+          <span style={{ fg: theme.text }}> {props.job.id}</span>
+          <span> · {outcome(exit())} · </span>
+          <span style={{ fg: theme.primary }}>result {exit().messageID}</span>
+        </text>
+      )}
+    </Show>
+  )
 }
 
 export function BashBackgroundAction(props: { readonly part: ToolPart; readonly sessionID: string }) {

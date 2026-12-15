@@ -40,6 +40,16 @@ export const VibetermColor = Schema.Union([
   ].join(" "),
 })
 
+export const EntryDetails = Schema.Struct({
+  background_jobs: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "A Bash call sent to the background shows IN BACKGROUND with its bash_ job ID, since when, its output file and a stop action, then BACKGROUND DONE with the outcome and a link to its exit notice (default: true)",
+  }),
+}).annotate({
+  description:
+    "Vibeterm additions to session transcript entries, on top of opencode's own footer and timestamp settings. Each is on unless set to false",
+})
+
 export const BusyIndicator = Schema.Literals(["scanner", "spinner"]).annotate({
   description: [
     "What the prompt footer and opencode run show while a turn runs: 'scanner' (default) slides a bar left and",
@@ -799,6 +809,7 @@ export const Info = Schema.Struct({
   diff_style: Schema.optional(DiffStyle),
   busy_indicator: Schema.optional(BusyIndicator),
   vibeterm_color: Schema.optional(VibetermColor),
+  entry_details: Schema.optional(EntryDetails),
   keep_scroll_on_submit: Schema.optional(Schema.Boolean).annotate({
     description:
       "Keep the session scroll position when a prompt is submitted instead of jumping to the bottom (default: false). Set here, it decides on every start and /keep-scroll lasts until the TUI exits; unset, /keep-scroll is remembered",

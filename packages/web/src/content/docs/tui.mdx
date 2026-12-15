@@ -116,6 +116,8 @@ Start a message with `!` to run a shell command.
 
 The output of the command is added to the conversation as a tool result.
 
+A Bash call the agent or you send to the background finishes as a tool call at once while the command keeps running. Its entry then reads **IN BACKGROUND** with its `bash_` job ID, the time it moved and its output file. Click **stop** to stop that job, or have the agent call `background_cancel` with the ID. When the job's exit notice arrives, the entry reads **BACKGROUND DONE** with the outcome and how long it ran; click it to jump to the notice. Turn this off with [`entry_details.background_jobs`](#entry-details).
+
 ---
 
 ## Clickable elements
@@ -660,6 +662,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `scroll_speed` - Controls how fast the TUI scrolls when using scroll commands (minimum: `0.001`, supports decimal values). Defaults to `3`. **Note: This is ignored if `scroll_acceleration.enabled` is set to `true`.**
 - `diff_style` - Controls diff rendering. `"auto"` adapts to terminal width, `"stacked"` always shows a single-column layout.
 - `vibeterm_color` - The left bar of the [Vibeterm section](#delivery-provenance) a delivered prompt starts with: `"#rrggbb"`, or an ANSI color number from 0 to 255, which your terminal's own palette draws. Defaults to `13`, bright magenta, the color of `VIBETERM` in Vibeterm's top bar. Vibeterm sets it from its brand color.
+- `entry_details` - Details this fork adds to transcript entries on top of `footer`, each on unless set to `false`. See [Entry details](#entry-details).
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
@@ -811,6 +814,23 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Entry details
+
+`entry_details` holds the details this fork adds to transcript entries beyond what `footer` selects. Each one is a boolean and is on unless set to `false`.
+
+| Key | Entry | What it shows |
+|---|---|---|
+| `background_jobs` | A Bash call sent to the background | **IN BACKGROUND** with its `bash_` job ID, when it moved, its output file, a **stop** action and the `background_cancel` call an agent uses; once its exit notice arrives, **BACKGROUND DONE** with the outcome and a link that scrolls to that notice |
+
+```json title="tui.json"
+{
+  "$schema": "https://opencode.ai/tui.json",
+  "entry_details": {
+    "background_jobs": false
+  }
+}
+```
 
 ### Date and time format
 
