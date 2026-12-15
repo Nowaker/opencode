@@ -110,6 +110,8 @@ import { copyText, onClick } from "../../ui/click"
 import { usePromptRef } from "../../context/prompt"
 import { codePoints, createComposerTyping, type TypingBuffer } from "./typing"
 import "./textarea"
+import type { PromptTextareaRenderable } from "./textarea"
+import { DEFAULT_INDENT_WIDTH } from "../../util/markdown-continuation"
 import { discardLine } from "../../util/line-discard"
 
 registerOpencodeSpinner()
@@ -255,7 +257,7 @@ const pasteOrigins = new Map<string, PasteOrigin>()
 let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
-  let input: TextareaRenderable
+  let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
 
@@ -1045,6 +1047,20 @@ export function Prompt(props: PromptProps) {
     ]),
   }))
 
+  // Tab and shift+tab edit the prompt only where it has list or indent work for them; anywhere
+  // else the command declines and the key falls through to agent cycling (agent_cycle).
+  const indentLines = (outdent: boolean) =>
+    store.mode === "normal" && !auto()?.visible && typing.capture(() => input.indentLines(outdent))
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !disabled() && (tuiConfig.prompt?.lists ?? true),
+    commands: [
+      { name: "prompt.indent", title: "Indent list item or selected lines", category: "Prompt", hidden: true, run: () => indentLines(false) },
+      { name: "prompt.outdent", title: "Unindent line or selected lines", category: "Prompt", hidden: true, run: () => indentLines(true) },
+    ],
+    bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
+  }))
+
   // Only while the prompt has focus: the model dialog binds the same key to cybersec preservation.
   useBindings(() => ({
     target: inputTarget,
@@ -1103,18 +1119,7 @@ export function Prompt(props: PromptProps) {
   }
   function placeCaret(caret: TuiComposerCaret) {
     if (!input || input.isDestroyed) return
-    input.gotoBufferEnd()
-    const end = input.cursorOffset
-    const cell = (offset: number) => {
-      let low = 0
-      let high = end
-      while (low < high) {
-        const middle = Math.ceil((low + high) / 2)
-        if (input.getTextRange(0, middle).length <= offset) low = middle
-        else high = middle - 1
-      }
-      return low
-    }
+    const cell = (offset: number) => input.cellAt(offset)
     input.cursorOffset = cell(caret.offset)
     if (caret.selection) input.setSelection(cell(caret.selection.start), cell(caret.selection.end))
   }
@@ -2716,8 +2721,10 @@ export function Prompt(props: PromptProps) {
               }
               await whilePending(() => pasteInputText(normalizedText))
             }}
-            ref={(r: TextareaRenderable) => {
+            ref={(r: PromptTextareaRenderable) => {
               input = r
+              r.listEditing = tuiConfig.prompt?.lists ?? true
+              r.indentWidth = tuiConfig.prompt?.indent_width ?? DEFAULT_INDENT_WIDTH
               const handleKeyPress = r.handleKeyPress.bind(r)
               r.handleKeyPress = (key) => typing.capture(() => handleKeyPress(key), {
                 replaceSelection: !key.ctrl && !key.meta && !key.super && !key.hyper && /^[^\u0000-\u001f\u007f-\u009f]+$/u.test(key.sequence),
