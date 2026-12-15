@@ -16,8 +16,9 @@ import type {
   TuiComposerAdmissionRequest,
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
+  TuiPromptOptions,
 } from "@opencode-ai/plugin/tui"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -76,6 +77,7 @@ import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
 import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { DialogSessionArchived } from "../dialog-session-archived"
+import { DialogPromptOptions } from "../dialog-prompt-options"
 import { DialogCybersecSession } from "../dialog-cybersec"
 import { cybersecUsage, parseCybersecCommand, saveCybersec, type CybersecCommand } from "../cybersec-preservation"
 import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archive"
@@ -87,6 +89,14 @@ import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
+import {
+  DefaultPromptPriority,
+  PriorityChoices,
+  changedPromptOptions,
+  promptOptionsRequest,
+  readPromptOptions,
+  turnChoices,
+} from "./prompt-options"
 import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
@@ -150,8 +160,8 @@ export type PromptRef = {
     place?(caret: TuiComposerCaret): void
   }
   focused: boolean
-  current: PromptInfo
-  set(prompt: PromptInfo): void
+  current: PromptInfo & { promptOptions?: TuiPromptOptions }
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }): void
   reset(): void
   blur(): void
   focus(): void
@@ -159,10 +169,9 @@ export type PromptRef = {
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
-type TakePromptOptions = () => import("@opencode-ai/sdk/v2").PromptOptions | undefined
+type TakePromptOptions = () => TuiPromptOptions | undefined
 type PromptSubmission = {
   readonly expected?: ExpectedPrompt
-  readonly promptOptions?: ReturnType<TakePromptOptions>
   readonly unarchive?: boolean
   readonly initialSessionTitle?: string
   /** A local key gesture. Used for refusal presentation only, never sent to the server. */
@@ -368,6 +377,17 @@ export function Prompt(props: PromptProps) {
   function autoSwitchAction(run: () => string | undefined) {
     const refusal = run()
     if (refusal) toast.show({ message: refusal, variant: "info", duration: 3000 })
+  }
+
+  // This prompt's own priority, auto-switch and auto-return. They go with the next submit and then reset.
+  const [promptOptions, setPromptOptions] = createSignal<TuiPromptOptions>({})
+  const [promptOptionsOpen, setPromptOptionsOpen] = createSignal(false)
+  const defaultPriority = () => tuiConfig.prompt?.default_priority ?? DefaultPromptPriority
+  const changedOptions = createMemo(() => changedPromptOptions(promptOptions(), defaultPriority()))
+  const promptOptionsKey = useCommandShortcut("prompt.options")
+  function choosePromptOption<K extends keyof TuiPromptOptions>(key: K, value: TuiPromptOptions[K]) {
+    const next = { ...promptOptions(), [key]: key === "priority" && value === defaultPriority() ? undefined : value }
+    setPromptOptions(readPromptOptions(next))
   }
 
   event.on("tui.prompt.append", (evt, { workspace }) => {
@@ -827,6 +847,32 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
+        title: "Show or hide prompt options",
+        desc: "This prompt's priority, auto-switch and auto-return",
+        name: "prompt.options",
+        category: "Prompt",
+        run: () => {
+          setPromptOptionsOpen((open) => !open)
+          dialog.clear()
+        },
+      },
+      {
+        title: "Choose this prompt's priority and auto-switch",
+        name: "prompt.options.choose",
+        category: "Prompt",
+        slashName: "prompt-options",
+        run: () => {
+          dialog.replace(() => (
+            <DialogPromptOptions
+              options={promptOptions}
+              defaultPriority={defaultPriority}
+              session={Boolean(props.sessionID)}
+              onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
+            />
+          ))
+        },
+      },
+      {
         title: "Cybersec preservation",
         desc: "Keep this session's Claude quota off the CVP accounts, or not",
         name: "session.cybersec",
@@ -999,6 +1045,13 @@ export function Prompt(props: PromptProps) {
     ]),
   }))
 
+  // Only while the prompt has focus: the model dialog binds the same key to cybersec preservation.
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !disabled(),
+    bindings: tuiConfig.keybinds.gather("prompt.options", ["prompt.options"]),
+  }))
+
   // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
@@ -1065,8 +1118,8 @@ export function Prompt(props: PromptProps) {
     input.cursorOffset = cell(caret.offset)
     if (caret.selection) input.setSelection(cell(caret.selection.start), cell(caret.selection.end))
   }
-  let takePromptOptions: TakePromptOptions | undefined
-  createEffect(on(() => props.sessionID, () => { takePromptOptions = undefined }, { defer: true }))
+  // The choices belong to the prompt being written for this session, not to the next one shown.
+  createEffect(on(() => props.sessionID, () => setPromptOptions({}), { defer: true }))
   const ref: PromptRef = {
     get handoff() {
       return {
@@ -1084,7 +1137,11 @@ export function Prompt(props: PromptProps) {
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
-        presetPromptOptions(take: TakePromptOptions) { takePromptOptions = take },
+        // A composer's preset fills the visible control, where later edits keep it and the person can change it.
+        presetPromptOptions(take: TakePromptOptions) {
+          const preset = take()
+          if (preset) setPromptOptions(readPromptOptions(preset))
+        },
         caret: readCaret,
         place: placeCaret,
       }
@@ -1093,7 +1150,14 @@ export function Prompt(props: PromptProps) {
       return input.focused
     },
     get current() {
-      return { ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }
+      const options = promptOptions()
+      return {
+        ...store.prompt,
+        input: input.plainText,
+        mode: store.mode,
+        draftID: typing.draftID,
+        ...(Object.keys(options).length > 0 && { promptOptions: options }),
+      }
     },
     focus() {
       input.focus()
@@ -1105,8 +1169,10 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        setStore("prompt", prompt)
+        const { promptOptions: options, ...info } = prompt
+        setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
+        if (options !== undefined) setPromptOptions(readPromptOptions(options))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
       })
@@ -1121,6 +1187,7 @@ export function Prompt(props: PromptProps) {
           parts: [],
         })
         setStore("extmarkToPartIndex", new Map())
+        setPromptOptions({})
       })
     },
     submit(startup) {
@@ -1891,9 +1958,6 @@ export function Prompt(props: PromptProps) {
       return false
     }
 
-    const preset = takePromptOptions?.()
-    takePromptOptions = undefined
-    if (preset) options = { ...options, promptOptions: preset }
     const variant = local.model.variant.current()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
@@ -2078,11 +2142,11 @@ export function Prompt(props: PromptProps) {
           agent: agent.name,
           model: selectedModel,
           variant,
-          ...(options.promptOptions === undefined ? {} : { promptOptions: options.promptOptions }),
           parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,
           unarchive,
+          ...promptOptionsRequest(promptOptions(), defaultPriority()),
         },
         claim: admissionRequest,
         typed: options.typed,
@@ -2104,6 +2168,7 @@ export function Prompt(props: PromptProps) {
       parts: [],
     })
     setStore("extmarkToPartIndex", new Map())
+    setPromptOptions({})
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -2719,7 +2784,7 @@ export function Prompt(props: PromptProps) {
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
                         <Show when={showVariant()}>
@@ -2730,40 +2795,10 @@ export function Prompt(props: PromptProps) {
                             </span>
                           </text>
                         </Show>
-                        <Show when={props.sessionID}>
-                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
-                          <text
-                            flexShrink={0}
-                            fg={fadeColor(autoSwitch.view().on ? theme.success : theme.textMuted, modelMetaAlpha())}
-                            {...onClick(() => autoSwitchAction(autoSwitch.toggle))}
-                          >
-                            {autoSwitch.view().text}
-                          </text>
-                          <Show when={autoSwitch.view().detail}>
-                            {(detail) => <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{detail()}</text>}
-                          </Show>
-                          <Show when={autoSwitch.view().autoReturn}>
-                            {(toggle) => (
-                              <>
-                                <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
-                                <text
-                                  flexShrink={0}
-                                  fg={fadeColor(toggle().on ? theme.success : theme.textMuted, modelMetaAlpha())}
-                                  {...onClick(() => autoSwitchAction(autoSwitch.toggleAutoReturn))}
-                                >
-                                  {toggle().text}
-                                </text>
-                                <Show when={toggle().detail}>
-                                  {(detail) => <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{detail()}</text>}
-                                </Show>
-                              </>
-                            )}
-                          </Show>
-                          <Show when={autoSwitch.view().notice}>
-                            {(notice) => (
-                              <text fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
-                            )}
-                          </Show>
+                        <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
+                          {(notice) => (
+                            <text fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
+                          )}
                         </Show>
                       </box>
                     </Show>
@@ -2780,6 +2815,79 @@ export function Prompt(props: PromptProps) {
               </box>
             </Show>
           </box>
+          <Show when={store.mode === "normal"}>
+            <box flexDirection="row" flexShrink={0} overflow="hidden">
+              <text wrapMode="none" {...onClick(() => setPromptOptionsOpen((open) => !open))}>
+                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>
+                  {promptOptionsOpen() ? "▾" : "▸"} Priority and auto-switch
+                </span>
+                <Show when={!promptOptionsOpen() && changedOptions().length > 0}>
+                  <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{" " + changedOptions().join(" · ")}</span>
+                </Show>
+                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>
+                  {` (advanced${promptOptionsKey() ? ` · ${promptOptionsKey()}` : ""})`}
+                </span>
+              </text>
+            </box>
+          </Show>
+          <Show when={promptOptionsOpen() && store.mode === "normal"}>
+            <box flexDirection="column" flexShrink={0}>
+              <box flexDirection="row" gap={2} overflow="hidden">
+                <text fg={theme.textMuted} width={12} flexShrink={0}>Priority</text>
+                <For each={PriorityChoices}>
+                  {(choice) => {
+                    const chosen = () => (promptOptions().priority ?? defaultPriority()) === choice.value
+                    return (
+                      <text
+                        fg={chosen() ? theme.primary : theme.textMuted}
+                        {...onClick(() => choosePromptOption("priority", choice.value))}
+                      >
+                        {chosen() ? <b>✓ {choice.label}</b> : choice.label}
+                      </text>
+                    )
+                  }}
+                </For>
+              </box>
+              <For each={["autoSwitch", "autoReturn"] as const}>
+                {(key) => {
+                  const toggle = () => (key === "autoSwitch" ? autoSwitch.view() : autoSwitch.view().autoReturn)
+                  const current = () => {
+                    const value = promptOptions()[key]
+                    return value === "inherit" && !props.sessionID ? undefined : value
+                  }
+                  return (
+                    <box flexDirection="row" gap={2} overflow="hidden">
+                      <text fg={theme.textMuted} width={12} flexShrink={0}>
+                        {key === "autoSwitch" ? "Auto-switch" : "Auto-return"}
+                      </text>
+                      <For each={turnChoices(Boolean(props.sessionID))}>
+                        {(choice) => (
+                          <text
+                            fg={current() === choice.value ? theme.primary : theme.textMuted}
+                            {...onClick(() => choosePromptOption(key, choice.value))}
+                          >
+                            {current() === choice.value ? <b>✓ {choice.label}</b> : choice.label}
+                          </text>
+                        )}
+                      </For>
+                      <Show when={props.sessionID ? toggle() : undefined}>
+                        {(view) => (
+                          <text
+                            fg={view().on ? theme.success : theme.textMuted}
+                            {...onClick(() =>
+                              autoSwitchAction(key === "autoSwitch" ? autoSwitch.toggle : autoSwitch.toggleAutoReturn),
+                            )}
+                          >
+                            {`session: ${view().text.replace(/^Auto-(switch|return): /, "")}${view().detail ? ` ${view().detail}` : ""}`}
+                          </text>
+                        )}
+                      </Show>
+                    </box>
+                  )
+                }}
+              </For>
+            </box>
+          </Show>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>
