@@ -314,9 +314,10 @@ function createRig(input: {
       input.gates.set(path, [...(input.gates.get(path) ?? []), gate])
       return gate
     },
-    async click(label: string) {
+    // `row` picks the line by another text on it, for a label that shows on more than one line.
+    async click(label: string, row?: string) {
       const lines = frame().split("\n")
-      const y = lines.findIndex((line) => line.includes(label))
+      const y = lines.findIndex((line) => line.includes(label) && (row === undefined || line.includes(row)))
       if (y === -1) throw new Error(`"${label}" is not on screen:\n${frame()}`)
       await input.setup.mockMouse.click(lines[y].indexOf(label) + 1, y, undefined, { delayMs: 0 })
     },
