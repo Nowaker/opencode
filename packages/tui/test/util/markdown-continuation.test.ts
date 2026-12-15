@@ -221,3 +221,71 @@ describe("markdownIndentApplies", () => {
     expect(applies("```\n  x|\n```", true)).toBe(false);
   });
 });
+
+describe("line edges and whitespace", () => {
+  it("finds the caret's line at the very start of the text", () => {
+    expect(tab("|\nabc")).toBe("  |\nabc");
+    expect(enter("|\n- x")).toBe("\n|\n- x");
+  });
+
+  it("keeps a carriage return out of the marker", () => {
+    expect(tab("1. one\r\n10. |\r\n")).toBe("1. one\r\n  1. |\r\n");
+  });
+
+  it("keeps the caret in the number when the number changes", () => {
+    expect(tab("1. one\n10|. x")).toBe("1. one\n  1|. x");
+    expect(tab("1. one\n1|0. x")).toBe("1. one\n  1|. x");
+  });
+
+  it("counts only spaces and tabs as indent", () => {
+    expect(tab("  \u00a01. x|", true)).toBe("\u00a01. x|");
+    expect(enter("\u00a01. x|")).toBe("\u00a01. x\n|");
+  });
+
+  it("measures a tab as one indent step when it numbers", () => {
+    expect(tab("1. one\n\t1. a|", true)).toBe("1. one\n2. a|");
+    expect(tab("\t1. a\n1. |")).toBe("\t1. a\n  2. |");
+  });
+
+  it("round-trips a selection with a whitespace-only line", () => {
+    const { text, start, end } = marks("[a\n  \nb]");
+    const indented = markdownIndent(text, start, end, { outdent: false, width: 2 })!;
+    const back = markdownIndent(indented.text, indented.start, indented.end, { outdent: true, width: 2 })!;
+    expect([indented.text, back.text]).toEqual(["  a\n  \n  b", "a\n  \nb"]);
+  });
+});
+
+describe("code blocks", () => {
+  it("knows a ~~~ block and a longer backtick fence", () => {
+    expect(applies("~~~\n- |\n~~~")).toBe(false);
+    expect(applies("````\n```\n- |\n````")).toBe(false);
+    expect(backspace("~~~\n- |")).toBeNull();
+    expect(enter("~~~\n1. step|")).toBe("~~~\n1. step\n|");
+  });
+
+  it("reopens list help once a block closes", () => {
+    expect(applies("```\ncode\n```\n- |")).toBe(true);
+    expect(applies("~~~\ncode\n~~~\n- |")).toBe(true);
+  });
+
+  it("never takes a sibling's number from inside code", () => {
+    expect(tab("1. one\n  ```\n  9. literal\n  ```\n  1. two|", true)).toBe("1. one\n  ```\n  9. literal\n  ```\n2. two|");
+  });
+});
+
+describe("review round 2", () => {
+  it("knows CRLF fences", () => {
+    expect(applies("```\r\n  9. x|\r\n```")).toBe(false);
+    expect(tab("```\r\n  9. x|\r\n```", true)).toBe("```\r\n9. x|\r\n```");
+    expect(enter("```\r\n1. step|")).toBe("```\r\n1. step\n|");
+    expect(applies("```\r\ncode\r\n```\r\n- |")).toBe(true);
+  });
+
+  it("does not number across a code block at the item's level", () => {
+    expect(tab("1. first\n\n```\ntext\n```\n\n  1. second|", true)).toBe("1. first\n\n```\ntext\n```\n\n1. second|");
+  });
+
+  it("still numbers past a block nested in an item", () => {
+    expect(tab("1. a\n   ```\n   9. code\n   ```\n  1. b|", true)).toBe("1. a\n   ```\n   9. code\n   ```\n2. b|");
+  });
+});
