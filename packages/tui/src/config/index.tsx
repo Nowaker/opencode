@@ -734,6 +734,12 @@ export const Prompt = Schema.Struct({
     description:
       "How many steps of prompt edits input_undo can take back (default: 500). Typing is grouped by word, and a paste, a line delete or a submit is one step",
   }),
+  default_priority: Schema.optional(Schema.Literals(["P0", "P1", "P2", "P3"])).annotate({
+    description: [
+      "The priority a prompt starts with in the prompt's 'Priority and auto-switch' control (default: 'P1').",
+      "Vibeterm sets it from its prompts.defaultPriority setting",
+    ].join(" "),
+  }),
 }).annotate({ description: "Prompt settings" })
 
 export const Input = Schema.Struct({

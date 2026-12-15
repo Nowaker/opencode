@@ -48,12 +48,22 @@ export type TuiComposerCaret = {
   selection?: { start: number; end: number }
 }
 
+/**
+ * One prompt's own priority, auto-switch and auto-return, chosen in the composer's "Priority and auto-switch" control
+ * (Vibeterm's per-prompt options). `autoSwitch` and `autoReturn` apply to that prompt's turn only: `inherit` follows the
+ * session rules and defaults, absent follows the session's saved choice. `priority` is carried for Vibeterm; opencode
+ * does not act on it.
+ */
+export type TuiPromptOptions = PromptOptions
+
 /** What the composer holds, for a plugin that keeps or restores drafts. */
 export type TuiComposerDraft = Pick<TuiComposerSnapshot, "generation" | "revision" | "ready" | "reason" | "sessionID" | "mode"> & {
   /** Logical draft UUID. Absent on older hosts and custom prompt providers. */
   draftID?: string
   input: string
   parts: TuiPromptInfo["parts"]
+  /** The choices made in the composer's prompt-options control; absent when none differs from its default. */
+  promptOptions?: TuiPromptOptions
   /** Null when the composer cannot report its caret. Moving the caret does not advance `revision`. */
   caret: TuiComposerCaret | null
 }
@@ -295,6 +305,9 @@ export type TuiComposerApi = {
    * `caret` defaults to the end of `text`; offsets past it are clamped.
    * `mode` puts the composer in that mode with the text, and is part of the exact readback; omitted, the mode stays
    * `normal`. Only a host whose `replacesMode` is `true` applies it; an older host ignores it.
+   * `promptOptions` sets the composer's prompt-options control to exactly these choices (`{}` resets it to the
+   * defaults), which its next submit sends; omitted, the control keeps its choices. A composer whose snapshot lacks
+   * `acceptsPromptOptions` answers `not-ready` to a request that has them.
    */
   replace(request: TuiComposerGuard & {
     text: string
@@ -302,7 +315,7 @@ export type TuiComposerApi = {
     caret?: TuiComposerCaret
     draftID?: string
     mode?: "normal" | "shell"
-    promptOptions?: PromptOptions
+    promptOptions?: TuiPromptOptions
   }): TuiComposerResult
   /** A submitted receipt acknowledges invocation, not server admission. */
   submit(request: TuiComposerGuard): TuiComposerResult

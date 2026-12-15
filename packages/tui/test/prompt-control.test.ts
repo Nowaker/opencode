@@ -161,6 +161,15 @@ describe("prompt compare and set", () => {
     expect(normal.control.replace({ ...normal.control.snapshot(), correlationId: "one", text: "ls", mode: "shell" }).status).toBe("mismatch")
   })
 
+  test("reads back the choices held in the composer's prompt-options control", () => {
+    const f = fixture()
+    const promptOptions = { priority: "P0", autoSwitch: "off" } as const
+    f.ref.set({ input: "ship it", parts: [], promptOptions })
+    expect(f.control.read().promptOptions).toEqual(promptOptions)
+    f.ref.set({ input: "ship it", parts: [] })
+    expect("promptOptions" in f.control.read()).toBe(false)
+  })
+
   test("leaves a shell composer in shell mode rather than converting it", () => {
     const f = fixture()
     f.ref.set({ input: "rm -rf build", parts: [], mode: "shell" })

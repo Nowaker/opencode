@@ -83,13 +83,14 @@ describe("instant session", () => {
     expect(session.input(bytes("\x03"))).toBe("quit")
   })
 
-  test("a click on the agent, model, hints or session title queues the command the TUI runs for it", () => {
+  test("a click on the agent, model, prompt options, hints or session title queues the command the TUI runs for it", () => {
     const click = (x: number, y: number) => `\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`
     const home = create()
     const frame = home.compute(120, 40)
     expect(frame.targets.map((target) => target.command)).toEqual([
       "agent.list",
       "model.list",
+      "prompt.options",
       "agent.cycle",
       "command.palette.show",
     ])

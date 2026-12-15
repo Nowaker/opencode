@@ -30,6 +30,8 @@ export const Prompt = {
   paddingTop: 1,
   metaPaddingTop: 1,
   metaGap: 1,
+  // The collapsed "Priority and auto-switch" row under the agent/model row.
+  optionsRows: 1,
   statusGap: 2,
   defaultMaxWidth: 75,
   autoWidthRatio: 0.7,
@@ -138,10 +140,10 @@ export function homePromptMaxWidth(configured: Size | "auto" | undefined, termin
   return size(configured, terminalWidth - 2 * Home.paddingX) ?? Prompt.defaultMaxWidth
 }
 
-// Rows the prompt adds around its text: the padding above it, the padding and agent/model row
-// below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
+// Rows the prompt adds around its text: the padding above it, the padding, agent/model row and
+// prompt-options row below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
 export function promptChromeRows(statusRows: number) {
-  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + statusRows
+  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + Prompt.optionsRows + statusRows
 }
 
 // The text area starts `min` rows tall and grows with its text up to `max`, then scrolls. `space`

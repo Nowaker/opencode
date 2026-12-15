@@ -670,6 +670,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
+- `prompt.default_priority` - The priority a prompt starts with in its **Priority and auto-switch** row: `"P0"`, `"P1"` (default), `"P2"` or `"P3"`. Vibeterm sets it from its `prompts.defaultPriority` setting. See [Priority and auto-switch](#priority-and-auto-switch).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
 - `model_label` - How message footers and the prompt name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
 - `turn_timing`, `footer_variant`, `timestamps` - Older settings that `footer` replaces; they keep working. See [Older footer settings](#older-footer-settings).
@@ -1218,6 +1219,23 @@ By default the history is global: every session walks the last 50 prompts submit
 ```
 
 Prompts submitted with an OpenCode version older than this setting were not recorded with their session, so no session recalls them; the home screen still does. The history lives in `prompt-history.jsonl` in the OpenCode state directory.
+
+### Priority and auto-switch
+
+Under the agent and model, the prompt has a collapsed row, **▸ Priority and auto-switch (advanced · ctrl+o)**. <kbd>ctrl+o</kbd> (`prompt_options`) or a click opens it, on the home screen and in a session, with the choices for the next prompt you send:
+
+- **Priority** - P0 urgent, P1 high, P2 normal, P3 low or Now. It starts at `prompt.default_priority`. Vibeterm orders its queue by it; OpenCode itself only stores it with the message.
+- **Auto-switch** and **Auto-return** - whether this prompt's turn may switch to another provider's model when the preferred one runs out of allowance, and switch back when it has some again. **Session** (default) follows the session's own choice, shown at the end of the row as `session: On` or `session: Off by rule`; a click there changes the session's choice, as `/auto-switch` and `/auto-return` do. **Inherit** follows the rules and defaults for this turn, ignoring the session's choice; **On** and **Off** decide for this turn. None of them changes the session's choice. The home screen has no session yet, so there **Inherit** is the default.
+
+Collapsed, the row names each choice that differs from its default, such as `▸ Priority and auto-switch P0 · auto-switch off`. The choices go with the next prompt you send, as its `promptOptions`, and then return to their defaults. The command palette's **Choose this prompt's priority and auto-switch** (`/prompt-options`) offers the same choices from the keyboard. A Vibeterm composer that hands a draft to OpenCode can preset them with the draft.
+
+```json title="tui.json"
+{
+  "prompt": {
+    "default_priority": "P2"
+  }
+}
+```
 
 ### Older footer settings
 
