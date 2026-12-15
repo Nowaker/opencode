@@ -3,7 +3,7 @@ import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Scope, Schema, Semaphore } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Schedule, Scope, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -15,7 +15,7 @@ import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
-import type { SessionID } from "./schema"
+import type { MessageID, SessionID } from "./schema"
 import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionPause } from "./pause"
@@ -1241,7 +1241,7 @@ const layer = Layer.effect(
           }),
         )
         ctx.assistantMessage.time.completed = Date.now()
-        yield* session.updateMessage(ctx.assistantMessage)
+        yield* recordCompletion(session.updateMessage(ctx.assistantMessage), ctx.sessionID, ctx.assistantMessage.id)
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
@@ -1451,6 +1451,42 @@ const layer = Layer.effect(
     return Service.of({ create, settle })
   }),
 )
+
+// A transaction gives up acquiring SQLite's writer after 60 s. The step's completion write runs as a finalizer, where
+// that defect would end the run and fail every prompt waiting on it, so a writer another process holds longer is
+// waited out: retried with backoff for about ten more minutes, the waits interruptible so an abort is not held up,
+// and finally logged with the step left uncompleted. Only an acquisition timeout is retried; it wrote nothing.
+const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
+  Schedule.either(Schedule.spaced("30 seconds")),
+  Schedule.take(9),
+)
+
+function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
+  const attempt = write.pipe(
+    Effect.catchDefect((defect) => {
+      const sqlite = TransactionDiagnostic.get(defect)
+      return sqlite?.phase === "acquire" && sqlite.retryAcquisition ? Effect.fail(defect) : Effect.die(defect)
+    }),
+  )
+  return attempt.pipe(
+    Effect.tapError((defect) =>
+      Effect.logWarning("step completion waiting for the sqlite writer", {
+        "session.id": sessionID,
+        messageID,
+        sqlite: TransactionDiagnostic.get(defect),
+      }),
+    ),
+    Effect.catch(() => Effect.uninterruptible(attempt).pipe(Effect.retry(COMPLETION_RETRY), Effect.interruptible)),
+    Effect.catch((defect) =>
+      Effect.logError("step completion not recorded", {
+        "session.id": sessionID,
+        messageID,
+        sqlite: TransactionDiagnostic.get(defect),
+      }),
+    ),
+    Effect.asVoid,
+  )
+}
 
 export const node = LayerNode.make({
   service: Service,
