@@ -670,6 +670,8 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
+- `prompt.lists` - Markdown list editing in the prompt: newline continues a list, backspace takes back a marker the prompt added, and <kbd>tab</kbd> and <kbd>shift+tab</kbd> nest, unindent and indent selected lines. Defaults to `true`; `false` leaves a newline plain (a code fence still closes) and <kbd>tab</kbd> to agent cycling everywhere. See [Lists and code blocks in the prompt](#lists-and-code-blocks-in-the-prompt).
+- `prompt.indent_width` - Spaces one <kbd>tab</kbd> or <kbd>shift+tab</kbd> indents or unindents by in the prompt. Defaults to `2`.
 - `prompt.default_priority` - The priority a prompt starts with in its **Priority and auto-switch** row: `"P0"`, `"P1"` (default), `"P2"` or `"P3"`. Vibeterm sets it from its `prompts.defaultPriority` setting. See [Priority and auto-switch](#priority-and-auto-switch).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
 - `model_label` - How message footers and the prompt name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
@@ -1184,6 +1186,25 @@ Undo right after a paste takes it back and opens the dialog again with the same 
 ### Lists and code blocks in the prompt
 
 The prompt's newline keys (`input_newline`, such as <kbd>shift+enter</kbd>) continue Markdown. On a numbered item such as `1. ` or `9) ` the new line starts with the next number, and on a bullet (`- `, `* `, `+ `) with the same bullet; a task item (`- [x] `) continues as an unchecked one. The indent is kept, and text after the caret moves into the new item. On an item with nothing after its marker, the marker is removed instead, which ends the list. At the end of a line that opens a code fence (```` ``` ````, with or without a language), an empty line and the closing fence are added below it, unless an odd number of fence lines follows the caret, in which case one of them already closes the block. Inside a code block, a newline is a plain newline.
+
+Right after the prompt adds a marker, one <kbd>backspace</kbd> takes the whole marker, such as `3. `, and leaves its indent. A marker you typed yourself loses one character per press, as any text does.
+
+<kbd>tab</kbd> and <kbd>shift+tab</kbd> edit the prompt only where it has list or indent work for them, and cycle agents everywhere else (`agent_cycle`):
+
+- <kbd>tab</kbd> on a list item with nothing after its marker nests it by `prompt.indent_width` spaces. A numbered item takes the number its new level needs: `1.` when it starts the level, or one past the item above it at that level.
+- <kbd>shift+tab</kbd> on an indented line unindents it, whether or not it has text, and renumbers a numbered item the same way. A line with no indent is left alone, so the key cycles agents back.
+- With text selected (<kbd>shift</kbd> and the arrow keys), <kbd>tab</kbd> indents every selected line and <kbd>shift+tab</kbd> unindents them, and the selection stays.
+- Inside a code block, a caret never counts as a list, so the keys cycle agents; a selection there still indents.
+
+The keys are `prompt_indent` and `prompt_outdent` in `keybinds`. `prompt.lists` set to `false` turns all of this off except the closing code fence.
+
+```json title="tui.json"
+{
+  "prompt": {
+    "indent_width": 4
+  }
+}
+```
 
 ### Undo in the prompt
 

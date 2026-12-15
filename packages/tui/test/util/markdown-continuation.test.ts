@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { markdownNewline } from "../../src/util/markdown-continuation"
+import { markdownBackspace, markdownIndent, markdownIndentApplies, markdownNewline } from "../../src/util/markdown-continuation"
 
 /** `|` marks the caret in both the input and the expected result. */
 function enter(marked: string): string {
@@ -83,5 +83,141 @@ describe("code fences", () => {
   it("continues no list inside a code block", () => {
     expect(enter("```\n1. step|\n```")).toBe("```\n1. step\n|\n```");
     expect(enter("```\n- item|")).toBe("```\n- item\n|");
+  });
+});
+
+/** `|` marks a caret; `[` and `]` mark a selection's start and end. */
+function marks(marked: string): { text: string; start: number; end: number } {
+  const caret = marked.indexOf("|");
+  if (caret !== -1) return { text: marked.slice(0, caret) + marked.slice(caret + 1), start: caret, end: caret };
+  const start = marked.indexOf("[");
+  const end = marked.indexOf("]") - 1;
+  return { text: marked.replace("[", "").replace("]", ""), start, end };
+}
+
+function show(text: string, start: number, end: number): string {
+  return start === end
+    ? text.slice(0, start) + "|" + text.slice(start)
+    : text.slice(0, start) + "[" + text.slice(start, end) + "]" + text.slice(end);
+}
+
+function backspace(marked: string): string | null {
+  const { text, start } = marks(marked);
+  const next = markdownBackspace(text, start);
+  return next && show(next.text, next.cursor, next.cursor);
+}
+
+function tab(marked: string, outdent = false, width = 2): string | null {
+  const { text, start, end } = marks(marked);
+  const next = markdownIndent(text, start, end, { outdent, width });
+  return next && show(next.text, next.start, next.end);
+}
+
+function applies(marked: string, outdent = false): boolean {
+  const { text, start, end } = marks(marked);
+  return markdownIndentApplies(text, start, end, outdent);
+}
+
+describe("markdownBackspace", () => {
+  it("takes a whole marker away in one press", () => {
+    expect(backspace("1. one\n2. two\n3. |")).toBe("1. one\n2. two\n|");
+    expect(backspace("- one\n- |")).toBe("- one\n|");
+    expect(backspace("- [ ] |")).toBe("|");
+    expect(backspace("9) |")).toBe("|");
+  });
+
+  it("keeps the indent of a nested item", () => {
+    expect(backspace("  - |")).toBe("  |");
+  });
+
+  it("takes the marker away with text after the caret too", () => {
+    expect(backspace("1. |text")).toBe("|text");
+  });
+
+  it("leaves every other backspace to the field", () => {
+    expect(backspace("1. a|")).toBeNull();
+    expect(backspace("1.| ")).toBeNull();
+    expect(backspace("plain |")).toBeNull();
+    expect(backspace("- [|")).toBeNull();
+    expect(backspace("```\n- |\n```")).toBeNull();
+  });
+});
+
+describe("markdownIndent with a caret", () => {
+  it("nests an empty item and numbers it for its new level", () => {
+    expect(tab("1. one\n2. |")).toBe("1. one\n  1. |");
+    expect(tab("- one\n- |")).toBe("- one\n  - |");
+  });
+
+  it("unindents back to the number the outer list needs", () => {
+    expect(tab("1. one\n  1. |", true)).toBe("1. one\n2. |");
+    expect(tab("1. one\n  1. two|", true)).toBe("1. one\n2. two|");
+  });
+
+  it("continues a nested list's numbering", () => {
+    expect(tab("1. one\n  1. a\n2. |")).toBe("1. one\n  1. a\n  2. |");
+  });
+
+  it("indents an item with content, and a plain line", () => {
+    expect(tab("1. one\n2. tw|o")).toBe("1. one\n  1. tw|o");
+    expect(tab("pla|in")).toBe("  pla|in");
+  });
+
+  it("uses the width it is given", () => {
+    expect(tab("- one\n- |", false, 4)).toBe("- one\n    - |");
+    expect(tab("    - |", true, 4)).toBe("- |");
+  });
+
+  it("takes a leading tab off as one step", () => {
+    expect(tab("\t- x|", true)).toBe("- x|");
+  });
+
+  it("does nothing on Shift+Tab at the left edge", () => {
+    expect(tab("1. foo|", true)).toBeNull();
+  });
+
+  it("changes nothing below the caret's line", () => {
+    expect(tab("1. a\n2. |\n3. c")).toBe("1. a\n  1. |\n3. c");
+  });
+
+  it("indents a line in a code block without renumbering it", () => {
+    expect(tab("```\n1. x|\n```")).toBe("```\n  1. x|\n```");
+  });
+});
+
+describe("markdownIndent with a selection", () => {
+  it("indents every touched line and keeps the selection on them", () => {
+    expect(tab("[a\nb]\nc")).toBe("[  a\n  b]\nc");
+    expect(tab("x[a\nb]")).toBe("  x[a\n  b]");
+  });
+
+  it("leaves out a last line touched only at its start, and blank lines", () => {
+    expect(tab("[a\n\nb\n]c")).toBe("[  a\n\n  b\n]c");
+  });
+
+  it("unindents, never past a line's start", () => {
+    expect(tab("  [a\n b\nc]", true)).toBe("[a\nb\nc]");
+  });
+
+  it("returns null when no line changes", () => {
+    expect(tab("[a\nb]", true)).toBeNull();
+  });
+});
+
+describe("markdownIndentApplies", () => {
+  it("applies to a selection, an empty item for Tab, an indented line for Shift+Tab", () => {
+    expect(applies("[a]")).toBe(true);
+    expect(applies("1. one\n2. |")).toBe(true);
+    expect(applies("  1. foo|", true)).toBe(true);
+    expect(applies("  plain|", true)).toBe(true);
+  });
+
+  it("leaves other Tabs to the surface", () => {
+    expect(applies("|")).toBe(false);
+    expect(applies("1. foo|")).toBe(false);
+    expect(applies("plain|")).toBe(false);
+    expect(applies("1. foo|", true)).toBe(false);
+    expect(applies("```\n- |\n```")).toBe(false);
+    expect(applies("```\n  x|\n```", true)).toBe(false);
   });
 });
