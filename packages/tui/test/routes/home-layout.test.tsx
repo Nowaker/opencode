@@ -253,11 +253,13 @@ describe("home screen layout", () => {
 })
 
 describe("session prompt layout", () => {
-  test("a prompt taller than the screen stays on it", async () => {
+  test("a prompt taller than the screen grows to half the column and leaves the transcript the rest", async () => {
     const screen = await home({ width: 100, height: 24, lines: 40, config: { prompt: { max_height: 999 } } }, "session")
     const last = screen.rows.findLastIndex((row) => row.includes("interrupt"))
     expect(last).toBe(24 - 2)
-    expect(screen.prompt).toBe(1)
+    // Half of the 24-row column is 12 rows of prompt: 5 around the text and 7 of text.
+    expect(screen.textRows).toBe(7)
+    expect(screen.prompt).toBe(24 - 1 - 12)
   }, 30_000)
 
   test("the instant session screen sizes the prompt the same way", async () => {
@@ -280,8 +282,11 @@ describe("session prompt layout", () => {
   test("min_height and a percentage max_height size the session prompt", async () => {
     const start = await home({ width: 100, height: 24, config: { prompt: { min_height: 4 } } }, "session")
     expect(start.textRows).toBe(4)
-    // 24 rows less the bottom padding, the gap and 5 rows around the text leave 17; half is 8.
-    const half = await home({ width: 100, height: 24, lines: 30, config: { prompt: { max_height: "50%" } } }, "session")
-    expect(half.textRows).toBe(8)
+    // 24 rows less the bottom padding, the gap and 5 rows around the text leave 17; 40% is 6, under
+    // the 7 rows of text half the column leaves.
+    const share = await home({ width: 100, height: 24, lines: 30, config: { prompt: { max_height: "40%" } } }, "session")
+    expect(share.textRows).toBe(6)
+    const full = await home({ width: 100, height: 24, lines: 30, config: { prompt: { max_height: "100%" } } }, "session")
+    expect(full.textRows).toBe(7)
   }, 30_000)
 })

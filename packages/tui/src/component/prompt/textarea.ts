@@ -1,4 +1,4 @@
-import { TextareaRenderable, type Selection } from "@opentui/core"
+import { TextareaRenderable, type MouseEvent, type OptimizedBuffer, type Selection } from "@opentui/core"
 import { extend } from "@opentui/solid"
 import { markdownNewline } from "../../util/markdown-continuation"
 
@@ -68,6 +68,117 @@ export class PromptTextareaRenderable extends TextareaRenderable {
     for (let left = line.length; left > 0; left--) this.deleteChar()
     if (row > 0) super.newLine()
     return true
+  }
+
+  // The wheel moves the view and leaves the caret where it is. OpenTUI 0.4.5 scrolls by dragging the
+  // caret into the new view, and its native editor puts the view back on the caret before every
+  // frame, so a scroll that left the caret alone would snap straight back. While the wheel holds the
+  // view, the caret it scrolled away from is parked: the native caret rides along inside the view
+  // with its cursor hidden, every reader of `cursorOffset` gets the parked caret, and the next key or
+  // paste puts the caret back, and the view with it, before anything acts on it. So do reading
+  // `logicalCursor` and `deleteRange`, which act on the native caret: a completion picked with the
+  // mouse reads and edits at the caret, not where the wheel left the view. A click in the text places
+  // the caret anew, and so does any other move of the native caret off where the wheel left it. A
+  // wheel that cannot move the view parks nothing. With a selection the native editor does not
+  // follow the caret, so the view just moves.
+  private parked: number | undefined
+  private ridden = 0
+
+  constructor(...args: ConstructorParameters<typeof TextareaRenderable>) {
+    super(...args)
+    this.editBuffer.on("cursor-changed", () => {
+      if (this.parked !== undefined && super.cursorOffset !== this.ridden) this.release()
+    })
+  }
+
+  private readonly unpark = () => {
+    const offset = this.parked
+    if (offset === undefined) return
+    this.release()
+    super.cursorOffset = offset
+  }
+
+  override get logicalCursor() {
+    this.unpark()
+    return super.logicalCursor
+  }
+
+  override deleteRange(startLine: number, startCol: number, endLine: number, endCol: number) {
+    this.unpark()
+    super.deleteRange(startLine, startCol, endLine, endCol)
+  }
+
+  private release() {
+    if (this.parked === undefined) return
+    this.parked = undefined
+    this._ctx.keyInput.off("keypress", this.unpark)
+    this._ctx.keyInput.off("paste", this.unpark)
+    this.requestRender()
+  }
+
+  protected override handleScroll(event: MouseEvent) {
+    const direction = event.scroll?.direction
+    if (direction !== "up" && direction !== "down") return super.handleScroll(event)
+    const viewport = this.editorView.getViewport()
+    const bottom = Math.max(0, this.editorView.getTotalVirtualLineCount() - viewport.height)
+    const step = direction === "up" ? -event.scroll!.delta : event.scroll!.delta
+    const offsetY = Math.max(0, Math.min(viewport.offsetY + step, bottom))
+    if (offsetY === viewport.offsetY) return
+    if (this.hasSelection()) {
+      this.editorView.setViewport(viewport.offsetX, offsetY, viewport.width, viewport.height, false)
+      return this.requestRender()
+    }
+    if (this.parked === undefined) {
+      this.parked = this.cursorOffset
+      this._ctx.keyInput.prependListener("keypress", this.unpark)
+      this._ctx.keyInput.prependListener("paste", this.unpark)
+    }
+    super.handleScroll(event)
+    this.ridden = super.cursorOffset
+  }
+
+  protected override onMouseEvent(event: MouseEvent) {
+    if (event.type === "down") this.release()
+    super.onMouseEvent(event)
+  }
+
+  protected override renderCursor(buffer: OptimizedBuffer) {
+    if (this.parked === undefined) return super.renderCursor(buffer)
+    if (this.focused) this._ctx.setCursorPosition(0, 0, false)
+  }
+
+  override get cursorOffset() {
+    return this.parked ?? super.cursorOffset
+  }
+
+  override set cursorOffset(offset: number) {
+    this.release()
+    super.cursorOffset = offset
+  }
+
+  override insertText(text: string) {
+    this.unpark()
+    super.insertText(text)
+  }
+
+  override setText(text: string) {
+    this.release()
+    super.setText(text)
+  }
+
+  override replaceText(text: string) {
+    this.release()
+    super.replaceText(text)
+  }
+
+  override clear() {
+    this.release()
+    super.clear()
+  }
+
+  override destroy() {
+    this.release()
+    super.destroy()
   }
 
   override moveCursorRight(options?: { select?: boolean }) {

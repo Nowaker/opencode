@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, autoSwitchPath, sessionID, withApp } from "../../fixture/apply-revert"
+import { ENTER, autoSwitchPath, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { AutoSwitchStatus } from "../../../src/component/prompt/auto-switch"
 
 // The first test in the file also pays for starting the whole app.
@@ -98,6 +98,95 @@ test("an engine without the capability shows unsupported, explains it, and is ne
     expect(rig.posts(autoSwitchPath, "GET") + rig.posts(autoSwitchPath, "PUT")).toBe(0)
   })
 })
+
+// A frame drawn at `width`, which a resize blanks until the next render.
+const drawnAt = (rig: Rig, width: number) => {
+  const rows = rig.frame().split("\n")
+  return rows[0]?.length === width && rows.some((row) => row.includes("Auto-switch: On"))
+}
+
+// Every frame drawn from a resize to `width`x13 until `settled`, and on until the renderer has nothing more to draw:
+// the prompt measures its rows after a frame, and what it measured can draw another. A request for a frame with
+// nothing new to draw draws none, so it waits for the renderer to go idle rather than for a number of frames.
+async function record(rig: Rig, width: number, settled: () => boolean) {
+  const frames: string[] = []
+  const seen = () => frames.push(rig.frame())
+  rig.api.renderer.on("frame", seen)
+  rig.resize(width, 13)
+  await rig.until(`the frame at ${width}x13`, settled)
+  for (let drawn = -1, rounds = 0; drawn !== frames.length; rounds++) {
+    if (rounds === 20) throw new Error(`the frame at ${width}x13 kept changing:\n${rig.frame()}`)
+    drawn = frames.length
+    await rig.api.renderer.idle()
+  }
+  rig.api.renderer.off("frame", seen)
+  return frames.filter((frame) => frame.split("\n")[0]?.length === width)
+}
+
+test("an alternate's rows a narrow screen squeezed out come back when it widens again", async () => {
+  const server = { status: status({ reason: "alternate-active", effective: sol }) }
+  await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
+    await rig.ready("second answer")
+    const shown = (width: number) => drawnAt(rig, width) && rig.frame().includes("Return to preferred")
+    rig.resize(100, 13)
+    await rig.until("the alternate's rows at 100x13", () => shown(100))
+    // At 56 columns the alternate's rows wrap past the room the prompt has, so it goes compact and leaves them out.
+    // No frame from the resize on shows them or loses the status row, the first one included.
+    const narrowed = await record(rig, 56, () => drawnAt(rig, 56) && !rig.frame().includes("Using sol"))
+    expect(narrowed.length).toBeGreaterThan(0)
+    for (const frame of narrowed) {
+      expect(frame, frame).not.toContain("Using sol")
+      expect(frame, frame).toContain("ctrl+p commands")
+    }
+    // Wide again: the rows come back whole, and no frame on the way shows them cut short.
+    const wider = await record(rig, 100, () => shown(100))
+    expect(wider.length).toBeGreaterThan(0)
+    for (const frame of wider) {
+      expect(frame, frame).toContain("ctrl+p commands")
+      if (frame.includes("Using sol")) expect(frame, frame).toContain("Return to preferred")
+    }
+  })
+})
+
+test("a drag across a compact prompt's footer copies none of the auto-switch rows it leaves out", async () => {
+  const server = { status: status({ reason: "alternate-active", effective: sol }) }
+  await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
+    await rig.ready("second answer")
+    rig.resize(56, 13)
+    await rig.until("the compact prompt at 56x13", () => drawnAt(rig, 56) && !rig.frame().includes("Using sol"))
+    const rows = rig.frame().split("\n")
+    const meta = rows.findIndex((row) => row.includes("Auto-switch: On"))
+    // The status row is the one under the prompt's edge, whatever is drawn on it.
+    const status = rows.findIndex((row) => row.includes("\u2579\u2580")) + 1
+    expect(meta, rig.frame()).toBeGreaterThan(-1)
+    expect(status, rig.frame()).toBeGreaterThan(meta + 1)
+    const from = { x: rows[meta].indexOf("Build"), y: meta }
+    // A selection ends before the cell it is released on, so it is released past the row's last cell.
+    const to = { x: rows[status].length - 1, y: status }
+    const copies = rig.copied.length
+    await rig.mouse.pressDown(from.x, from.y)
+    await frame(rig)
+    for (let y = from.y + 1; y <= to.y; y++) {
+      await rig.mouse.moveTo(to.x, y)
+      await frame(rig)
+    }
+    await rig.mouse.release(to.x, to.y)
+    await frame(rig)
+    expect(rig.copied.length).toBe(copies + 1)
+    const copied = rig.copied.at(-1) ?? ""
+    expect(copied).toContain("Auto-switch: On")
+    expect(copied).not.toContain("Using sol")
+    expect(copied).not.toContain("Return to preferred")
+    expect(copied).not.toContain("preferred")
+    expect(copied).toContain("ctrl+p commands")
+  })
+})
+
+const frame = (rig: Rig) =>
+  new Promise<void>((resolve) => {
+    rig.api.renderer.once("frame", () => resolve())
+    rig.api.renderer.requestRender()
+  })
 
 test("an alternate in use shows both routes, returns on click, and leaves the composer's pick alone", async () => {
   const server = { status: status({ reason: "alternate-active", effective: sol }) }

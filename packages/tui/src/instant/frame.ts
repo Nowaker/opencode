@@ -111,21 +111,26 @@ function statusRow(input: Input, promptWidth: number) {
   return { right, usage, rightWidth, sessionNotice, noticeWidth, left, leftLines, rows: Math.max(1, leftLines.length) }
 }
 
-// `space` is the rows the whole prompt may take, as the TUI passes it to the prompt.
-function promptGeometry(input: Input, promptWidth: number, space: number) {
+// `space` is the rows the whole prompt may take and `limit` the rows it grows to, as the TUI passes
+// them to the prompt, which keeps the chrome TuiLayout.promptChrome picks for them.
+function promptGeometry(input: Input, promptWidth: number, space: number, limit?: number) {
   const P = TuiLayout.Prompt
   const textWidth = promptWidth - P.borderWidth - 2 * P.paddingX
   const lines = InstantEditor.layout(input.editor.text, textWidth)
-  const status = statusRow(input, promptWidth)
-  const chrome = TuiLayout.promptChromeRows(status.rows)
+  const full = statusRow(input, promptWidth)
+  const shown = TuiLayout.promptChrome(limit, { meta: 1, active: 0, status: full.rows })
+  const status = shown.compact ? { ...full, leftLines: full.leftLines.slice(0, 1), rows: 1 } : full
+  const chrome = TuiLayout.promptChromeHeight(shown, { meta: 1, active: 0, status: status.rows })
   const rows = TuiLayout.promptRows({
     min: (input.session ? undefined : input.config.homePromptMinHeight) ?? input.config.promptMinHeight,
     max: (input.session ? undefined : input.config.homePromptMaxHeight) ?? input.config.promptMaxHeight,
     terminalHeight: input.height,
     space: space - chrome,
+    limit: limit === undefined ? undefined : limit - chrome,
   })
   const textRows = Math.min(Math.max(rows.min, lines.length), rows.max)
-  return { textWidth, lines, textRows, status, height: chrome + textRows }
+  const padding = TuiLayout.promptPadding(shown.compact)
+  return { textWidth, lines, textRows, status, chrome: shown, padding, height: chrome + textRows }
 }
 
 export function layout(input: Input) {
@@ -187,7 +192,12 @@ export function sessionLayout(input: Input & { session: SessionView }) {
     child: !!input.session.entry?.child,
   })
   const promptWidth = TuiLayout.sessionContentWidth(input.width, sidebar)
-  const geometry = promptGeometry(input, promptWidth, TuiLayout.sessionPromptSpace(input.height))
+  const geometry = promptGeometry(
+    input,
+    promptWidth,
+    TuiLayout.sessionPromptSpace(input.height),
+    TuiLayout.sessionPromptLimit(input.height),
+  )
   return {
     sidebar,
     prompt: {
@@ -264,12 +274,13 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   const border = rgb(selected?.agent?.color) ?? rgb(input.theme?.border)
   const contentX = prompt.x + P.borderWidth
   const contentWidth = prompt.width - P.borderWidth
-  const metaY = prompt.y + P.paddingTop + prompt.textRows + P.metaPaddingTop
-  for (let y = prompt.y; y <= metaY; y++) {
+  const metaY = prompt.y + prompt.padding.top + prompt.textRows + prompt.padding.meta
+  const lastY = prompt.chrome.meta ? metaY : metaY - 1
+  for (let y = prompt.y; y <= lastY; y++) {
     c.put(prompt.x, y, "┃", { fg: border })
     c.fill(contentX, y, contentWidth, element)
   }
-  const textY = prompt.y + P.paddingTop
+  const textY = prompt.y + prompt.padding.top
   const scroll = Math.max(0, Math.min(input.scroll, prompt.lines.length - prompt.textRows))
   const range = input.editor.selection()
   if (!input.editor.text && input.placeholder) c.put(prompt.textX, textY, input.placeholder, { fg: muted, bg: element })
@@ -286,7 +297,7 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
-  if (selected?.agent) {
+  if (selected?.agent && prompt.chrome.meta) {
     let x = c.put(prompt.textX, metaY, selected.agent.label, { fg: border, bg: element })
     c.target(prompt.textX, metaY, x, "agent.list")
     if (selected.auto) x = c.put(x + 1, metaY, "auto", { fg: muted, bg: element })
@@ -309,12 +320,17 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
-  const bottomY = metaY + 1
-  c.put(prompt.x, bottomY, element ? "╹" : " ", { fg: border })
-  for (let x = contentX; x < contentX + contentWidth; x++) c.put(x, bottomY, element ? "▀" : " ", { fg: element })
+  const bottomY = lastY + 1
+  if (prompt.chrome.edge) {
+    c.put(prompt.x, bottomY, element ? "╹" : " ", { fg: border })
+    for (let x = contentX; x < contentX + contentWidth; x++) c.put(x, bottomY, element ? "▀" : " ", { fg: element })
+  }
 
-  const statusY = bottomY + 1
-  const status = prompt.status
+  const statusY = prompt.chrome.edge ? bottomY + 1 : bottomY
+  // A status row the prompt gave up has no lines to paint and nothing on its right.
+  const status = prompt.chrome.status
+    ? prompt.status
+    : { ...prompt.status, leftLines: [], right: [], sessionNotice: false }
   status.leftLines.forEach((line, index) =>
     c.put(prompt.x + P.statusInset, statusY + index, lineText(status.left, line), { fg: muted }),
   )

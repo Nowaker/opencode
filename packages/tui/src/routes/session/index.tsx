@@ -365,10 +365,25 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
   const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
-  const [columnHeight, setColumnHeight] = createSignal<number>()
+  const dimensions = useTerminalDimensions()
+  const [measuredColumn, setColumnHeight] = createSignal<number>()
+  // The column is measured a frame after a resize; a terminal that shrank caps it at once, so the
+  // prompt never takes the old, taller column's rows for that frame.
+  const columnHeight = createMemo(() => {
+    const height = measuredColumn()
+    if (height !== undefined) return Math.min(height, dimensions().height)
+  })
   const promptSpace = createMemo(() => {
     const height = columnHeight()
     if (height !== undefined) return TuiLayout.sessionPromptSpace(height)
+  })
+  const promptLimit = createMemo(() => {
+    const height = columnHeight()
+    if (height !== undefined) return TuiLayout.sessionPromptLimit(height)
+  })
+  const promptGap = createMemo(() => {
+    const height = columnHeight()
+    return height === undefined ? TuiLayout.Session.gap : TuiLayout.sessionPromptGap(height)
   })
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -407,7 +422,6 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     return messages().findLast((x) => x.role === "assistant")
   })
 
-  const dimensions = useTerminalDimensions()
   const [sidebar, setSidebar] = kv.signal<"auto" | "hide">("sidebar", "auto")
   const [sidebarOpen, setSidebarOpen] = createSignal(false)
   const [conceal, setConceal] = createSignal(true)
@@ -1696,7 +1710,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
             paddingBottom={TuiLayout.Session.paddingBottom}
             paddingLeft={TuiLayout.Session.paddingX}
             paddingRight={TuiLayout.Session.paddingX}
-            gap={TuiLayout.Session.gap}
+            gap={promptGap()}
             onSizeChange={function () {
               setColumnHeight(this.height)
             }}
@@ -1964,6 +1978,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                       onSubmit={onPromptSubmit}
                       sessionID={route.sessionID}
                       space={promptSpace()}
+                      limit={promptLimit()}
                       right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
                     />
                   </pluginRuntime.Slot>

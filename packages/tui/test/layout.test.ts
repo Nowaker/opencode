@@ -21,7 +21,8 @@ describe("prompt sizes", () => {
     expect(TuiLayout.promptRows({ terminalHeight: 30 })).toEqual({ min: 1, max: 10 })
     expect(TuiLayout.promptRows({ terminalHeight: 12 })).toEqual({ min: 1, max: 6 })
     expect(TuiLayout.promptRows({ terminalHeight: 30, space: 4 })).toEqual({ min: 1, max: 4 })
-    expect(TuiLayout.promptRows({ max: 999, terminalHeight: 30 })).toEqual({ min: 1, max: 999 })
+    // Before the space is measured the text area still keeps to the terminal less the prompt's rows.
+    expect(TuiLayout.promptRows({ max: 999, terminalHeight: 30 })).toEqual({ min: 1, max: 25 })
     expect(TuiLayout.promptRows({ max: 999, terminalHeight: 30, space: 21 })).toEqual({ min: 1, max: 21 })
     expect(TuiLayout.promptRows({ min: 5, max: "50%", terminalHeight: 30, space: 20 })).toEqual({ min: 5, max: 10 })
     expect(TuiLayout.promptRows({ min: "25%", max: "80%", terminalHeight: 30, space: 20 })).toEqual({ min: 5, max: 16 })
@@ -34,6 +35,53 @@ describe("prompt sizes", () => {
     expect(TuiLayout.homePromptSpace({ height: 27, logo: 4, notice: 0 })).toBe(21)
     expect(TuiLayout.homePromptSpace({ height: 27, logo: 0, notice: 1 })).toBe(25)
     expect(TuiLayout.sessionPromptSpace(30)).toBe(28)
+  })
+
+  test("the session prompt grows to half the column, or its chrome and six rows, and leaves the transcript four", () => {
+    expect(TuiLayout.sessionPromptLimit(30)).toBe(15)
+    expect(TuiLayout.sessionPromptLimit(60)).toBe(30)
+    // 16 rows less the padding, the gap and four rows of transcript leave 10, under chrome + 6.
+    expect(TuiLayout.sessionPromptLimit(16)).toBe(10)
+    // 14 rows: full chrome (5) and 3 rows of text, with the gap and four rows of transcript above.
+    expect(TuiLayout.sessionPromptGap(14)).toBe(1)
+    expect(TuiLayout.sessionPromptLimit(14)).toBe(8)
+    // 9 rows: the column gives up the gap; four rows of transcript leave the prompt 4.
+    expect(TuiLayout.sessionPromptGap(9)).toBe(0)
+    expect(TuiLayout.sessionPromptSpace(9)).toBe(8)
+    expect(TuiLayout.sessionPromptLimit(9)).toBe(4)
+    expect(TuiLayout.promptRows({ max: 999, terminalHeight: 9, space: 8 - 3, limit: 4 - 3 })).toEqual({ min: 1, max: 1 })
+    // However short the column, the prompt keeps one row of text.
+    expect(TuiLayout.sessionPromptLimit(5)).toBe(1)
+    expect(TuiLayout.sessionPromptLimit(3)).toBe(1)
+    // A limit caps the text area without changing what a percentage is of.
+    expect(TuiLayout.promptRows({ max: 999, terminalHeight: 60, space: 53, limit: 25 })).toEqual({ min: 1, max: 25 })
+    expect(TuiLayout.promptRows({ max: "40%", terminalHeight: 60, space: 53, limit: 25 })).toEqual({ min: 1, max: 21 })
+    expect(TuiLayout.promptRows({ min: 30, max: 999, terminalHeight: 60, space: 53, limit: 25 })).toEqual({ min: 25, max: 25 })
+  })
+
+  test("a prompt short of room goes compact, then gives up its edge, its agent row and its status row", () => {
+    const rows = { meta: 1, active: 0, status: 1 }
+    const full = TuiLayout.fullPromptChrome
+    expect(TuiLayout.promptChrome(undefined, rows)).toEqual(full)
+    expect(TuiLayout.promptChrome(6, rows)).toEqual(full)
+    expect(TuiLayout.promptChromeHeight(full, rows)).toBe(5)
+    // Wrapped chrome needs more room before the prompt keeps all of it.
+    expect(TuiLayout.promptChrome(6, { meta: 2, active: 0, status: 1 }).compact).toBe(true)
+    expect(TuiLayout.promptChrome(9, { meta: 1, active: 2, status: 2 })).toEqual(full)
+    expect(TuiLayout.promptChrome(8, { meta: 1, active: 2, status: 2 })).toEqual({ ...full, compact: true })
+    expect(TuiLayout.promptChrome(4, rows)).toEqual({ compact: true, edge: true, meta: true, status: true })
+    expect(TuiLayout.promptChrome(3, rows)).toEqual({ compact: true, edge: false, meta: true, status: true })
+    expect(TuiLayout.promptChrome(2, rows)).toEqual({ compact: true, edge: false, meta: false, status: true })
+    expect(TuiLayout.promptChrome(1, rows)).toEqual({ compact: true, edge: false, meta: false, status: false })
+    // A compact prompt holds its rows to one each, however they wrap.
+    const wrapped = { meta: 2, active: 2, status: 3 }
+    expect(TuiLayout.promptChromeHeight(TuiLayout.promptChrome(4, wrapped), wrapped)).toBe(3)
+    // The session limits at 9, 8, 7 and 6 rows leave one row of text under that chrome.
+    for (const [height, kept] of [[9, 3], [8, 2], [7, 1], [6, 0]]) {
+      const limit = TuiLayout.sessionPromptLimit(height)
+      expect(TuiLayout.promptChromeHeight(TuiLayout.promptChrome(limit, rows), rows)).toBe(kept)
+      expect(limit - kept).toBe(1)
+    }
   })
 })
 

@@ -34,6 +34,9 @@ export type PromptRig = {
   api: TuiPluginApi
   press(bytes: string): Promise<void>
   click(x: number, y: number): Promise<void>
+  scroll(x: number, y: number, direction: "up" | "down"): Promise<void>
+  // Where the terminal cursor is drawn, and whether it is shown.
+  cursor(): { x: number; y: number; visible: boolean }
   frame(): string
   // Renders until the frame stops changing, for layout that follows measured sizes.
   settle(): Promise<string>
@@ -157,6 +160,15 @@ export async function withPrompt(
         await setup.mockMouse.click(x, y)
         await Bun.sleep(30)
         await render()
+      },
+      async scroll(x, y, direction) {
+        await setup.mockMouse.scroll(x, y, direction)
+        await Bun.sleep(30)
+        await render()
+      },
+      cursor() {
+        const { x, y, visible } = setup.renderer.getCursorState()
+        return { x, y, visible }
       },
       frame: () => setup.captureCharFrame(),
       async settle() {

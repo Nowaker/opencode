@@ -83,6 +83,12 @@ export type Rig = {
   api: TuiPluginApi
   /** Renders until the frame stops changing and returns it. */
   show(): Promise<string>
+  /** Resizes the terminal and returns every frame drawn until the frame stops changing. */
+  resize(width: number, height: number): Promise<string[]>
+  /** Sends `keys` to the terminal and returns the settled frame. */
+  press(keys: string): Promise<string>
+  /** A left click at the cell, pressed and released at once, and the settled frame. */
+  click(x: number, y: number): Promise<string>
   /** Publishes the event (over the HTTP event stream with `sse`) and resolves once the app has handled it. */
   emit(payload: Pushed): Promise<void>
   /** Fires the held timers due within `ms` and lets what they started run up to its next request. */
@@ -112,14 +118,17 @@ export async function whileRunning(
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
     hydrate?: boolean
+    width?: number
     height?: number
     sse?: boolean
+    /** What a session screen shows once its turn runs; by default the footer's "esc interrupt", which a narrow screen drops. */
+    running?: (frame: string) => boolean
   },
   body: (rig: Rig) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
-  const setup = await createTestRenderer({ width: 120, height: options.height ?? 24, useThread: false })
+  const setup = await createTestRenderer({ width: options.width ?? 120, height: options.height ?? 24, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const events = createEventSource()
@@ -262,7 +271,8 @@ export async function whileRunning(
     // Startup is answered at once, so turns of the host loop bring it up; no step waits on elapsed time.
     const ready = async (turns: number): Promise<void> => {
       const frame = await show()
-      if ((options.home || footer(frame)?.includes("esc interrupt")) && api.prompt.snapshot().ready) return
+      const running = options.running ?? ((shown: string) => !!footer(shown)?.includes("esc interrupt"))
+      if ((options.home || running(frame)) && api.prompt.snapshot().ready) return
       if (turns === 0) throw new Error("the TUI never became ready")
       await turn()
       return ready(turns - 1)
@@ -274,6 +284,25 @@ export async function whileRunning(
       await body({
         api,
         show,
+        async press(keys) {
+          setup.renderer.stdin.emit("data", Buffer.from(keys))
+          return show()
+        },
+        async click(x, y) {
+          await setup.mockMouse.pressDown(x, y)
+          await setup.mockMouse.release(x, y)
+          return show()
+        },
+        async resize(width, height) {
+          setup.resize(width, height)
+          const frames: string[] = []
+          for (let pass = 0; pass < 8; pass++) {
+            await setup.renderOnce()
+            frames.push(setup.captureCharFrame())
+            if (frames.at(-1) === frames.at(-2)) break
+          }
+          return frames
+        },
         emit(payload) {
           // The app's own handlers subscribed first, so they have run when this one sees the event.
           const handled = new Promise<void>((resolve) => {

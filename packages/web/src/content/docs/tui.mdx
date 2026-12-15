@@ -1087,7 +1087,7 @@ A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl
 
 ### Prompt size
 
-The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session the transcript gives up its rows. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
+The prompt starts `prompt.min_height` rows tall, grows with what you type up to `prompt.max_height` rows, and scrolls after that. The home screen prompt uses `home.prompt_min_height` and `home.prompt_max_height` instead where they are set; see [Home screen](#home-screen). It never grows past the screen: on the home screen the logo keeps one row above it, and in a session it grows to at most half the transcript column, so the transcript stays in view, and scrolls after that. On a short screen the transcript keeps four rows: the session prompt shrinks to one row of text, and below that drops its padding rows and keeps its agent and status rows to one row each. On a screen shorter still it gives up, in this order, its bottom edge, its agent row and its status row, so its one row of text is never covered. A retry error the status row cannot show in full opens on a click. The mouse wheel scrolls the prompt's text without moving the caret; the next key brings the caret back into view. `prompt.max_width` caps the home screen prompt's width; the session prompt always spans the transcript.
 
 ```json title="tui.json"
 {

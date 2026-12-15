@@ -17,7 +17,7 @@ import type {
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
 } from "@opencode-ai/plugin/tui"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
+import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -117,6 +117,10 @@ export type PromptProps = {
   showPlaceholder?: boolean
   // Rows the whole prompt may take on screen; the text area never grows past what is left of them.
   space?: number
+  // Rows the whole prompt grows to before its text scrolls, however tall prompt.max_height allows. The
+  // prompt never takes more: where its chrome and one row of text do not fit, it gives up chrome
+  // (TuiLayout.promptChrome).
+  limit?: number
   placeholders?: {
     normal?: string[]
     shell?: string[]
@@ -247,6 +251,9 @@ let lastPaste: { input: string; origin: PasteOrigin } | undefined
 export function Prompt(props: PromptProps) {
   let input: TextareaRenderable
   let anchor: BoxRenderable
+  let metaRow: BoxRenderable | undefined
+  let activeRows: BoxRenderable | undefined
+  let statusRow: BoxRenderable | undefined
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
 
   const leader = useLeaderActive()
@@ -2554,14 +2561,50 @@ export function Prompt(props: PromptProps) {
         : local.agent.current()
     return busyIndicator(tuiConfig.busy_indicator, agent ? local.agent.color(agent.name) : theme.border)
   })
-  // Rows the prompt takes around its text area, measured once it is laid out: the status row can
-  // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
+  // The rows the agent/model row, the auto-switch rows and the status row lay out to at the prompt's
+  // width, measured once laid out: each can wrap. Each is measured on its own, unclamped, so the
+  // chrome the prompt keeps (TuiLayout.promptChrome) depends only on the size and the content, never
+  // on how tall the prompt was. Sizes change one renderable at a time during a layout pass, so it
+  // reads them after it. A compact prompt keeps the auto-switch rows laid out offscreen, so they are
+  // measured at every width too: the prompt stays compact until they fit again. Rows measured at another
+  // terminal width are stale until measured again, which happens after the frame the new width draws, so
+  // that frame takes the compact chrome, which needs no measure (TuiLayout.compactPromptChrome).
+  const [chromeRows, setChromeRows] = createSignal<TuiLayout.PromptChromeRows>({ meta: 1, active: 0, status: 1 })
+  const [measuredWidth, setMeasuredWidth] = createSignal<number>()
+  const autoSwitchActive = () =>
+    props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined
   const measureChrome = () =>
     queueMicrotask(() => {
-      if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
-      setChrome(anchor.height - input.height)
+      if (!metaRow || !statusRow || metaRow.isDestroyed || statusRow.isDestroyed || props.visible === false) return
+      const current = chromeRows()
+      const active = autoSwitchActive() && activeRows && !activeRows.isDestroyed ? activeRows.height : 0
+      const next = { meta: metaRow.height, active, status: statusRow.height }
+      batch(() => {
+        if (next.meta !== current.meta || next.active !== current.active || next.status !== current.status)
+          setChromeRows(next)
+        setMeasuredWidth(dimensions().width)
+      })
     })
+  createEffect(on(() => !!autoSwitchActive(), measureChrome, { defer: true }))
+  const chromeStale = () => {
+    const width = measuredWidth()
+    return width !== undefined && width !== dimensions().width
+  }
+  const shownChrome = createMemo(
+    () =>
+      props.limit !== undefined && chromeStale()
+        ? TuiLayout.compactPromptChrome(props.limit)
+        : TuiLayout.promptChrome(props.limit, chromeRows()),
+    TuiLayout.fullPromptChrome,
+    {
+      equals: (a, b) => a.compact === b.compact && a.edge === b.edge && a.meta === b.meta && a.status === b.status,
+    },
+  )
+  const chrome = createMemo(() => TuiLayout.promptChromeHeight(shownChrome(), chromeRows()))
+  // A chrome row the prompt gave up takes no rows; a compact prompt holds one to a row. OpenTUI ignores
+  // an undefined height or overflow, so a row that grows back sets "auto" and "visible" explicitly.
+  const chromeRowHeight = (shown: boolean) => (!shown ? 0 : shownChrome().compact ? 1 : "auto")
+  const chromeRowOverflow = (shown: boolean) => (chromeRowHeight(shown) === "auto" ? "visible" : "hidden")
   // The home prompt (no session) takes the home.prompt_* heights, falling back to prompt.*.
   const rows = createMemo(() =>
     TuiLayout.promptRows({
@@ -2569,6 +2612,7 @@ export function Prompt(props: PromptProps) {
       max: (props.sessionID ? undefined : tuiConfig.home?.prompt_max_height) ?? tuiConfig.prompt?.max_height,
       terminalHeight: dimensions().height,
       space: props.space === undefined ? undefined : props.space - chrome(),
+      limit: props.limit === undefined ? undefined : props.limit - chrome(),
     }),
   )
   // A click on a paste placeholder opens its text; the press has already put the caret there.
@@ -2583,9 +2627,10 @@ export function Prompt(props: PromptProps) {
         ref={(r: BoxRenderable) => (anchor = r)}
         visible={props.visible !== false}
         width="100%"
-        onSizeChange={measureChrome}
+        maxHeight={props.limit}
+        overflow={props.limit === undefined ? undefined : "hidden"}
       >
-        <PromptFrame color={borderHighlight()}>
+        <PromptFrame color={borderHighlight()} compact={shownChrome().compact} edge={shownChrome().edge}>
           <prompt_textarea
             width="100%"
             placeholder={placeholderText()}
@@ -2594,7 +2639,7 @@ export function Prompt(props: PromptProps) {
             focusedTextColor={leader() ? theme.textMuted : theme.text}
             minHeight={rows().min}
             maxHeight={rows().max}
-            onSizeChange={measureChrome}
+            flexShrink={0}
             onContentChange={() => {
               const value = input.plainText
               setStore("prompt", "input", value)
@@ -2695,11 +2740,18 @@ export function Prompt(props: PromptProps) {
             syntaxStyle={syntax()}
           />
           <box
+            flexShrink={0}
+            paddingTop={shownChrome().meta ? TuiLayout.promptPadding(shownChrome().compact).meta : 0}
+            height={chromeRowHeight(shownChrome().meta)}
+            overflow={chromeRowOverflow(shownChrome().meta)}
+          >
+          <box
+            ref={(r: BoxRenderable) => (metaRow = r)}
             flexDirection="row"
             flexShrink={0}
-            paddingTop={TuiLayout.Prompt.metaPaddingTop}
             gap={TuiLayout.Prompt.metaGap}
             justifyContent="space-between"
+            onSizeChange={measureChrome}
           >
             <box flexDirection="row" gap={1}>
               <Show when={local.agent.current()} fallback={<box height={1} />}>
@@ -2786,42 +2838,75 @@ export function Prompt(props: PromptProps) {
               </box>
             </Show>
           </box>
-          <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
+          </box>
+          {/* A compact prompt lays these rows out far above the screen, where nothing draws, hits or selects them,
+              only to measure them, at the width of the text: an absolute box's percentages are of the padding box,
+              so it is placed inside the padding instead. OpenTUI ignores an undefined size or offset, so the rows
+              in place set theirs explicitly. */}
+          <box
+            flexShrink={0}
+            position={shownChrome().compact ? "absolute" : "relative"}
+            width={shownChrome().compact ? "auto" : "100%"}
+            top={shownChrome().compact ? TuiLayout.Prompt.offscreenTop : 0}
+            left={shownChrome().compact ? TuiLayout.Prompt.paddingX : 0}
+            right={shownChrome().compact ? TuiLayout.Prompt.paddingX : 0}
+          >
+          <Show when={autoSwitchActive()}>
             {(active) => (
-              <box flexDirection="column" flexShrink={0}>
+              <box
+                ref={(r: BoxRenderable) => (activeRows = r)}
+                width="100%"
+                flexDirection="column"
+                flexShrink={0}
+                onSizeChange={measureChrome}
+              >
                 <box flexDirection="row" flexShrink={0} gap={2}>
                 <Show
                   when={active().using}
                   fallback={
-                    <text fg={theme.warning}>
+                    <text selectable={!shownChrome().compact} fg={theme.warning}>
                       Next: {active().next} (preferred: {active().preferred})
                     </text>
                   }
                 >
                   {(using) => (
-                    <text fg={theme.warning}>
+                    <text selectable={!shownChrome().compact} fg={theme.warning}>
                       Using {using()} (preferred: {active().preferred})
                       {active().next ? ` · next: ${active().next}` : ""}
                     </text>
                   )}
                 </Show>
                 <Show when={active().canReturn}>
-                  <text fg={theme.primary} {...onClick(() => autoSwitchAction(autoSwitch.returnToPreferred))}>
+                  <text selectable={!shownChrome().compact} fg={theme.primary} {...onClick(() => autoSwitchAction(autoSwitch.returnToPreferred))}>
                     Return to preferred
                   </text>
                 </Show>
                 <Show when={active().returning}>
-                  <text fg={theme.textMuted}>returning at next step</text>
+                  <text selectable={!shownChrome().compact} fg={theme.textMuted}>returning at next step</text>
                 </Show>
                 </box>
                 <Show when={active().context}>
-                  {(context) => <text fg={theme.textMuted}>Next: {active().planned} · {context()}</text>}
+                  {(context) => <text selectable={!shownChrome().compact} fg={theme.textMuted}>Next: {active().planned} · {context()}</text>}
                 </Show>
               </box>
             )}
           </Show>
+          </box>
         </PromptFrame>
-        <box width="100%" flexDirection="row" justifyContent="space-between">
+        <box
+          width="100%"
+          flexShrink={0}
+          height={chromeRowHeight(shownChrome().status)}
+          overflow={chromeRowOverflow(shownChrome().status)}
+        >
+        <box
+          ref={(r: BoxRenderable) => (statusRow = r)}
+          width="100%"
+          flexDirection="row"
+          flexShrink={0}
+          justifyContent="space-between"
+          onSizeChange={measureChrome}
+        >
           <Switch>
             <Match when={sealed()}>
               <box paddingLeft={3} flexGrow={1} flexShrink={1}>
@@ -2865,8 +2950,20 @@ export function Prompt(props: PromptProps) {
                       const isTruncated = createMemo(() => {
                         const r = retry()
                         if (!r) return false
-                        return r.message.length > 120
+                        return r.message.length > 80
                       })
+                      // The full error opens on a click whenever the footer does not show all of it:
+                      // cut short or reworded, running past the footer's right edge, or wrapped past the
+                      // one row a compact prompt keeps. The last two are read off the laid-out boxes.
+                      let retryBox: BoxRenderable | undefined
+                      const expandable = () => {
+                        const r = retry()
+                        if (!r) return false
+                        if (message() !== r.message) return true
+                        if (!retryBox || !statusRow || retryBox.isDestroyed || statusRow.isDestroyed) return false
+                        const clipped = retryBox.x + retryBox.width > statusRow.x + statusRow.width
+                        return clipped || (shownChrome().compact && statusRow.height > 1)
+                      }
                       const [seconds, setSeconds] = createSignal(0)
                       onMount(() => {
                         const timer = setInterval(() => {
@@ -2881,7 +2978,7 @@ export function Prompt(props: PromptProps) {
                       const handleMessageClick = () => {
                         const r = retry()
                         if (!r) return
-                        if (isTruncated()) {
+                        if (expandable()) {
                           void DialogAlert.show(dialog, "Retry Error", r.message)
                         }
                       }
@@ -2898,7 +2995,10 @@ export function Prompt(props: PromptProps) {
 
                       return (
                         <Show when={retry()}>
-                          <box onMouseUp={(event) => isClick(event) && handleMessageClick()}>
+                          <box
+                            ref={(r: BoxRenderable) => (retryBox = r)}
+                            onMouseUp={(event) => isClick(event) && handleMessageClick()}
+                          >
                             <text fg={theme.error}>{retryText()}</text>
                           </box>
                         </Show>
@@ -3099,6 +3199,7 @@ export function Prompt(props: PromptProps) {
               </Switch>
             </box>
           </Show>
+        </box>
         </box>
       </box>
       <Autocomplete

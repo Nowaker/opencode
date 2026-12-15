@@ -707,7 +707,7 @@ export const Prompt = Schema.Struct({
     description: [
       "Rows the prompt's text area grows to before it scrolls (default: a third of the terminal height, at least 6).",
       "A percentage such as '80%' is of the rows the prompt can have on screen after everything else's.",
-      "The prompt never grows past the screen",
+      "The prompt never grows past the screen, and in a session it grows to at most half the transcript column, leaving the transcript at least four rows",
     ].join(" "),
   }),
   max_width: Schema.optional(Schema.Union([PromptSize, Schema.Literal("auto")])).annotate({

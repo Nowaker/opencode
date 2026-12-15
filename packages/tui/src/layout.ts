@@ -36,6 +36,8 @@ export const Prompt = {
   minMaxHeight: 6,
   maxHeightRatio: 1 / 3,
   statusInset: 1,
+  // Where a compact prompt lays out the rows it leaves out, to measure them: far above any screen.
+  offscreenTop: -10_000,
 } as const
 
 export const Session = {
@@ -44,6 +46,8 @@ export const Session = {
   gap: 1,
   logPaddingTop: 1,
   wideWidth: 120,
+  promptMaxRatio: 0.5,
+  transcriptMinRows: 4,
 } as const
 
 export const Sidebar = {
@@ -138,21 +142,68 @@ export function homePromptMaxWidth(configured: Size | "auto" | undefined, termin
   return size(configured, terminalWidth - 2 * Home.paddingX) ?? Prompt.defaultMaxWidth
 }
 
-// Rows the prompt adds around its text: the padding above it, the padding and agent/model row
-// below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
+// The padding rows above the prompt's text and above its agent/model row; a compact prompt has none.
+export function promptPadding(compact = false) {
+  return compact ? { top: 0, meta: 0 } : { top: Prompt.paddingTop, meta: Prompt.metaPaddingTop }
+}
+
+// The rows the prompt's agent/model row, the auto-switch rows under it (0 when there are none) and
+// its status row lay out to at the prompt's width. Each can wrap.
+export type PromptChromeRows = { meta: number; active: number; status: number }
+
+// What the prompt draws around its text. A compact prompt has no padding rows and no auto-switch
+// rows, and holds its agent/model row and status row to one row each; `edge`, `meta` and `status`
+// say whether it keeps its bottom edge, its agent/model row and its status row at all.
+export type PromptChrome = { compact: boolean; edge: boolean; meta: boolean; status: boolean }
+
+export const fullPromptChrome: PromptChrome = { compact: false, edge: true, meta: true, status: true }
+
+// Rows `chrome` takes around the text when its rows lay out as `rows`.
+export function promptChromeHeight(chrome: PromptChrome, rows: PromptChromeRows) {
+  if (!chrome.compact) return Prompt.paddingTop + Prompt.metaPaddingTop + rows.meta + rows.active + 1 + rows.status
+  return Number(chrome.meta) + Number(chrome.edge) + Number(chrome.status)
+}
+
+// Rows the prompt adds around its text with its full chrome: the padding above it, the padding and
+// agent/model row below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
 export function promptChromeRows(statusRows: number) {
-  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + statusRows
+  return promptChromeHeight(fullPromptChrome, { meta: 1, active: 0, status: statusRows })
+}
+
+// The chrome a prompt that may take `limit` rows keeps around one row of text, given the rows its
+// chrome lays out to. It keeps all of it while that fits. Otherwise it goes compact and then gives up,
+// in this order, its bottom edge, its agent/model row and its status row, until one row of text fits.
+// Its rows lay out the same at any height, so the choice depends only on the size and the content.
+export function promptChrome(limit: number | undefined, rows: PromptChromeRows): PromptChrome {
+  if (limit === undefined || promptChromeHeight(fullPromptChrome, rows) < limit) return fullPromptChrome
+  return compactPromptChrome(limit)
+}
+
+// The compact chrome a prompt that may take `limit` rows keeps around one row of text, whatever its rows lay
+// out to: it holds each to one row, so this needs no measure.
+export function compactPromptChrome(limit: number): PromptChrome {
+  const room = limit - 1
+  return { compact: true, status: room >= 1, meta: room >= 2, edge: room >= 3 }
 }
 
 // The text area starts `min` rows tall and grows with its text up to `max`, then scrolls. `space`
 // is the rows it has on screen: neither bound exceeds it, so the prompt never grows past the
 // screen, and a percentage is of it. Where the space is not known yet, a percentage is of the
-// terminal height and only the configured rows bound the text area.
-export function promptRows(input: { min?: Size; max?: Size; terminalHeight: number; space?: number }) {
+// terminal height and the text area keeps to the terminal less the prompt's own rows, so a
+// prompt laid out before its column is measured cannot put its caret below the screen. `limit`,
+// where given, caps the text area further without changing what a percentage is of.
+export function promptRows(input: {
+  min?: Size
+  max?: Size
+  terminalHeight: number
+  space?: number
+  limit?: number
+}) {
   const space = input.space === undefined ? undefined : Math.max(1, input.space)
   const fallback = Math.max(Prompt.minMaxHeight, Math.floor(input.terminalHeight * Prompt.maxHeightRatio))
   const configured = size(input.max, space ?? input.terminalHeight) ?? fallback
-  const max = Math.max(1, Math.min(configured, space ?? configured))
+  const room = Math.min(space ?? input.terminalHeight - promptChromeRows(1), input.limit ?? Infinity)
+  const max = Math.max(1, Math.min(configured, room))
   return { min: Math.min(max, Math.max(1, size(input.min, space ?? input.terminalHeight) ?? 1)), max }
 }
 
@@ -168,10 +219,28 @@ export function homeLogoFits(input: { height: number; logo: number; notice: numb
   return homePromptSpace(input) - promptChromeRows(1) >= 1
 }
 
+// The gap above the session prompt. A column too short for Session.transcriptMinRows of transcript
+// and a prompt with its full chrome and one row of text gives it up before the prompt gives up any
+// of its chrome (promptChrome).
+export function sessionPromptGap(columnHeight: number) {
+  const room = columnHeight - Session.paddingBottom - Session.gap - Session.transcriptMinRows
+  return room < promptChromeRows(1) + 1 ? 0 : Session.gap
+}
+
 // Rows the session prompt may take, chrome included: the transcript column less its bottom
 // padding and the gap above the prompt. The transcript gives its rows up.
 export function sessionPromptSpace(columnHeight: number) {
-  return columnHeight - Session.paddingBottom - Session.gap
+  return columnHeight - Session.paddingBottom - sessionPromptGap(columnHeight)
+}
+
+// Rows the session prompt grows to, chrome included, before its text scrolls, whatever
+// prompt.max_height says (999, "100%"): Session.promptMaxRatio of the transcript column, or its
+// chrome and Prompt.minMaxHeight rows of text on a short column, and never so much that the
+// transcript keeps fewer than Session.transcriptMinRows. One row of text stays however little
+// that leaves; the prompt gives up its chrome first (promptChrome).
+export function sessionPromptLimit(columnHeight: number) {
+  const share = Math.max(Math.floor(columnHeight * Session.promptMaxRatio), promptChromeRows(1) + Prompt.minMaxHeight)
+  return Math.max(1, Math.min(share, sessionPromptSpace(columnHeight) - Session.transcriptMinRows))
 }
 
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it

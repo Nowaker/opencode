@@ -228,10 +228,27 @@ test("a drag that starts in the margin keeps the newline between the lines it cr
   })
 })
 
+// A visible cell of the listing: the middle one of its rows on screen.
+function listingCell(rig: Rig) {
+  const lines = rig.frame().split("\n")
+  const rows = lines.flatMap((line, y) => (/Line \d+/.test(line) ? [y] : []))
+  expect(rows.length, rig.frame()).toBeGreaterThan(0)
+  const y = rows[Math.floor(rows.length / 2)]
+  return { x: lines[y].indexOf("Line") + 2, y }
+}
+
+// A draft tall enough to fill the composer to its limit, so it covers rows the transcript had.
+const tallDraft = Array.from({ length: 40 }, (_, index) => `draft line ${index + 1}`).join("\n")
+
+for (const draft of [false, true])
 for (const start of ["text", "margin"] as const)
-  test(`a wheel turn during a drag from the ${start} copies every line, the one scrolled under the pointer too`, async () => {
+  test(`a wheel turn during a drag from the ${start} copies every line, the one scrolled under the pointer too${draft ? ", under a tall draft" : ""}`, async () => {
     await withApp({ width: 100 }, async (rig) => {
       await rig.ready("second answer")
+      if (draft) {
+        rig.setDraft(tallDraft)
+        await rig.until("the tall draft", () => rig.frame().includes("draft line 40"))
+      }
       answer(rig, false)
       const listing = Array.from({ length: 60 }, (_, index) => `Line ${index + 1}`)
       part(rig, {
@@ -242,11 +259,17 @@ for (const start of ["text", "margin"] as const)
       })
       answer(rig, true)
       await rig.until("the listing", () => rig.frame().includes("Line 60"))
-      // Scroll back into the listing, so the wheel during the drag has lines below to bring up.
+      // Scroll back into the listing, so the wheel during the drag has lines below to bring up. Each turn is over
+      // a listing cell on screen, whatever the composer covers.
+      const firstShown = () => Number(/Line (\d+)/.exec(rig.frame())?.[1])
+      const before = firstShown()
       for (let turn = 0; turn < 6; turn++) {
-        await rig.mouse.scroll(20, 20, "up")
+        const cell = listingCell(rig)
+        await rig.mouse.scroll(cell.x, cell.y, "up")
         await frame(rig)
       }
+      expect(firstShown(), rig.frame()).toBeLessThan(before)
+      if (draft) expect(rig.api.prompt.read().input).toBe(tallDraft)
       const numberAt = (y: number) => Number(/Line (\d+)/.exec(rig.frame().split("\n")[y])?.[1])
       const lines = rig.frame().split("\n")
       const top = lines.findIndex((line, index) => index > 5 && /Line \d+/.test(line))
@@ -268,6 +291,12 @@ for (const start of ["text", "margin"] as const)
       await frame(rig)
       expect(rig.copied.length).toBe(copies + 1)
       expect(rig.copied.at(-1)).toBe(listing.slice(from - 1, last).join("\n"))
+      if (draft) {
+        // The draft outlives this test in the process; a later test's transcript should not sit under it.
+        const snapshot = rig.api.prompt.snapshot()
+        expect(rig.api.prompt.replace({ ...snapshot, correlationId: "tall-draft-clear", text: "" }).status).toBe("accepted")
+        await rig.until("the draft cleared", () => !rig.frame().includes("draft line 1"))
+      }
     })
   })
 

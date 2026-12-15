@@ -325,6 +325,8 @@ function createRig(input: {
     frame,
     until,
     press,
+    /** Resizes the terminal; the scenario waits for what the new size should show with `until`. */
+    resize: (width: number, height: number) => input.setup.resize(width, height),
     filterFocused: () => renderer.currentFocusedRenderable instanceof InputRenderable,
     emit,
     updated,
