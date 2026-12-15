@@ -44,6 +44,7 @@ Coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.desktop.t
 | `5cc30c46fb` | 2026-11-10 | Turn cancel leaves bash jobs alone | `cancelBackgroundJobs` in `packages/opencode/src/session/run-state.ts` |
 | `5cc30c46fb` | 2026-11-10 | Tests and docs | `test/tool/shell-background.test.ts`, `test/session/run-state.test.ts`, httpapi exercise row, `parameters.test.ts` snapshot; `config.mdx` "Background commands" |
 | `590273f5aa` | 2026-11-10 | Fork merge, no conflicts | - |
+| `6442b82c01` | 2026-12-14 | The TUI shows a backgrounded call: IN BACKGROUND with its `bash_` ID, since, output file, a stop action and the `background_cancel` hint, then BACKGROUND DONE linking the job's `vibeterm_bash_exit` notice; `tui.json` `entry_details.background_jobs` | `backgroundJob`, `backgroundExit`, `BackgroundJobRow` in `packages/tui/src/routes/session/bash-background-action.tsx`; `Shell` in `routes/session/index.tsx`; `test/routes/session/transcript-filter-dialog.test.tsx` background tests |
 
 opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` to `7200000` unless the user set it.
 
@@ -55,6 +56,7 @@ opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` 
 - httpapi exercise coverage and auth modes: 210 pass, the 5 missing scenarios predate this change; the new route passes in effect mode (`project.initGit` fails there on the base too).
 - `tsgo --noEmit` clean in `opencode`, `core`, `schema`, `sdk/js`.
 - Live, with OMO: see the session record.
+- 2026-12-14 (`6442b82c01`): `transcript-filter-dialog.test.tsx` 11 pass; the 3 background tests were red before (no IN BACKGROUND, no BACKGROUND DONE, no cancel request). Real TUI from source against a scripted model calling `bash` with `run_in_background: true`: IN BACKGROUND row with ID, time, output path; clicking stop sent the cancel and the job's `sleep 600` was gone; a stored `vibeterm_bash_exit` notice for a second job turned it into `BACKGROUND DONE ... completed, exit 0 after 6m 47s · result msg_...`.
 
 ## Timeline
 
@@ -62,6 +64,8 @@ opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` 
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-exit-duration.md) - the exit event's `durationMs` runs from the spawn to the process exit, not from the call to the publish; a loaded host's slow spawn had made `sleep 5; exit 3` report 41s. Evidence: `2e8e50f138`, merge `60daedd693`.
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-event-order.md) - Exited waits until Started is published: a command that ended while its start was being announced published Exited first, and OMO's ledger then kept it as running forever. Evidence: `081451095b`, merge `34bccf2103`.
 - 2026-11-26 [W1 Bash job controls and cancellation receipts](../sessions/2026-11-26-bash-job-controls.md) - bounded background readiness and line notices; same-process native TUI handoff; winning exact-session cancellation attribution that preserves matching lines and ordinary exit notices. Compiled paired cancellation inbox-admission receipt and source SHAs are recorded in the linked session.
+
+- 2026-12-14 [`ses_d885410d8ffel83H6dWMFM5Kqc`](../sessions/2026-12-14-tui-transcript-visibility.md) - Damian: "i clicked send to background in tui, and the output didn't seem to indicate sending to background actually happened". Root cause: the part stored `background`, `jobId` and `outputPath`, but `Shell` drew only `metadata.output` (preview-only since `b3a2f9fb4e`, before background Bash existed). Evidence: `6442b82c01`.
 
 ## Current maintenance notes
 
