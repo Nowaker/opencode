@@ -640,6 +640,12 @@ export const Transcript = Schema.Struct({
   keep_first_prompt: Schema.optional(Schema.Boolean).annotate({
     description: "Keep the session's first prompt at the top when older messages are hidden (default: true)",
   }),
+  collapse_ledger: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show the Vibeterm record ledger at the end of a compaction summary as one line, 'Vibeterm ledger · N records',",
+      "that a click expands; false shows it expanded. Display only: the summary the model reads keeps it (default: true)",
+    ].join(" "),
+  }),
   jump_to_bottom: Schema.optional(Schema.Boolean).annotate({
     description: [
       "While the transcript is scrolled up, show a clickable '⇊ go to bottom ⇊' line on the row above the prompt,",

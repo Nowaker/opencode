@@ -23,6 +23,7 @@ import { useProject } from "../../context/project"
 import { compareMessage, useSync, type HiddenEdge } from "../../context/sync"
 import { HiddenMessagesDivider, loadAllNote } from "./hidden-divider"
 import { HistoryErrorRow } from "./history-error"
+import { splitLedger, type Ledger } from "./ledger"
 import { BashBackgroundAction } from "./bash-background-action"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
@@ -2629,16 +2630,17 @@ function ReasoningHeader(props: {
 function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const text = createMemo(() => props.part.text.trim())
+  const ledger = createMemo(() => (props.message.summary ? splitLedger(props.part.text) : undefined))
+  const text = createMemo(() => ledger()?.narrative ?? props.part.text.trim())
   // Times are read in the text as written: the trim drops indentation that makes a first line code,
   // and blocks alone cannot tell the whole text is one JSON document.
   const times = localizeMarkdown({
     createdAt: () => props.message.time.created,
     format: () => ctx.tui.datetime_format,
-    written: () => props.part.text,
+    written: () => ledger()?.narrative ?? props.part.text,
   })
   return (
-    <Show when={text()}>
+    <Show when={text() || ledger()}>
       <box
         id={props.part.id}
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -2652,7 +2654,7 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
             <LocalizedText
               fg={theme.markdownText}
               text={text()}
-              source={props.part.text}
+              source={ledger()?.narrative ?? props.part.text}
               createdAt={props.message.time.created}
               format={ctx.tui.datetime_format}
             />
@@ -2670,11 +2672,41 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
             bg={theme.background}
           />
         </Show>
+        <Show when={ledger()}>{(value) => <LedgerBlock ledger={value()} />}</Show>
         <Show when={ctx.footer("time", "text", props.message.id, props.part.id) && props.part.time?.end}>
           {(end) => <text fg={theme.textMuted}>{Locale.todayTimeOrDateFirst(end(), ctx.tui.datetime_format)}</text>}
         </Show>
       </box>
     </Show>
+  )
+}
+
+function LedgerBlock(props: { ledger: Ledger }) {
+  const ctx = use()
+  const { theme, syntax } = useTheme()
+  const [open, setOpen] = createSignal(!(ctx.tui.transcript?.collapse_ledger ?? true))
+  return (
+    <box marginTop={1} flexShrink={0}>
+      <text fg={theme.textMuted} wrapMode="none" {...onClick(() => setOpen((value) => !value))}>
+        {open() ? "▾" : "▸"} <span style={{ fg: theme.text }}>Vibeterm ledger</span> ·{" "}
+        {props.ledger.records === 1 ? "1 record" : `${props.ledger.records} records`} · click to{" "}
+        {open() ? "collapse" : "expand"}
+      </text>
+      <Show when={open()}>
+        <box marginTop={1}>
+          <markdown
+            syntaxStyle={syntax()}
+            streaming={true}
+            internalBlockMode="top-level"
+            content={props.ledger.body}
+            tableOptions={{ style: "grid" }}
+            conceal={ctx.conceal()}
+            fg={theme.markdownText}
+            bg={theme.background}
+          />
+        </box>
+      </Show>
+    </box>
   )
 }
 
