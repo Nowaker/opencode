@@ -987,6 +987,15 @@ export function isNotice(msg: WithParts) {
   return msg.parts.length > 0 && msg.parts.every((part) => part.type === "text" && part.ignored)
 }
 
+/**
+ * A user message that named an agent, model or variant for its own turn only (`promptOptions`). Its `agent` and
+ * `model` are what that turn ran on, not the session's choice: readers of the session's current selection skip it.
+ */
+export function isOneTurn(info: { readonly role: string; readonly promptOptions?: SessionV1.PromptOptions | undefined }) {
+  const options = info.role === "user" ? info.promptOptions : undefined
+  return options !== undefined && (options.agent !== undefined || options.model !== undefined || options.variant !== undefined)
+}
+
 function isAfter(info: Info, other?: Info) {
   if (!other) return true
   if (info.time.created !== other.time.created) return info.time.created > other.time.created

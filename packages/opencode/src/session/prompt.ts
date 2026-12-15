@@ -966,7 +966,7 @@ const layer = Layer.effect(
         }
       }
       const match = yield* sessions
-        .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
+        .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model && !MessageV2.isOneTurn(m.info))
         .pipe(Effect.orDie)
       if (Option.isSome(match) && match.value.info.role === "user") return match.value.info.model
       return yield* provider.defaultModel().pipe(Effect.orDie)
@@ -990,7 +990,11 @@ const layer = Layer.effect(
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
-      const agentName = input.agent
+      // promptOptions.agent/model/variant run this turn only and win over the prompt's own fields, which stay the
+      // session's choice; the stored promptOptions marks the message so selection readers skip it (MessageV2.isOneTurn).
+      const once = input.promptOptions
+      const agentName = once?.agent ?? input.agent
+      const ownAgent = once?.agent === undefined || once.agent === input.agent
       const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
       if (!ag) {
         const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
@@ -1000,15 +1004,27 @@ const layer = Layer.effect(
         throw error
       }
 
-      const model = input.model ?? ag.model ?? (yield* currentModel(input.sessionID))
+      const model =
+        once?.model ?? (ownAgent ? (input.model ?? ag.model) : (ag.model ?? input.model)) ?? (yield* currentModel(input.sessionID))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
+      const keepsInputModel = input.model
+        ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
+        : once?.model === undefined && ownAgent
+      const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
+      if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
+        yield* Effect.logInfo("applying one-turn prompt profile", {
+          "session.id": input.sessionID,
+          agent: ag.name,
+          model: `${model.providerID}/${model.modelID}`,
+        })
+      }
       const full =
-        !input.variant && ag.variant && same
+        !requestedVariant && ag.variant && same
           ? yield* provider
               .getModel(model.providerID, model.modelID)
               .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
           : undefined
-      const variant = input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
+      const variant = requestedVariant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
 
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
@@ -1433,6 +1449,8 @@ const layer = Layer.effect(
             parts.some((part) => part.type === "text" && part.metadata?.pause)
           if (
             !pauseNotice &&
+            // A one-turn profile (promptOptions) runs this turn only; the session keeps its own agent and model.
+            !MessageV2.isOneTurn(info) &&
             (current.agent !== info.agent ||
               current.model?.providerID !== info.model.providerID ||
               current.model?.id !== info.model.modelID ||
@@ -1576,7 +1594,7 @@ const layer = Layer.effect(
     ) {
       // Keep the notice visually associated with the last prompt without changing the session's selection.
       const latest = yield* sessions
-        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
+        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !MessageV2.isOneTurn(msg.info))
         .pipe(Effect.orDie)
       const info = Option.isSome(latest) && latest.value.info.role === "user" ? latest.value.info : undefined
       yield* prompt(
@@ -1691,7 +1709,7 @@ const layer = Layer.effect(
         user.model.variant !== selection.model.variant
       )
         yield* sessions.updateMessage({ ...user, ...selection, promptOrigin: MessageV2.storedPromptOrigin(user) })
-      if (!updateSession) return
+      if (!updateSession || MessageV2.isOneTurn(user)) return
       const session = yield* sessions.get(user.sessionID).pipe(Effect.orDie)
       const model = {
         id: selection.model.modelID,

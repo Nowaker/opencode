@@ -596,8 +596,19 @@ export function Prompt(props: PromptProps) {
     const variant = model.variant === "default" ? undefined : model.variant
     return { agent, model: { providerID: model.providerID, modelID: model.id, variant } }
   })
+  // A prompt that named its agent, model or variant for its own turn only (promptOptions) is not the session's choice.
+  const lastSelectionMessage = createMemo(() => {
+    if (!props.sessionID) return undefined
+    const messages = sync.data.message[props.sessionID]
+    return messages?.findLast((m): m is UserMessage => {
+      if (m.role !== "user") return false
+      const once = m.promptOptions
+      if (once && (once.agent !== undefined || once.model !== undefined || once.variant !== undefined)) return false
+      return sync.data.part[m.id]?.some((part) => part.type !== "text" || !part.ignored) ?? false
+    })
+  })
   const messagePick = createMemo(() => {
-    const msg = lastUserMessage()
+    const msg = lastSelectionMessage()
     if (!msg) return
     return { id: msg.id, agent: msg.agent, model: msg.model }
   })
