@@ -55,6 +55,7 @@ TBD - no surviving prompt found. The worker session [`ses_dc91d9bb2ffe0WuMgoTSCn
 
 - 2026-12-02 `ses_dc91d9bb2ffe0WuMgoTSCnaK5C` - initial build on desktop; first review lost with desktop.
 - 2026-12-13 [`ses_ef8235798ffejGr4sa22eXmVNv`](../sessions/2026-12-13-fork-coordinator-takeover-integrations.md) - three fix-forward review rounds after the takeover, integrated into `dev-nowaker`.
+- 2026-12-14 [`ses_d883f096effe4iXcrVTCtGFo2k`](../sessions/2026-12-14-tui-ui-batch.md) - re-verified in a real TUI from source: slow, failed, mid-turn and new-session submits all show the SUBMITTING preview at the transcript bottom. No change.
 
 ## Current maintenance notes
 
