@@ -668,6 +668,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `home.logo`, `home.tips`, `home.prompt_position`, `home.prompt_min_height`, `home.prompt_max_height` - Whether the home screen shows the logo and a tip, where its prompt sits, and how tall that prompt is. See [Home screen](#home-screen).
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
+- `prompt.paste_shortcuts` - Whether each paste dialog option has its own key, shown on its row (default: `true`). `false` selects options with <kbd>up</kbd> and <kbd>down</kbd> and toggles them with <kbd>space</kbd>. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
@@ -1178,7 +1179,21 @@ The options are on the left. The paste as it will go in is on the right, in the 
 
 The cleanups run before the wraps and the quote, so a wrap goes around the cleaned-up text, and join into one line comes after the other cleanups, so a code block or inline code goes around the joined line.
 
-<kbd>up</kbd> and <kbd>down</kbd> select an option, <kbd>space</kbd> or a click toggles it, <kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
+Each option's key is shown at the end of its row, under the line **a key toggles its [x]**, and pressing it, or clicking the row, toggles the option:
+
+| Key | Option |
+| --- | --- |
+| <kbd>i</kbd> | insert inline |
+| <kbd>\`</kbd> | wrap with \`. Three quick presses select wrap with \`\`\`; one more goes back to wrap with \`. After a pause, a single press starts again, so it turns inline code off. |
+| <kbd>></kbd> or <kbd>.</kbd> | quote with > |
+| <kbd>space</kbd> | trim whitespace |
+| <kbd>n</kbd> | normalize indents |
+| <kbd>r</kbd> | remove indents |
+| <kbd>b</kbd> | collapse blank lines |
+| <kbd>o</kbd> | join into one line |
+| <kbd>e</kbd> | strip ANSI escapes |
+
+<kbd>enter</kbd> pastes and <kbd>esc</kbd> cancels. With `prompt.paste_shortcuts` set to `false`, the rows show no keys: <kbd>up</kbd> and <kbd>down</kbd> select an option and <kbd>space</kbd> toggles it. The options you pick are kept for the next paste, also after a restart. <kbd>right</kbd> or <kbd>tab</kbd> moves from the options to the editor, where you can change the text by hand: letters, <kbd>space</kbd> and the arrow keys work as usual there, <kbd>enter</kbd> still pastes, and <kbd>tab</kbd> goes back to the options (<kbd>shift+tab</kbd> also switches either way). Until you type or delete text in the editor, every option undoes itself: turning it off gives back what it changed, and with every option off the editor holds the paste exactly as it came. Moving the caret or the focus is not an edit. After an edit, turning a cleanup off no longer restores what the edit replaced; the wraps can still be turned on and off.
 
 Undo right after a paste takes it back and opens the dialog again with the same text and options, without reading the clipboard again, which may hold something else by then. A click on a placeholder from the dialog opens it with the options it was pasted with.
 

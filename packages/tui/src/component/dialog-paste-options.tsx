@@ -1,6 +1,6 @@
 import { ScrollBoxRenderable, TextareaRenderable, TextAttributes, type RGBA } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createSignal, For, onMount } from "solid-js"
+import { createEffect, createSignal, For, onMount, Show } from "solid-js"
 import { useTheme } from "../context/theme"
 import { useKV } from "../context/kv"
 import { useTuiConfig } from "../config"
@@ -10,6 +10,7 @@ import { onClick } from "../ui/click"
 import { TuiLayout } from "../layout"
 import { pasteLabel } from "../prompt/paste"
 import {
+  backtickOption,
   cleanPaste,
   pasteOptionDisabled,
   PasteOptionList,
@@ -30,8 +31,9 @@ export type PasteResult = { text: string; inline: boolean; origin: PasteOrigin }
 
 // The paste dialog of prompt.paste_mode 'dialog': the options on the left, and on the right the
 // paste as it will go in, in the prompt's own editor and box, updated as options change and
-// editable. Space toggles the selected option, enter pastes, esc cancels. Right or tab moves from the
-// options to the editor, where space and arrows work as usual and enter still pastes; tab goes back.
+// editable. Each option's key, shown on its row, toggles it (prompt.paste_shortcuts; off, up and
+// down select an option and space toggles it). Enter pastes, esc cancels. Right or tab moves from
+// the options to the editor, where every key types and enter still pastes; tab goes back.
 export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; onPaste(result: PasteResult): void }) {
   const dialog = useDialog()
   const { theme, syntax } = useTheme()
@@ -46,6 +48,10 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   const [rows, setRows] = createSignal(1)
   const [target, setTarget] = createSignal<TextareaRenderable>()
   let edited = props.origin.body !== undefined
+  const ticks = { run: 0, at: 0 }
+  const shortcuts = () => tuiConfig.prompt?.paste_shortcuts ?? true
+  // The explanation line above the options takes one of their rows.
+  const explained = () => (shortcuts() ? 1 : 0)
   let textarea: TextareaRenderable
   let list: ScrollBoxRenderable | undefined
 
@@ -55,14 +61,17 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
   // and at least as tall as the options beside it, up to the room left; longer text scrolls.
   const editorHeight = () => {
     const room = dimensions().height - Math.ceil(dimensions().height / 4) - 6 - promptFrameRows(true)
-    const beside = listHeight() - promptFrameRows(true) - 1
+    const beside = listHeight() + explained() - promptFrameRows(true) - 1
     return Math.max(1, Math.min(room, Math.max(beside, rows())))
   }
 
   // The options get the same rows as the editor's column; on a short screen they scroll, following
   // the selection.
   const listHeight = () =>
-    Math.max(1, Math.min(PasteOptionList.length, dimensions().height - Math.ceil(dimensions().height / 4) - 6))
+    Math.max(
+      1,
+      Math.min(PasteOptionList.length, dimensions().height - Math.ceil(dimensions().height / 4) - 6 - explained()),
+    )
 
   createEffect(() => {
     const index = selected()
@@ -94,6 +103,19 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
     if (!edited) setBody(cleanPaste(props.origin.source, next))
     if (edited && next[key]) setBody(cleanPaste(body(), { ...PasteOptionsDefault, [key]: true }))
     show()
+  }
+
+  function press(key: PasteOptionKey) {
+    ticks.run = 0
+    toggle(key)
+  }
+
+  function backtick() {
+    const now = Date.now()
+    ticks.run = now - ticks.at < 800 ? ticks.run + 1 : 1
+    ticks.at = now
+    const key = backtickOption(options(), ticks.run)
+    if (key) toggle(key)
   }
 
   // The editor reports a change a microtask after it happened, so the dialog's own setText reaches
@@ -155,24 +177,38 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
     bindings: [
       ...tuiConfig.keybinds.get("input.submit").map((binding) => ({ ...binding, cmd: "dialog.paste.paste" })),
       { key: "right", desc: "To the editor", group: "Dialog", cmd: () => focusOn("editor") },
-      {
-        key: "space",
-        desc: "Toggle paste option",
-        group: "Dialog",
-        cmd: () => toggle(PasteOptionList[selected()].key),
-      },
-      {
-        key: "up",
-        desc: "Previous paste option",
-        group: "Dialog",
-        cmd: () => setSelected((index) => (index + PasteOptionList.length - 1) % PasteOptionList.length),
-      },
-      {
-        key: "down",
-        desc: "Next paste option",
-        group: "Dialog",
-        cmd: () => setSelected((index) => (index + 1) % PasteOptionList.length),
-      },
+      ...(shortcuts()
+        ? [
+            ...PasteOptionList.flatMap((option) =>
+              option.keys.map((key) => ({
+                key,
+                desc: `Toggle ${option.label}`,
+                group: "Dialog",
+                cmd: () => press(option.key),
+              })),
+            ),
+            { key: "`", desc: "Inline code, or a code block when pressed three times", group: "Dialog", cmd: backtick },
+          ]
+        : [
+            {
+              key: "space",
+              desc: "Toggle paste option",
+              group: "Dialog",
+              cmd: () => toggle(PasteOptionList[selected()].key),
+            },
+            {
+              key: "up",
+              desc: "Previous paste option",
+              group: "Dialog",
+              cmd: () => setSelected((index) => (index + PasteOptionList.length - 1) % PasteOptionList.length),
+            },
+            {
+              key: "down",
+              desc: "Next paste option",
+              group: "Dialog",
+              cmd: () => setSelected((index) => (index + 1) % PasteOptionList.length),
+            },
+          ]),
     ],
   }))
 
@@ -194,50 +230,72 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
       </box>
       <box flexDirection="row" gap={2}>
         {/* A scroll box grows to fill the row unless told otherwise; this one is as wide as its rows:
-            the widest label, its checkbox and its padding. */}
-        <scrollbox
-          flexGrow={0}
-          flexShrink={0}
-          width={Math.max(...PasteOptionList.map((option) => option.label.length)) + 6}
-          height={listHeight()}
-          scrollbarOptions={{ visible: false }}
-          ref={(value: ScrollBoxRenderable) => (list = value)}
-        >
-          <For each={PasteOptionList}>
-            {(option, index) => {
-              const current = () => selected() === index()
-              const disabled = () => pasteOptionDisabled(option.key, body(), options())
-              return (
-                <box
-                  paddingLeft={1}
-                  paddingRight={1}
-                  backgroundColor={
-                    current() ? (focus() === "options" ? theme.primary : theme.backgroundElement) : undefined
-                  }
-                  {...onClick(() => {
-                    setSelected(index())
-                    focusOn("options")
-                    toggle(option.key)
-                  })}
-                >
-                  <text
-                    fg={
-                      current() && focus() === "options"
-                        ? theme.selectedListItemText
-                        : disabled()
-                          ? theme.textMuted
-                          : theme.text
+            the widest label, its checkbox, its key and its padding. */}
+        <box flexGrow={0} flexShrink={0}>
+          <Show when={shortcuts()}>
+            <text fg={theme.textMuted} paddingLeft={1} wrapMode="none">
+              a key toggles its [x]
+            </text>
+          </Show>
+          <scrollbox
+            flexGrow={0}
+            flexShrink={0}
+            width={
+              Math.max(...PasteOptionList.map((option) => option.label.length)) +
+              6 +
+              (shortcuts() ? 2 + Math.max(...PasteOptionList.map((option) => option.hint.length)) : 0)
+            }
+            height={listHeight()}
+            scrollbarOptions={{ visible: false }}
+            ref={(value: ScrollBoxRenderable) => (list = value)}
+          >
+            <For each={PasteOptionList}>
+              {(option, index) => {
+                const current = () => !shortcuts() && selected() === index()
+                const disabled = () => pasteOptionDisabled(option.key, body(), options())
+                return (
+                  <box
+                    paddingLeft={1}
+                    paddingRight={1}
+                    flexDirection="row"
+                    justifyContent="space-between"
+                    backgroundColor={
+                      current() ? (focus() === "options" ? theme.primary : theme.backgroundElement) : undefined
                     }
-                    wrapMode="none"
+                    {...onClick(() => {
+                      setSelected(index())
+                      focusOn("options")
+                      toggle(option.key)
+                    })}
                   >
-                    {checked(option.key) ? "[x] " : "[ ] "}
-                    {option.label}
-                  </text>
-                </box>
-              )
-            }}
-          </For>
-        </scrollbox>
+                    <text
+                      fg={
+                        current() && focus() === "options"
+                          ? theme.selectedListItemText
+                          : disabled()
+                            ? theme.textMuted
+                            : theme.text
+                      }
+                      wrapMode="none"
+                    >
+                      {checked(option.key) ? "[x] " : "[ ] "}
+                      {option.label}
+                    </text>
+                    <Show when={shortcuts()}>
+                      <text
+                        fg={disabled() ? theme.textMuted : theme.accent}
+                        attributes={disabled() ? 0 : TextAttributes.BOLD}
+                        wrapMode="none"
+                      >
+                        {option.hint}
+                      </text>
+                    </Show>
+                  </box>
+                )
+              }}
+            </For>
+          </scrollbox>
+        </box>
         <box flexGrow={1} flexShrink={1}>
           <PromptFrame color={props.color} padBottom>
             <textarea
@@ -262,7 +320,7 @@ export function DialogPasteOptions(props: { origin: PasteOrigin; color: RGBA; on
           </PromptFrame>
           {/* Placed like the prompt's own hints under its box, such as ctrl+p commands. */}
           <box flexDirection="row" justifyContent="flex-end" gap={TuiLayout.Prompt.statusGap}>
-            {focus() === "options" ? (
+            {focus() === "options" && !shortcuts() ? (
               <text fg={theme.text}>
                 space <span style={{ fg: theme.textMuted }}>toggle</span>
               </text>

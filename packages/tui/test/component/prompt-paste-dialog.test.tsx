@@ -13,7 +13,8 @@ const UP = "\x1b[A"
 const TAB = "\t"
 const RIGHT = "\x1b[C"
 const LEFT = "\x1b[D"
-const config = { prompt: { paste_mode: "dialog" as const } }
+// These cases drive the selection model: up and down select, space toggles.
+const config = { prompt: { paste_mode: "dialog" as const, paste_shortcuts: false } }
 const code = "    def f():\n        return 1\n"
 
 function find(rig: PromptRig, label: string) {

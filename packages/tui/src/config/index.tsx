@@ -736,6 +736,14 @@ export const Prompt = Schema.Struct({
       "choose between its text and a placeholder, with the choices remembered for the next paste",
     ].join(" "),
   }),
+  paste_shortcuts: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "In the paste dialog, toggle each option with its own key, shown on its row: i inline, ` inline code,",
+      "``` (three quick backticks) a code block, > or . quote, space trim, n normalize indents, r remove indents,",
+      "b collapse blank lines, o join, e strip ANSI (default: true). false selects an option with up and down",
+      "and toggles it with space",
+    ].join(" "),
+  }),
   history_scope: Schema.optional(Schema.Literals(["global", "session"])).annotate({
     description: [
       "Which prompts up and down recall in a session: 'global' (default) walks the prompts submitted anywhere,",

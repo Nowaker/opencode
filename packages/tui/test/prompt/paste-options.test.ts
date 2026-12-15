@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   applyPasteOptions,
+  backtickOption,
   pasteOptionDisabled,
   PasteOptionList,
   PasteOptionsDefault,
@@ -163,4 +164,13 @@ describe("stored options", () => {
     expect(togglePasteOption(on("code"), "fence")).toEqual(on("fence"))
     expect(togglePasteOption(on("fence"), "fence")).toEqual(PasteOptionsDefault)
   })
+})
+
+test("backtickOption: the first of a run toggles inline code, the third turns on the code block", () => {
+  const off = { ...PasteOptionsDefault }
+  expect(backtickOption(off, 1)).toBe("code")
+  expect(backtickOption(off, 2)).toBeUndefined()
+  expect(backtickOption(off, 3)).toBe("fence")
+  expect(backtickOption({ ...off, fence: true }, 3)).toBeUndefined()
+  expect(backtickOption({ ...off, fence: true }, 4)).toBe("code")
 })
