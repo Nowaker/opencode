@@ -12,6 +12,7 @@ import { MeridianRouting } from "@/provider/meridian-routing"
 import type { Provider } from "@/provider/provider"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
+import type { SessionV1 } from "@opencode-ai/core/v1/session"
 
 const PolicyDecision = Schema.Struct({
   enabled: Schema.Boolean,
@@ -245,12 +246,17 @@ export function stored(session: Session.Info) {
   }
 }
 
-export const inspect = Effect.fnUntraced(function* (sessions: Session.Interface, sessionID: SessionID) {
+export const inspect = Effect.fnUntraced(function* (
+  sessions: Session.Interface,
+  sessionID: SessionID,
+  options?: SessionV1.PromptOptions,
+) {
   const value = yield* sessions.get(sessionID).pipe(Effect.option)
   if (value._tag === "None" || !(yield* inScope(sessions, value.value))) return undefined
   const session = value.value
   const source = preferred(session)
   const state = stored(session)
+  const effectiveReturnPreference = options?.autoReturn ?? state.returnPreference
   const policy = yield* Policy
   const providers = yield* Providers
   const catalog = source && MeridianRouting.routeProvider(source.providerID) && providers ? Object.values(yield* providers.list())
@@ -270,8 +276,8 @@ export const inspect = Effect.fnUntraced(function* (sessions: Session.Interface,
         agent: source?.agent ?? session.agent ?? "",
         source,
         phase2Capability: "reverse-routing-v1",
-        preference: state.preference,
-        returnPreference: state.returnPreference,
+        preference: options?.autoSwitch ?? state.preference,
+        returnPreference: effectiveReturnPreference,
         catalog,
         pins: {
           provider: !!source && /(?:^|[-_])(?:pinned|cybersec)(?:[-_]|$)/i.test(source.providerID),
@@ -282,13 +288,15 @@ export const inspect = Effect.fnUntraced(function* (sessions: Session.Interface,
     ),
   ).pipe(Effect.option)
   const parsed = decision._tag === "Some" ? Schema.decodeUnknownOption(PolicyDecision)(decision.value) : undefined
-  return { session, source, ...state, policy: parsed?._tag === "Some" ? parsed.value : undefined }
+  return { session, source, ...state, effectiveReturnPreference, policy: parsed?._tag === "Some" ? parsed.value : undefined }
 })
 
 type Inspection = NonNullable<Effect.Success<ReturnType<typeof inspect>>>
 
-export function returnEnabled(current: Pick<Inspection, "policy" | "returnPreference">) {
-  return current.returnPreference === "inherit" ? current.policy?.returnEnabled ?? true : current.returnPreference === "on"
+export function returnEnabled(current: Pick<Inspection, "policy" | "effectiveReturnPreference">) {
+  return current.effectiveReturnPreference === "inherit"
+    ? current.policy?.returnEnabled ?? true
+    : current.effectiveReturnPreference === "on"
 }
 
 function status(sessionID: SessionID, current: Inspection | undefined, returnReady = false): AutoSwitchSchema.Status {
@@ -389,9 +397,10 @@ export const settle = Effect.fnUntraced(function* (
   sessions: Session.Interface,
   claim: AutoSwitchSchema.Episode,
   failed: boolean,
+  options?: SessionV1.PromptOptions,
 ) {
   for (let retry = 0; retry < 3; retry++) {
-    const current = yield* inspect(sessions, claim.sessionId)
+    const current = yield* inspect(sessions, claim.sessionId, options)
     const episode = current?.episode
     if (!current || episode?.state !== "claimed" || episode.at !== claim.at) return
     if (
@@ -410,8 +419,9 @@ export const settle = Effect.fnUntraced(function* (
 export const finishBoundary = Effect.fnUntraced(function* (
   sessions: Session.Interface,
   active: AutoSwitchSchema.Episode,
+  options?: SessionV1.PromptOptions,
 ) {
-  const current = yield* inspect(sessions, active.sessionId)
+  const current = yield* inspect(sessions, active.sessionId, options)
   if (!current?.episode?.returnPending || current.episode.at !== active.at) return
   yield* save(sessions, current, { episode: { ...current.episode, state: "returned", returnPending: false } })
 })
