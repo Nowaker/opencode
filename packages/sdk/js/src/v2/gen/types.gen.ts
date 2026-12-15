@@ -2923,6 +2923,13 @@ export type ServiceUnavailableError = {
   service?: string
 }
 
+export type SessionRuntime = {
+  /**
+   * Milliseconds the session has spent working, over every turn
+   */
+  ms: number
+}
+
 export type ExecutionHomeElsewhereError = {
   code: "execution-home-elsewhere"
   sessionId: string
@@ -10883,6 +10890,40 @@ export type SessionTodoResponses = {
 }
 
 export type SessionTodoResponse = SessionTodoResponses[keyof SessionTodoResponses]
+
+export type SessionRuntimeData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/runtime"
+}
+
+export type SessionRuntimeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionRuntimeError = SessionRuntimeErrors[keyof SessionRuntimeErrors]
+
+export type SessionRuntimeResponses = {
+  /**
+   * Session runtime
+   */
+  200: SessionRuntime
+}
+
+export type SessionRuntimeResponse = SessionRuntimeResponses[keyof SessionRuntimeResponses]
 
 export type SessionDiffData = {
   body?: never

@@ -244,6 +244,8 @@ import type {
   SessionPromptResponses,
   SessionRevertErrors,
   SessionRevertResponses,
+  SessionRuntimeErrors,
+  SessionRuntimeResponses,
   SessionSendNowErrors,
   SessionSendNowResponses,
   SessionShareErrors,
@@ -4105,6 +4107,38 @@ export class Session2 extends HeyApiClient {
     )
     return (options?.client ?? this.client).get<SessionTodoResponses, SessionTodoErrors, ThrowOnError>({
       url: "/session/{sessionID}/todo",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get session runtime
+   *
+   * How long the session has worked over every turn, from each prompt to its last step's end, counting a running turn up to now.
+   */
+  public runtime<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionRuntimeResponses, SessionRuntimeErrors, ThrowOnError>({
+      url: "/session/{sessionID}/runtime",
       ...options,
       ...params,
     })
