@@ -67,6 +67,7 @@ export function createPromptControl(
       generation, revision: handoff?.revision ?? 0, ready: reason === "ready", reason, sessionID: flags.sessionID,
       mode: current?.mode ?? "normal", input: current?.input ?? "", parts: current?.parts ?? [],
       ...(current?.draftID === undefined ? {} : { draftID: current.draftID }),
+      ...(current?.promptOptions === undefined ? {} : { promptOptions: structuredClone(current.promptOptions) }),
       caret: handoff?.caret?.() ?? null,
     }
   }

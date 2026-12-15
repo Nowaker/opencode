@@ -19,8 +19,8 @@ function measure(frame: string) {
     rows,
     logo: logo === -1 ? undefined : logo - 1,
     prompt: bars[0],
-    // The bar runs down the padding, the text, the padding and the agent/model row.
-    textRows: bars.length - 3,
+    // The bar runs down the padding, the text, the padding, the agent/model row and the prompt-options row.
+    textRows: bars.length - 4,
     // The frame's bottom edge spans the prompt's width.
     width: (() => {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
@@ -76,6 +76,7 @@ function instantInput(options: Options): InstantFrame.Input {
     entry: { branch: "main", at: 0 },
     tips: config.home?.tips,
     shortcuts: { agents: "tab", commands: "ctrl+p" },
+    optionsKey: "ctrl+o",
     cwd: directory,
     home: "/nonexistent",
     version: "local",
@@ -94,7 +95,7 @@ describe("home screen layout", () => {
     const screen = await home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999 } } })
     expect(screen.logo).toBe(1)
     expect(screen.status).toBe(screen.footer - 2)
-    expect(screen.textRows).toBe(16)
+    expect(screen.textRows).toBe(15)
   }, 30_000)
 
   test("a small terminal keeps the prompt on screen at its default height", async () => {
@@ -107,8 +108,8 @@ describe("home screen layout", () => {
   test("on a terminal too short for the logo and a row to type in, the logo gives way", async () => {
     const screen = await home({ width: 60, height: 12, lines: 3, config: { home: { tips: false } } })
     expect(screen.logo).toBeUndefined()
-    // 9 rows above the footer less the padding and 5 rows around the text.
-    expect(screen.textRows).toBe(3)
+    // 9 rows above the footer less the padding and 6 rows around the text.
+    expect(screen.textRows).toBe(2)
     expect(screen.status).toBe(screen.footer - 2)
   }, 30_000)
 
@@ -203,17 +204,17 @@ describe("home screen layout", () => {
   test("min_height starts the prompt taller, and percentages size it from the room it has", async () => {
     const start = await home({ width: 100, height: 30, config: { prompt: { min_height: 5 } } })
     expect(start.textRows).toBe(5)
-    // 27 rows above the footer: the logo and the row above it, the padding and 5 rows around the text leave 16.
+    // 27 rows above the footer: the logo and the row above it, the padding and 6 rows around the text leave 15.
     const percent = await home({
       width: 100,
       height: 30,
       lines: 40,
       config: { prompt: { min_height: "25%", max_height: "50%", max_width: "50%" } },
     })
-    expect(percent.textRows).toBe(8)
+    expect(percent.textRows).toBe(7)
     expect(percent.width).toBe(48)
     const empty = await home({ width: 100, height: 30, config: { prompt: { min_height: "25%" } } })
-    expect(empty.textRows).toBe(4)
+    expect(empty.textRows).toBe(3)
   }, 60_000)
 
   const cases: Options[] = [

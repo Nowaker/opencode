@@ -27,7 +27,7 @@ import {
 } from "@opentui/keymap/extras"
 import type { JSX, SolidPlugin } from "@opentui/solid"
 import type { Config as PluginConfig, PluginOptions } from "./index.js"
-import type { TuiComposerApi, TuiComposerCaret } from "./tui-prompt.js"
+import type { TuiComposerApi, TuiComposerCaret, TuiPromptOptions } from "./tui-prompt.js"
 export type {
   TuiComposerAdmissionGuard,
   TuiComposerAdmissionPart,
@@ -54,6 +54,7 @@ export type {
   TuiComposerTypingEvent,
   TuiComposerTypingSubmit,
   TuiComposerTypingObserver,
+  TuiPromptOptions,
 } from "./tui-prompt.js"
 
 export type { CliRenderer, KeyEvent, Renderable, SlotMode } from "@opentui/core"
@@ -213,6 +214,8 @@ export type TuiPromptInfo = {
   draftID?: string
   input: string
   mode?: "normal" | "shell"
+  /** The prompt-options control's choices; omitted by `set()`, the control keeps its choices. */
+  promptOptions?: TuiPromptOptions
   parts: (
     | Omit<FilePart, "id" | "messageID" | "sessionID">
     | Omit<AgentPart, "id" | "messageID" | "sessionID">

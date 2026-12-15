@@ -35,6 +35,8 @@ export type Input = {
   // Whether the home screen shows a tip (TuiLayout.homeTipsShown); shown when unset.
   tips?: boolean
   shortcuts: { agents: string; commands: string }
+  // The prompt_options key, shown in the collapsed "Priority and auto-switch" row.
+  optionsKey: string
   cwd: string
   home: string
   version: string
@@ -265,7 +267,8 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   const contentX = prompt.x + P.borderWidth
   const contentWidth = prompt.width - P.borderWidth
   const metaY = prompt.y + P.paddingTop + prompt.textRows + P.metaPaddingTop
-  for (let y = prompt.y; y <= metaY; y++) {
+  const optionsY = metaY + P.optionsRows
+  for (let y = prompt.y; y <= optionsY; y++) {
     c.put(prompt.x, y, "┃", { fg: border })
     c.fill(contentX, y, contentWidth, element)
   }
@@ -309,7 +312,14 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
-  const bottomY = metaY + 1
+  // Clipped at the prompt's right padding, as the TUI's row is.
+  const optionsRoom = Math.max(0, contentX + contentWidth - P.paddingX - prompt.textX)
+  const optionsLabel = "▸ Priority and auto-switch".slice(0, optionsRoom)
+  const optionsHint = ` (advanced · ${input.optionsKey})`.slice(0, optionsRoom - optionsLabel.length)
+  const optionsEnd = c.put(prompt.textX, optionsY, optionsLabel, { fg: text, bg: element })
+  c.target(prompt.textX, optionsY, c.put(optionsEnd, optionsY, optionsHint, { fg: muted, bg: element }), "prompt.options")
+
+  const bottomY = optionsY + 1
   c.put(prompt.x, bottomY, element ? "╹" : " ", { fg: border })
   for (let x = contentX; x < contentX + contentWidth; x++) c.put(x, bottomY, element ? "▀" : " ", { fg: element })
 
