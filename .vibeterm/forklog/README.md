@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A held SQLite writer no longer ends a run or strands its queued prompts](./features/2026-12-14-cleanup-lock-timeout.md)
 - [A session's next-turn override runs the next prompt once on another profile](./features/2026-12-19-next-turn-override.md)
 - [A whole test suite waits on the user's own machine while they use it](./features/2026-12-19-test-preload-user-machine-wait.md)
 - [Plugin tool args are decoded through their Zod schema](./features/2026-12-19-plugin-tool-args-decode.md)
