@@ -201,7 +201,14 @@ function createCompactionMarker(sessionID: SessionID) {
 function createMessageAt(
   sessionID: SessionID,
   created: number,
-  input: { text?: string; synthetic?: boolean; compaction?: boolean; variant?: string; promptOrigin?: SessionV1.PromptOrigin },
+  input: {
+    text?: string
+    synthetic?: boolean
+    compaction?: boolean
+    variant?: string
+    promptOrigin?: SessionV1.PromptOrigin
+    promptOptions?: SessionV1.PromptOptions
+  },
 ) {
   return SessionNs.Service.use((ssn) =>
     Effect.gen(function* () {
@@ -212,6 +219,7 @@ function createMessageAt(
         agent: "build",
         model: { ...ref, variant: input.variant },
         promptOrigin: input.promptOrigin,
+        ...(input.promptOptions === undefined ? {} : { promptOptions: input.promptOptions }),
         time: { created },
       })
       yield* ssn.updatePart(
@@ -1331,7 +1339,13 @@ describe("session.compaction.process", () => {
       const test = yield* TestInstance
       const ssn = yield* SessionNs.Service
       const session = yield* ssn.create({})
-      const turn = yield* createMessageAt(session.id, 1_000, { text: "working turn", variant: "high", promptOrigin: origin })
+      const promptOptions = { priority: "P0", autoSwitch: "off" } as const
+      const turn = yield* createMessageAt(session.id, 1_000, {
+        text: "working turn",
+        variant: "high",
+        promptOrigin: origin,
+        promptOptions,
+      })
       yield* createInterruptedStep(session.id, turn.id, test.directory, 2_000)
       const compact = yield* createMessageAt(session.id, 3_000, { compaction: true })
 
@@ -1348,6 +1362,7 @@ describe("session.compaction.process", () => {
       expect(result).toBe("continue")
       expect(last?.info.role === "user" ? last.info.model.variant : undefined).toBe("high")
       expect(last?.info.role === "user" ? last.info.promptOrigin : undefined).toEqual(origin)
+      expect(last?.info.role === "user" ? last.info.promptOptions : undefined).toEqual(promptOptions)
       expect(last?.parts[0]).toMatchObject({ type: "text", synthetic: true, metadata: { compaction_continue: true } })
     }).pipe(withCompaction()),
   )
@@ -1404,6 +1419,7 @@ describe("session.compaction.process", () => {
       const session = yield* ssn.create({})
       yield* createUserMessage(session.id, "root")
       const replay = yield* createUserMessage(session.id, "image", origin)
+      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" } })
       yield* ssn.updatePart({
         id: PartID.ascending(),
         messageID: replay.id,
@@ -1429,6 +1445,7 @@ describe("session.compaction.process", () => {
       expect(result).toBe("continue")
       expect(last?.info.role).toBe("user")
       expect(last?.info.role === "user" ? last.info.promptOrigin : undefined).toEqual(origin)
+      expect(last?.info.role === "user" ? last.info.promptOptions : undefined).toEqual({ autoReturn: "on" })
       expect(last?.parts.some((part) => part.type === "file")).toBe(false)
       expect(
         last?.parts.some((part) => part.type === "text" && part.text.includes("Attached image/png: cat.png")),
