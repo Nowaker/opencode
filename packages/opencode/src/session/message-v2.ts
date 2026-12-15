@@ -171,6 +171,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     role: "user" as const,
     vibeterm: d.vibeterm,
     promptOrigin,
+    ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
     time: d.time,
     format: d.format,
     summary: d.summary,

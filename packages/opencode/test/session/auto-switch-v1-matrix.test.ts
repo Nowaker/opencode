@@ -63,6 +63,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly pinnedProfile?: string
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
+  readonly observePreference?: (preference: string, returnPreference: string) => void
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
   const anthropic = fixtureOptions.routes?.target ?? claude
@@ -109,13 +110,16 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   const submit = (input: SessionPrompt.PromptInput) => prompts.prompt(input).pipe(
     Effect.provideService(MatrixConfig, config),
     Effect.provideService(AutoSwitch.Owner, () => session.id),
-    Effect.provideService(AutoSwitch.Policy, ({ source }) => ({
-      enabled: true,
-      reason: "default-on",
-      policyRevision: "matrix",
-      alternates: source?.providerID === anthropic.providerID ? [openai] : [anthropic],
-      returnEnabled: true,
-    })),
+    Effect.provideService(AutoSwitch.Policy, ({ source, preference, returnPreference }) => {
+      fixtureOptions.observePreference?.(preference, returnPreference)
+      return {
+        enabled: true,
+        reason: "default-on",
+        policyRevision: "matrix",
+        alternates: source?.providerID === anthropic.providerID ? [openai] : [anthropic],
+        returnEnabled: true,
+      }
+    }),
     Effect.provideService(MeridianRouting.Trust, {
       claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
       chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
@@ -126,6 +130,32 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
 
 function submission(sessionID: SessionID, model: Route, text: string) {
   return { sessionID, messageID: MessageID.ascending(), model, agent: model.agent, variant: model.variant, parts: [{ type: "text", text }] } satisfies SessionPrompt.PromptInput
+}
+
+for (const choice of ["on", "inherit"] as const) {
+  it.instance(`uses a per-turn ${choice} instead of saved off, then restores the saved policy input`, () => Effect.gen(function* () {
+    const observed: string[][] = []
+    const ctx = yield* setup({ observePreference: (preference, autoReturn) => observed.push([preference, autoReturn]) })
+    expect(yield* ctx.sessions.updateAutoSwitch({
+      sessionID: ctx.sessionID, revision: 0, preference: "off", returnPreference: "off", episode: undefined,
+      current: () => Effect.succeed(true),
+    })).toBeTruthy()
+    ctx.fixture.enqueue("openai", "First answer", "Second answer")
+    const input = submission(ctx.sessionID, gpt, "First prompt")
+    const promptOptions = { autoSwitch: choice, autoReturn: choice, priority: "P2" } as const
+    const result = yield* ctx.submit({ ...input, promptOptions })
+    expectAnswer(result, gpt, input.messageID, "First answer")
+    expect(observed.length).toBeGreaterThan(0)
+    expect(observed).toEqual(observed.map(() => [choice, choice]))
+    const messages = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+    expect(messages.find(({ info }) => info.id === input.messageID)?.info).toMatchObject({ promptOptions })
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID))).toMatchObject({ preference: "off", returnPreference: "off" })
+    observed.length = 0
+    const next = submission(ctx.sessionID, gpt, "Second prompt")
+    expectAnswer(yield* ctx.submit(next), gpt, next.messageID, "Second answer")
+    expect(observed.length).toBeGreaterThan(0)
+    expect(observed).toEqual(observed.map(() => ["off", "off"]))
+  }))
 }
 
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {

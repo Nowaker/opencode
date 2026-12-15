@@ -256,6 +256,12 @@ export type PromptOrigin = {
   purpose: "subagent" | "helper" | "review"
 }
 
+export type PromptOptions = {
+  priority?: "now" | "P0" | "P1" | "P2" | "P3"
+  autoSwitch?: "inherit" | "on" | "off"
+  autoReturn?: "inherit" | "on" | "off"
+}
+
 export type OutputFormatText = {
   type: "text"
 }
@@ -280,6 +286,7 @@ export type UserMessage = {
   sessionID: string
   role: "user"
   promptOrigin?: PromptOrigin
+  promptOptions?: PromptOptions
   time: {
     created: number
   }
@@ -10971,6 +10978,7 @@ export type SessionPromptData = {
       [key: string]: boolean
     }
     format?: OutputFormat
+    promptOptions?: PromptOptions
     promptOrigin?: PromptOrigin
     system?: string
     variant?: string
@@ -11471,6 +11479,7 @@ export type SessionPromptAsyncData = {
       [key: string]: boolean
     }
     format?: OutputFormat
+    promptOptions?: PromptOptions
     promptOrigin?: PromptOrigin
     system?: string
     variant?: string

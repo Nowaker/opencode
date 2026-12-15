@@ -26,6 +26,7 @@ export {
   Part,
   PartID,
   PatchPart,
+  PromptOptions,
   PromptOrigin,
   PromptOriginVersion,
   Range,
