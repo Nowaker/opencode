@@ -165,6 +165,10 @@ export const Sidebar = Schema.Struct({
   }),
   mcp_summary: Schema.optional(SidebarMcpSummary),
   mcp_list: Schema.optional(SidebarMcpList),
+  mcp_access: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Grey the dot of an MCP server whose tools the session's agent and permissions deny, such as in a subagent started without MCP access, and read 'No access' in place of 'Connected' (default: false)",
+  }),
   todo_summary: Schema.optional(SidebarTodoSummary),
   todo_summary_style: Schema.optional(SidebarTodoSummaryStyle),
   todo_completed: Schema.optional(SidebarTodoCompleted),
@@ -734,7 +738,40 @@ export const Prompt = Schema.Struct({
     description:
       "How many steps of prompt edits input_undo can take back (default: 500). Typing is grouped by word, and a paste, a line delete or a submit is one step",
   }),
+  runtime: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Show how long the session has worked, such as '1m 28s total', before its context and cost below the prompt",
+      "(default: false). It counts every turn from its prompt to its last step, ticks while a turn runs,",
+      "and leaves out the time the session sat idle between turns",
+    ].join(" "),
+  }),
+  state_badge: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Below the prompt of an idle session, show a FINISHED badge when its last turn completed or IDLE when it",
+      "was interrupted, failed or never ran, in place of the project path, which the sidebar also shows (default: false)",
+    ].join(" "),
+  }),
 }).annotate({ description: "Prompt settings" })
+
+export const Subagent = Schema.Struct({
+  prompt: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Give a subagent's screen the session prompt, to send it prompts, switch its agent or model and interrupt it,",
+      "in place of its header row: its context, cost and parent/previous/next shortcuts then show below the prompt,",
+      "and 'Subagent 1 of 3' before its agent (default: false)",
+    ].join(" "),
+  }),
+  sidebar: Schema.optional(Schema.Boolean).annotate({
+    description: "Show the session sidebar on a subagent's screen as on its parent's (default: false)",
+  }),
+  order: Schema.optional(Schema.Literals(["created", "activity"])).annotate({
+    description: [
+      "The order the subagent previous/next keys walk a parent's subagents in: 'created' (default), newest first;",
+      "'activity' the running ones first, oldest to newest, then the finished ones by last activity, most recent",
+      "first. Under 'activity' the first-subagent key opens the newest running one",
+    ].join(" "),
+  }),
+}).annotate({ description: "Subagent screen settings" })
 
 export const Input = Schema.Struct({
   line_discard: Schema.optional(Schema.Literals(["bash", "zsh"])).annotate({
@@ -791,6 +828,7 @@ export const Info = Schema.Struct({
   leader_timeout: Schema.optional(LeaderTimeout),
   attention: Schema.optional(Attention),
   prompt: Schema.optional(Prompt),
+  subagent: Schema.optional(Subagent),
   input: Schema.optional(Input),
   home: Schema.optional(Home),
   startup: Schema.optional(Startup),

@@ -85,6 +85,7 @@ import {
   toggleSidebarTitlePin,
 } from "./sidebar"
 import { SubagentFooter } from "./subagent-footer.tsx"
+import { subagentEntry, subagentOrder } from "./subagent"
 import { detectFiletype, filetype } from "../../util/filetype"
 import { highlightCached } from "../../util/highlight-cache"
 import { forgivingMarkdown, TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
@@ -336,6 +337,15 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       .filter((x) => x.parentID === parentID || x.id === parentID)
       .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   })
+  const subagentOrdering = () => tuiConfig.subagent?.order ?? "created"
+  const subagents = createMemo(() =>
+    subagentOrder(sync.data.session, session()?.parentID ?? route.sessionID, sync.data.session_status, subagentOrdering()),
+  )
+  const subagentPosition = createMemo(() => ({
+    index: subagents().findIndex((x) => x.id === route.sessionID) + 1,
+    total: subagents().length,
+  }))
+  const subagentPrompt = () => tuiConfig.subagent?.prompt ?? false
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
   const messagesBeforeRevert = () => {
     const messageID = session()?.revert?.messageID
@@ -364,7 +374,9 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     if (session()?.parentID) return []
     return children().flatMap((x) => sync.data.question[x.id] ?? [])
   })
-  const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
+  const visible = createMemo(
+    () => (!session()?.parentID || subagentPrompt()) && permissions().length === 0 && questions().length === 0,
+  )
   const [columnHeight, setColumnHeight] = createSignal<number>()
   const promptSpace = createMemo(() => {
     const height = columnHeight()
@@ -439,7 +451,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       width: dimensions().width,
       sidebar: sidebar(),
       open: sidebarOpen(),
-      child: !!session()?.parentID,
+      child: !!session()?.parentID && !tuiConfig.subagent?.sidebar,
     }),
   )
   // Read without kv.signal: its in-memory default would be persisted by the next
@@ -751,20 +763,16 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
   }
 
   function moveFirstChild() {
-    if (children().length === 1) return
-    const next = children().find((x) => !!x.parentID)
+    const next = subagentEntry(subagents(), sync.data.session_status, subagentOrdering())
     if (next) enterChild(next.id)
   }
 
   function moveChild(direction: number) {
-    if (children().length === 1) return
-
-    const sessions = children().filter((x) => !!x.parentID)
-    let next = sessions.findIndex((x) => x.id === session()?.id) - direction
-
-    if (next >= sessions.length) next = 0
-    if (next < 0) next = sessions.length - 1
-    if (sessions[next]) enterChild(sessions[next].id)
+    const sessions = subagents()
+    if (sessions.length === 0) return
+    const next = sessions.findIndex((x) => x.id === session()?.id) + direction
+    const target = sessions.at(next >= sessions.length ? 0 : next < 0 ? -1 : next)
+    if (target) enterChild(target.id)
   }
 
   function childSessionHandler(func: () => void) {
@@ -1943,8 +1951,8 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                     directory={sync.session.get(questions()[0].sessionID)?.directory}
                   />
                 </Show>
-                <Show when={session()?.parentID}>
-                  <SubagentFooter />
+                <Show when={session()?.parentID && !subagentPrompt()}>
+                  <SubagentFooter {...subagentPosition()} />
                 </Show>
                 <Show when={visible()}>
                   <pluginRuntime.Slot
@@ -1962,6 +1970,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                       disabled={disabled() || applyingRevert()}
                       onSubmit={onPromptSubmit}
                       sessionID={route.sessionID}
+                      subagent={session()?.parentID ? subagentPosition() : undefined}
                       space={promptSpace()}
                       right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
                     />

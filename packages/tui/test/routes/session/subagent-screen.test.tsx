@@ -1,0 +1,213 @@
+import { expect, setDefaultTimeout, test } from "bun:test"
+import { json } from "../../fixture/tui-sdk"
+import { wait, withPrompt, type PromptRig } from "../../fixture/prompt-app"
+import { directory } from "../../fixture/tui-sdk"
+import SidebarMcp from "../../../src/feature-plugins/sidebar/mcp"
+
+// The first test in the file also pays for starting the whole app.
+setDefaultTimeout(60_000)
+
+const parentID = "ses_prompt_app"
+const base = { projectID: "proj_test", directory, version: "0.0.0-test" }
+const older = {
+  ...base,
+  id: "ses_child_older",
+  slug: "ses_child_older",
+  parentID,
+  title: "Older task (@explore subagent)",
+  time: { created: 1_700_000_001_000, updated: 1_700_000_003_000 },
+}
+const newer = {
+  ...base,
+  id: "ses_child_newer",
+  slug: "ses_child_newer",
+  parentID,
+  title: "Newer task (@explore subagent)",
+  permission: [{ permission: "*", pattern: "*", action: "deny" }],
+  time: { created: 1_700_000_002_000, updated: 1_700_000_005_000 },
+}
+const children = [older, newer]
+
+// A finished turn: a prompt and the step that answered it.
+const turn = (sessionID: string) => [
+  {
+    info: { id: `msg_${sessionID}_1`, sessionID, role: "user", agent: "explore", time: { created: 1_700_000_001_000 } },
+    parts: [
+      { id: `prt_${sessionID}_1`, sessionID, messageID: `msg_${sessionID}_1`, type: "text", text: "look around" },
+    ],
+  },
+  {
+    info: {
+      id: `msg_${sessionID}_2`,
+      sessionID,
+      role: "assistant",
+      parentID: `msg_${sessionID}_1`,
+      agent: "explore",
+      mode: "explore",
+      modelID: "model",
+      providerID: "test",
+      path: { cwd: directory, root: directory },
+      cost: 0,
+      tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1_700_000_001_100, completed: 1_700_000_089_100 },
+    },
+    parts: [
+      { id: `prt_${sessionID}_2`, sessionID, messageID: `msg_${sessionID}_2`, type: "text", text: "done looking" },
+    ],
+  },
+]
+
+function subagents(options: { runtime?: number; sent?: { sessionID: string; body: { agent?: string } }[] } = {}) {
+  return async (url: URL, request: Request) => {
+    if (url.pathname === "/session/status") return json({})
+    if (url.pathname === "/agent")
+      return json([
+        { name: "build", mode: "primary", permission: [], options: {}, hidden: false },
+        { name: "explore", mode: "subagent", permission: [], options: {}, hidden: false },
+      ])
+    if (url.pathname === "/mcp") return json({ github: { status: "connected" } })
+    if (url.pathname === "/config/providers")
+      return json({
+        providers: [
+          {
+            id: "test",
+            name: "Test",
+            source: "config",
+            env: [],
+            options: {},
+            models: {
+              model: { id: "model", name: "Model", providerID: "test", limit: { context: 100_000, output: 1_000 } },
+            },
+          },
+        ],
+        default: { test: "model" },
+      })
+    if (url.pathname.endsWith("/runtime")) return json({ ms: options.runtime ?? 88_000 })
+    for (const child of children) {
+      if (url.pathname === `/session/${child.id}`) return json(child)
+      if (url.pathname === `/session/${child.id}/message` && request.method === "POST") {
+        options.sent?.push({ sessionID: child.id, body: await request.clone().json() })
+        return json({})
+      }
+      if (url.pathname === `/session/${child.id}/message`) return json(turn(child.id))
+      if (url.pathname === `/session/${child.id}/todo` || url.pathname === `/session/${child.id}/diff`) return json([])
+    }
+    if (url.pathname === `/session/${parentID}/children`) return json(children)
+    if (url.pathname === "/session")
+      return json([
+        {
+          ...base,
+          id: parentID,
+          slug: parentID,
+          title: "Prompt app",
+          time: { created: 1_700_000_000_000, updated: 1_700_000_000_000 },
+        },
+        ...children,
+      ])
+  }
+}
+
+// Opens a session and renders until `what` shows, failing with the last frame when it never does.
+async function open(rig: PromptRig, sessionID: string, what: (frame: string) => boolean) {
+  rig.api.route.navigate("session", { sessionID })
+  const frames = { last: "" }
+  await wait(() => {
+    void rig.settle().then((frame) => (frames.last = frame))
+    return what(frames.last)
+  }).catch((error) => {
+    throw new Error(`${error.message}; last frame:\n${frames.last}`)
+  })
+  return rig.settle()
+}
+
+const line = (frame: string, text: string) => frame.split("\n").find((row) => row.includes(text)) ?? ""
+
+test("by default a subagent keeps opencode's header row, without a prompt or sidebar", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, newer.id, (frame) => frame.includes("done looking"))
+      expect(frame).toMatch(/Explore \(2 of 2\)/)
+      expect(frame).toContain("Parent")
+      expect(frame).not.toContain("Subagent 2 of 2")
+      expect(frame).not.toContain("Newer task (@explore subagent)")
+    },
+    { width: 160, fetch: subagents() },
+  )
+})
+
+test("subagent.prompt gives the subagent the session prompt in place of its header row", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes("Subagent 1 of 2"))
+      expect(line(frame, "Subagent 1 of 2")).toMatch(/Subagent 1 of 2 · Explore · Model/)
+      expect(frame).not.toContain("Parent ")
+      const status = line(frame, "commands")
+      expect(status).toMatch(/1\.2K \(\S+\)? *.*parent .*prev .*next .*commands/)
+      expect(rig.api.prompt.snapshot().ready).toBe(true)
+    },
+    { width: 160, fetch: subagents(), config: { subagent: { prompt: true } } },
+  )
+})
+
+test("a prompt sent from a subagent's screen goes to the subagent, under its own agent", async () => {
+  const sent: { sessionID: string; body: { agent?: string } }[] = []
+  await withPrompt(
+    async (rig) => {
+      await open(rig, older.id, (frame) => frame.includes("Subagent 1 of 2 · Explore"))
+      await rig.press("keep going")
+      await rig.press("\r")
+      await wait(() => sent.length > 0)
+      expect(sent[0]).toMatchObject({ sessionID: older.id, body: { agent: "explore" } })
+    },
+    { width: 160, fetch: subagents({ sent }), config: { subagent: { prompt: true } } },
+  )
+})
+
+test("subagent.order activity counts finished subagents by their last activity", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, newer.id, (frame) => frame.includes("Subagent "))
+      expect(frame).toContain("Subagent 1 of 2")
+    },
+    { width: 160, fetch: subagents(), config: { subagent: { prompt: true, order: "activity" } } },
+  )
+})
+
+test("prompt.runtime shows the session's total runtime before its context", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes("total"))
+      expect(line(frame, "total")).toMatch(/1m 28s total · 1\.2K/)
+    },
+    { width: 160, fetch: subagents(), config: { subagent: { prompt: true }, prompt: { runtime: true } } },
+  )
+})
+
+test("prompt.state_badge shows FINISHED in place of the project path once the last turn completed", async () => {
+  await withPrompt(
+    async (rig) => {
+      const frame = await open(rig, older.id, (frame) => frame.includes(" FINISHED "))
+      expect(line(frame, "FINISHED")).not.toContain(directory)
+    },
+    { width: 160, fetch: subagents(), config: { subagent: { prompt: true }, prompt: { state_badge: true } } },
+  )
+})
+
+test("subagent.sidebar shows the same sidebar, and sidebar.mcp_access greys a server the subagent may not use", async () => {
+  await withPrompt(
+    async (rig) => {
+      const denied = await open(rig, newer.id, (frame) => frame.includes("No access"))
+      expect(denied).toContain("Newer task (@explore subagent)")
+      expect(line(denied, "github")).toContain("No access")
+      const allowed = await open(rig, older.id, (frame) => frame.includes("Older task (@explore subagent)"))
+      expect(line(allowed, "github")).toContain("Connected")
+    },
+    {
+      width: 160,
+      height: 30,
+      fetch: subagents(),
+      plugins: [SidebarMcp],
+      config: { subagent: { prompt: true, sidebar: true }, sidebar: { mcp_access: true } },
+    },
+  )
+})

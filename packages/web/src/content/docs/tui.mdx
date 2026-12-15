@@ -669,6 +669,8 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
 - `prompt.paste_mode` - What pasting text does: `"direct"` (default) puts it in the prompt; `"dialog"` opens the paste dialog first. See [Paste dialog](#paste-dialog).
 - `prompt.undo_depth` - How many steps of prompt edits undo can take back. Defaults to `500`. See [Undo in the prompt](#undo-in-the-prompt).
+- `prompt.runtime`, `prompt.state_badge` - How long the session has worked, such as `1m 28s total`, before its context and cost below the prompt, and a **FINISHED** or **IDLE** badge in place of the project path once it is idle. Both default to `false`. See [Subagent screen](#subagent-screen).
+- `subagent.prompt`, `subagent.sidebar`, `subagent.order` - Give a subagent's screen the session prompt and sidebar, and the order its previous and next keys walk in. See [Subagent screen](#subagent-screen).
 - `prompt.history_scope` - Which prompts <kbd>up</kbd> and <kbd>down</kbd> recall in a session: `"global"` (default) or `"session"`. See [Prompt history](#prompt-history).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
 - `model_label` - How message footers and the prompt name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
@@ -680,6 +682,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `usage.cost_thresholds` - Dollar thresholds for the session cost in the sidebar and the prompt footer, colored the same way: above the first uses the warning color, above the last the error color. Unset by default, so cost stays muted. For example, `[5, 20]` shows the cost in the warning color above $5 and in the error color above $20.
 - `sidebar.mcp_summary` - Controls the summary next to the sidebar MCP heading. `"default"` shows `(N active, M errors)` while the list is collapsed; `"collapsed"` shows a colored status dot and count per status (connected, failed, needs client ID, needs auth, disabled) while collapsed; `"always"` shows those counts whether the list is collapsed or expanded; `"never"` shows no summary.
 - `sidebar.mcp_list` - Controls the MCP server rows in the session sidebar. `"descriptive"` (default) shows the status dot, the server name and its status text (`Connected`, `Disabled`, the failure reason, and so on); `"compact"` shows only the status dot and the server name, leaving the dot color to carry the status. `/status` still lists every server with its full status.
+- `sidebar.mcp_access` - Grey the dot of an MCP server whose tools the session's agent and permissions deny, and read `No access` in place of `Connected` (default: `false`). A subagent such as the built-in `explore`, which denies every tool but its own, shows each server this way.
 - `sidebar.todo_summary` - Shows todo counts after the sidebar Todo heading: `"never"` (default), `"collapsed"` (only while the list is collapsed; lists of two or fewer items never collapse), or `"always"`. `sidebar.todo_summary_style` picks the format: `"progress"` (default) is completed+in progress/total, e.g. `10+1/12`; `"icons"` is a count per status, e.g. `✓10 •1 ○1`.
 - `sidebar.todo_completed` - What the sidebar Todo section does once every item is completed: `"hide"` (default) removes it, `"collapsed"` keeps the heading and collapses the list (lists of two or fewer items never collapse), `"show"` keeps the list open.
 - `revert.files` - Whether `/undo`, its keybind and the first Revert action in [message actions](#message-actions) also revert the file changes the reverted messages made (default: `false`). The other choice is always one row down in message actions, or `/undo-messages` and `/undo-files`, which you can bind with `messages_undo_keep_files` and `messages_undo_with_files`.
@@ -1122,6 +1125,26 @@ Each also takes a percentage from `"1%"` to `"100%"`. A height percentage is of 
 - `tips` - Show a tip on the home screen. Defaults to `true`. Set here, it decides on every start, and the **Hide tips** / **Show tips** command lasts until OpenCode exits. Left unset, that command is remembered.
 - `prompt_min_height`, `prompt_max_height` - How tall the home screen prompt starts and how tall it grows, the same way `prompt.min_height` and `prompt.max_height` size the session prompt. Each defaults to its `prompt.*` counterpart, so set these to give the home screen a taller prompt than a session, such as `"prompt_min_height": "35%"`.
 - `prompt_position` - Where the prompt sits. `"middle"` (default) centers it. `"top"` puts it at the top, so it grows down as you type; `"bottom"` puts it on the footer, so it grows up. The logo stays directly above the prompt. The tip sits below the prompt, except with `"bottom"`, where it moves above the logo so nothing sits between the prompt and the footer.
+
+### Subagent screen
+
+By default a subagent's screen (<kbd>ctrl+x</kbd> <kbd>down</kbd>) shows its transcript under a header row with its context, cost and the parent, previous and next keys, and has no prompt or sidebar. These settings make it work like its parent's screen:
+
+```json title="tui.json"
+{
+  "subagent": { "prompt": true, "sidebar": true, "order": "activity" },
+  "prompt": { "runtime": true, "state_badge": true },
+  "sidebar": { "mcp_access": true }
+}
+```
+
+- `subagent.prompt` - The subagent gets the session prompt in place of its header row: you can send it prompts, switch its agent or model, and interrupt it with <kbd>esc</kbd>. The row under the prompt starts with `Subagent 1 of 3`, and its context, cost and parent, previous and next keys show below the prompt where the session's own do. Defaults to `false`.
+- `subagent.sidebar` - Show the session sidebar on a subagent's screen, the same sidebar as its parent's. Defaults to `false`.
+- `subagent.order` - The order the previous and next keys walk a parent's subagents in, and that `Subagent 1 of 3` counts. `"created"` (default) goes from oldest to newest, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest. `"activity"` puts the running subagents first, oldest to newest, then the finished ones, most recently active first, and <kbd>ctrl+x</kbd> <kbd>down</kbd> opens the newest running one, or the most recently active one when none runs.
+- `prompt.runtime` - Below the prompt, before the context and cost, how long the session has worked: `1m 28s total`. It counts each turn from its prompt to its last step and leaves out the time the session sat idle between turns, so a session prompted again goes on from its previous total. It ticks while a turn runs. Defaults to `false`.
+- `prompt.state_badge` - Once the session is idle, a badge below the prompt where the project path was, which the sidebar also shows: green **FINISHED** when its last turn completed, grey **IDLE** when it was interrupted, failed or never ran. While a turn runs, that place shows `esc interrupt` as before. Defaults to `false`.
+
+`prompt.runtime` and `prompt.state_badge` apply to every session screen, a subagent's and its parent's.
 
 ### Paste summary
 

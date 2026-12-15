@@ -4,13 +4,15 @@ import { onHeaderClick } from "./click"
 import { createMemo, For, Match, Show, Switch, createSignal, useContext } from "solid-js"
 import { useTuiConfig } from "../../config"
 import { LocalContext } from "../../context/local"
+import { SyncContext } from "../../context/sync"
 import { onClick } from "../../ui/click"
+import { mcpDenied } from "../../util/session"
 
 const id = "internal:sidebar-mcp"
 
 const statuses = ["connected", "failed", "needs_client_registration", "needs_auth", "disabled"] as const
 
-function View(props: { api: TuiPluginApi }) {
+function View(props: { api: TuiPluginApi; session_id: string }) {
   const [open, setOpen] = createSignal(true)
   const theme = () => props.api.theme.current
   const tuiConfig = useTuiConfig()
@@ -18,6 +20,21 @@ function View(props: { api: TuiPluginApi }) {
   // harness) still renders the list, without the toggle.
   const local = useContext(LocalContext)
   const pending = (name: string) => local?.mcp.pending() === name
+  // With sidebar.mcp_access, a server whose tools this session's agent and permissions deny shows grey.
+  const sync = useContext(SyncContext)
+  const rules = createMemo(() => {
+    if (!tuiConfig.sidebar?.mcp_access) return
+    const session = props.api.state.session.get(props.session_id)
+    const name =
+      props.api.state.session.messages(props.session_id).findLast((message) => message.role === "user")?.agent ??
+      session?.agent
+    const agent = sync?.data.agent.find((item) => item.name === name)
+    return [...(agent?.permission ?? []), ...(session?.permission ?? [])]
+  })
+  const denied = (name: string) => {
+    const ruleset = rules()
+    return ruleset !== undefined && mcpDenied(name, ruleset)
+  }
   const summary = () => tuiConfig.sidebar?.mcp_summary ?? "default"
   const compact = () => tuiConfig.sidebar?.mcp_list === "compact"
   const list = createMemo(() => props.api.state.mcp())
@@ -81,7 +98,7 @@ function View(props: { api: TuiPluginApi }) {
                 <text
                   flexShrink={0}
                   style={{
-                    fg: pending(item.name) ? theme().textMuted : dot(item.status),
+                    fg: pending(item.name) || denied(item.name) ? theme().textMuted : dot(item.status),
                   }}
                 >
                   {pending(item.name) ? "⋯" : "•"}
@@ -92,6 +109,7 @@ function View(props: { api: TuiPluginApi }) {
                     {" "}
                     <span style={{ fg: theme().textMuted }}>
                       <Switch fallback={item.status}>
+                        <Match when={item.status === "connected" && denied(item.name)}>No access</Match>
                         <Match when={item.status === "connected"}>Connected</Match>
                         <Match when={item.status === "failed"}>
                           <i>{item.error}</i>
@@ -116,8 +134,8 @@ const tui: TuiPlugin = async (api) => {
   api.slots.register({
     order: 200,
     slots: {
-      sidebar_content() {
-        return <View api={api} />
+      sidebar_content(_ctx, props) {
+        return <View api={api} session_id={props.session_id} />
       },
     },
   })

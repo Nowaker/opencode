@@ -23,7 +23,7 @@ import path from "path"
 import { fileURLToPath } from "url"
 import { useLocal } from "../../context/local"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { tint, useTheme } from "../../context/theme"
+import { selectedForeground, tint, useTheme } from "../../context/theme"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { useClipboard } from "../../context/clipboard"
 import { Spinner } from "../spinner"
@@ -64,6 +64,8 @@ import type {
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
+import { secondTicker } from "../../util/ticker"
+import { sessionOutcome } from "../../util/session"
 import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
@@ -106,6 +108,8 @@ registerOpencodeSpinner()
 
 export type PromptProps = {
   sessionID?: string
+  // A subagent's place among its parent's subagents, shown before its agent with the parent/previous/next keys.
+  subagent?: { index: number; total: number }
   visible?: boolean
   disabled?: boolean
   onSubmit?: () => void
@@ -269,6 +273,9 @@ export function Prompt(props: PromptProps) {
   const keymap = useOpencodeKeymap()
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
+  const parentShortcut = useCommandShortcut("session.parent")
+  const previousShortcut = useCommandShortcut("session.child.previous")
+  const nextShortcut = useCommandShortcut("session.child.next")
   const renderer = useRenderer()
   const exit = useExit()
   const composerSeal = useComposerSeal()
@@ -420,6 +427,33 @@ export function Prompt(props: PromptProps) {
       colors: usageColors(theme, tuiConfig.usage, pct, cost),
     }
   })
+
+  // The server's total as of its reply, plus the time since while a turn runs.
+  const [runtimeRead, setRuntimeRead] = createSignal<{ sessionID: string; ms: number; at: number }>()
+  createEffect(
+    on(
+      () => [tuiConfig.prompt?.runtime && props.sessionID, status().type] as const,
+      ([sessionID]) => {
+        if (!sessionID) return setRuntimeRead(undefined)
+        void sdk.client.session.runtime({ sessionID }).then((result) => {
+          if (props.sessionID !== sessionID) return
+          setRuntimeRead(result.data ? { sessionID, ms: result.data.ms, at: Date.now() } : undefined)
+        })
+      },
+    ),
+  )
+  const runtime = createMemo(() => {
+    const read = runtimeRead()
+    if (!read || read.sessionID !== props.sessionID) return
+    const running = status().type === "idle" ? 0 : Math.max(0, secondTicker.watch() - read.at)
+    const text = formatDuration(Math.floor((read.ms + running) / 1000))
+    return text ? `${text} total` : undefined
+  })
+  const outcome = createMemo(() =>
+    props.sessionID && tuiConfig.prompt?.state_badge
+      ? sessionOutcome(sync.data.message[props.sessionID] ?? [])
+      : undefined,
+  )
 
   const [store, setStore] = createStore<{
     prompt: PromptInfo
@@ -2689,6 +2723,19 @@ export function Prompt(props: PromptProps) {
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
+                    <Show when={props.subagent}>
+                      {(subagent) => (
+                        <>
+                          <text fg={fadeColor(theme.text, agentMetaAlpha())}>
+                            Subagent{" "}
+                            <span style={{ fg: fadeColor(theme.textMuted, agentMetaAlpha()) }}>
+                              {subagent().index} of {subagent().total}
+                            </span>
+                          </text>
+                          <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>·</text>
+                        </>
+                      )}
+                    </Show>
                     <text
                       fg={fadeColor(highlight(), agentMetaAlpha())}
                       {...onClick(() => keymap.dispatchCommand("agent.list"))}
@@ -3005,6 +3052,20 @@ export function Prompt(props: PromptProps) {
                 <text fg={theme.accent}>(new working copy)</text>
               </box>
             </Match>
+            <Match when={!props.hint && outcome()}>
+              {(state) => {
+                const color = () => (state() === "finished" ? theme.success : theme.textMuted)
+                return (
+                  <box marginLeft={TuiLayout.Prompt.statusInset}>
+                    <text>
+                      <span style={{ bg: color(), fg: selectedForeground(theme, color()), bold: true }}>
+                        {state() === "finished" ? " FINISHED " : " IDLE "}
+                      </span>
+                    </text>
+                  </box>
+                )
+              }}
+            </Match>
             <Match when={true}>
               {props.hint ?? (
                 <Show when={props.sessionID} fallback={<text />}>
@@ -3046,6 +3107,7 @@ export function Prompt(props: PromptProps) {
                           wrapMode="none"
                           {...onClick(() => keymap.dispatchCommand("opencode.status"))}
                         >
+                          {runtime() ? `${runtime()} · ` : ""}
                           <span style={{ fg: item().colors.context }}>{item().context}</span>
                           {item().cost ? " · " : ""}
                           <span style={{ fg: item().colors.cost }}>{item().cost ?? ""}</span>
@@ -3053,11 +3115,23 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Match>
                     <Match when={true}>
+                      <Show when={runtime()}>{(text) => <text fg={theme.textMuted}>{text()}</text>}</Show>
                       <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("agent.cycle"))}>
                         {agentShortcut()} <span style={{ fg: theme.textMuted }}>agents</span>
                       </text>
                     </Match>
                   </Switch>
+                  <Show when={props.subagent}>
+                    <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("session.parent"))}>
+                      {parentShortcut()} <span style={{ fg: theme.textMuted }}>parent</span>
+                    </text>
+                    <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("session.child.previous"))}>
+                      {previousShortcut()} <span style={{ fg: theme.textMuted }}>prev</span>
+                    </text>
+                    <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("session.child.next"))}>
+                      {nextShortcut()} <span style={{ fg: theme.textMuted }}>next</span>
+                    </text>
+                  </Show>
                   <text fg={theme.text} {...onClick(() => keymap.dispatchCommand("command.palette.show"))}>
                     {paletteShortcut()} <span style={{ fg: theme.textMuted }}>commands</span>
                   </text>
