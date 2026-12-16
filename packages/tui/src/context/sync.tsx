@@ -406,17 +406,24 @@ export const {
           break
 
         case "session.deleted": {
-          for (const read of promptReads)
-            if (read.sessionID === event.properties.info.id) read.removed = true
-          const result = search(store.session, event.properties.info.id, (s) => s.id)
-          if (result.found) {
-            setStore(
-              "session",
-              produce((draft) => {
-                draft.splice(result.index, 1)
-              }),
-            )
-          }
+          const sessionID = event.properties.info.id
+          for (const read of promptReads) if (read.sessionID === sessionID) read.removed = true
+          fullSyncedSessions.delete(sessionID)
+          setStore(
+            produce((draft) => {
+              const result = search(draft.session, sessionID, (s) => s.id)
+              if (result.found) draft.session.splice(result.index, 1)
+              for (const message of draft.message[sessionID] ?? []) delete draft.part[message.id]
+              delete draft.message[sessionID]
+              delete draft.hidden[sessionID]
+              delete draft.history_error[sessionID]
+              delete draft.todo[sessionID]
+              delete draft.session_diff[sessionID]
+              delete draft.session_status[sessionID]
+              delete draft.permission[sessionID]
+              delete draft.question[sessionID]
+            }),
+          )
           break
         }
         case "session.updated": {
@@ -478,6 +485,12 @@ export const {
                 }),
               )
               if (hidden && index < hidden.head) setStore("hidden", event.properties.sessionID, "head", hidden.head - 1)
+              setStore(
+                "part",
+                produce((draft) => {
+                  delete draft[event.properties.messageID]
+                }),
+              )
             })
             break
           }
