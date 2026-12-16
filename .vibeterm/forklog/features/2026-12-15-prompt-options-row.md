@@ -2,7 +2,7 @@
 
 ## Identity
 
-- Status: active
+- Status: active; its inline expansion is superseded by [the advanced options modal](./2026-12-16-advanced-options-modal.md)
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/composer-lists-and-options`, on top of `per-turn-options` (`829eff0f75`, `ff4a1ac08c`, worker [`ses_d8872c791ffehsT555OVZ9EzO3`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8872c791ffehsT555OVZ9EzO3))
 - First local commit: `b71ecc5e78`

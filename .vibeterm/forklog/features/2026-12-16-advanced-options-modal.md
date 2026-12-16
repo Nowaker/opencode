@@ -1,0 +1,80 @@
+# The prompt's advanced options modal
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`)
+- First local commit: `337b619c7f`
+- Current local commit(s): `337b619c7f`
+- Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
+- Last checked against upstream: `006d837c50`
+- Supersedes: [Priority and auto-switch behind an advanced prompt row](./2026-12-15-prompt-options-row.md) (its inline expansion; the per-turn options it sends are unchanged)
+
+## Original request
+
+> ```
+> Auto-switch: On·Auto-return: On
+> ```
+> we need this, and other settings, behind advanced modal or something, because it will only keep increasing.
+>
+> options behind modal:
+>
+> - model auto-switch & auto-return - showing resolved system defaults, e.g. we do default on, except for coordinator tag
+> - default subtask model - showing the default - what sisyphus junior is set to in omo pins, here gpt 6.2 sol xhigh; ability to change
+> - default spawn model (showing "inherit - Sisyphus · anthropic/claude-opus-5-5" / "inherit - Heph . openai/sol) - because that's what we do, right? vtss results in inherited agent+model, or what?
+> - ...think of anything else?
+>
+> same thing needs to be passed to portal. currently, one icon opens two checkboxes for auto/switch and auto/return; that surface should get larger and contain the other ones too.
+
+(Damian, 2026-12-15 ~21:40Z, relayed verbatim by fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv).)
+
+## Goals
+
+- ctrl+o (`prompt_options`), `/prompt-options`, or a click on a one-line summary opens a modal instead of expanding rows inline.
+- **This prompt**: Priority, Auto-switch, Auto-return for the next prompt, sent as `promptOptions` as before.
+- **This session** (only in a session): rows from a TUI plugin's options source (`api.sessionOptions.register`), each with its value and where it comes from. Vibeterm's route plugin supplies saved auto-switch and auto-return (`Off · rule: [coordinator] title`), session priority (writable), subtask model (Sisyphus-Junior pin, category pins in a read-only view) and spawn model (`inherit · <agent> · <pin model variant>`). Without a source, the engine's own auto-switch state fills the auto-switch and auto-return rows, so stock opencode keeps the session toggles.
+- **New session** (home prompt): the rows a host lists for the session the prompt will start (subtask and spawn model).
+- The summary names only what differs from the defaults, the session's own changes after the prompt's: `▸ Advanced: P0 · auto-switch off · session priority low (ctrl+o)`. tui.json `prompt.options_summary` (`changed` default, `always`, `never`) decides when it shows; stock opencode with nothing changed draws no row, as upstream does.
+
+## Non-goals
+
+- The model rows are read-only: whether "ability to change" means a per-session override or a fleet pin is with the coordinator and Damian. A row's choices come from the host (`editable` and `choices` on `TuiSessionOptionRow`), so an editable picker needs no modal change.
+- The catalog, its resolver and vibeterm-api's `/vibeterm/session/{id}/options` live in opencode-tools (`_lib/session-options`, `68ca9e778`; route plugin source `3d35b6bc1`, `1ba363912`).
+- Vibeterm's loading screen paints its own summary (opencode-tools, `ses_d8872c791ffe`), with the same wording.
+
+## Rationale and constraints
+
+- A modal, not more inline rows: the list is expected to grow (Damian), and the prompt keeps one row at most.
+- The host's catalog row wins over the engine's own auto-switch row: it names the rule or default behind the value. Writes to auto-switch and auto-return still go through the engine route (`autoSwitch.set`).
+- Session rows are read when the session changes, when the modal opens, after a write and after an auto-switch revision change, never on a keypress; Vibeterm resolves them in a worker.
+- Session items in the summary say `session` first, so `session auto-switch off` never reads like the prompt's own `auto-switch off`.
+- The plugin runtime builds each plugin's API from an explicit field list, so `sessionOptions` is scoped there like `blocks`: unloading a plugin unregisters its source.
+- The modal uses the large dialog and truncates a value to the room its longest label leaves, so `Spawn model` never shrinks to `Spa`.
+- `TuiLayout.promptChromeRows` takes the summary's row count (0 or 1), so the instant frame and the TUI size the prompt alike with and without it.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
+
+## Verification
+
+- packages/tui: `test/component/prompt-options.test.ts` 8 pass; `test/routes/session/auto-switch.test.tsx` 9 pass (session toggles driven through the modal); `test/routes/home-layout.test.tsx`, `test/instant/session.test.ts`, `test/layout.test.ts` 50 pass (instant/TUI parity with and without the summary); whole package `bun test` 1212 pass, 1 skip, 0 fail.
+- packages/opencode: `test/cli/tui/plugin-lifecycle.test.ts` 5 pass (a plugin's options source reaches the host and is unregistered on unload).
+- `bun typecheck` clean in tui, plugin and opencode.
+- Real TUI from source (scratch XDG, `OPENCODE_DB=opencode-local.db`, scratch Vibeterm settings and data dirs, throwaway tmux socket, route plugin from opencode-tools `feat/session-options-tui`, `prompt.options_summary: "always"`), 110×34:
+  - Home: `▸ Advanced options (ctrl+o)`; ctrl+o shows This prompt (`P1 high · default`, `Inherit · On`, `Inherit · On`) and New session (`openai/gpt-6.2-sol xhigh · Sisyphus-Junior pin`, `inherit · build · fake/m1`). Choosing P0 shows `P0 urgent`; Escape leaves `▸ Advanced: P0 (ctrl+o)`; submitting stored `promptOptions` `{"priority":"P0"}` on the user message, and the summary reset.
+  - Session titled `[coordinator] demo`: This session shows `Auto-switch Off · rule: [coordinator] title`, `Auto-return On · default`, `Session priority Normal · default`, subtask and spawn rows. Choosing Low wrote `{"value":"low","source":"explicit","revision":1}` to the scratch session's metadata; the row reads `Low · this session` and the summary `▸ Advanced: session priority low (ctrl+o)`. The Subtask model row opens a read-only view listing the Junior pin and every category pin.
+  - Stock (no plugin, no `options_summary`): no summary row; ctrl+o shows This prompt and the engine's own `Auto-switch Off · by rule`, `Auto-return Off · default`.
+- A `MaxListenersExceededWarning` on `PromptTextareaRenderable` at startup appears on `feat/composer-lists-and-options` too, so it predates this feature.
+
+## Timeline
+
+- 2026-12-16 [`ses_d8364b730ffe2xuuSleKn2rg0g`](../sessions/2026-12-16-advanced-options-modal.md) - built on `feat/advanced-options-modal`, not merged into `dev-nowaker` or installed.
+
+## Current maintenance notes
+
+- Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated (`_lib/opencode-tui-knobs/defaults.ts` plus its Focus decision); until then the key is unknown to the catalog and nothing writes it.
+- The row keys and wire shape are opencode-tools `_lib/session-options` (`SessionOptionRow`); `TuiSessionOptionRow` mirrors it field for field.
