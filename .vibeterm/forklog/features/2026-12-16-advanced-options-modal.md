@@ -74,7 +74,13 @@
 
 - 2026-12-16 [`ses_d8364b730ffe2xuuSleKn2rg0g`](../sessions/2026-12-16-advanced-options-modal.md) - built on `feat/advanced-options-modal`, not merged into `dev-nowaker` or installed.
 
+## Follow-ups
+
+Candidate rows for **This session**, noted and not built yet (TUI-plumbing coordinator `ses_d887e9c9affebQndlW8hi6e2s4`, 2026-12-16): cybersec preservation per session (today a palette entry, `/cybersec`); delivery wake policy at the working-session cap (wake or wait for a slot; vibeterm-api already serves `/vibeterm/session/{id}/delivery-wake-policy`); the session's auto-approve; the compaction model. Each one is a catalog row in opencode-tools `_lib/session-options` and needs no modal change.
+
+The subtask and spawn model rows stay read-only until Damian answers what "ability to change" means; a per-session override is being built on opencode-tools `feat/session-model-override`, unlanded.
+
 ## Current maintenance notes
 
-- Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated (`_lib/opencode-tui-knobs/defaults.ts` plus its Focus decision); until then the key is unknown to the catalog and nothing writes it.
+- Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated: `ses_d8872c791ffehsT555OVZ9EzO3` adds it, with its Focus decision, in the same regeneration commit as `prompt.default_priority` (opencode-tools `feat/tui-default-priority`). Until then the key is unknown to the catalog and nothing writes it.
 - The row keys and wire shape are opencode-tools `_lib/session-options` (`SessionOptionRow`); `TuiSessionOptionRow` mirrors it field for field.
