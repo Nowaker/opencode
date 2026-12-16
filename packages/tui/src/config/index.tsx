@@ -748,8 +748,16 @@ export const Prompt = Schema.Struct({
   }),
   default_priority: Schema.optional(Schema.Literals(["P0", "P1", "P2", "P3"])).annotate({
     description: [
-      "The priority a prompt starts with in the prompt's 'Priority and auto-switch' control (default: 'P1').",
+      "The priority a prompt starts with in the prompt's advanced options (default: 'P1').",
       "Vibeterm sets it from its prompts.defaultPriority setting",
+    ].join(" "),
+  }),
+  options_summary: Schema.optional(Schema.Literals(["always", "changed", "never"])).annotate({
+    description: [
+      "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
+      "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
+      "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
+      "Vibeterm sets 'always'",
     ].join(" "),
   }),
 }).annotate({ description: "Prompt settings" })

@@ -83,14 +83,13 @@ describe("instant session", () => {
     expect(session.input(bytes("\x03"))).toBe("quit")
   })
 
-  test("a click on the agent, model, prompt options, hints or session title queues the command the TUI runs for it", () => {
+  test("a click on the agent, model, hints or session title queues the command the TUI runs for it", () => {
     const click = (x: number, y: number) => `\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`
     const home = create()
     const frame = home.compute(120, 40)
     expect(frame.targets.map((target) => target.command)).toEqual([
       "agent.list",
       "model.list",
-      "prompt.options",
       "agent.cycle",
       "command.palette.show",
     ])
@@ -111,6 +110,17 @@ describe("instant session", () => {
     const title = session.compute(160, 40).targets.find((target) => target.command === "session.rename")!
     session.input(bytes(click(title.x, title.y)))
     expect(session.action).toBe("session.rename")
+  })
+
+  test("prompt.options_summary always paints the advanced options summary, and a click on it opens the options", () => {
+    const init = create().init
+    const always = InstantSession.create({ ...init, config: { ...init.config, optionsSummary: "always" } })
+    const frame = always.compute(120, 40)
+    const target = frame.targets.find((item) => item.command === "prompt.options")!
+    const row = frame.grid[target.y].map((cell) => cell.ch).join("")
+    expect(row).toContain("▸ Advanced options (ctrl+o)")
+    always.input(bytes(`\x1b[<0;${target.x + 1};${target.y + 1}M\x1b[<0;${target.x + 1};${target.y + 1}m`))
+    expect(always.action).toBe("prompt.options")
   })
 
   test("a press dragged off its cell queues nothing", () => {

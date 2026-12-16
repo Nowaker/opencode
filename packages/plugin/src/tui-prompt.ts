@@ -49,7 +49,7 @@ export type TuiComposerCaret = {
 }
 
 /**
- * One prompt's own priority, auto-switch and auto-return, chosen in the composer's "Priority and auto-switch" control
+ * One prompt's own priority, auto-switch and auto-return, chosen in the prompt's advanced options
  * (Vibeterm's per-prompt options). `autoSwitch` and `autoReturn` apply to that prompt's turn only: `inherit` follows the
  * session rules and defaults, absent follows the session's saved choice. `priority` is carried for Vibeterm; opencode
  * does not act on it.

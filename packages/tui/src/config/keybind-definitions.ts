@@ -165,7 +165,7 @@ export const Definitions = {
   prompt_stash: keybind("none", "Stash prompt"),
   prompt_stash_pop: keybind("none", "Pop stashed prompt"),
   prompt_stash_list: keybind("none", "List stashed prompts"),
-  prompt_options: keybind("ctrl+o", "Show or hide the prompt's priority and auto-switch options"),
+  prompt_options: keybind("ctrl+o", "Open the prompt's advanced options"),
   prompt_indent: keybind("tab", "In the prompt: nest an empty list item, or indent the selected lines"),
   prompt_outdent: keybind("shift+tab", "In the prompt: unindent an indented line, or the selected lines"),
   workspace_set: keybind("none", "Set workspace"),

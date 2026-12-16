@@ -25,6 +25,8 @@ export type Settings = {
   homePromptPosition?: TuiLayout.PromptPosition
   sidebarSessionId?: boolean
   keybinds: Record<string, unknown>
+  // prompt.options_summary: whether the prompt shows its advanced options summary; unset is "changed".
+  optionsSummary?: "always" | "changed" | "never"
   lineDiscard?: LineDiscard
   mouse: boolean
   cursor?: { style: "block" | "underline" | "line" | "default"; blinking: boolean }
@@ -97,6 +99,8 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
     sidebarSessionId:
       isRecord(raw.sidebar) && typeof raw.sidebar.session_id === "boolean" ? raw.sidebar.session_id : undefined,
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
+    optionsSummary:
+      prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,
     lineDiscard: isRecord(raw.input) && raw.input.line_discard === "zsh" ? "zsh" : undefined,
     mouse: raw.mouse !== false && disableMouse !== "1" && disableMouse !== "true",
     cursor: cursor
