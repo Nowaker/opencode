@@ -92,6 +92,7 @@ Session [`ses_e19b13eecffe6sjiKlzQOQXiNl`](../sessions/2026-11-16-park-no-routab
 
 ## Timeline
 
+- 2026-12-17 [Bind the switch to the managed Meridian data route](../sessions/2026-12-17-meridian-route-trust.md): `70670dfde3` accepts the exact canonical proxy route, supports a separate GPT instance, and preserves the same Claude routing preference with telemetry off. Isolated runtime verified; host pickup is separate.
 - 2026-12-11 [Fence inherited pauses and their notices](../sessions/2026-12-11-pause-child-fence.md): a provider refusal parks only descendants with active runs, including active grandchildren behind idle parents. An explicit pause still fences the whole tree.
 - 2026-12-10 [Pause reasons as sentences](../sessions/2026-12-10-pause-reason-sentences.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): Damian could not tell what a bare reason meant in the paused footer; `e498e21af2` makes every engine-written reason say who paused and why. Needs opencode-tools `5e7d075`, whose readers find Meridian's prefix anywhere in the reason.
 - 2026-12-09 [Slim refusal record](../sessions/2026-12-09-pause-orphans-slim-refusal.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): `e1590604d9`; only `error.code` and `error.model` have readers (fork `liftedByRoute`, opencode-tools `delivery-inbox/v1-parked-start.ts`, `session-pause/record.ts`).
