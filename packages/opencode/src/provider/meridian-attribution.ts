@@ -85,14 +85,8 @@ export function wrapFetch(
 
     const headers = new Headers(init?.headers ?? request?.headers)
     const claude = url.pathname.endsWith("/messages")
-    const applyPreservation = preservation !== undefined && claude &&
-      !headers.has("x-meridian-profile") && !headers.has("x-meridian-require")
-    if (!attribution && !applyPreservation) return fetch(input, init)
-    if (applyPreservation) {
-      const header = "x-meridian-cybersec-preservation"
-      if (preservation === "inherit") headers.delete(header)
-      else headers.set(header, preservation)
-    }
+    const preserved = claude && setPreservation(headers, preservation)
+    if (!attribution && !preserved) return fetch(input, init)
     if (attribution) {
       headers.set("x-meridian-client", `${attribution.client}/${attribution.version}`)
       headers.set("x-meridian-purpose", attribution.purpose)
@@ -113,7 +107,15 @@ export function wrapFetch(
   }
 }
 
-function directCleartext(url: URL, init: RequestInit | undefined) {
+export function setPreservation(headers: Headers, preference?: PreservationPreference) {
+  if (preference === undefined || headers.has("x-meridian-profile") || headers.has("x-meridian-require")) return false
+  const header = "x-meridian-cybersec-preservation"
+  if (preference === "inherit") headers.delete(header)
+  else headers.set(header, preference)
+  return true
+}
+
+export function directCleartext(url: URL, init?: RequestInit) {
   if (init && "proxy" in init && init.proxy !== undefined) return false
   if (!httpProxyVariables.some((name) => process.env[name])) return true
 
