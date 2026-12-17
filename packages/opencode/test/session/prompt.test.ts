@@ -1153,6 +1153,60 @@ it.instance("static loop consumes queued replies across turns", () =>
   }),
 )
 
+const userOn = Effect.fn("test.userOn")(function* (sessionID: SessionID, text: string, model: typeof ref) {
+  const msg = yield* user(sessionID, text)
+  const session = yield* Session.Service
+  return yield* session.updateMessage({ ...msg, model })
+})
+
+const unservedModel = { providerID: ref.providerID, modelID: ModelV2.ID.make("unserved-model") }
+
+it.instance("a queued prompt on an unresolvable model fails visibly and the queue moves on", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Unresolvable queued prompt",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const unserved = yield* userOn(session.id, "continue", unservedModel)
+    const served = yield* user(session.id, "real work")
+    yield* llm.text("done")
+
+    const result = yield* prompt.loop({ sessionID: session.id })
+
+    expect(result.info.role === "assistant" ? result.info.parentID : undefined).toBe(served.id)
+    expect(result.parts.some((part) => part.type === "text" && part.text === "done")).toBe(true)
+    const failed = (yield* sessions.messages({ sessionID: session.id })).find(
+      (msg) => msg.info.role === "assistant" && msg.info.parentID === unserved.id,
+    )?.info
+    expect(failed?.role === "assistant" ? failed.finish : undefined).toBe("error")
+    expect(JSON.stringify(failed?.role === "assistant" ? failed.error : undefined)).toContain(
+      "Model not found: test/unserved-model",
+    )
+    expect(yield* llm.hits).toHaveLength(1)
+  }),
+)
+
+it.instance("a lone prompt on an unresolvable model ends the turn with its error instead of dying", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({ title: "Unresolvable lone prompt" })
+    const unserved = yield* userOn(session.id, "continue", unservedModel)
+
+    const result = yield* prompt.loop({ sessionID: session.id })
+    const again = yield* prompt.loop({ sessionID: session.id })
+
+    expect(result.info.role === "assistant" ? result.info.parentID : undefined).toBe(unserved.id)
+    expect(result.info.role === "assistant" ? result.info.finish : undefined).toBe("error")
+    expect(again.info.id).toBe(result.info.id)
+    expect(yield* llm.hits).toHaveLength(0)
+  }),
+)
+
 it.instance("loop continues when finish is tool-calls", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

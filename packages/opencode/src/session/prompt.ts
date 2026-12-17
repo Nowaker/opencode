@@ -165,6 +165,11 @@ function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   return part.state.status === "error" && part.state.metadata?.interrupted === true
 }
 
+function modelNotFound(err: Provider.ModelNotFoundError) {
+  const hint = err.suggestions?.length ? ` Did you mean: ${err.suggestions.join(", ")}?` : ""
+  return new NamedError.Unknown({ message: `Model not found: ${err.providerID}/${err.modelID}.${hint}` }).toObject()
+}
+
 function compareMessageTime(left: SessionV1.Info, right: SessionV1.Info) {
   return left.time.created - right.time.created || (left.id < right.id ? -1 : left.id === right.id ? 0 : 1)
 }
@@ -941,13 +946,7 @@ const layer = Layer.effect(
       if (Exit.isSuccess(exit)) return exit.value
       const err = Cause.squash(exit.cause)
       if (Provider.ModelNotFoundError.isInstance(err)) {
-        const hint = err.suggestions?.length ? ` Did you mean: ${err.suggestions.join(", ")}?` : ""
-        yield* events.publish(Session.Event.Error, {
-          sessionID,
-          error: new NamedError.Unknown({
-            message: `Model not found: ${err.providerID}/${err.modelID}.${hint}`,
-          }).toObject(),
-        })
+        yield* events.publish(Session.Event.Error, { sessionID, error: modelNotFound(err) })
       }
       return yield* Effect.die(err)
     })
@@ -2622,11 +2621,38 @@ const layer = Layer.effect(
             })
             break
           }
-          const model = yield* getModel(
-            ProviderV2.ID.make(effectiveRoute.providerID),
-            ModelV2.ID.make(effectiveRoute.modelID),
-            sessionID,
-          )
+          // A prompt whose model cannot resolve is answered with that error instead of being left unanswered: it
+          // would stay the oldest pending prompt, and every later prompt, after a restart too, would die on it
+          // (2026-12-16/17: a model-fallback "continue" on openai-meridian/claude-opus-5-5 wedged two sessions).
+          const providerID = ProviderV2.ID.make(effectiveRoute.providerID)
+          const modelID = ModelV2.ID.make(effectiveRoute.modelID)
+          const resolved = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
+          if (Exit.isFailure(resolved)) {
+            const err = Cause.squash(resolved.cause)
+            if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
+            const error = modelNotFound(err)
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            const now = Date.now()
+            yield* sessions.createMessage({
+              id: MessageID.ascending(),
+              parentID: lastUser.id,
+              role: "assistant",
+              mode: effectiveRoute.agent,
+              agent: effectiveRoute.agent,
+              variant: effectiveRoute.variant ?? undefined,
+              path: { cwd: ctx.directory, root: ctx.worktree },
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID,
+              providerID,
+              time: { created: now, completed: now },
+              error,
+              finish: "error",
+              sessionID,
+            })
+            continue
+          }
+          const model = resolved.value
           const task = tasks.pop()
 
           if (task?.type === "subtask") {
