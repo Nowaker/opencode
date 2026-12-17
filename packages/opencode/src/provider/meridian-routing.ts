@@ -3,13 +3,17 @@ import { Clock, Context, Effect, Option, Schema } from "effect"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import type { CybersecPreservation } from "@/session/cybersec-preservation"
-import type { Provider } from "./provider"
+import { matchesProvider, routeProvider, routeURLs, type Model, type RouteProvider } from "./meridian-endpoints"
 import { MeridianRefusal } from "./meridian-refusal"
+import { MeridianAttribution } from "./meridian-attribution"
 
 export type TrustConfig = {
   readonly claudeInferenceURL?: string
   readonly chatgptAvailabilityURL?: string
   readonly availabilityAPIKey?: string
+  readonly dataProxy?: typeof dataProxy.Type
+  readonly claudeBaseURL?: string
+  readonly chatgptBaseURL?: string
 }
 
 const startup: TrustConfig = {
@@ -24,16 +28,24 @@ const policyModule = process.env.VIBETERM_AUTO_SWITCH_POLICY_MODULE
 const managementBases = Schema.Struct({
   claudeBaseURL: Schema.NullOr(Schema.String),
   chatgptBaseURL: Schema.NullOr(Schema.String),
+  dataProxy: Schema.optionalKey(Schema.Unknown),
 })
-const AVAILABILITY_PATH = "/profiles/route-availability"
-const CLAUDE_INFERENCE_PATH = "/v1/messages"
-const CHATGPT_INFERENCE_PATH = "/v1/responses"
+const dataProxy = Schema.Struct({
+  version: Schema.Literal(1),
+  origin: Schema.String,
+  inferencePaths: Schema.Struct({
+    anthropic: Schema.optionalKey(Schema.Unknown),
+    "anthropic-meridian": Schema.optionalKey(Schema.Unknown),
+    "anthropic-restricted": Schema.optionalKey(Schema.Unknown),
+    openai: Schema.optionalKey(Schema.Unknown),
+    "openai-meridian": Schema.optionalKey(Schema.Unknown),
+  }),
+})
 const AVAILABILITY_MAX_AGE_MS = 30_000
 const AVAILABILITY_TIMEOUT_MS = 1_500
 
 const managedTrust = Effect.runSync(Effect.cached(Effect.gen(function* () {
   if (!policyModule || !path.isAbsolute(policyModule)) return startup
-  if (startup.claudeInferenceURL !== undefined && startup.chatgptAvailabilityURL !== undefined) return startup
   const bases = yield* Effect.tryPromise(async () => {
     const mod: { readonly readAutoSwitchMeridianTrust?: () => unknown } = await import(pathToFileURL(policyModule).href)
     return Option.getOrUndefined(Schema.decodeUnknownOption(managementBases)(await mod.readAutoSwitchMeridianTrust?.()))
@@ -41,8 +53,9 @@ const managedTrust = Effect.runSync(Effect.cached(Effect.gen(function* () {
   if (!bases) return startup
   return {
     ...startup,
-    claudeInferenceURL: startup.claudeInferenceURL ?? mountedURL(bases.claudeBaseURL, CLAUDE_INFERENCE_PATH),
-    chatgptAvailabilityURL: startup.chatgptAvailabilityURL ?? mountedURL(bases.chatgptBaseURL, AVAILABILITY_PATH),
+    claudeBaseURL: bases.claudeBaseURL ?? undefined,
+    chatgptBaseURL: bases.chatgptBaseURL ?? undefined,
+    dataProxy: Option.getOrUndefined(Schema.decodeUnknownOption(dataProxy)(bases.dataProxy)),
   }
 })))
 
@@ -61,8 +74,6 @@ export class DispatchBlocked extends Error {
   }
 }
 
-type Model = Pick<Provider.Model, "api" | "providerID" | "variants">
-type RouteProvider = "claude" | "chatgpt"
 type Target = { readonly provider: RouteProvider; readonly model: Model; readonly variant: string | null }
 
 export function wireEffort(input: Target): string | undefined {
@@ -90,23 +101,26 @@ const availabilityBody = Schema.fromJsonString(Schema.Struct({
 export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<Target, "provider"> & {
   readonly provider?: RouteProvider
   readonly cybersecPreservation?: CybersecPreservation.Preference
+  readonly configuredBase?: unknown
 }) {
   const provider = input.provider ?? "chatgpt"
   const variant = wireEffort({ ...input, provider })
   if (variant === undefined) return undefined
   const trust = yield* resolvedTrust()
-  const url = availabilityURL(trust)
-  if (!url || (provider === "claude" && !trustedURL(trust.claudeInferenceURL)?.pathname.endsWith(CLAUDE_INFERENCE_PATH))) return undefined
+  const url = routeURLs(trust, provider, input)?.availability
+  if (!url || !directIngress(url)) return undefined
   const model = input.model.api.id
   url.search = new URLSearchParams({ provider, model, variant }).toString()
-  const headers: Record<string, string> = {}
-  if (trust.availabilityAPIKey) headers["x-api-key"] = trust.availabilityAPIKey
+  const headers = new Headers()
+  if (trust.availabilityAPIKey) headers.set("x-api-key", trust.availabilityAPIKey)
+  if (input.model.providerID === "anthropic-restricted") headers.set("x-meridian-require", "restricted")
   const preservation = input.cybersecPreservation
   if (
     provider === "claude" && input.model.providerID === "anthropic" &&
     (preservation === "on" || preservation === "off")
   ) {
-    headers["x-meridian-cybersec-preservation"] = preservation
+    if (!directPreservation(url)) return undefined
+    MeridianAttribution.setPreservation(headers, preservation)
   }
 
   const result = yield* Effect.tryPromise({
@@ -141,27 +155,17 @@ type Fence = {
   readonly dispatch: (send: () => Promise<Response>) => Promise<Response>
 }
 
-export type Transport = { readonly endpoint: URL; readonly wireModel: string } & (
+export type Transport = { readonly endpoint: URL; readonly wireModel: string; readonly restricted?: boolean } & (
   | { readonly type: "claude"; readonly fence?: Fence }
   | { readonly type: "chatgpt"; readonly fence?: Fence }
 )
 
-export function transportFor(trust: TrustConfig, model: Model, fence?: Fence) {
-  return routeProvider(model.providerID) === "claude" ? claudeTransport(trust, model, fence) : chatgptTransport(trust, model, fence)
-}
-
-export function claudeTransport(trust: TrustConfig, model: Model, fence?: Fence): Transport | undefined {
-  if (!matchesProvider("claude", model)) return undefined
-  const endpoint = trustedURL(trust.claudeInferenceURL)
-  if (!endpoint || (fence && !endpoint.pathname.endsWith(CLAUDE_INFERENCE_PATH))) return undefined
-  return { type: "claude", endpoint, wireModel: model.api.id, fence }
-}
-
-export function chatgptTransport(trust: TrustConfig, model: Model, fence?: Fence): Transport | undefined {
-  const endpoint = availabilityURL(trust)
-  if (!endpoint || !matchesProvider("chatgpt", model)) return undefined
-  endpoint.pathname = endpoint.pathname.slice(0, -AVAILABILITY_PATH.length) + CHATGPT_INFERENCE_PATH
-  return { type: "chatgpt", endpoint, wireModel: model.api.id, fence }
+export function transportFor(trust: TrustConfig, model: Model, fence?: Fence, configuredBase?: unknown) {
+  const type = routeProvider(model.providerID)
+  if (!type) return undefined
+  const route = routeURLs(trust, type, { model, configuredBase })
+  if (!route?.inference || (fence && !route.availability)) return undefined
+  return { type, endpoint: route.inference, wireModel: model.api.id, fence, restricted: route.restricted } satisfies Transport
 }
 
 const requestBody = Schema.fromJsonString(Schema.Struct({
@@ -170,19 +174,24 @@ const requestBody = Schema.fromJsonString(Schema.Struct({
   output_config: Schema.optionalKey(Schema.Struct({ effort: Schema.optionalKey(Schema.String) })),
 }))
 
-export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
+export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: CybersecPreservation.Preference): Fetch {
   let requests = 0
   return async (input, init) => {
     const url = URL.parse(typeof input === "string" || input instanceof URL ? input : input.url)
-    const matches = url?.href === transport.endpoint.href && init?.method === "POST"
+    const headers = new Headers(init?.headers)
+    const matches = url?.href === transport.endpoint.href && init?.method === "POST" &&
+      (!transport.restricted || headers.get("x-meridian-require") === "restricted")
     const body = typeof init?.body === "string"
       ? Option.getOrUndefined(Schema.decodeUnknownOption(requestBody)(init.body))
       : undefined
     const fence = transport.fence
     const effort = transport.type === "claude" ? body?.output_config?.effort : body?.reasoning?.effort
-    const headers = new Headers(init?.headers)
     const pinned = headers.has("x-meridian-profile")
-    if (fence && (pinned || !matches || body?.model !== transport.wireModel || effort !== fence.effort))
+    const canPreserve = () => transport.type === "claude" && !transport.restricted && directPreservation(transport.endpoint, init)
+    const requiresPreservation = fence && (preservation === "on" || preservation === "off")
+    if (requiresPreservation && (!canPreserve() || headers.has("x-meridian-require")))
+      throw new DispatchBlocked()
+    if (fence && (pinned || !matches || body?.model !== transport.wireModel || effort !== fence.effort || !directIngress(transport.endpoint, init)))
       throw new DispatchBlocked()
 
     const send = async () => {
@@ -190,6 +199,12 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
       init?.signal?.throwIfAborted()
       requests++
       if (!matches) return fetch(input, init)
+      if (!directIngress(transport.endpoint, init)) {
+        if (fence) throw new DispatchBlocked()
+        return fetch(input, init)
+      }
+      if (canPreserve()) MeridianAttribution.setPreservation(headers, preservation)
+      else if (requiresPreservation) throw new DispatchBlocked()
       const requestID = !pinned && (transport.type === "claude" || (effort && body?.model === transport.wireModel))
         ? crypto.randomUUID()
         : undefined
@@ -224,36 +239,12 @@ export function wrapFetch(fetch: Fetch, transport: Transport): Fetch {
   }
 }
 
-// `anthropic-restricted` is Vibeterm's config-generated Claude provider that Meridian routes only to accounts
-// without Cyber Verification access; it switches like any Claude route. `anthropic-cybersec` is left out on
-// purpose: security work moved to GPT is refused there, so a cybersec session waits for a CVP account instead.
-export function routeProvider(providerID: string): RouteProvider | undefined {
-  if (providerID === "anthropic" || providerID === "anthropic-meridian" || providerID === "anthropic-restricted")
-    return "claude"
-  if (providerID === "openai" || providerID === "openai-meridian") return "chatgpt"
+function directIngress(url: URL, init?: RequestInit) {
+  return url.hostname !== "meridian-proxy.localhost" || directPreservation(url, init)
 }
 
-function matchesProvider(provider: RouteProvider, model: Model) {
-  return routeProvider(model.providerID) === provider && model.api.npm === (provider === "claude" ? "@ai-sdk/anthropic" : "@ai-sdk/openai")
-}
-
-function trustedURL(value: string | null | undefined) {
-  const url = value ? URL.parse(value) : null
-  if (!url || url.username || url.password || url.hash || url.search) return undefined
-  if (url.protocol === "https:") return url
-  if (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return url
-}
-
-function mountedURL(base: string | null, resource: string) {
-  const url = trustedURL(base)
-  if (!url) return undefined
-  url.pathname = url.pathname.replace(/\/+$/, "") + resource
-  return url.href
-}
-
-function availabilityURL(trust: TrustConfig) {
-  const url = trustedURL(trust.chatgptAvailabilityURL)
-  return url?.pathname.endsWith(AVAILABILITY_PATH) ? url : undefined
+function directPreservation(url: URL, init?: RequestInit) {
+  return url.protocol !== "http:" || MeridianAttribution.directCleartext(url, init)
 }
 
 function isJSONResponse(response: Response, endpoint: URL, status: number) {
@@ -262,3 +253,4 @@ function isJSONResponse(response: Response, endpoint: URL, status: number) {
 }
 
 export * as MeridianRouting from "./meridian-routing"
+export { routeProvider } from "./meridian-endpoints"

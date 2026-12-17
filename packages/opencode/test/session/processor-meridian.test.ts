@@ -435,7 +435,7 @@ for (const fault of ["none", "wrong variant", "wrong model", "depleted", "stale"
       const available = yield* MeridianRouting.probe({
         model: {
           providerID: chatgpt.providerID,
-          api: { id: wireChatgpt, npm: "@ai-sdk/openai", url: "" },
+          api: { id: wireChatgpt, npm: "@ai-sdk/openai", url: new URL("/v1", server.url).href },
           variants: { portable: { reasoningEffort: "high" } },
         },
         variant: "portable",
@@ -475,7 +475,7 @@ for (const fault of ["none", "wrong provider", "redirect", "unregistered", "defa
         provider: "claude",
         model: {
           providerID: claude.providerID,
-          api: { id: wireClaude, npm: "@ai-sdk/anthropic", url: "" },
+          api: { id: wireClaude, npm: "@ai-sdk/anthropic", url: new URL("/proxy/v1", server.url).href },
           variants: { portable: { effort: "high" } },
         },
         variant: fault === "default" ? null : fault === "unregistered" ? "high" : "portable",
@@ -490,7 +490,7 @@ for (const fault of ["none", "wrong provider", "redirect", "unregistered", "defa
   )
 }
 
-it.live("uses the managed startup URLs and private probe key for the preferred status preview", () =>
+for (const managed of [false, true]) it.live(`uses the Claude inference mount for readiness (managed proxy: ${managed})`, () =>
   Effect.gen(function* () {
     const requests: { path: string; key: string | null; query: Record<string, string> }[] = []
     const server = yield* serve((request) => {
@@ -502,20 +502,29 @@ it.live("uses the managed startup URLs and private probe key for the preferred s
       })
     })
     const moduleFile = path.join(yield* tmpdirScoped(), "policy.mjs")
-    const bases = { claudeBaseURL: new URL("/claude", server.url).href, chatgptBaseURL: new URL("/chatgpt", server.url).href }
+    const origin = `http://meridian-proxy.localhost:${server.url.port}`
+    const bases = {
+      claudeBaseURL: new URL("/claude", server.url).href,
+      chatgptBaseURL: new URL("/chatgpt", server.url).href,
+      dataProxy: managed ? { version: 1, origin, inferencePaths: { "anthropic-meridian": "/messages" } } : undefined,
+    }
     yield* Effect.promise(() => Bun.write(moduleFile, `export const readAutoSwitchMeridianTrust = () => (${JSON.stringify(bases)})`))
     const child = yield* Effect.acquireRelease(
       Effect.sync(() => Bun.spawn({
         cmd: [process.execPath, "--eval", `
           import { Effect } from "effect"
           import { MeridianRouting } from "./src/provider/meridian-routing"
+          const model = {
+              providerID: "anthropic-meridian",
+              api: { id: "claude-opus-5-5", npm: "@ai-sdk/anthropic", url: ${JSON.stringify(managed ? origin : new URL("/claude/v1", server.url).href)} },
+              variants: { high: { effort: "high" } },
+          }
+          const trust = await Effect.runPromise(MeridianRouting.resolvedTrust())
+          const endpoint = MeridianRouting.transportFor(trust, model)?.endpoint.href
+          if (endpoint !== ${JSON.stringify(managed ? `${origin}/messages` : new URL("/claude/v1/messages", server.url).href)}) process.exitCode = 1
           const result = await Effect.runPromise(MeridianRouting.probe({
             provider: "claude",
-            model: {
-              providerID: "anthropic-meridian",
-              api: { id: "claude-opus-5-5", npm: "@ai-sdk/anthropic", url: "" },
-              variants: { high: { effort: "high" } },
-            },
+            model,
             variant: "high",
           }))
           if (result === undefined) process.exitCode = 1
@@ -527,7 +536,7 @@ it.live("uses the managed startup URLs and private probe key for the preferred s
     )
     expect(yield* Effect.promise(() => child.exited)).toBe(0)
     expect(requests).toEqual([{
-      path: "/chatgpt/profiles/route-availability", key: "startup-probe-test-key",
+      path: managed ? "/profiles/route-availability" : "/claude/profiles/route-availability", key: "startup-probe-test-key",
       query: { provider: "claude", model: "claude-opus-5-5", variant: "high" },
     }])
   }),

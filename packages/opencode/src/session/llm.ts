@@ -130,7 +130,8 @@ const live: Layer.Layer<
           variant: input.user.model.variant ?? null,
         }),
       }
-      const source = beforeDispatch ? undefined : MeridianRouting.transportFor(trust, input.model)
+      const item = yield* provider.getProvider(input.model.providerID)
+      const source = beforeDispatch ? undefined : MeridianRouting.transportFor(trust, input.model, undefined, item.options.baseURL)
       const attribution = input.meridianPurpose
         ? MeridianAttribution.request(
             { purpose: input.meridianPurpose, sessionID: input.sessionID, version: InstallationVersion },
@@ -148,13 +149,12 @@ const live: Layer.Layer<
               ),
             )
           : undefined
-      const [standardLanguage, cfg, item, info] = yield* Effect.all(
+      const [standardLanguage, cfg, info] = yield* Effect.all(
         [
           beforeDispatch
             ? Effect.void
             : provider.getLanguage(input.model, { transport: source, attribution, cybersecPreservation }),
           config.get(),
-          provider.getProvider(input.model.providerID),
           auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
@@ -197,7 +197,7 @@ const live: Layer.Layer<
             return yield* Effect.tryPromise({ try: () => started.result, catch: (error) => error })
           })),
         }
-        return MeridianRouting.transportFor(trust, input.model, fence)
+        return MeridianRouting.transportFor(trust, input.model, fence, item.options.baseURL)
       })()
       const language = fenced
         ? yield* provider.getLanguage(input.model, { transport: fenced, attribution, cybersecPreservation })

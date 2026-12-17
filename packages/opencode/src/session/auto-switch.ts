@@ -322,10 +322,11 @@ export const read = Effect.fnUntraced(function* (sessions: Session.Interface, se
   const model = providers ? yield* providers.getModel(ProviderV2.ID.make(current.source.providerID), ModelV2.ID.make(current.source.modelID)).pipe(Effect.option) : undefined
   const provider = MeridianRouting.routeProvider(current.source.providerID)
   const preservation = CybersecPreservation.stored(current.session)
-  const validUntil = model?._tag === "Some" && provider && model.value.id === model.value.api.id
+  const validUntil = providers && model?._tag === "Some" && provider && model.value.id === model.value.api.id
     ? yield* MeridianRouting.probe({
       provider,
       model: model.value,
+      configuredBase: (yield* providers.getProvider(model.value.providerID)).options.baseURL,
       variant: current.source.variant,
       cybersecPreservation: preservation.preference,
     }) : undefined

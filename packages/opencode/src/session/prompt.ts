@@ -2599,6 +2599,7 @@ const layer = Layer.effect(
             ? yield* MeridianRouting.probe({
               provider: preferredProvider,
               model: returnModel.value,
+              configuredBase: (yield* provider.getProvider(returnModel.value.providerID)).options.baseURL,
               variant: preferredRoute.variant,
               cybersecPreservation: returnPreservation.preference,
             })
@@ -3251,6 +3252,7 @@ const layer = Layer.effect(
                 const freshUntil = yield* MeridianRouting.probe({
                   provider: targetProvider,
                   model: target.value,
+                  configuredBase: (yield* provider.getProvider(target.value.providerID)).options.baseURL,
                   variant: route.variant,
                   cybersecPreservation: preservation.preference,
                 })

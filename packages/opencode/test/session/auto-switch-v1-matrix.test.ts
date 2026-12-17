@@ -63,6 +63,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly pinnedProfile?: string
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
+  readonly managedClaude?: boolean
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
   const anthropic = fixtureOptions.routes?.target ?? claude
@@ -71,6 +72,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     (server) => Effect.promise(() => server.close()),
   )
   const options = { apiKey: "fixture-only", baseURL: new URL("/v1", fixture.url).href }
+  const managedOrigin = `http://meridian-proxy.localhost:${fixture.url.port}`
   const model = {
     reasoning: true,
     attachment: true,
@@ -93,7 +95,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
         } },
       },
       [anthropic.providerID]: {
-        npm: "@ai-sdk/anthropic", options,
+        npm: "@ai-sdk/anthropic", options: fixtureOptions.managedClaude ? { ...options, baseURL: `${managedOrigin}/v1` } : options,
         models: { [anthropic.modelID]: {
           ...model, limit: { ...model.limit, input: fixtureOptions.claudeInputLimit }, variants: {
             [anthropic.variant]: { effort: anthropic.variant, disabled: fixtureOptions.disableClaudeEffort },
@@ -117,7 +119,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
       returnEnabled: true,
     })),
     Effect.provideService(MeridianRouting.Trust, {
-      claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
+      claudeInferenceURL: fixtureOptions.managedClaude ? undefined : new URL("/v1/messages", fixture.url).href,
+      dataProxy: fixtureOptions.managedClaude ? { version: 1, origin: managedOrigin, inferencePaths: { anthropic: "/v1/messages" } } : undefined,
       chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
     }),
   )
@@ -126,6 +129,25 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
 
 function submission(sessionID: SessionID, model: Route, text: string) {
   return { sessionID, messageID: MessageID.ascending(), model, agent: model.agent, variant: model.variant, parts: [{ type: "text", text }] } satisfies SessionPrompt.PromptInput
+}
+
+for (const preference of ["on", "off", "inherit"] as const) {
+  it.instance(`preserves Claude pool ${preference} from readiness through managed native inference`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup({ managedClaude: true })
+      yield* ctx.sessions.setCybersecPreservation({ sessionID: ctx.sessionID, preference, current: () => Effect.succeed(true) })
+      ctx.fixture.enqueue("openai", refusal)
+      ctx.fixture.enqueue("anthropic", "Claude used the requested pool")
+      const input = submission(ctx.sessionID, gpt, "Use the requested pool.")
+
+      expectAnswer(yield* ctx.submit(input), claude, input.messageID, "Claude used the requested pool")
+      expect(ctx.fixture.captured.filter((request) => request.wire === "availability" || request.wire === "anthropic").map((request) => ({
+        method: request.method,
+        preference: request.headers["x-meridian-cybersec-preservation"],
+        attribution: request.headers["x-meridian-client"],
+      }))).toEqual(["GET", "POST"].map((method) => ({ method, preference: preference === "inherit" ? undefined : preference, attribution: undefined })))
+    }),
+  )
 }
 
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {

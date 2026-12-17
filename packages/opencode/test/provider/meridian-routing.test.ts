@@ -10,12 +10,12 @@ const trust = {
   chatgptAvailabilityURL: "http://127.0.0.1:3458/profiles/route-availability",
 }
 
-function model(providerID: string, npm: string) {
+function model(providerID: string, npm: string, url = "") {
   return {
-    providerID,
-    api: { id: "claude-opus-5-5", npm },
+    providerID: ProviderV2.ID.make(providerID),
+    api: { id: "claude-opus-5-5", npm, url },
     variants: { high: { effort: "high" } },
-  } as unknown as Parameters<typeof MeridianRouting.transportFor>[1]
+  }
 }
 
 describe("MeridianRouting.routeProvider", () => {
@@ -31,6 +31,53 @@ describe("MeridianRouting.routeProvider", () => {
   })
 })
 
+describe("managed proxy route binding", () => {
+  const origin = "http://meridian-proxy.localhost:3450"
+  const claude = model("anthropic", "@ai-sdk/anthropic", origin)
+  const gpt = model("openai", "@ai-sdk/openai", `${origin}/v1`)
+  const managed = { version: 1, origin, inferencePaths: { anthropic: "/messages", openai: "/v1/responses" } } as const
+
+  test.each([
+    "http://other.localhost:3450", "http://meridian-proxy.localhost",
+    "http://meridian-proxy.localhost:03450", `${origin}/`, `${origin}?`, `${origin}#`,
+    "http://user@meridian-proxy.localhost:3450", "http://MERIDIAN-PROXY.localhost:3450",
+  ])("rejects a non-exact origin %s", (origin) => {
+    expect(MeridianRouting.transportFor({ dataProxy: { ...managed, origin } }, claude)).toBeUndefined()
+  })
+
+  test("requires a binding for the exact provider ID and family", () => {
+    expect(MeridianRouting.transportFor({}, claude)).toBeUndefined()
+    expect(MeridianRouting.transportFor({ dataProxy: managed }, claude, undefined, `${origin}/different-mount`)).toBeUndefined()
+    expect(MeridianRouting.transportFor({ dataProxy: managed }, model("anthropic-meridian", "@ai-sdk/anthropic"))).toBeUndefined()
+    expect(MeridianRouting.transportFor({ dataProxy: { ...managed, inferencePaths: { anthropic: "/v1/responses" } } }, claude)).toBeUndefined()
+    expect(MeridianRouting.transportFor({ dataProxy: { ...managed, inferencePaths: { openai: "/messages" } } }, gpt)).toBeUndefined()
+  })
+
+  test("explicit endpoint overrides win separately for each family", () => {
+    const resolved = { ...trust, dataProxy: managed }
+    expect(MeridianRouting.transportFor(resolved, claude)?.endpoint.href).toBe(trust.claudeInferenceURL)
+    expect(MeridianRouting.transportFor(resolved, gpt, undefined, "http://127.0.0.1:3458/v1")?.endpoint.href).toBe("http://127.0.0.1:3458/v1/responses")
+  })
+
+  test.each([
+    { url: `${origin}/v1/messages` },
+    { url: "http://meridian-proxy.localhost:3451/messages" },
+    { url: `${origin}/messages`, proxy: "http://127.0.0.1:1" },
+  ])(
+    "blocks an unmatched or opaque managed wire route before dispatch: %j",
+    async ({ url, proxy }) => {
+      const transport = MeridianRouting.transportFor({ dataProxy: managed }, claude, {
+        effort: "high", singleDispatch: true, dispatch: (send) => send(),
+      })
+      if (!transport) throw new Error("Expected bound transport")
+      expect(transport.endpoint.href).toBe(`${origin}/messages`)
+      const send = MeridianRouting.wrapFetch(async () => new Response(null, { status: 200 }), transport)
+      const init = { method: "POST", proxy, body: JSON.stringify({ model: claude.api.id, output_config: { effort: "high" } }) }
+      await expect(send(url, init)).rejects.toBeInstanceOf(MeridianRouting.DispatchBlocked)
+    },
+  )
+})
+
 for (const row of [
   { providerID: "anthropic", provider: "claude", preference: "on", expected: "on" },
   { providerID: "anthropic", provider: "claude", preference: "off", expected: "off" },
@@ -38,8 +85,10 @@ for (const row of [
   { providerID: "anthropic-restricted", provider: "claude", preference: "off", expected: undefined },
   { providerID: "anthropic-meridian", provider: "claude", preference: "on", expected: undefined },
   { providerID: "openai", provider: "chatgpt", preference: "on", expected: undefined },
+  { providerID: "openai", provider: "chatgpt", preference: "on", expected: undefined, differentInstance: true },
+  { providerID: "anthropic", provider: "claude", preference: "on", expected: "on", differentInstance: true },
 ] as const) {
-  it.live(`availability GET for ${row.providerID} with ${row.preference} sends preservation ${row.expected ?? "absent"}`, () =>
+  it.live(`availability GET for ${row.providerID} with ${row.preference}: ${"differentInstance" in row ? "refuses a different instance" : `sends preservation ${row.expected ?? "absent"}`}`, () =>
     Effect.gen(function* () {
       const fixture = yield* Effect.acquireRelease(
         Effect.sync(() => createProviderFixture()),
@@ -61,17 +110,19 @@ for (const row of [
         },
         variant: "portable",
         cybersecPreservation: row.preference,
+        configuredBase: new URL("/v1", "differentInstance" in row ? direct.url : fixture.url).href,
       }
 
       const availability = yield* MeridianRouting.probe(input).pipe(
         Effect.provideService(MeridianRouting.Trust, {
-          claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
-          chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
+          claudeInferenceURL: new URL("/v1/messages", isClaude ? fixture.url : direct.url).href,
+          chatgptBaseURL: fixture.url.origin,
+          dataProxy: { version: 1, origin: "http://meridian-proxy.localhost:3450", inferencePaths: { openai: "/v1/responses" } },
           availabilityAPIKey: "fixture-probe-key",
         }),
       )
 
-      expect(availability).toEqual(expect.any(Number))
+      expect(availability).toEqual("differentInstance" in row ? undefined : expect.any(Number))
       expect(fixture.unexpected).toEqual([])
       expect([...direct.captured, ...direct.unexpected]).toEqual([])
       expect(fixture.captured.map((request) => ({
@@ -80,12 +131,14 @@ for (const row of [
         query: request.query,
         apiKey: request.headers["x-api-key"],
         preservation: request.headers["x-meridian-cybersec-preservation"],
-      }))).toEqual([{
+        require: request.headers["x-meridian-require"],
+      }))).toEqual("differentInstance" in row ? [] : [{
         method: "GET",
         path: "/profiles/route-availability",
         query: { provider: row.provider, model: modelID, variant: "high" },
         apiKey: "fixture-probe-key",
         preservation: row.expected,
+        require: row.providerID === "anthropic-restricted" ? "restricted" : undefined,
       }])
     }),
   )
