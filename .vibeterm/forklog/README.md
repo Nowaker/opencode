@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A prompt whose model cannot resolve fails visibly instead of wedging the session](./features/2026-12-17-unresolvable-prompt-model.md)
 - [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
 - [Unconfirmed prompts in the transcript and a truthful provenance expander](./features/2026-12-02-tui-prompt-acceptance-provenance.md)
 - [Generated session titles: no leading label, no markup, the prompt as fallback](./features/2026-12-11-session-title-labels.md)
@@ -182,6 +183,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-17 a prompt on an unresolvable model wedged the session](./sessions/2026-12-17-unresolvable-prompt-model.md) - `b6bcbdd251e` answers such a prompt with its `Model not found` error so later prompts run; producer fixed in the OMO fork.
 - [2026-12-14 composer queue transcript](./sessions/composer-queue-inbox.md) - unread API-queued prompts show INBOX and keep raw provenance behind expansion; exact Mini receipt at `8d9e1a4145`.
 - [2026-12-11 session titles from the prompt when the answer is only markup](./sessions/2026-12-11-session-title-markup.md) - the tool-less title model wrote tool calls as text (`<invoke_tool>`, `<function_calls>`); `c52657c024` skips markup-only lines and names the session from the first prompt line after its Vibeterm head; three sessions renamed.
 - [2026-12-11 generated session titles without a leading label](./sessions/2026-12-11-session-title-labels.md) - `e45de5ba816` strips `Title:`-style labels and wrappers from title model output; 12 sessions renamed.
