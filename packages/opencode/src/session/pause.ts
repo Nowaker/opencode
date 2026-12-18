@@ -227,6 +227,8 @@ export interface Interface {
   ) => Effect.Effect<A, E | ChangedError, R>
   /** Every paused session of this project, read from the database. */
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
+  /** The sessions below this one that hold a pause inherited from it, found in one indexed query. */
+  readonly inherited: (sessionID: SessionID) => Effect.Effect<SessionID[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPause") {}
@@ -291,7 +293,19 @@ const layer = Layer.effect(
       )
     })
 
-    return Service.of({ get, write, mutate, list })
+    const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID) {
+      const rows = yield* db
+        .all<{ id: string }>(sql`with recursive tree(id) as (
+            select id from ${SessionTable} where parent_id = ${sessionID}
+            union select child.id from ${SessionTable} as child join tree on child.parent_id = tree.id
+          )
+          select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
+          where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}`)
+        .pipe(Effect.orDie)
+      return rows.map((row) => SessionID.make(row.id))
+    })
+
+    return Service.of({ get, write, mutate, list, inherited })
   }),
 )
 

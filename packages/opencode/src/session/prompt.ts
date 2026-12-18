@@ -73,7 +73,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LiveEvents } from "./live-events"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { and, eq, inArray, ne, or } from "drizzle-orm"
+import { and, count, desc, eq, inArray, max, ne, or } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
@@ -1476,7 +1476,7 @@ const layer = Layer.effect(
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
                 .pipe(Effect.catchTag("PauseChangedError", Effect.die))
-            : []
+            : undefined
           const pauseNotice =
             input.noReply === true &&
             MessageV2.isNotice(message) &&
@@ -1668,8 +1668,8 @@ const layer = Layer.effect(
         return [...children, ...nested.flat()]
       })
 
-    const canInheritPauseChange = (child: Session.Info) =>
-      sessions.requireExecutionHome(child.id).pipe(
+    const canInheritPauseChange = (sessionID: SessionID) =>
+      sessions.requireExecutionHome(sessionID).pipe(
         Effect.flatMap(MessageHistoryState.assertWritable),
         Effect.match({ onSuccess: () => true, onFailure: () => false }),
         Effect.catchDefect((error) => NotFoundError.isInstance(error) ? Effect.succeed(false) : Effect.die(error)),
@@ -1680,6 +1680,54 @@ const layer = Layer.effect(
         Effect.provideService(Database.Service, database),
       )
       return history.flatMap((msg) => msg.parts.filter(isDeferredToolPart))
+    })
+
+    /*
+     * A long session's history takes seconds to read: one unpause on m4max held the machine's shared write lock for
+     * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. History is
+     * read before the lock and only checked inside it (`currentHistory`).
+     */
+    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const pause = yield* pauses.get(sessionID)
+      const mark = yield* historyMark(sessionID)
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+        Effect.provideService(Database.Service, database),
+      )
+      return { pause, mark, history }
+    })
+
+    // The newest message and its parts, from indexes: a written or removed tail changes it.
+    const historyMark = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const newest = yield* db
+        .select({ id: MessageTable.id, updated: MessageTable.time_updated })
+        .from(MessageTable)
+        .where(eq(MessageTable.session_id, sessionID))
+        .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      if (!newest) return "empty"
+      const parts = yield* db
+        .select({ count: count(), updated: max(PartTable.time_updated) })
+        .from(PartTable)
+        .where(eq(PartTable.message_id, newest.id))
+        .get()
+        .pipe(Effect.orDie)
+      return `${newest.id}:${newest.updated}:${parts?.count ?? 0}:${parts?.updated ?? 0}`
+    })
+
+    // Inside the write lock: the observed history while its pause and newest message are unchanged, else a fresh read.
+    const currentHistory = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      pause: SessionPause.Info | undefined,
+      observed: Effect.Success<ReturnType<typeof observeHistory>>,
+    ) {
+      if (JSON.stringify(observed.pause) === JSON.stringify(pause) && observed.mark === (yield* historyMark(sessionID)))
+        return observed.history
+      yield* Effect.logInfo("history changed after it was observed; reading it under the write lock", {
+        "session.id": sessionID,
+      })
+      return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
@@ -1713,7 +1761,7 @@ const layer = Layer.effect(
                 // Release and inheritance use the same write lock: neither a changed root nor a separately paused
                 // child can race this write. The run may also have finished while the mutation waited for the lock.
                 const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
-                if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(child))) return
+                if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(id))) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
                 yield* pauses.write(id, { ...inherited, state: runs.has(id) ? "pending" : "paused", root: input.sessionID })
               }),
@@ -1758,85 +1806,107 @@ const layer = Layer.effect(
       yield* sessions.setAgentModel({ sessionID: user.sessionID, agent: selection.agent, model, time: Date.now() })
     })
 
+    // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
       input: UnpauseInput,
       resume?:
-        | { readonly kind: "selection"; readonly committed: Deferred.Deferred<boolean>; readonly holding: boolean }
+        | {
+            readonly kind: "selection"
+            readonly committed: Deferred.Deferred<boolean>
+            readonly holding: boolean
+            readonly observed: Effect.Success<ReturnType<typeof observeHistory>>
+          }
         | { readonly kind: "escape"; readonly messageID: MessageID },
     ) {
-      const inheritedFrom = Effect.fnUntraced(function* (sessionID: SessionID) {
-        return (yield* Effect.forEach(yield* descendants(sessionID), (child) =>
-          Effect.gen(function* () {
-            const pause = yield* pauses.get(child.id)
-            if (pause?.root !== sessionID || !(yield* canInheritPauseChange(child))) return
-            return { sessionID: child.id, pause }
-          }),
-        )).filter((item) => item !== undefined)
-      })
       return yield* pauses.mutate(input, (current) =>
         Effect.gen(function* () {
           yield* sessions.requireExecutionHome(input.sessionID)
-          if (!current) {
-            // A root whose pause went away without this unpause (mirrored in by session sync, taken off by a move)
-            // left its subagents holding the pause they inherited, with nothing that would ever clear them. Its
-            // unpause releases them as it would have with its own.
-            const orphaned = yield* inheritedFrom(input.sessionID)
-            for (const item of orphaned) yield* pauses.write(item.sessionID, undefined)
-            return orphaned
-          }
-          const inherited = yield* inheritedFrom(input.sessionID)
+          if (!current) return undefined
           const selection = input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
-            const history = (yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
-              Effect.provideService(Database.Service, database),
-            )).filter((msg) => !run?.withdrawn.has(msg.info.id))
             if (run && !run.drained && current.state === "pending") {
               // The streaming step may finish or require another step. Let its next history read decide, but
               // never retarget an input admitted after this transaction clears the pause.
+              const ids = yield* db
+                .select({ id: MessageTable.id })
+                .from(MessageTable)
+                .where(eq(MessageTable.session_id, input.sessionID))
+                .all()
+                .pipe(Effect.orDie)
               run.resume = {
                 selection,
                 committed: resume.committed,
-                eligible: new Set(history.flatMap((msg) => (msg.info.role === "user" ? [msg.info.id] : []))),
+                eligible: new Set(ids.flatMap((row) => (run.withdrawn.has(row.id) ? [] : [row.id]))),
               }
-            } else if (
-              exact ||
-              current.stoppedAt !== undefined ||
-              current.held?.length ||
-              history.some((msg) => msg.parts.some(isDeferredToolPart))
-            ) {
-              const turn = turnAt(projectTurnHistory(history, resume.holding, exact))
-              if (!turn.finished && turn.latest.user) {
-                const exactTarget = yield* MessageV2.get({ sessionID: input.sessionID, messageID: turn.latest.user.id }).pipe(
-                  Effect.provideService(Database.Service, database),
-                  Effect.option,
-                )
-                if (Option.isSome(exactTarget) && exactTarget.value.info.role === "user") {
-                  yield* applyResumeSelection(exactTarget.value.info, selection, true)
-                  if (!resume.holding) exact = exactTarget.value.info.id
+            } else {
+              const history = (yield* currentHistory(input.sessionID, current, resume.observed)).filter(
+                (msg) => !run?.withdrawn.has(msg.info.id),
+              )
+              if (
+                exact ||
+                current.stoppedAt !== undefined ||
+                current.held?.length ||
+                history.some((msg) => msg.parts.some(isDeferredToolPart))
+              ) {
+                const turn = turnAt(projectTurnHistory(history, resume.holding, exact))
+                if (!turn.finished && turn.latest.user) {
+                  const exactTarget = yield* MessageV2.get({ sessionID: input.sessionID, messageID: turn.latest.user.id }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.option,
+                  )
+                  if (Option.isSome(exactTarget) && exactTarget.value.info.role === "user") {
+                    yield* applyResumeSelection(exactTarget.value.info, selection, true)
+                    if (!resume.holding) exact = exactTarget.value.info.id
+                  }
                 }
               }
             }
           }
-          const cleared = [{ sessionID: input.sessionID, pause: current }, ...inherited]
           if (exact) {
             const messageID = exact
             yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
               releasedInput.set(input.sessionID, messageID)
             }))
           }
-          for (const item of cleared) yield* pauses.write(item.sessionID, undefined)
-          return cleared
+          yield* pauses.write(input.sessionID, undefined)
+          return current
         }),
       )
     })
 
+    /*
+     * Subagents holding the pause they inherited from this session, each released in its own short transaction once
+     * the root's committed, as pause() wrote them. One transaction for the whole tree held the machine's write lock
+     * across a coordinator's every subagent (m4max, 2026-12-18). A root whose pause went away without this unpause
+     * (mirrored in by session sync, taken off by a move) is released the same way. A root paused again since keeps
+     * its subagents waiting: that pause skipped them because they held this one, and its own unpause releases them.
+     */
+    const releaseInherited = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
+      for (const id of yield* pauses.inherited(sessionID)) {
+        const pause = yield* pauses
+          .mutate({ sessionID: id }, (current) =>
+            Effect.gen(function* () {
+              if (current?.root !== sessionID || (yield* pauses.get(sessionID)) || !(yield* canInheritPauseChange(id)))
+                return undefined
+              yield* pauses.write(id, undefined)
+              return current
+            }),
+          )
+          .pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+        if (pause) released.push({ sessionID: id, pause })
+      }
+      return released
+    })
+
     // Wake readers only after the transaction committed, outside its inherited connection context.
-    const finishRelease = Effect.fnUntraced(function* (
-      input: UnpauseInput,
-      cleared: readonly { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[],
-    ) {
+    const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
+      const cleared = [
+        ...(root ? [{ sessionID: input.sessionID, pause: root }] : []),
+        ...(yield* releaseInherited(input.sessionID)),
+      ]
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
@@ -1845,8 +1915,7 @@ const layer = Layer.effect(
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
       }
       if (cleared.length === 0) return
-      const current = cleared.find((item) => item.sessionID === input.sessionID)?.pause
-      if (!current) return { pause: undefined, orphans }
+      if (!root) return { pause: undefined, orphans }
       const at = Date.now()
       const source = sourceOf(input.source)
       yield* notice(input.sessionID, input.notice ?? SessionPause.noticeText({ action: "unpause", source, at }), {
@@ -1854,25 +1923,23 @@ const layer = Layer.effect(
         source,
         at,
       })
-      return { pause: current, orphans }
+      return { pause: root, orphans }
     })
 
     const release = Effect.fnUntraced(function* (input: UnpauseInput) {
       yield* sessions.requireExecutionHome(input.sessionID)
-      if (!input.selection) {
-        const cleared = yield* clearPause(input)
-        return yield* finishRelease(input, cleared)
-      }
+      if (!input.selection) return yield* finishRelease(input, yield* clearPause(input))
+      const observed = yield* observeHistory(input.sessionID)
       const committed = yield* Deferred.make<boolean>()
       const holding = (yield* config.get()).queued_prompts === "turn_end"
-      const cleared = yield* live.guard(
+      const root = yield* live.guard(
         input.sessionID,
-        DatabaseTransaction.batch(db, clearPause(input, { kind: "selection", committed, holding })).pipe(
+        DatabaseTransaction.batch(db, clearPause(input, { kind: "selection", committed, holding, observed })).pipe(
           Effect.catchTag("SqlError", Effect.die),
           Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
         ),
       )
-      return yield* finishRelease(input, cleared)
+      return yield* finishRelease(input, root)
     })
 
     /*
@@ -1986,10 +2053,13 @@ const layer = Layer.effect(
     })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
-      const { count, at } = yield* pauses.mutate(input, () =>
+      const observed = yield* observeHistory(input.sessionID)
+      const { count, at } = yield* pauses.mutate(input, (current) =>
         Effect.gen(function* () {
           if (runs.has(input.sessionID)) return yield* new Session.BusyError({ sessionID: input.sessionID })
-          const parts = yield* deferredParts(input.sessionID)
+          const parts = (yield* currentHistory(input.sessionID, current, observed)).flatMap((msg) =>
+            msg.parts.filter(isDeferredToolPart),
+          )
           const at = Date.now()
           for (const part of parts) {
             yield* sessions.updatePart({
@@ -2465,7 +2535,7 @@ const layer = Layer.effect(
     ) {
       const { message, held, cleared } = yield* createUserMessage(input, expectedPause)
       yield* Deferred.succeed(admission, undefined)
-      if (cleared.length > 0) {
+      if (cleared) {
         const released = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
         yield* resumeOrphans(released?.orphans.filter((id) => id !== input.sessionID) ?? [])
       }

@@ -1,7 +1,8 @@
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
+import { WriteHold } from "@opencode-ai/core/database/write-hold"
 import { eq, sql } from "drizzle-orm"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -2507,4 +2508,126 @@ it.effect("a tool part of the parent describes the background child it launched"
     expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_child" }))).toBeUndefined()
     expect(BackgroundTask.fromToolPart("ses_child", part({ sessionId: "ses_other", background: true }))).toBeUndefined()
   }),
+)
+
+/*
+ * A coordinator-sized session written straight into the database: `turns` finished turns whose user rows carry
+ * `diffBytes` of summary diff bodies, as m4max's long coordinator sessions do.
+ */
+const longHistory = Effect.fnUntraced(function* (sessionID: SessionID, turns: number, diffBytes: number) {
+  const { db } = yield* Database.Service
+  const body = "x".repeat(diffBytes)
+  const start = Date.now() - turns * 10
+  const rows = Array.from({ length: turns }, (_, i) => {
+    const created = start + i * 10
+    const user = MessageID.ascending()
+    const assistant = MessageID.ascending()
+    const message = (id: MessageID, at: number, data: object) =>
+      ({ id, session_id: sessionID, time_created: at, time_updated: at, data }) as typeof MessageTable.$inferInsert
+    const part = (messageID: MessageID, at: number, text: string) =>
+      ({
+        id: PartID.ascending(),
+        message_id: messageID,
+        session_id: sessionID,
+        time_created: at,
+        time_updated: at,
+        data: { type: "text", text },
+      }) as typeof PartTable.$inferInsert
+    return {
+      messages: [
+        message(user, created, {
+          role: "user",
+          time: { created },
+          agent: "build",
+          model: ref,
+          summary: { diffs: [{ file: "a.ts", before: body, after: body, patch: body, additions: 1, deletions: 1 }] },
+        }),
+        message(assistant, created + 1, {
+          role: "assistant",
+          parentID: user,
+          time: { created: created + 1, completed: created + 2 },
+          modelID: ref.modelID,
+          providerID: ref.providerID,
+          agent: "build",
+          mode: "build",
+          path: { cwd: "/", root: "/" },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          finish: "stop",
+        }),
+      ],
+      parts: [part(user, created, `question ${i}`), part(assistant, created + 1, `answer ${i}`)],
+    }
+  })
+  const messages = rows.flatMap((row) => row.messages)
+  const parts = rows.flatMap((row) => row.parts)
+  for (let i = 0; i < messages.length; i += 400)
+    yield* db.insert(MessageTable).values(messages.slice(i, i + 400)).run().pipe(Effect.orDie)
+  for (let i = 0; i < parts.length; i += 400)
+    yield* db.insert(PartTable).values(parts.slice(i, i + 400)).run().pipe(Effect.orDie)
+})
+
+// Every write transaction that ends while `work` runs, with its statement count.
+const underLock = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const holds: WriteHold.Released[] = []
+    const stop = WriteHold.observe((hold) => holds.push(hold))
+    const result = yield* work.pipe(Effect.ensuring(Effect.sync(stop)))
+    return { result, holds }
+  })
+
+/*
+ * The write lock is shared by every opencode process on the machine. Unpausing a coordinator on m4max held it for 55
+ * and 78 s (2026-12-18): one transaction read the whole history and released every subagent's inherited pause.
+ * Each transaction these actions run is bounded by a constant, whatever the history and the subagent tree.
+ */
+it.instance(
+  "pause, unpause and prompt admission hold the write lock for a bounded number of statements in a long session",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      yield* longHistory(sessionID, 1500, 4000)
+      const children = yield* Effect.forEach(Array.from({ length: 20 }, (_, i) => i), (i) =>
+        ctx.sessions.create({ parentID: sessionID, title: `Child ${i}` }),
+      )
+      const bounded = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        underLock(work).pipe(
+          Effect.map(({ result, holds }) => {
+            expect(holds.length).toBeGreaterThan(0)
+            expect(Math.max(...holds.map((hold) => hold.statements))).toBeLessThanOrEqual(80)
+            return result
+          }),
+        )
+
+      yield* bounded(ctx.prompt.pause({ sessionID, source: { kind: "tui" } }))
+      expect((yield* ctx.pauses.get(children[19].id))?.root).toBe(sessionID)
+      const held = text(sessionID, "held")
+      yield* bounded(ctx.prompt.prompt(held))
+      yield* bounded(ctx.prompt.prompt({ ...text(sessionID, "note"), noReply: true }))
+      yield* ctx.llm.text("resumed")
+      yield* bounded(ctx.prompt.unpause({ sessionID }))
+      yield* idle(sessionID)
+      for (const child of children) expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      const again = text(sessionID, "held again")
+      yield* ctx.prompt.prompt(again)
+      yield* ctx.llm.text("resumed again")
+      yield* bounded(ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } }))
+      yield* idle(sessionID)
+      expect((yield* MessageV2.get({ sessionID, messageID: again.messageID })).info).toMatchObject({
+        agent: "plan",
+        model: other,
+      })
+      for (const child of children) expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      yield* ctx.llm.text("third")
+      yield* bounded(ctx.prompt.prompt(text(sessionID, "go", { unpause: true })))
+      expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+      for (const child of children) expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  { git: true },
+  120_000,
 )

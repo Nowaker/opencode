@@ -76,6 +76,18 @@ export function identity() {
   }
 }
 
+export type Released = Origin & { readonly statement: string; readonly statements: number; readonly holdMs: number }
+
+const observers = new Set<(hold: Released) => void>()
+
+// Sees every write lock hold as it ends, however short. Tests bound how much work a transaction does under the lock.
+export function observe(observer: (hold: Released) => void) {
+  observers.add(observer)
+  return () => {
+    observers.delete(observer)
+  }
+}
+
 export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
   let hold:
     | {
@@ -133,6 +145,8 @@ export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
         hold = undefined
         clearTimeout(ended.timer)
         const holdMs = Date.now() - ended.started
+        for (const observer of observers)
+          observer({ ...ended.origin, statement: ended.statement, statements: ended.statements, holdMs })
         if (ended.crossed || holdMs >= thresholdMs)
           log(ended.context, "released", {
             ...ended.origin,
