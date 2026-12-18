@@ -31,6 +31,31 @@ export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
 export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
 export const RETRY_MAX_RETRIES = 5
 
+/**
+ * A provider's `retry-after` is a lower bound on when it will serve us again,
+ * not an instruction to stop working for that long. Taken literally it becomes
+ * a `Clock.sleep` of the same length inside the retry `Schedule` below, and an
+ * 8h value has been observed - eight hours in which nothing can be picked up,
+ * because no further request is made. A credential rotating, a proxy moving to
+ * an account with capacity, or the limit simply lifting early all go unnoticed.
+ *
+ * Retrying every few minutes instead costs one cheap 429 per interval, and it
+ * interrupts no tool and re-runs nothing already done - unlike any external
+ * rescue, which has to abort the turn to reach the sleeping fiber. Upstream
+ * abandons the turn after RETRY_MAX_RETRIES attempts either way, so the real
+ * choice is between minutes of retrying and hours of sleeping.
+ *
+ * Set OPENCODE_RETRY_MAX_HEADER_DELAY_MS=0 to obey the header literally again.
+ */
+export const RETRY_MAX_HEADER_DELAY = (() => {
+  const raw = process.env["OPENCODE_RETRY_MAX_HEADER_DELAY_MS"]
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed === 0 ? RETRY_MAX_DELAY : parsed
+  }
+  return 300_000 // 5 minutes
+})()
+
 const RETRYABLE_MESSAGE_PATTERNS = [
   /429|500|502|503|504|524/i,
   /rate increased too quickly|rate limit|rate-limit|rate_limit|too many requests/i,
@@ -45,6 +70,10 @@ function cap(ms: number) {
   return Math.min(ms, RETRY_MAX_DELAY)
 }
 
+function capHeader(ms: number) {
+  return Math.min(ms, RETRY_MAX_HEADER_DELAY, RETRY_MAX_DELAY)
+}
+
 export function delay(attempt: number, error?: SessionV1.APIError, random = Math.random()) {
   if (error) {
     const headers = error.data.responseHeaders
@@ -53,7 +82,7 @@ export function delay(attempt: number, error?: SessionV1.APIError, random = Math
       if (retryAfterMs) {
         const parsedMs = Number.parseFloat(retryAfterMs)
         if (!Number.isNaN(parsedMs)) {
-          return cap(parsedMs)
+          return capHeader(parsedMs)
         }
       }
 
@@ -62,16 +91,16 @@ export function delay(attempt: number, error?: SessionV1.APIError, random = Math
         const parsedSeconds = Number.parseFloat(retryAfter)
         if (!Number.isNaN(parsedSeconds)) {
           // convert seconds to milliseconds
-          return cap(Math.ceil(parsedSeconds * 1000))
+          return capHeader(Math.ceil(parsedSeconds * 1000))
         }
         // Try parsing as HTTP date format
         const parsed = Date.parse(retryAfter) - Date.now()
         if (!Number.isNaN(parsed) && parsed > 0) {
-          return cap(Math.ceil(parsed))
+          return capHeader(Math.ceil(parsed))
         }
       }
 
-      return cap(exponential(attempt, random))
+      return capHeader(exponential(attempt, random))
     }
   }
 
