@@ -1014,6 +1014,23 @@ export function unread(msgs: WithParts[]) {
   return msgs.slice(reader + 1).filter((msg) => msg.info.role === "user" && !isNotice(msg))
 }
 
+// Whether a step has read the message: an assistant message answers it or a newer user message, the rule the TUI's
+// delivery badges use. A turn can hold a prompt back (another profile's cohort, a pinned input) while its own steps
+// answer older ones, so this is not "older than the running turn". A message compacted out of `msgs` was read, and
+// an assistant message whose parent is not in `msgs` counts as answering everything older than itself. So does a
+// summary: its parent is the compaction marker, yet it summarized every prompt stored before it, and compaction
+// stores the prompts it held back again after the summary.
+export function answered(msgs: WithParts[], messageID: string) {
+  const target = msgs.find((msg) => msg.info.id === messageID)?.info
+  if (!target) return true
+  const byID = new Map(msgs.map((msg) => [msg.info.id, msg.info]))
+  return msgs.some(({ info }) => {
+    if (info.role !== "assistant") return false
+    const reads = (!info.summary && byID.get(info.parentID)) || info
+    return reads.id === target.id || isAfter(reads, target)
+  })
+}
+
 // A user message whose every part is an ignored text is a notice for the reader (a background fork's
 // receipt, Vibeterm's user_message): the model never sees it, so it must not count as the prompt a turn answers.
 export function isNotice(msg: WithParts) {
