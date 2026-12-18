@@ -1,8 +1,96 @@
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..c4b73d0825c4b46a99e5ec4f2811a40a3bc4e3ae 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956f562aa67 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
-@@ -9647,11 +9647,11 @@ class ExtmarksController {
+@@ -6007,7 +6007,14 @@ class Selection {
+     return this._touchedRenderables;
+   }
+   getSelectedText() {
++    // Blank rows between blocks and the columns between same-row renderables are kept
++    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
++    // c7f03e6d).
+     const selectedTextsByLine = new Map;
++    const coveredRows = new Set;
++    const bounds = this.bounds;
++    const anchor = this.anchor;
++    const start = anchor.y < this._focus.y || anchor.y === this._focus.y && anchor.x <= this._focus.x ? anchor : this._focus;
+     const selectedRenderables = this._selectedRenderables.sort((a, b) => {
+       const aY = a.y;
+       const bY = b.y;
+@@ -6020,19 +6027,69 @@ class Selection {
+       const text = renderable.getSelectedText();
+       if (!text)
+         continue;
++      const top = Math.max(renderable.y, bounds.y);
++      const bottom = Math.min(renderable.y + renderable.height, bounds.y + bounds.height) - 1;
++      for (let y = top;y <= bottom; y += 1)
++        coveredRows.add(y);
+       const lines = text.split(`
+ `);
++      const drawn = drawnSelectionLines(renderable, top, bottom, lines.length);
+       for (let index = 0;index < lines.length; index += 1) {
+-        const y = renderable.y + index;
++        const y = drawn?.[index].y ?? top + index;
++        const x = index === 0 && y === start.y ? Math.max(renderable.x, start.x) : renderable.x;
++        const end = drawn ? renderable.x + drawn[index].width : Math.min(renderable.x + renderable.width, x + stringWidth2(lines[index]));
+         const line = selectedTextsByLine.get(y) ?? [];
+-        line.push({ x: renderable.x, text: lines[index] });
++        line.push({ x, end, text: lines[index] });
+         selectedTextsByLine.set(y, line);
+       }
+     }
+-    return [...selectedTextsByLine.entries()].sort(([leftY], [rightY]) => leftY - rightY).map(([, line]) => line.sort((left, right) => left.x - right.x).map((segment) => segment.text).join("")).join(`
++    const rows = [...selectedTextsByLine.keys()];
++    if (rows.length === 0)
++      return "";
++    const last = Math.max(...rows);
++    const output = [];
++    let gap = false;
++    for (let y = Math.min(...rows);y <= last; y += 1) {
++      const line = selectedTextsByLine.get(y);
++      if (line) {
++        output.push(joinSelectionRow(line));
++        gap = false;
++        continue;
++      }
++      if (!coveredRows.has(y) && !gap) {
++        output.push("");
++        gap = true;
++      }
++    }
++    return output.join(`
+ `);
+   }
+ }
++function drawnSelectionLines(renderable, top, bottom, count) {
++  const info = renderable.lineInfo;
++  if (!info || bottom < top)
++    return;
++  const offset = (renderable.scrollY ?? 0) - renderable.y;
++  const lines = [];
++  for (let y = top;y <= bottom; y += 1) {
++    const source = info.lineSources[y + offset];
++    if (source === undefined)
++      break;
++    if (y === top || source !== info.lineSources[y + offset - 1])
++      lines.push({ y, width: info.lineWidthCols[y + offset] ?? 0 });
++  }
++  return lines.length >= count ? lines.slice(0, count) : undefined;
++}
++function joinSelectionRow(segments) {
++  const sorted = segments.sort((left, right) => left.x - right.x);
++  let end = sorted[0].x;
++  let text = "";
++  for (const segment of sorted) {
++    text += " ".repeat(Math.max(0, segment.x - end)) + segment.text;
++    end = segment.end;
++  }
++  return text;
++}
+ function convertGlobalToLocalSelection(globalSelection, localX, localY) {
+   if (!globalSelection?.isActive) {
+     return null;
+@@ -9647,11 +9704,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -19,7 +107,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..c4b73d0825c4b46a99e5ec4f2811a40a
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9781,6 +9781,14 @@ class ExtmarksController {
+@@ -9781,6 +9838,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -35,10 +123,19 @@ index 701d70dea2174e98ab56f4d614e678e868561479..c4b73d0825c4b46a99e5ec4f2811a40a
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa395262a945c5 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..9a3fdf75e192e2199b4ebe00da899045606e52fb 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
-@@ -7063,6 +7063,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7008,6 +7008,8 @@ class CliRenderer extends EventEmitter5 {
+   enableMouseMovement = false;
+   _useMouse = true;
+   autoFocus = true;
++  selectionStartsAnywhere = false;
++  pendingSelection = null;
+   _screenMode = "alternate-screen";
+   _footerHeight = DEFAULT_FOOTER_HEIGHT;
+   _externalOutputMode = "passthrough";
+@@ -7063,6 +7065,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -46,7 +143,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7136,6 +7137,7 @@ Captured external output:
+@@ -7136,6 +7139,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -54,7 +151,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7205,7 +7207,15 @@ Captured external output:
+@@ -7205,7 +7209,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -71,7 +168,15 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7519,7 +7529,11 @@ Captured external output:
+@@ -7250,6 +7262,7 @@ Captured external output:
+     this.enableMouseMovement = config.enableMouseMovement ?? true;
+     this._useMouse = config.useMouse ?? true;
+     this.autoFocus = config.autoFocus ?? true;
++    this.selectionStartsAnywhere = config.selectionStartsAnywhere ?? false;
+     this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
+     this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
+     this.postProcessFns = config.postProcessFns || [];
+@@ -7519,7 +7532,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -84,7 +189,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
          this.scheduleRenderTimer();
        }
        return;
-@@ -7622,6 +7636,14 @@ Captured external output:
+@@ -7622,6 +7639,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -99,7 +204,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8654,6 +8676,8 @@ Captured external output:
+@@ -8654,6 +8679,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -108,7 +213,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8775,10 +8799,17 @@ Captured external output:
+@@ -8775,10 +8802,17 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -126,7 +231,34 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
          this.emit("focus" /* FOCUS */);
        }
        return true;
-@@ -9338,6 +9369,8 @@ Captured external output:
+@@ -8932,6 +8966,16 @@ Captured external output:
+     const sameElement = maybeRenderableId === this.lastOverRenderableNum;
+     this.lastOverRenderableNum = maybeRenderableId;
+     const maybeRenderable = Renderable.renderablesByNumber.get(maybeRenderableId);
++    // A press that started no selection starts one on its first drag, anchored on the pressed renderable while it
++    // is still in the tree and otherwise on what is under the press (Nowaker/opentui 8aa1d3d4, 541326f6).
++    const pending = this.pendingSelection;
++    if (mouseEvent.type !== "drag" || mouseEvent.button !== 0 /* LEFT */)
++      this.pendingSelection = null;
++    if (pending && mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */) {
++      this.pendingSelection = null;
++      const anchor = this.isWithinContainer(pending.renderable, this.root) ? pending.renderable : Renderable.renderablesByNumber.get(this.hitTest(pending.x, pending.y)) ?? this.root;
++      this.beginSelection(anchor, pending.x, pending.y);
++    }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && !this.currentSelection?.isDragging && !mouseEvent.modifiers.ctrl) {
+       const canStartSelection = Boolean(maybeRenderable && maybeRenderable.selectable && !maybeRenderable.isDestroyed && maybeRenderable.shouldStartSelection(mouseEvent.x, mouseEvent.y));
+       if (canStartSelection && maybeRenderable) {
+@@ -9027,6 +9071,9 @@ Captured external output:
+     if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
+       this.clearSelection();
+     }
++    if (this.selectionStartsAnywhere && !event?.defaultPrevented && mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && !mouseEvent.modifiers.ctrl) {
++      this.pendingSelection = { renderable: maybeRenderable ?? this.root, x: mouseEvent.x, y: mouseEvent.y };
++    }
+     return true;
+   }
+   recheckHoverState() {
+@@ -9338,6 +9385,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -135,7 +267,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9364,6 +9397,8 @@ Captured external output:
+@@ -9364,6 +9413,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -144,7 +276,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9425,6 +9460,8 @@ Captured external output:
+@@ -9425,6 +9476,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -153,7 +285,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9650,7 +9687,7 @@ Captured external output:
+@@ -9650,7 +9703,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -162,7 +294,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9664,7 +9701,7 @@ Captured external output:
+@@ -9664,7 +9717,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -171,11 +303,30 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..ecf424ec10ab720216760ef623aa3952
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
+@@ -9792,6 +9845,9 @@ Captured external output:
+   startSelection(renderable, x, y) {
+     if (!renderable.selectable)
+       return;
++    this.beginSelection(renderable, x, y);
++  }
++  beginSelection(renderable, x, y) {
+     this.clearSelection();
+     this.selectionContainers.push(renderable.parent || this.root);
+     this.currentSelection = new Selection(renderable, { x, y }, { x, y });
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce009877983 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..548a51fa8cbda21b29ea72ed670f675d5d0baa14 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
-@@ -7062,6 +7062,7 @@ class CliRenderer extends EventEmitter5 {
+@@ -7007,6 +7007,8 @@ class CliRenderer extends EventEmitter5 {
+   enableMouseMovement = false;
+   _useMouse = true;
+   autoFocus = true;
++  selectionStartsAnywhere = false;
++  pendingSelection = null;
+   _screenMode = "alternate-screen";
+   _footerHeight = DEFAULT_FOOTER_HEIGHT;
+   _externalOutputMode = "passthrough";
+@@ -7062,6 +7064,7 @@ class CliRenderer extends EventEmitter5 {
    _onDestroy;
    themeModeState;
    _terminalFocusState = null;
@@ -183,7 +334,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
    sequenceHandlers = [];
    prependedInputHandlers = [];
    shouldRestoreModesOnNextFocus = false;
-@@ -7135,6 +7136,7 @@ Captured external output:
+@@ -7135,6 +7138,7 @@ Captured external output:
      super();
      this.stdin = stdin;
      this.stdout = stdout;
@@ -191,7 +342,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      this._usesProcessStdout = stdout === process.stdout;
      this.realStdoutWrite = stdout.write;
      const lib = resolveRenderLib();
-@@ -7204,7 +7206,15 @@ Captured external output:
+@@ -7204,7 +7208,15 @@ Captured external output:
      this.rendererPtr = rendererPtr;
      this.clearOnShutdown = config.clearOnShutdown ?? true;
      this.lib.setClearOnShutdown(this.rendererPtr, this.clearOnShutdown);
@@ -208,7 +359,15 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      for (const key of forwardEnvKeys) {
        const value = process.env[key];
        if (value === undefined)
-@@ -7518,7 +7528,11 @@ Captured external output:
+@@ -7249,6 +7261,7 @@ Captured external output:
+     this.enableMouseMovement = config.enableMouseMovement ?? true;
+     this._useMouse = config.useMouse ?? true;
+     this.autoFocus = config.autoFocus ?? true;
++    this.selectionStartsAnywhere = config.selectionStartsAnywhere ?? false;
+     this.nextRenderBuffer = this.lib.getNextBuffer(this.rendererPtr);
+     this.currentRenderBuffer = this.lib.getCurrentBuffer(this.rendererPtr);
+     this.postProcessFns = config.postProcessFns || [];
+@@ -7518,7 +7531,11 @@ Captured external output:
        return;
      }
      if (this._isRunning) {
@@ -221,7 +380,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
          this.scheduleRenderTimer();
        }
        return;
-@@ -7621,6 +7635,14 @@ Captured external output:
+@@ -7621,6 +7638,14 @@ Captured external output:
    get targetFps() {
      return this._targetFps;
    }
@@ -236,7 +395,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
    set targetFps(targetFps) {
      this._targetFps = targetFps;
      this.targetFrameTime = 1000 / this._targetFps;
-@@ -8653,6 +8675,8 @@ Captured external output:
+@@ -8653,6 +8678,8 @@ Captured external output:
        startupCursorCprActive
      });
      this.lib.setupTerminal(this.rendererPtr, this._screenMode === "alternate-screen");
@@ -245,7 +404,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      this._capabilities = this.lib.getTerminalCapabilities(this.rendererPtr);
      if (this.debugOverlay.enabled) {
        this.lib.setDebugOverlay(this.rendererPtr, true, this.debugOverlay.corner);
-@@ -8774,10 +8798,17 @@ Captured external output:
+@@ -8774,10 +8801,17 @@ Captured external output:
      if (sequence === "\x1B[I") {
        if (this.shouldRestoreModesOnNextFocus) {
          this.lib.restoreTerminalModes(this.rendererPtr);
@@ -263,7 +422,34 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
          this.emit("focus" /* FOCUS */);
        }
        return true;
-@@ -9337,6 +9368,8 @@ Captured external output:
+@@ -8931,6 +8965,16 @@ Captured external output:
+     const sameElement = maybeRenderableId === this.lastOverRenderableNum;
+     this.lastOverRenderableNum = maybeRenderableId;
+     const maybeRenderable = Renderable.renderablesByNumber.get(maybeRenderableId);
++    // A press that started no selection starts one on its first drag, anchored on the pressed renderable while it
++    // is still in the tree and otherwise on what is under the press (Nowaker/opentui 8aa1d3d4, 541326f6).
++    const pending = this.pendingSelection;
++    if (mouseEvent.type !== "drag" || mouseEvent.button !== 0 /* LEFT */)
++      this.pendingSelection = null;
++    if (pending && mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */) {
++      this.pendingSelection = null;
++      const anchor = this.isWithinContainer(pending.renderable, this.root) ? pending.renderable : Renderable.renderablesByNumber.get(this.hitTest(pending.x, pending.y)) ?? this.root;
++      this.beginSelection(anchor, pending.x, pending.y);
++    }
+     if (mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && !this.currentSelection?.isDragging && !mouseEvent.modifiers.ctrl) {
+       const canStartSelection = Boolean(maybeRenderable && maybeRenderable.selectable && !maybeRenderable.isDestroyed && maybeRenderable.shouldStartSelection(mouseEvent.x, mouseEvent.y));
+       if (canStartSelection && maybeRenderable) {
+@@ -9026,6 +9070,9 @@ Captured external output:
+     if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
+       this.clearSelection();
+     }
++    if (this.selectionStartsAnywhere && !event?.defaultPrevented && mouseEvent.type === "down" && mouseEvent.button === 0 /* LEFT */ && !mouseEvent.modifiers.ctrl) {
++      this.pendingSelection = { renderable: maybeRenderable ?? this.root, x: mouseEvent.x, y: mouseEvent.y };
++    }
+     return true;
+   }
+   recheckHoverState() {
+@@ -9337,6 +9384,8 @@ Captured external output:
      this.stdinParser?.reset();
      this.stdin.removeListener("data", this.stdinListener);
      this.themeModeState.cancelRefresh();
@@ -272,7 +458,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      this.lib.suspendRenderer(this.rendererPtr);
      if (this.stdin.setRawMode) {
        this.stdin.setRawMode(false);
-@@ -9363,6 +9396,8 @@ Captured external output:
+@@ -9363,6 +9412,8 @@ Captured external output:
        this.lib.resumeRenderer(this.rendererPtr);
      }
      this.suspendedNonAltSurfacePreserved = false;
@@ -281,7 +467,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      this.flushPendingSplitOutputBeforeTransition(false, { allowSuspended: true, allowPassthrough: true });
      if (this._screenMode === "split-footer" && this._splitHeight > 0) {
        this.syncSplitFooterState();
-@@ -9424,6 +9459,8 @@ Captured external output:
+@@ -9424,6 +9475,8 @@ Captured external output:
      if (this._destroyCleanupPrepared)
        return;
      this._destroyCleanupPrepared = true;
@@ -290,7 +476,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
      if (this._usesProcessStdout) {
        process.removeListener("SIGWINCH", this.sigwinchHandler);
      }
-@@ -9649,7 +9686,7 @@ Captured external output:
+@@ -9649,7 +9702,7 @@ Captured external output:
              this.collectStatSample(overallFrameTime);
            }
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -299,7 +485,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
-@@ -9663,7 +9700,7 @@ Captured external output:
+@@ -9663,7 +9716,7 @@ Captured external output:
          } else if (nativeStatus === "blocked") {
            const overallFrameTime = performance.now() - overallStart;
            if (this._isRunning || this.immediateRerenderRequested) {
@@ -308,11 +494,109 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..ed295bdd33d2b8ae36046892d6de1ce0
              const delay = Math.max(1, targetFrameTime - Math.floor(overallFrameTime));
              this.immediateRerenderRequested = false;
              this.renderTimeout = this.clock.setTimeout(() => {
+@@ -9791,6 +9844,9 @@ Captured external output:
+   startSelection(renderable, x, y) {
+     if (!renderable.selectable)
+       return;
++    this.beginSelection(renderable, x, y);
++  }
++  beginSelection(renderable, x, y) {
+     this.clearSelection();
+     this.selectionContainers.push(renderable.parent || this.root);
+     this.currentSelection = new Selection(renderable, { x, y }, { x, y });
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..39a9a428700d041c109f4a53bb3a4fd0094e53ee 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821eab31542f1 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
-@@ -9626,11 +9626,11 @@ class ExtmarksController {
+@@ -6038,7 +6038,14 @@ class Selection {
+     return this._touchedRenderables;
+   }
+   getSelectedText() {
++    // Blank rows between blocks and the columns between same-row renderables are kept
++    // the way the screen shows them, each line on the row it is drawn on (Nowaker/opentui f1f3f3e7, 777747af,
++    // c7f03e6d).
+     const selectedTextsByLine = new Map;
++    const coveredRows = new Set;
++    const bounds = this.bounds;
++    const anchor = this.anchor;
++    const start = anchor.y < this._focus.y || anchor.y === this._focus.y && anchor.x <= this._focus.x ? anchor : this._focus;
+     const selectedRenderables = this._selectedRenderables.sort((a, b) => {
+       const aY = a.y;
+       const bY = b.y;
+@@ -6051,19 +6058,69 @@ class Selection {
+       const text = renderable.getSelectedText();
+       if (!text)
+         continue;
++      const top = Math.max(renderable.y, bounds.y);
++      const bottom = Math.min(renderable.y + renderable.height, bounds.y + bounds.height) - 1;
++      for (let y = top;y <= bottom; y += 1)
++        coveredRows.add(y);
+       const lines = text.split(`
+ `);
++      const drawn = drawnSelectionLines(renderable, top, bottom, lines.length);
+       for (let index = 0;index < lines.length; index += 1) {
+-        const y = renderable.y + index;
++        const y = drawn?.[index].y ?? top + index;
++        const x = index === 0 && y === start.y ? Math.max(renderable.x, start.x) : renderable.x;
++        const end = drawn ? renderable.x + drawn[index].width : Math.min(renderable.x + renderable.width, x + stringWidth2(lines[index]));
+         const line = selectedTextsByLine.get(y) ?? [];
+-        line.push({ x: renderable.x, text: lines[index] });
++        line.push({ x, end, text: lines[index] });
+         selectedTextsByLine.set(y, line);
+       }
+     }
+-    return [...selectedTextsByLine.entries()].sort(([leftY], [rightY]) => leftY - rightY).map(([, line]) => line.sort((left, right) => left.x - right.x).map((segment) => segment.text).join("")).join(`
++    const rows = [...selectedTextsByLine.keys()];
++    if (rows.length === 0)
++      return "";
++    const last = Math.max(...rows);
++    const output = [];
++    let gap = false;
++    for (let y = Math.min(...rows);y <= last; y += 1) {
++      const line = selectedTextsByLine.get(y);
++      if (line) {
++        output.push(joinSelectionRow(line));
++        gap = false;
++        continue;
++      }
++      if (!coveredRows.has(y) && !gap) {
++        output.push("");
++        gap = true;
++      }
++    }
++    return output.join(`
+ `);
+   }
+ }
++function drawnSelectionLines(renderable, top, bottom, count) {
++  const info = renderable.lineInfo;
++  if (!info || bottom < top)
++    return;
++  const offset = (renderable.scrollY ?? 0) - renderable.y;
++  const lines = [];
++  for (let y = top;y <= bottom; y += 1) {
++    const source = info.lineSources[y + offset];
++    if (source === undefined)
++      break;
++    if (y === top || source !== info.lineSources[y + offset - 1])
++      lines.push({ y, width: info.lineWidthCols[y + offset] ?? 0 });
++  }
++  return lines.length >= count ? lines.slice(0, count) : undefined;
++}
++function joinSelectionRow(segments) {
++  const sorted = segments.sort((left, right) => left.x - right.x);
++  let end = sorted[0].x;
++  let text = "";
++  for (const segment of sorted) {
++    text += " ".repeat(Math.max(0, segment.x - end)) + segment.text;
++    end = segment.end;
++  }
++  return text;
++}
+ function convertGlobalToLocalSelection(globalSelection, localX, localY) {
+   if (!globalSelection?.isActive) {
+     return null;
+@@ -9626,11 +9683,11 @@ class ExtmarksController {
          return;
        }
        this.saveSnapshot();
@@ -329,7 +613,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..39a9a428700d041c109f4a53bb3a4fd0
      };
      this.editBuffer.deleteLine = () => {
        if (this.destroyed) {
-@@ -9760,6 +9760,14 @@ class ExtmarksController {
+@@ -9760,6 +9817,14 @@ class ExtmarksController {
        this.metadata.delete(id);
      }
    }
@@ -345,7 +629,7 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..39a9a428700d041c109f4a53bb3a4fd0
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
 diff --git a/renderer.d.ts b/renderer.d.ts
-index 56a8dc98d3697f8fa9748c18bf761301b0002267..9b21e8f5a763980bb534dd45e19425986d3fff5b 100644
+index 56a8dc98d3697f8fa9748c18bf761301b0002267..d8ae29bfa8911262265a888f6d83a5f644e05b96 100644
 --- a/renderer.d.ts
 +++ b/renderer.d.ts
 @@ -25,6 +25,7 @@ export interface CliRendererConfig {
@@ -356,7 +640,24 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..9b21e8f5a763980bb534dd45e1942598
      maxFps?: number;
      memorySnapshotInterval?: number;
      useThread?: boolean;
-@@ -316,6 +317,7 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+@@ -35,6 +36,7 @@ export interface CliRendererConfig {
+     enableMouseMovement?: boolean;
+     useMouse?: boolean;
+     autoFocus?: boolean;
++    selectionStartsAnywhere?: boolean;
+     screenMode?: ScreenMode;
+     footerHeight?: number;
+     externalOutputMode?: ExternalOutputMode;
+@@ -269,6 +271,8 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+     private enableMouseMovement;
+     private _useMouse;
+     private autoFocus;
++    selectionStartsAnywhere: boolean;
++    private pendingSelection;
+     private _screenMode;
+     private _footerHeight;
+     private _externalOutputMode;
+@@ -316,6 +320,7 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
      private _onDestroy?;
      private themeModeState;
      private _terminalFocusState;
@@ -364,7 +665,7 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..9b21e8f5a763980bb534dd45e1942598
      private sequenceHandlers;
      private prependedInputHandlers;
      private shouldRestoreModesOnNextFocus;
-@@ -402,6 +404,8 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+@@ -402,6 +407,8 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
      get terminalHeight(): number;
      get useThread(): boolean;
      get targetFps(): number;
@@ -373,3 +674,11 @@ index 56a8dc98d3697f8fa9748c18bf761301b0002267..9b21e8f5a763980bb534dd45e1942598
      set targetFps(targetFps: number);
      get maxFps(): number;
      set maxFps(maxFps: number);
+@@ -573,6 +580,7 @@ export declare class CliRenderer extends EventEmitter implements RenderContext {
+      * Used by both mouse and keyboard selection.
+      */
+     startSelection(renderable: Renderable, x: number, y: number): void;
++    private beginSelection;
+     updateSelection(currentRenderable: Renderable | undefined, x: number, y: number, options?: {
+         finishDragging?: boolean;
+     }): void;

@@ -279,6 +279,34 @@ test("todo counts follow sidebar.todo_summary on the Todo heading and select as 
   })
 })
 
+test("a selection across the Todo section copies its arrow, heading and counts with the items", async () => {
+  await using tmp = await tmpdir()
+  const view = await mountSidebar({
+    root: tmp.path,
+    plugins: [SidebarTodo],
+    config: { sidebar: { todo_summary: "always" } },
+    state: {
+      session: {
+        todo: () =>
+          ["completed", "in_progress", "pending"].map((status, index) => ({
+            content: `Task ${index + 1}`,
+            status,
+            priority: "medium",
+          })),
+      },
+    },
+  })
+  try {
+    const shown = ["▼ Todo 1+1/3", "[✓] Task 1", "[•] Task 2", "[ ] Task 3"]
+    expect(view.text()).toEqual(shown)
+    // The heading row is the section's drag handle, so the selection is dragged up onto it.
+    expect(await view.select(shown[3].length, 3, 0, 0)).toBe(shown.join("\n"))
+    expect(view.kv().get(SIDEBAR_ORDER_KEY)).toBeUndefined()
+  } finally {
+    view.destroy()
+  }
+})
+
 test("clicking a Modified Files row opens the diff viewer at that file, and a drag does not", async () => {
   await using tmp = await tmpdir()
   const opened: unknown[] = []
