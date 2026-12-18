@@ -71,12 +71,11 @@
 # way. OPENCODE_SKIP_V2_GUARD_GATE=1 skips the gate, loudly; it is for a host
 # without opencode-tools, never for a failing gate.
 #
-# Retry-header cap: the fork keeps opencode-tools'
-# docs/opencode-patches/retry-header-delay-cap.patch applied but uncommitted
-# in packages/opencode/src/session/retry.ts (it is reversed for every upstream
-# merge), so a build from a clean worktree used to install a binary without it,
-# and every tab then waited out a provider's retry-after literally (8 h seen).
-# A v1 source whose retry.ts lacks OPENCODE_RETRY_MAX_HEADER_DELAY_MS gets the
+# Retry-header cap: opencode-tools' docs/opencode-patches/retry-header-delay-cap.patch
+# is never committed here and never left applied in a checkout (an applied copy
+# only made the primary checkout dirty). Without it every tab waited out a
+# provider's retry-after literally (8 h seen), so this script carries it into
+# every build: a v1 source whose retry.ts lacks OPENCODE_RETRY_MAX_HEADER_DELAY_MS gets the
 # patch applied for the build and reversed afterwards; it is OPENCODE_RETRY_CAP_PATCH,
 # else the one in the opencode-tools checkout found like the guard below. A
 # built binary without the marker is not installed. OPENCODE_ALLOW_MISSING_RETRY_CAP=1
