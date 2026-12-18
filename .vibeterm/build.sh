@@ -89,6 +89,7 @@
 # sessions and is bound by the do-not-restart-AI-side rule).
 #
 # Usage: build.sh [--v2] [--print-version]
+#        build.sh --build-only --target <darwin-arm64|linux-x64> --output-dir <new-directory>
 #   --v2             build OPENCODE_SRC, defaulting to the primary checkout's
 #                    .vibeterm/worktrees/v2-nowaker; install bin/opencode2.
 #                    Use only v2.X.Y tags and <tag remote>/dev for the stamp.
@@ -97,28 +98,64 @@
 #                    OPENCODE_INSTALL may never alias bin/opencode from v1.
 #   --print-version  fetch tags, print the stamp this build would use, and
 #                    exit without building or installing.
+#   --build-only     build exactly one v1 target; stage only <new-directory>/opencode.
+#                    The directory must not exist and its parent must exist.
+#                    Run the wrapper from the source checkout; build a private
+#                    copy of its committed HEAD with a fresh frozen install.
+#                    No install or release. Validate the binary on its target OS.
+#                    Incompatible with --v2, --print-version and OPENCODE_INSTALL.
 #   -h, --help       show this help (must be used alone).
-#   Options may appear in either order; duplicates and extra arguments fail.
+#   Options may appear in any order; duplicates and extra arguments fail.
 
 set -euo pipefail
 
 PRINT_VERSION=0
 V2=0
-for ARG in "$@"; do
+BUILD_ONLY=0
+TARGET=""
+OUTPUT_DIR=""
+ARG_COUNT="$#"
+usage_error() {
+  echo "error: $1" >&2
+  echo "       run with --help for full usage" >&2
+  exit 2
+}
+while [ "$#" -gt 0 ]; do
+  ARG="$1"
+  shift
   case "$ARG" in
     --print-version) [ "$PRINT_VERSION" = 0 ] && { PRINT_VERSION=1; continue; } ;;
     --v2) [ "$V2" = 0 ] && { V2=1; continue; } ;;
+    --build-only) [ "$BUILD_ONLY" = 0 ] && { BUILD_ONLY=1; continue; } ;;
+    --target | --output-dir)
+      if [[ -z "${1-}" || "$1" = -* ]]; then usage_error "missing value for $ARG"; fi
+      case "$ARG" in
+        --target) [ -z "$TARGET" ] || usage_error "duplicate option: $ARG"; TARGET="$1" ;;
+        --output-dir) [ -z "$OUTPUT_DIR" ] || usage_error "duplicate option: $ARG"; OUTPUT_DIR="$1" ;;
+      esac
+      shift
+      continue
+      ;;
     -h | --help)
-      if [ "$#" = 1 ]; then
+      if [ "$ARG_COUNT" = 1 ]; then
         sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
         exit 0
       fi
       ;;
   esac
-  echo "error: unknown, duplicate or extra argument: $ARG" >&2
-  echo "       run with --help for full usage" >&2
-  exit 2
+  usage_error "unknown, duplicate or extra argument: $ARG"
 done
+if [ "$BUILD_ONLY" = 1 ]; then
+  [ "$V2:$PRINT_VERSION:${OPENCODE_INSTALL-}" = '0:0:' ] \
+    || usage_error "--build-only cannot be combined with --v2, --print-version or OPENCODE_INSTALL"
+  case "$TARGET" in
+    darwin-arm64 | linux-x64) ;;
+    *) usage_error "--build-only requires --target darwin-arm64 or linux-x64" ;;
+  esac
+  [ -n "$OUTPUT_DIR" ] || usage_error "--build-only requires --output-dir"
+elif [ -n "$TARGET$OUTPUT_DIR" ]; then
+  usage_error "--target and --output-dir require --build-only"
+fi
 
 canonical_path() {
   node -e '
@@ -134,14 +171,27 @@ canonical_path() {
   ' "$1"
 }
 
-SRC="${OPENCODE_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [ "$BUILD_ONLY" = 1 ]; then
+  for variable in $(git rev-parse --local-env-vars); do unset "$variable"; done
+  export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_GRAFT_FILE=/dev/null
+  WRAPPER="$(canonical_path "${BASH_SOURCE[0]}")"
+  WRAPPER_SRC="$(dirname "$(dirname "$WRAPPER")")"
+  SRC="$(canonical_path "${OPENCODE_SRC:-$WRAPPER_SRC}")"
+  if [ "$SRC" != "$WRAPPER_SRC" ] || [ "$WRAPPER" != "$SRC/.vibeterm/build.sh" ] \
+    || [ "$(git -C "$SRC" rev-parse --show-toplevel)" != "$SRC" ]; then
+    echo "error: --build-only requires the wrapper and source in the same physical checkout" >&2
+    exit 1
+  fi
+else
+  SRC="${OPENCODE_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+fi
 PACKAGE=opencode
 if [ "$V2" = 1 ]; then
   PRIMARY="$(dirname "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --path-format=absolute --git-common-dir)")"
   SRC="${OPENCODE_SRC:-$PRIMARY/.vibeterm/worktrees/v2-nowaker}"
   PACKAGE=cli
 fi
-if [ ! -d "$SRC/packages/$PACKAGE" ]; then
+if [ "$BUILD_ONLY" = 0 ] && [ ! -d "$SRC/packages/$PACKAGE" ]; then
   echo "error: opencode source not found at $SRC" >&2
   exit 1
 fi
@@ -149,6 +199,26 @@ fi
 GIT_COMMON="$(git -C "$SRC" rev-parse --path-format=absolute --git-common-dir)"
 BUILD_ROOT="$(dirname "$(dirname "$GIT_COMMON")")/opencode-build"
 [ "$V2" = 0 ] || BUILD_ROOT="$(dirname "$PRIMARY")/opencode-build"
+if [ "$BUILD_ONLY" = 1 ]; then
+  if ! OUTPUT_PARENT="$(CDPATH= cd -P -- "$(dirname -- "$OUTPUT_DIR")" && pwd -P)"; then
+    echo "error: --output-dir must have an existing parent: $OUTPUT_DIR" >&2
+    exit 1
+  fi
+  OUTPUT_DIR="${OUTPUT_PARENT%/}/$(basename -- "$OUTPUT_DIR")"
+  for directory in "$SRC/packages/opencode/dist" "$SRC/packages/app/dist" "$BUILD_ROOT" "$BUILD_ROOT/bin" "$SRC" "$GIT_COMMON"; do
+    PROTECTED_DIR="$(canonical_path "$directory")"
+    case "$OUTPUT_DIR/" in
+      "$PROTECTED_DIR/"*)
+        echo "error: staging directory must be outside source, install and build output paths: $OUTPUT_DIR" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [ -e "$OUTPUT_DIR" ] || [ -L "$OUTPUT_DIR" ]; then
+    echo "error: staging destination already exists: $OUTPUT_DIR" >&2
+    exit 1
+  fi
+fi
 INSTALL="${OPENCODE_INSTALL:-$BUILD_ROOT/bin/opencode}"
 if [ "$V2" = 1 ]; then
   SRC="$(cd "$SRC" && pwd -P)"
@@ -172,17 +242,100 @@ LOCKFILE_BACKUP=""
 V2_SCRATCH=""
 RETRY_CAP_MARKER=OPENCODE_RETRY_MAX_HEADER_DELAY_MS
 RETRY_CAP_APPLIED=""
+STAGE_DIR=""
+BUILD_SCRATCH=""
+PATCH_INPUT=""
 
-restore_lockfile() {
+lock_checkout() {
+  local git_dir lock
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required for the nonblocking checkout lock" >&2
+    return 1
+  fi
+  git_dir="$(git -C "$SRC" rev-parse --absolute-git-dir)"
+  lock="$git_dir/vibeterm-build.lock"
+  if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+    echo "error: not a regular checkout lock file: $lock" >&2
+    return 1
+  fi
+  # The parent keeps the descriptor open through restoration; never unlink the lock inode.
+  exec 9>>"$lock"
+  python3 -I - "$SRC" "$lock" <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(f"error: another build already holds the checkout lock: {sys.argv[1]}")
+opened = os.fstat(9)
+named = os.lstat(sys.argv[2])
+if not stat.S_ISREG(named.st_mode) or not os.path.samestat(opened, named):
+    sys.exit(f"error: checkout lock changed during acquisition: {sys.argv[2]}")
+PY
+}
+
+restore_build_state() {
   if [ -n "$RETRY_CAP_APPLIED" ]; then
-    git -C "$SRC" apply -R "$RETRY_CAP_APPLIED" || echo "WARNING: could not reverse $RETRY_CAP_APPLIED in $SRC" >&2
-    RETRY_CAP_APPLIED=""
+    if git -C "$SRC" apply -R "$RETRY_CAP_APPLIED"; then
+      RETRY_CAP_APPLIED=""
+    else
+      echo "WARNING: could not reverse $RETRY_CAP_APPLIED in $SRC" >&2
+    fi
   fi
   if [ -n "$LOCKFILE_BACKUP" ] && [ -f "$LOCKFILE_BACKUP" ]; then
-    cp "$LOCKFILE_BACKUP" "$LOCKFILE"
-    rm -f "$LOCKFILE_BACKUP"
+    cp "$LOCKFILE_BACKUP" "$LOCKFILE" || return "$?"
+    rm -f "$LOCKFILE_BACKUP" || return "$?"
+    LOCKFILE_BACKUP=""
   fi
-  if [ -n "$V2_SCRATCH" ]; then rm -rf "$V2_SCRATCH"; fi
+  if [ -n "$V2_SCRATCH" ]; then rm -rf "$V2_SCRATCH" || return "$?"; fi
+  return 0
+}
+
+finish_native() {
+  restore_build_state || exit "$?"
+}
+
+finish_staging() {
+  local status=$?
+  trap '' HUP INT TERM
+  if [ -n "$STAGE_DIR" ]; then rm -rf -- "$STAGE_DIR" || status=1; fi
+  if [ -n "$BUILD_SCRATCH" ]; then rm -rf -- "$BUILD_SCRATCH" || status=1; fi
+  exit "$status"
+}
+
+publish_stage() {
+  # A plain rename can replace an empty directory; mv can also descend into it.
+  python3 -I - "$STAGE_DIR" "$OUTPUT_DIR" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+source, destination = map(os.fsencode, sys.argv[1:])
+libc = ctypes.CDLL(None, use_errno=True)
+if sys.platform == "darwin":
+    rename = getattr(libc, "renamex_np", None)
+    if rename is None:
+        sys.exit("error: libc does not provide renamex_np; cannot publish staging directory safely")
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    result = rename(source, destination, 0x00000004)  # RENAME_EXCL
+elif sys.platform == "linux":
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        sys.exit("error: libc does not provide renameat2; cannot publish staging directory safely")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    result = rename(-100, source, -100, destination, 1)  # AT_FDCWD, RENAME_NOREPLACE
+else:
+    sys.exit(f"error: no atomic staging publication on {sys.platform}")
+if result:
+    error = ctypes.get_errno()
+    if error in (errno.EEXIST, errno.ENOTEMPTY):
+        sys.exit(f"error: staging destination already exists: {sys.argv[2]}")
+    sys.exit(f"error: could not publish staging directory {sys.argv[2]}: {os.strerror(error)}")
+PY
 }
 
 version_from_tag() {
@@ -254,6 +407,45 @@ detect_version() {
   )
 }
 
+if [ "$BUILD_ONLY" = 1 ]; then
+  trap finish_staging EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  SOURCE_DIR="$SRC"
+  SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse --verify 'HEAD^{commit}')"
+  BUILD_SCRATCH="$(mktemp -d "$OUTPUT_PARENT/.opencode-build.XXXXXX")"
+  SRC="$BUILD_SCRATCH/source"
+  git init -q --template= --object-format="$(git -C "$SOURCE_DIR" rev-parse --show-object-format)" "$SRC"
+  # Read the pinned objects without sharing an index, refs, config or worktree registration.
+  printf '%s\n' "$GIT_COMMON/objects" > "$SRC/.git/objects/info/alternates"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$SRC" checkout --quiet --detach "$SOURCE_COMMIT"
+  LOCKFILE="$SRC/bun.lock"
+  BUILD_ENTRY="$SRC/packages/opencode/script/build.ts"
+  if [ ! -f "$LOCKFILE" ] || [ -L "$LOCKFILE" ] || [ ! -f "$BUILD_ENTRY" ] \
+    || [ "$(canonical_path "$BUILD_ENTRY")" != "$BUILD_ENTRY" ]; then
+    echo "error: --build-only requires a tracked regular bun.lock and packages/opencode/script/build.ts at $SOURCE_COMMIT" >&2
+    exit 1
+  fi
+  if [ -z "${OPENCODE_VERSION-}" ]; then
+    git -C "$SOURCE_DIR" for-each-ref --format='update %(refname) %(objectname)' refs/heads refs/remotes refs/tags \
+      | git -C "$SRC" update-ref --stdin
+    STAMP_REMOTE="$TAG_REMOTE"
+    if ! git -C "$SOURCE_DIR" remote get-url "$STAMP_REMOTE" >/dev/null 2>&1; then
+      STAMP_BRANCH="$(git -C "$SOURCE_DIR" symbolic-ref --quiet --short HEAD || true)"
+      STAMP_REMOTE="$(git -C "$SOURCE_DIR" config --get "branch.$STAMP_BRANCH.remote" || printf origin)"
+      TAG_REMOTE="$STAMP_REMOTE"
+    fi
+    STAMP_URL="$(git -C "$SOURCE_DIR" remote get-url "$STAMP_REMOTE")"
+    git -C "$SRC" config "remote.$STAMP_REMOTE.url" "$STAMP_URL"
+    while IFS= read -r refspec; do
+      git -C "$SRC" config --add "remote.$STAMP_REMOTE.fetch" "$refspec"
+    done < <(git -C "$SOURCE_DIR" config --get-all "remote.$STAMP_REMOTE.fetch")
+  fi
+  export OPENCODE_SRC="$SRC" BUN_INSTALL_CACHE_DIR="$BUILD_SCRATCH/bun-cache"
+elif [ "$PRINT_VERSION" = 0 ]; then
+  lock_checkout
+fi
 VERSION="${OPENCODE_VERSION:-$(detect_version)}"
 
 if [ "$PRINT_VERSION" = 1 ]; then
@@ -279,18 +471,18 @@ if [ "$V2" = 1 ]; then
   mkdir -p "$SRC/.vibeterm/tmp"
   V2_SCRATCH="$(mktemp -d "$SRC/.vibeterm/tmp/build-v2.XXXXXX")"
   mkdir -p "$V2_SCRATCH/home" "$V2_SCRATCH/tmp"
-  trap restore_lockfile EXIT
+  trap finish_native EXIT
 fi
-
-if [ -f "$LOCKFILE" ]; then
+if [ "$BUILD_ONLY" = 0 ] && [ -f "$LOCKFILE" ]; then
   if [ "$V2" = 1 ]; then
-    LOCKFILE_BACKUP="$V2_SCRATCH/bun.lock"
+    BACKUP_PATH="$V2_SCRATCH/bun.lock"
   else
     mkdir -p "$BUILD_ROOT"
-    LOCKFILE_BACKUP="$BUILD_ROOT/.bun.lock.before-build.$$"
+    BACKUP_PATH="$BUILD_ROOT/.bun.lock.before-build.$$"
   fi
-  cp "$LOCKFILE" "$LOCKFILE_BACKUP"
-  trap restore_lockfile EXIT
+  cp "$LOCKFILE" "$BACKUP_PATH"
+  LOCKFILE_BACKUP="$BACKUP_PATH"
+  trap finish_native EXIT
 fi
 
 # opencode-tools checkouts that may hold a command or the retry patch: the ones
@@ -325,20 +517,31 @@ retry_cap_source() {
     echo "       opencode-tools' docs/opencode-patches/retry-header-delay-cap.patch (or OPENCODE_ALLOW_MISSING_RETRY_CAP=1)" >&2
     return 1
   fi
-  if ! git -C "$SRC" apply --check "$patch"; then
+  local patch_bytes="$patch"
+  if [ "$BUILD_ONLY" = 1 ]; then
+    PATCH_INPUT="$patch"
+    patch_bytes="$BUILD_SCRATCH/retry-cap.patch"
+    cp -- "$PATCH_INPUT" "$patch_bytes" || return "$?"
+  fi
+  if ! git -C "$SRC" apply --check "$patch_bytes"; then
     echo "error: $patch does not apply to $SRC; update the patch to the moved seam before building" >&2
     return 1
   fi
-  git -C "$SRC" apply "$patch"
-  RETRY_CAP_APPLIED="$patch"
-  trap restore_lockfile EXIT
+  if [ "$BUILD_ONLY" = 0 ]; then RETRY_CAP_APPLIED="$patch"; fi
+  if ! git -C "$SRC" apply "$patch_bytes"; then
+    RETRY_CAP_APPLIED=""
+    return 1
+  fi
+  if [ "$BUILD_ONLY" = 0 ]; then trap finish_native EXIT; fi
   echo "Applied the retry-header cap for this build: $patch"
 }
 retry_cap_gate() {
   [ "$V2" = 0 ] || return 0
   [ "${OPENCODE_ALLOW_MISSING_RETRY_CAP-}" = 1 ] && return 0
   if ! grep -q -a "$RETRY_CAP_MARKER" "$BUILT"; then
-    echo "error: $BUILT lacks the retry-header cap ($RETRY_CAP_MARKER); NOT installing." >&2
+    local operation=installing
+    if [ "$BUILD_ONLY" = 1 ]; then operation=staging; fi
+    echo "error: $BUILT lacks the retry-header cap ($RETRY_CAP_MARKER); NOT $operation." >&2
     return 1
   fi
 }
@@ -349,9 +552,15 @@ if [ "$V2" = 1 ]; then
   (cd "$SRC" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun install --frozen-lockfile)
   (cd "$SRC/packages/cli" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun ./script/build.ts --single)
 else
+  if [ "$BUILD_ONLY" = 1 ]; then (cd "$SRC" && bun install --frozen-lockfile); fi
   (
     cd "$SRC/packages/opencode"
-    OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown bun ./script/build.ts --single
+    BUILD_TARGET=--single
+    if [ "$BUILD_ONLY" = 1 ]; then
+      BUILD_TARGET="--target=$TARGET"
+      export OPENCODE_RELEASE=""
+    fi
+    OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown bun ./script/build.ts "$BUILD_TARGET"
   )
 fi
 
@@ -359,10 +568,36 @@ shopt -s nullglob
 BUILT_CANDIDATES=("$SRC"/packages/"$PACKAGE"/dist/"$PACKAGE"-*/bin/opencode)
 shopt -u nullglob
 if [ "${#BUILT_CANDIDATES[@]}" -ne 1 ]; then
-  echo "error: expected one native binary under $SRC/packages/$PACKAGE/dist, found ${#BUILT_CANDIDATES[@]}" >&2
+  BINARY_KIND="native binary"
+  if [ "$BUILD_ONLY" = 1 ]; then BINARY_KIND="target binary"; fi
+  echo "error: expected one $BINARY_KIND under $SRC/packages/$PACKAGE/dist, found ${#BUILT_CANDIDATES[@]}" >&2
   exit 1
 fi
 BUILT="${BUILT_CANDIDATES[0]}"
+
+if [ "$BUILD_ONLY" = 1 ]; then
+  EXPECTED_BUILT="$SRC/packages/opencode/dist/opencode-$TARGET/bin/opencode"
+  if [ "$BUILT" != "$EXPECTED_BUILT" ] || [ ! -f "$BUILT" ] || [ "$(canonical_path "$BUILT")" != "$BUILT" ]; then
+    echo "error: target build did not produce $EXPECTED_BUILT" >&2
+    exit 1
+  fi
+  retry_cap_gate || exit 1
+  STAGE_DIR="$(mktemp -d "$OUTPUT_PARENT/.opencode-stage.XXXXXX")"
+  cp "$BUILT" "$STAGE_DIR/opencode"
+  chmod u+x "$STAGE_DIR/opencode"
+  rm -rf -- "$SRC" "$BUN_INSTALL_CACHE_DIR"
+  if [ -n "$PATCH_INPUT" ] && ! cmp -s -- "$PATCH_INPUT" "$BUILD_SCRATCH/retry-cap.patch"; then
+    echo "error: retry-header cap patch changed during the build: $PATCH_INPUT" >&2
+    exit 1
+  fi
+  rm -rf -- "$BUILD_SCRATCH"
+  BUILD_SCRATCH=""
+  trap '' HUP INT TERM
+  publish_stage
+  STAGE_DIR=""
+  printf 'Staged %s for %s: %s\n' "$VERSION" "$TARGET" "$OUTPUT_DIR/opencode"
+  exit 0
+fi
 
 # An opencode-tools command (vibeterm-opencode-client/bin/<name>): PATH, the
 # checkout opencode's config loads plugins from, or one beside this checkout.

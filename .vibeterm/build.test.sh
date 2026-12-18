@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build.sh}"
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 mkdir -p "$HERE/tmp"
 ROOT="$(mktemp -d "$HERE/tmp/build-test.XXXXXX")"
 trap 'rm -rf "$ROOT"' EXIT
@@ -12,12 +12,18 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EM
 SOURCE="$ROOT/source"
 MANAGED="$SOURCE/.vibeterm/worktrees/v2-nowaker"
 INSTALL_ROOT="$ROOT/opencode-build/bin"
-mkdir -p "$SOURCE/.vibeterm" "$SOURCE/packages/opencode/src/session" "$ROOT/bin" "$INSTALL_ROOT"
+mkdir -p "$SOURCE/.vibeterm" "$SOURCE/packages/opencode/src/session" "$SOURCE/packages/opencode/script" "$ROOT/bin" "$INSTALL_ROOT"
 RETRY="$SOURCE/packages/opencode/src/session/retry.ts"
-printf 'export const RETRY = 1\nexport const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 1\n' > "$RETRY"
+RETRY_TEST="$SOURCE/packages/opencode/test/session/retry.test.ts"
+mkdir -p "$(dirname "$RETRY_TEST")"
+printf 'export const RETRY = 1\n' > "$RETRY"
+printf 'original retry test\n' > "$RETRY_TEST"
+printf 'original v1 lock\n' > "$SOURCE/bun.lock"
+touch "$SOURCE/packages/opencode/script/build.ts"
 cp "$SCRIPT" "$SOURCE/.vibeterm/build.sh"
 git init -q "$SOURCE"
-TREE="$(git -C "$SOURCE" hash-object -t tree -w --stdin </dev/null)"
+git -C "$SOURCE" add -- .vibeterm/build.sh bun.lock packages
+TREE="$(git -C "$SOURCE" write-tree)"
 commit() { git -C "$SOURCE" commit-tree "$TREE" -m "$1" "${@:2}"; }
 FIRST="$(commit first)"
 UPSTREAM="$(commit upstream -p "$FIRST")"
@@ -38,7 +44,8 @@ git -C "$SOURCE" update-ref refs/tags/v2.100.0-rc "$RELEASE"
 git -C "$SOURCE" update-ref refs/tags/v9.99.0 "$RELEASE"
 git -C "$SOURCE" update-ref refs/tags/v1.99.0 "$HEAD"
 git -C "$SOURCE" worktree add --quiet --detach "$MANAGED" "$HEAD"
-mkdir -p "$MANAGED/packages/cli"
+mkdir -p "$MANAGED/packages/cli" "$SOURCE/packages/cli"
+printf 'export const RETRY = 1\nexport const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 1\n' > "$RETRY"
 printf 'original lock\n' > "$MANAGED/bun.lock"
 printf 'v1 sentinel\n' > "$INSTALL_ROOT/opencode"
 inode() { node -e 'process.stdout.write(String(require("node:fs").statSync(process.argv[1]).ino))' "$1"; }
@@ -48,12 +55,51 @@ V1_INODE="$(inode "$INSTALL_ROOT/opencode")"
 cat > "$ROOT/bin/bun" <<'BUN'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$HOME" != */.vibeterm/tmp/build-v2.*/home ]] && [ "$*" = 'install --frozen-lockfile' ]; then
+  [ "$(<bun.lock)" = 'original v1 lock' ]
+  [ ! -L node_modules ] && [ ! -e node_modules/build-test ]
+  [ "${BUILD_TEST_FAIL_INSTALL-}" != 1 ] || exit 48
+  mkdir -p node_modules
+  printf 'fresh install\n' > node_modules/build-test
+  exit 0
+fi
 if [[ "$PWD" == */packages/opencode ]]; then
-  mkdir -p dist/opencode-native/bin
-  printf '#!/usr/bin/env bash\nprintf "fixture-v1\\n"\n' > dist/opencode-native/bin/opencode
-  if grep -q OPENCODE_RETRY_MAX_HEADER_DELAY_MS src/session/retry.ts && [ ! -f ../../drop-marker ]; then
-    printf '# OPENCODE_RETRY_MAX_HEADER_DELAY_MS\n' >> dist/opencode-native/bin/opencode
+  [ "$#" = 2 ] && [ "$1" = ./script/build.ts ] || exit 39
+  if [ -n "${BUILD_TEST_HOLD_DIR-}" ]; then
+    printf 'ready\n' > "$BUILD_TEST_HOLD_DIR/ready"
+    read -r -t 15 release < "$BUILD_TEST_HOLD_DIR/release"
   fi
+  case "$2" in
+    --single)
+      rm -rf dist
+      artifact=dist/opencode-native/bin/opencode
+      mkdir -p "$(dirname "$artifact")"
+      printf '#!/usr/bin/env bash\nprintf "fixture-v1\\n"\n' > "$artifact"
+      ;;
+    --target=darwin-arm64 | --target=linux-x64)
+      [ "$(<test/session/retry.test.ts)" = 'patched retry test' ]
+      if [ -n "${BUILD_TEST_PATCH_REPLACEMENT-}" ]; then
+        /bin/cp "$BUILD_TEST_PATCH_REPLACEMENT" "$OPENCODE_RETRY_CAP_PATCH"
+      fi
+      target="${2#--target=}"
+      if [ "${BUILD_TEST_WRONG_TARGET-}" = 1 ]; then target=linux-x64; fi
+      rm -rf dist
+      artifact="dist/opencode-$target/bin/opencode"
+      mkdir -p "$(dirname "$artifact")"
+      printf '%s %s\n' "$target" "$OPENCODE_VERSION" > "$artifact"
+      if [ -n "${OPENCODE_RELEASE-}" ]; then printf 'release mode\n' >> "$artifact"; fi
+      printf 'target build changed lock\n' > ../../bun.lock
+      mkdir -p ../../node_modules ../app/dist
+      printf 'build wrote dependencies\n' > ../../node_modules/build-test
+      printf 'build wrote web output\n' > ../app/dist/build-test
+      ;;
+    *) exit 39 ;;
+  esac
+  if grep -q OPENCODE_RETRY_MAX_HEADER_DELAY_MS src/session/retry.ts \
+    && [ ! -f ../../drop-marker ] && [ "${BUILD_TEST_DROP_MARKER-}" != 1 ]; then
+    printf '# OPENCODE_RETRY_MAX_HEADER_DELAY_MS\n' >> "$artifact"
+  fi
+  if [ -n "${OPENCODE_RELEASE-}" ]; then touch ../../release-mode-seen; fi
   exit 0
 fi
 case "$HOME" in */.vibeterm/tmp/build-v2.*/home) ;; *) exit 40 ;; esac
@@ -92,6 +138,33 @@ chmod +x dist/cli-native/bin/opencode
 dist/cli-native/bin/opencode --version
 BUN
 chmod +x "$ROOT/bin/bun"
+cat > "$ROOT/bin/cp" <<'CP'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" = */dist/opencode-darwin-arm64/bin/opencode ]]; then
+  if [ -n "${BUILD_TEST_FAIL_COPY_DIR-}" ]; then
+    printf 'partial payload\n' > "$2"
+    if [ -e "$BUILD_TEST_FAIL_COPY_DIR" ]; then touch "$BUILD_TEST_FAIL_COPY_DIR/visible-during-copy"; fi
+    exit 47
+  fi
+  if [ -n "${BUILD_TEST_RACE_DEST-}" ]; then
+    mkdir -p "$BUILD_TEST_RACE_DEST"
+    node -e 'process.stdout.write(String(require("node:fs").statSync(process.argv[1]).ino))' \
+      "$BUILD_TEST_RACE_DEST" > "$BUILD_TEST_RACE_DEST.inode"
+  fi
+  if [ "${BUILD_TEST_INTERRUPT_COPY-}" = 1 ]; then
+    /bin/cp "$@"
+    kill -TERM "$PPID"
+    exit 0
+  fi
+fi
+if [[ "$1" = */.bun.lock.before-build.* && -n "${BUILD_TEST_FAIL_NATIVE_RESTORE-}" ]]; then
+  printf 'fixture cp: native lockfile restore failed\n' >&2
+  exit 47
+fi
+exec /bin/cp "$@"
+CP
+chmod +x "$ROOT/bin/cp"
 printf '#!/usr/bin/env bash\nexit 23\n' > "$ROOT/bin/guard"
 chmod +x "$ROOT/bin/guard"
 cat > "$ROOT/bin/probe" <<'PROBE'
@@ -108,7 +181,7 @@ chmod +x "$ROOT/bin/probe"
 PROBE_OVERRIDE="$ROOT/bin/probe"
 GUARD_OVERRIDE="$ROOT/bin/guard"
 # The caller's PATH may hold opencode-tools' bin; the lookup cases must not find it there.
-TEST_PATH="$(printf '%s' "$PATH" | tr ':' '\n' | while IFS= read -r dir; do
+TEST_PATH="$(printf '%s\n' "$PATH" | tr ':' '\n' | while IFS= read -r dir; do
   [ -e "$dir/vibeterm-v2-guard" ] || [ -e "$dir/vibeterm-v2-probe" ] || printf '%s:' "$dir"
 done)"
 TEST_PATH="${TEST_PATH%:}"
@@ -118,14 +191,30 @@ VERSION_OVERRIDE=""
 CACHE_OVERRIDE=""
 RETRY_PATCH_OVERRIDE=""
 ALLOW_MISSING_CAP=""
-run() {
-  STATUS=0
-  OUT="$(cd "$HERE" && env -i PATH="$ROOT/bin:$TEST_PATH" HOME="$ROOT/live-home" \
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+RELEASE_OVERRIDE=""
+FAIL_COPY_DIR=""
+INTERRUPT_COPY=""
+FAIL_NATIVE_RESTORE=""
+FAIL_INSTALL=""
+WRONG_TARGET=""
+DROP_MARKER=""
+HOLD_DIR=""
+RACE_DEST=""
+PATCH_REPLACEMENT=""
+TAG_REMOTE_OVERRIDE=""
+ERROR_FILE="$ROOT/error"
+invoke() {
+  cd "$HERE"
+  exec env -i PATH="$ROOT/bin:$TEST_PATH" HOME="$ROOT/live-home" \
+    GIT_MASTER=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ALLOW_PROTOCOL=file \
     OPENCODE_SRC="$SRC_OVERRIDE" OPENCODE_INSTALL="$INSTALL_OVERRIDE" \
-    OPENCODE_VERSION="$VERSION_OVERRIDE" VIBETERM_V2_GUARD="$GUARD_OVERRIDE" \
+    OPENCODE_VERSION="$VERSION_OVERRIDE" OPENCODE_RELEASE="$RELEASE_OVERRIDE" VIBETERM_V2_GUARD="$GUARD_OVERRIDE" \
+    BUILD_TEST_FAIL_COPY_DIR="$FAIL_COPY_DIR" BUILD_TEST_INTERRUPT_COPY="$INTERRUPT_COPY" \
+    BUILD_TEST_FAIL_NATIVE_RESTORE="$FAIL_NATIVE_RESTORE" BUILD_TEST_HOLD_DIR="$HOLD_DIR" \
+    BUILD_TEST_RACE_DEST="$RACE_DEST" BUILD_TEST_PATCH_REPLACEMENT="$PATCH_REPLACEMENT" \
+    BUILD_TEST_FAIL_INSTALL="$FAIL_INSTALL" BUILD_TEST_WRONG_TARGET="$WRONG_TARGET" BUILD_TEST_DROP_MARKER="$DROP_MARKER" \
     BUN_INSTALL_CACHE_DIR="$CACHE_OVERRIDE" \
-    OPENCODE_RETRY_CAP_PATCH="$RETRY_PATCH_OVERRIDE" OPENCODE_ALLOW_MISSING_RETRY_CAP="$ALLOW_MISSING_CAP" \
+    OPENCODE_RETRY_CAP_PATCH="$RETRY_PATCH_OVERRIDE" OPENCODE_ALLOW_MISSING_RETRY_CAP="$ALLOW_MISSING_CAP" OPENCODE_TAG_REMOTE="$TAG_REMOTE_OVERRIDE" \
     VIBETERM_V2_PROBE="$PROBE_OVERRIDE" BUILD_TEST_PROBE_FAILURE="$ROOT/fail-probe" \
     BUILD_TEST_EXPECTED_BINARY="${SRC_OVERRIDE:-$MANAGED}/packages/cli/dist/cli-native/bin/opencode" \
     XDG_DATA_HOME="$ROOT/live-data" XDG_CONFIG_HOME="$ROOT/live-config" \
@@ -134,11 +223,15 @@ run() {
     OPENCODE_TOOLS_DATA_DIR="$ROOT/live-tools" OPENCODE_PLUGINS_DATA_DIR="$ROOT/live-plugins" \
     OPENCODE_CONFIG="$ROOT/live.json" OPENCODE_CONFIG_CONTENT='{"plugin":["live-plugin"]}' \
     OPENCODE_TEST_HOME="$ROOT/live-home" BUILD_TEST_LIVE_SENTINEL=live \
-    bash "$SOURCE/.vibeterm/build.sh" "$@" 2>"$ROOT/error")" || STATUS=$?
+    bash "$SOURCE/.vibeterm/build.sh" "$@" 2>"$ERROR_FILE"
+}
+run() {
+  STATUS=0
+  OUT="$(invoke "$@")" || STATUS=$?
 }
 status() {
   if [ "$STATUS" != "$1" ]; then
-    printf 'FAIL: expected exit %s, got %s\n%s\n%s\n' "$1" "$STATUS" "$OUT" "$(<"$ROOT/error")" >&2
+    printf 'FAIL: expected exit %s, got %s\n%s\n%s\n' "$1" "$STATUS" "$OUT" "$(<"$ERROR_FILE")" >&2
     exit 1
   fi
 }
@@ -274,11 +367,23 @@ status 1
 equal "$(inode "$INSTALL_ROOT/opencode")" "$V1_INODE"
 equal "$(<"$INSTALL_ROOT/opencode")" 'v1 sentinel'
 printf '#!/usr/bin/env bash\nexit 0\n' > "$ROOT/bin/guard"
+RELEASE_OVERRIDE=1
 run
 status 0
 [[ "$OUT" == *"path: $INSTALL_ROOT/opencode"* ]]
 [[ "$OUT" == *fixture-v1* ]]
+[ -f "$SOURCE/release-mode-seen" ]
+rm "$SOURCE/release-mode-seen"
+RELEASE_OVERRIDE=""
 printf 'PASS: v1 guard failure blocks install; passing guard keeps the v1 default install path\n'
+
+printf 'legacy lock\n' > "$SOURCE/bun.lock"
+FAIL_NATIVE_RESTORE=1
+run
+status 47
+equal "$(<"$ROOT/error")" 'fixture cp: native lockfile restore failed'
+FAIL_NATIVE_RESTORE=""
+printf 'PASS: ordinary native lockfile restoration retains the cp exit status and diagnostic\n'
 
 fake_tool() {
   mkdir -p "$1/vibeterm-opencode-client/bin"
@@ -323,11 +428,18 @@ printf 'PASS: without VIBETERM_V2_GUARD or PATH, guard and probe come from the c
 # The retry-header cap: applied for the build when the source lacks it, required in the binary.
 printf 'export const RETRY = 1\n' > "$RETRY"
 cat > "$ROOT/retry-cap.patch" <<'PATCH'
+diff --git a/packages/opencode/src/session/retry.ts b/packages/opencode/src/session/retry.ts
 --- a/packages/opencode/src/session/retry.ts
 +++ b/packages/opencode/src/session/retry.ts
 @@ -1 +1,2 @@
  export const RETRY = 1
 +export const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 1
+diff --git a/packages/opencode/test/session/retry.test.ts b/packages/opencode/test/session/retry.test.ts
+--- a/packages/opencode/test/session/retry.test.ts
++++ b/packages/opencode/test/session/retry.test.ts
+@@ -1 +1 @@
+-original retry test
++patched retry test
 PATCH
 PREVIOUS_INODE="$(inode "$INSTALL_ROOT/opencode")"
 run
@@ -367,4 +479,272 @@ status 0
 ALLOW_MISSING_CAP=""
 rm "$SOURCE/drop-marker"
 printf 'PASS: a v1 source without the retry-header cap gets the canonical patch for the build only; a missing or stale patch, or a binary without the marker, installs nothing unless OPENCODE_ALLOW_MISSING_RETRY_CAP=1\n'
+
+printf 'original v1 lock\n' > "$SOURCE/bun.lock"
+printf 'export const RETRY = 1\n' > "$RETRY"
+RETRY_PATCH_OVERRIDE="$ROOT/retry-cap.patch"
+printf '#!/usr/bin/env bash\nexit 23\n' > "$ROOT/bin/guard"
+PREVIOUS_INODE="$(inode "$INSTALL_ROOT/opencode")"
+PREVIOUS_DIGEST="$(digest "$INSTALL_ROOT/opencode")"
+mkdir -p "$MANAGED/packages/opencode/src/session" "$MANAGED/packages/opencode/script"
+cp "$SOURCE/packages/opencode/script/build.ts" "$MANAGED/packages/opencode/script/build.ts"
+printf 'export const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 1\n' > "$MANAGED/packages/opencode/src/session/retry.ts"
+SRC_OVERRIDE="$MANAGED"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/mismatched"
+status 1
+[[ "$(<"$ROOT/error")" == *'same physical checkout'* ]]
+[ ! -e "$ROOT/mismatched" ] && [ ! -e "$MANAGED/packages/opencode/dist" ]
+printf 'PASS: wrapper refuses a different source worktree even when it shares git history\n'
+
+SRC_OVERRIDE=""
+git -C "$SOURCE" remote add -t v1 upstream "$SOURCE"
+TAG_REMOTE_OVERRIDE=upstream
+source_refs="$(git -C "$SOURCE" show-ref)"
+cp "$RETRY_PATCH_OVERRIDE" "$ROOT/original.patch"
+printf 'replacement patch bytes\n' > "$ROOT/replacement.patch"
+PATCH_REPLACEMENT="$ROOT/replacement.patch"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/patch-changed"
+status 1
+PATCH_REPLACEMENT=""
+regression_failed=0
+retry_unchanged() {
+  if [ "$(<"$RETRY")" != 'export const RETRY = 1' ] || [ "$(<"$RETRY_TEST")" != 'original retry test' ]; then
+    printf 'FAIL: %s changed the source retry patch footprint:\n' "$1" >&2
+    git -C "$SOURCE" diff -- packages/opencode/src/session/retry.ts packages/opencode/test/session/retry.test.ts >&2
+    regression_failed=1
+    git -C "$SOURCE" restore -- packages/opencode/src/session/retry.ts packages/opencode/test/session/retry.test.ts
+  fi
+}
+[ ! -e "$ROOT/patch-changed" ]
+retry_unchanged 'a mid-build patch replacement'
+cmp -s "$ROOT/replacement.patch" "$RETRY_PATCH_OVERRIDE"
+cp "$ROOT/original.patch" "$RETRY_PATCH_OVERRIDE"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/patch-changed"
+status 0
+[ -x "$ROOT/patch-changed/opencode" ]
+
+HOLD_DIR="$ROOT/killed-build"
+mkdir "$HOLD_DIR"
+mkfifo "$HOLD_DIR/ready" "$HOLD_DIR/release"
+exec 7<>"$HOLD_DIR/ready" 8<>"$HOLD_DIR/release"
+# Put the invocation in its own job group so the fault injection stops the
+# wrapper and its compiler together, then reap the job before assertions.
+set -m
+invoke --build-only --target darwin-arm64 --output-dir "$ROOT/killed" > "$ROOT/killed-out" &
+holder=$!
+ready=""
+read -r -t 15 ready <&7 || true
+if kill -KILL -- "-$holder" 2>/dev/null; then killed=0; else killed=$?; fi
+STATUS=0
+wait "$holder" 2>/dev/null || STATUS=$?
+set +m
+exec 7>&- 8>&-
+equal "$ready" ready
+equal "$killed" 0
+equal "$STATUS" 137
+[ ! -e "$ROOT/killed" ]
+retry_unchanged 'SIGKILL after patch application'
+HOLD_DIR=""
+run --build-only --target darwin-arm64 --output-dir "$ROOT/killed"
+status 0
+[ -x "$ROOT/killed/opencode" ]
+equal "$regression_failed" 0
+printf 'PASS: a changed patch and SIGKILL never mutate either source file or publish an output; both requests can retry\n'
+
+ln -s "$SOURCE" "$ROOT/source-alias"
+SRC_OVERRIDE="$ROOT/source-alias"
+RELEASE_OVERRIDE=1
+printf 'local working lock\n' > "$SOURCE/bun.lock"
+printf 'local dist\n' > "$SOURCE/packages/opencode/dist/opencode-native/bin/opencode"
+mkdir -p "$SOURCE/node_modules" "$SOURCE/packages/app/dist"
+printf 'local dependencies\n' > "$SOURCE/node_modules/build-test"
+printf 'local web dist\n' > "$SOURCE/packages/app/dist/build-test"
+touch "$SOURCE/drop-marker"
+rm "$SOURCE/packages/opencode/script/build.ts"
+for target in darwin-arm64 linux-x64; do
+  stage="$ROOT/stage $target"
+  run --build-only --target "$target" --output-dir "$stage"
+  status 0
+  shopt -s nullglob dotglob
+  artifacts=("$stage"/*)
+  shopt -u nullglob dotglob
+  equal "${#artifacts[@]}" 1
+  equal "${artifacts[0]}" "$stage/opencode"
+  [ -x "$stage/opencode" ]
+  equal "$(<"$stage/opencode")" "$target 1.99.0"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+  equal "$(<"$SOURCE/bun.lock")" 'local working lock'
+  equal "$(<"$SOURCE/node_modules/build-test")" 'local dependencies'
+  equal "$(<"$SOURCE/packages/opencode/dist/opencode-native/bin/opencode")" 'local dist'
+  equal "$(<"$SOURCE/packages/app/dist/build-test")" 'local web dist'
+  [ ! -e "$SOURCE/packages/opencode/script/build.ts" ]
+  equal "$(<"$RETRY")" 'export const RETRY = 1'
+  [ ! -e "$SOURCE/release-mode-seen" ]
+  equal "$(inode "$INSTALL_ROOT/opencode")" "$PREVIOUS_INODE"
+  equal "$(digest "$INSTALL_ROOT/opencode")" "$PREVIOUS_DIGEST"
+done
+equal "$(git -C "$SOURCE" show-ref)" "$source_refs"
+rm "$SOURCE/drop-marker"
+git -C "$SOURCE" restore -- packages/opencode/script/build.ts
+printf 'original v1 lock\n' > "$SOURCE/bun.lock"
+SRC_OVERRIDE=""
+RELEASE_OVERRIDE=""
+printf 'PASS: source aliases stage exactly one executable per target without reading or modifying dirty and untracked source state\n'
+
+git -C "$SOURCE" update-ref -d refs/tags/v1.99.0
+run --build-only --target darwin-arm64 --output-dir "$ROOT/fork-stamp"
+status 0
+equal "$(<"$ROOT/fork-stamp/opencode")" "darwin-arm64 9.99.0-vt-2-${UPSTREAM:0:10}"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+git -C "$SOURCE" update-ref refs/tags/v1.99.0 "$HEAD"
+TAG_REMOTE_OVERRIDE=unavailable-in-guest
+VERSION_OVERRIDE=1.99.0-vt-3-0123456789
+run --build-only --target linux-x64 --output-dir "$ROOT/guest-stamp"
+status 0
+equal "$(<"$ROOT/guest-stamp/opencode")" "linux-x64 $VERSION_OVERRIDE"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+TAG_REMOTE_OVERRIDE=""
+VERSION_OVERRIDE=""
+printf 'PASS: staging keeps registered upstream fork stamps and accepts a supplied guest stamp without fetching\n'
+
+for args in '--build-only' '--target darwin-arm64' '--output-dir nowhere' \
+  '--build-only --output-dir nowhere' '--build-only --target darwin-arm64' \
+  '--build-only --target nope --output-dir nowhere' \
+  '--build-only --target linux-x64-musl --output-dir nowhere' \
+  '--build-only --target darwin-arm64 --target linux-x64 --output-dir nowhere' \
+  '--build-only --target darwin-arm64 --output-dir nowhere --output-dir elsewhere' \
+  '--build-only --target darwin-arm64 --output-dir nowhere --v2' \
+  '--print-version --build-only --target darwin-arm64 --output-dir nowhere'; do
+  read -r -a argv <<< "$args"
+  run "${argv[@]}"
+  status 2
+done
+INSTALL_OVERRIDE="$INSTALL_ROOT/opencode"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/install-override"
+status 2
+[[ "$(<"$ROOT/error")" == *'OPENCODE_INSTALL'* ]]
+[ ! -e "$ROOT/install-override" ]
+INSTALL_OVERRIDE=""
+ln -s "$ROOT/missing" "$ROOT/dangling"
+for stage in "$ROOT/stage darwin-arm64" "$INSTALL_ROOT/opencode" "$INSTALL_ROOT/unused" "$ROOT/dangling" "$SOURCE/new-output"; do
+  run --build-only --target darwin-arm64 --output-dir "$stage"
+  status 1
+done
+equal "$(inode "$INSTALL_ROOT/opencode")" "$PREVIOUS_INODE"
+equal "$(digest "$INSTALL_ROOT/opencode")" "$PREVIOUS_DIGEST"
+printf 'PASS: invalid mode combinations and occupied or install paths are refused\n'
+
+hold="$ROOT/hold"
+mkdir "$hold"
+mkfifo "$hold/ready" "$hold/release"
+exec 7<>"$hold/ready" 8<>"$hold/release"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ROOT/bin/passing-guard"
+chmod +x "$ROOT/bin/passing-guard"
+(
+  HOLD_DIR="$hold"
+  ERROR_FILE="$ROOT/holder-error"
+  GUARD_OVERRIDE="$ROOT/bin/passing-guard"
+  INSTALL_OVERRIDE="$ROOT/native-holder"
+  run
+  status 0
+) &
+holder=$!
+ready=""
+read -r -t 15 ready <&7 || true
+SRC_OVERRIDE="$ROOT/source-alias"
+INSTALL_OVERRIDE="$ROOT/contender-install"
+GUARD_OVERRIDE="$ROOT/bin/passing-guard"
+run
+contender_status="$STATUS"
+contender_error="$(<"$ROOT/error")"
+INSTALL_OVERRIDE="$ROOT/contender-v2-install"
+run --v2
+contender_v2_status="$STATUS"
+contender_v2_error="$(<"$ROOT/error")"
+SRC_OVERRIDE=""
+INSTALL_OVERRIDE=""
+GUARD_OVERRIDE="$ROOT/bin/guard"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/concurrent-stage"
+concurrent_stage_status="$STATUS"
+printf 'release\n' >&8
+wait "$holder"
+exec 7>&- 8>&-
+equal "$ready" ready
+equal "$contender_status" 1
+[[ "$contender_error" == *'another build already holds the checkout lock'* ]]
+equal "$contender_v2_status" 1
+[[ "$contender_v2_error" == *'another build already holds the checkout lock'* ]]
+[ ! -e "$ROOT/contender-install" ]
+[ ! -e "$ROOT/contender-v2-install" ]
+[ -x "$ROOT/native-holder" ]
+equal "$concurrent_stage_status" 0
+[ -x "$ROOT/concurrent-stage/opencode" ]
+run --build-only --target darwin-arm64 --output-dir "$ROOT/after-lock"
+status 0
+printf 'PASS: overlapping native v1 and v2 builds still refuse the same checkout lock; build-only does not need it\n'
+
+RACE_DEST="$ROOT/contested-stage"
+run --build-only --target darwin-arm64 --output-dir "$RACE_DEST"
+status 1
+[[ "$(<"$ROOT/error")" == *'staging destination already exists'* ]]
+equal "$(inode "$RACE_DEST")" "$(<"$RACE_DEST.inode")"
+[ ! -e "$RACE_DEST/opencode" ]
+RACE_DEST=""
+printf 'PASS: publication never replaces or writes into an empty directory created by another process\n'
+
+WRONG_TARGET=1
+run --build-only --target darwin-arm64 --output-dir "$ROOT/wrong-target"
+status 1
+[[ "$(<"$ROOT/error")" == *'target build did not produce '*'/opencode-darwin-arm64/bin/opencode'* ]]
+[ ! -e "$ROOT/wrong-target" ]
+WRONG_TARGET=""
+printf 'PASS: a marked payload for the wrong target is not staged\n'
+
+DROP_MARKER=1
+run --build-only --target darwin-arm64 --output-dir "$ROOT/rejected"
+status 1
+[[ "$(<"$ROOT/error")" == *'lacks the retry-header cap (OPENCODE_RETRY_MAX_HEADER_DELAY_MS); NOT staging'* ]]
+[ ! -e "$ROOT/rejected" ]
+equal "$(<"$RETRY")" 'export const RETRY = 1'
+equal "$(<"$SOURCE/bun.lock")" 'original v1 lock'
+DROP_MARKER=""
+printf 'PASS: stage rejects a missing retry-header marker and leaves the source untouched\n'
+
+FAIL_COPY_DIR="$ROOT/failed-copy"
+run --build-only --target darwin-arm64 --output-dir "$FAIL_COPY_DIR"
+status 47
+[ ! -e "$FAIL_COPY_DIR" ]
+equal "$(<"$SOURCE/bun.lock")" 'original v1 lock'
+equal "$(<"$RETRY")" 'export const RETRY = 1'
+FAIL_COPY_DIR=""
+printf 'PASS: a failed payload copy never leaves a partial final artifact\n'
+
+printf 'export const RETRY = 1\nexport const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 9\n' > "$RETRY"
+RETRY_PATCH_OVERRIDE="$ROOT/replacement.patch"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/stale-marker"
+status 1
+[[ "$(<"$ROOT/error")" == *'does not apply'* ]]
+[ ! -e "$ROOT/stale-marker" ]
+equal "$(<"$RETRY")" $'export const RETRY = 1\nexport const OPENCODE_RETRY_MAX_HEADER_DELAY_MS = 9'
+printf 'export const RETRY = 1\n' > "$RETRY"
+RETRY_PATCH_OVERRIDE="$ROOT/retry-cap.patch"
+printf 'PASS: an uncommitted marker left by an older build cannot bypass the required patch\n'
+
+INTERRUPT_COPY=1
+run --build-only --target darwin-arm64 --output-dir "$ROOT/copy-interrupted"
+status 143
+[ ! -e "$ROOT/copy-interrupted" ]
+equal "$(<"$SOURCE/bun.lock")" 'original v1 lock'
+equal "$(<"$RETRY")" 'export const RETRY = 1'
+INTERRUPT_COPY=""
+run --build-only --target darwin-arm64 --output-dir "$ROOT/copy-interrupted"
+status 0
+printf 'PASS: interruption after the payload copy does not publish the artifact\n'
+
+FAIL_INSTALL=1
+run --build-only --target darwin-arm64 --output-dir "$ROOT/deps-failed"
+status 48
+[ ! -e "$ROOT/deps-failed" ]
+equal "$(<"$RETRY")" 'export const RETRY = 1'
+equal "$(<"$SOURCE/bun.lock")" 'original v1 lock'
+equal "$(inode "$INSTALL_ROOT/opencode")" "$PREVIOUS_INODE"
+equal "$(digest "$INSTALL_ROOT/opencode")" "$PREVIOUS_DIGEST"
+printf 'PASS: failed frozen dependency install prevents staging and leaves source and native install untouched\n'
 printf 'BUILD SCRIPT TESTS PASSED\n'

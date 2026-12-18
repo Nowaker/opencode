@@ -3,31 +3,23 @@
 import { $ } from "bun"
 import path from "path"
 import { fileURLToPath } from "url"
-import { createSolidTransformPlugin } from "@opentui/solid/bun-plugin"
+import pkg from "../package.json"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const dir = path.resolve(__dirname, "..")
 
-process.chdir(dir)
-
-const generated = await import("./generate.ts")
-
-import { Script } from "@opencode-ai/script"
-import pkg from "../package.json"
-
 const singleFlag = process.argv.includes("--single")
 const baselineFlag = process.argv.includes("--baseline")
 const skipInstall = process.argv.includes("--skip-install")
 const sourcemapsFlag = process.argv.includes("--sourcemaps")
-const plugin = createSolidTransformPlugin()
 const skipEmbedWebUi = process.argv.includes("--skip-embed-web-ui")
 
 const createEmbeddedWebUIBundle = async () => {
   console.log(`Building Web UI to embed in the binary`)
   const appDir = path.join(import.meta.dirname, "../../app")
   const dist = path.join(appDir, "dist")
-  await $`OPENCODE_CHANNEL=${Script.channel} bun run --cwd ${appDir} build`
+  await $`OPENCODE_CHANNEL=${Script.channel} OPENCODE_STAGING_BUILD=${explicitTarget ? "1" : "0"} bun run --cwd ${appDir} build`
   const files = (await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: dist })))
     .map((file) => file.replaceAll("\\", "/"))
     .filter((file) => !file.endsWith(".map"))
@@ -46,9 +38,6 @@ const createEmbeddedWebUIBundle = async () => {
     `}`,
   ].join("\n")
 }
-
-const embeddedFileMap = skipEmbedWebUi ? null : await createEmbeddedWebUIBundle()
-const treeSitterWorker = await Bun.file(fileURLToPath(import.meta.resolve("@opentui/core/parser.worker"))).text()
 
 const allTargets: {
   os: string
@@ -113,7 +102,22 @@ const allTargets: {
   },
 ]
 
-const targets = singleFlag
+const args = process.argv.slice(2)
+const targetArg = args.find((arg) => arg === "--target" || arg.startsWith("--target="))
+const targetName = targetArg?.slice("--target=".length)
+const explicitTarget = allTargets.find(
+  (item) =>
+    (targetName === "darwin-arm64" || targetName === "linux-x64") &&
+    targetName === `${item.os}-${item.arch}` &&
+    item.abi === undefined &&
+    item.avx2 !== false,
+)
+if (targetArg && (args.length !== 1 || !explicitTarget)) {
+  console.error("error: --target=darwin-arm64 or --target=linux-x64 must be used alone")
+  process.exit(2)
+}
+
+const defaultTargets = singleFlag
   ? allTargets.filter((item) => {
       if (item.os !== process.platform || item.arch !== process.arch) {
         return false
@@ -133,15 +137,27 @@ const targets = singleFlag
       return true
     })
   : allTargets
+const targets = explicitTarget ? [explicitTarget] : defaultTargets
+
+const { Script } = await import("@opencode-ai/script")
+const { createSolidTransformPlugin } = await import("@opentui/solid/bun-plugin")
+
+process.chdir(dir)
+
+const generated = await import("./generate.ts")
+const plugin = createSolidTransformPlugin()
+const embeddedFileMap = skipEmbedWebUi ? null : await createEmbeddedWebUIBundle()
+const treeSitterWorker = await Bun.file(fileURLToPath(import.meta.resolve("@opentui/core/parser.worker"))).text()
 
 await $`rm -rf dist`
 
 const binaries: Record<string, string> = {}
 if (!skipInstall) {
+  const saveFlags = explicitTarget ? ["--no-save"] : []
   // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
-  await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
-  await $`bun install --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
-  await $`bun install --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
+  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
+  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
+  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
 }
 for (const item of targets) {
   const name = [
@@ -215,7 +231,7 @@ for (const item of targets) {
   }
 
   // Smoke test: only run if binary is for current platform
-  if (item.os === process.platform && item.arch === process.arch && !item.abi) {
+  if (!explicitTarget && item.os === process.platform && item.arch === process.arch && !item.abi) {
     const binaryPath = `dist/${name}/bin/opencode`
     console.log(`Running smoke test: ${binaryPath} --version`)
     try {
@@ -245,7 +261,7 @@ for (const item of targets) {
   binaries[name] = Script.version
 }
 
-if (Script.release) {
+if (Script.release && !explicitTarget) {
   for (const key of Object.keys(binaries)) {
     if (key.includes("linux")) {
       await $`tar -czf ../../${key}.tar.gz *`.cwd(`dist/${key}/bin`)
