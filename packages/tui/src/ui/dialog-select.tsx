@@ -296,6 +296,10 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // A restored cursor wins its first pass over the first match and over `current`.
       const cursor = restoringCursor ? props.initialCursor : undefined
       restoringCursor = false
+      // The restored row is selected at once, so an Enter before the deferred pass below lands on it; that pass
+      // centers it once the rows are drawn.
+      const restored = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
+      if (restored >= 0) moveTo(restored)
       setTimeout(() => {
         const cursorIndex = cursor === undefined ? -1 : flat().findIndex((opt) => isDeepEqual(opt.value, cursor))
         if (cursorIndex >= 0) return moveTo(cursorIndex, true)
