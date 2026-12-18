@@ -3129,7 +3129,7 @@ export type PromptNotQueuedError = {
 export type SendNowRefusedError = {
   _tag: "SendNowRefusedError"
   sessionID: string
-  reason: "busy" | "empty" | "paused"
+  reason: "busy" | "empty" | "paused" | "archived"
   message: string
 }
 
@@ -8089,6 +8089,7 @@ export type GlobalHealthResponses = {
     autoSwitch?: 1
     cybersecPreservation?: 1
     "inbox.admission.unpaused-guard.v1"?: true
+    "session.unpause.archived-guard.v2"?: true
   }
 }
 

@@ -271,8 +271,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           permission: Permission.merge(current.permission ?? [], ctx.payload.permission),
         })
       }
-      if (ctx.payload.time?.archived !== undefined) {
-        yield* session.setArchived({ sessionID: ctx.params.sessionID, time: ctx.payload.time.archived })
+      const archived = ctx.payload.time?.archived
+      if (archived !== undefined) {
+        yield* session.setArchived({ sessionID: ctx.params.sessionID, time: archived === 0 ? undefined : archived })
       }
       if (ctx.payload.model !== undefined) {
         yield* session.setModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
@@ -595,6 +596,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
               sessionID: error.sessionID,
               reason: error.reason,
               message: {
+                archived: "The session is archived; unarchive it first",
                 busy: "A turn is already running; it reads the queued messages itself",
                 empty: "Nothing is queued: every message has already been read",
                 paused: "The session is paused; unpause it first",

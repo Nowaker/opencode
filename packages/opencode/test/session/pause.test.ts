@@ -1121,94 +1121,116 @@ it.instance(
   { git: true },
 )
 
-it.instance(
-  "unpause during a pending step applies its selection to the continuation, not the later turn-end prompt",
-  () =>
-    Effect.gen(function* () {
-      const ctx = yield* setup({ queued_prompts: "turn_end" })
-      const sessionID = ctx.chat.id
-      const gate = yield* Deferred.make<void>()
-      yield* ctx.llm.push(
-        reply()
-          .wait(Effect.runPromise(Deferred.await(gate)))
-          .tool("bash", {
-            command: "printf resume-tool-output",
-            description: "resume tool",
-          }),
-      )
-      const active = text(sessionID, "active question")
-      const turn = yield* ctx.prompt.prompt(active).pipe(Effect.forkChild)
-      yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
-      expect((yield* ctx.prompt.pause({ sessionID })).pause.state).toBe("pending")
-      const queued = text(sessionID, "later question")
-      yield* awaitWithTimeout(ctx.prompt.prompt(queued), "the later prompt was not held by the pause", "60 seconds")
-      expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([queued.messageID])
-      yield* ctx.llm.text("continued")
-      yield* ctx.llm.text("answered the later prompt")
+const waitForOpeningSnapshot = (sessions: Session.Interface, sessionID: SessionID) =>
+  pollWithTimeout(
+    sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
+      messages.flatMap(({ parts }) => parts).find((part) => part.type === "step-start" && part.snapshot),
+    )),
+    "the active step never recorded its opening snapshot",
+    "30 seconds",
+  )
 
-      const model = { ...other, variant: "high" }
-      const input = { sessionID, selection: { agent: "plan", model } }
-      yield* ctx.prompt.unpause(input)
-      yield* Deferred.succeed(gate, undefined)
-      yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the resumed turn never ended")
-      yield* settledWithin(ctx, sessionID, ctx.llm.wait(3), "the later prompt was never answered")
-      yield* idle(sessionID)
+for (const guarded of [false, true]) {
+  const action = guarded ? "guarded unpause" : "unpause"
+  it.instance(
+    `${action} during a pending step applies its selection to the continuation, not the later turn-end prompt`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup({ queued_prompts: "turn_end" })
+        const sessionID = ctx.chat.id
+        const gate = yield* Deferred.make<void>()
+        yield* ctx.llm.push(
+          reply()
+            .wait(Effect.runPromise(Deferred.await(gate)))
+            .tool("bash", {
+              command: "printf resume-tool-output",
+              description: "resume tool",
+            }),
+        )
+        const active = text(sessionID, "active question")
+        const turn = yield* ctx.prompt.prompt(active).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(ctx.llm.wait(1), "the first step never reached the model", "60 seconds")
+        yield* waitForOpeningSnapshot(ctx.sessions, sessionID)
+        const { pause } = yield* ctx.prompt.pause({ sessionID })
+        expect(pause.state).toBe("pending")
+        const queued = text(sessionID, "later question")
+        yield* awaitWithTimeout(ctx.prompt.prompt(queued), "the later prompt was not held by the pause", "60 seconds")
+        expect((yield* ctx.pauses.get(sessionID))?.held?.map((item) => item.messageID)).toEqual([queued.messageID])
+        yield* ctx.llm.text("continued")
+        yield* ctx.llm.text("answered the later prompt")
 
-      const history = yield* ctx.sessions.messages({ sessionID })
-      expect(
-        history.flatMap(({ info }) =>
-          info.role === "assistant" ? [[info.parentID, info.agent, info.modelID, info.variant]] : [],
-        ),
-      ).toEqual([
-        [active.messageID, "build", ref.modelID, undefined],
-        [active.messageID, "plan", model.modelID, "high"],
-        [queued.messageID, "build", ref.modelID, undefined],
-      ])
-      const requests = yield* ctx.llm.inputs
-      expect(requests.map((request) => request.model)).toEqual([ref.modelID, model.modelID, ref.modelID])
-      expect(JSON.stringify(requests[1].messages)).toContain("resume-tool-output")
-      expect(JSON.stringify(requests[1].messages)).not.toContain("later question")
-    }),
-  { git: true },
-  120_000,
-)
+        const model = { ...other, variant: "high" }
+        yield* ctx.prompt.unpause({
+          sessionID,
+          ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          selection: { agent: "plan", model },
+        })
+        yield* Deferred.succeed(gate, undefined)
+        yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the resumed turn never ended")
+        yield* settledWithin(ctx, sessionID, ctx.llm.wait(3), "the later prompt was never answered")
+        yield* idle(sessionID)
 
-it.instance(
-  "unpause with a composer selection does not rewrite a pending step that finishes the turn",
-  () =>
-    Effect.gen(function* () {
-      const ctx = yield* setup()
-      const sessionID = ctx.chat.id
-      const gate = yield* Deferred.make<void>()
-      yield* ctx.llm.push(
-        reply()
-          .wait(Effect.runPromise(Deferred.await(gate)))
-          .text("finished")
-          .stop(),
-      )
-      const user = text(sessionID, "finish in one step", { variant: "low" })
-      const turn = yield* ctx.prompt.prompt(user).pipe(Effect.forkChild)
-      yield* awaitWithTimeout(ctx.llm.wait(1), "the step never reached the model", "60 seconds")
-      expect((yield* ctx.prompt.pause({ sessionID })).pause.state).toBe("pending")
+        const history = yield* ctx.sessions.messages({ sessionID })
+        expect(
+          history.flatMap(({ info }) =>
+            info.role === "assistant" ? [[info.parentID, info.agent, info.modelID, info.variant]] : [],
+          ),
+        ).toEqual([
+          [active.messageID, "build", ref.modelID, undefined],
+          [active.messageID, "plan", model.modelID, "high"],
+          [queued.messageID, "build", ref.modelID, undefined],
+        ])
+        const requests = yield* ctx.llm.inputs
+        expect(requests.map((request) => request.model)).toEqual([ref.modelID, model.modelID, ref.modelID])
+        expect(JSON.stringify(requests[1].messages)).toContain("resume-tool-output")
+        expect(JSON.stringify(requests[1].messages)).not.toContain("later question")
+      }),
+    { git: true },
+    120_000,
+  )
 
-      yield* ctx.prompt.unpause({
-        sessionID,
-        selection: { agent: "plan", model: other },
-      })
-      yield* Deferred.succeed(gate, undefined)
-      yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the turn never ended")
-      yield* idle(sessionID)
+  it.instance(
+    `${action} with a composer selection does not rewrite a pending step that finishes the turn`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const sessionID = ctx.chat.id
+        const gate = yield* Deferred.make<void>()
+        yield* ctx.llm.push(
+          reply()
+            .wait(Effect.runPromise(Deferred.await(gate)))
+            .text("finished")
+            .stop(),
+        )
+        const user = text(sessionID, "finish in one step", { variant: "low" })
+        const turn = yield* ctx.prompt.prompt(user).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(ctx.llm.wait(1), "the step never reached the model", "60 seconds")
+        yield* waitForOpeningSnapshot(ctx.sessions, sessionID)
+        const { pause } = yield* ctx.prompt.pause({ sessionID })
+        expect(pause.state).toBe("pending")
+        const before = yield* ctx.sessions.get(sessionID)
 
-      const messages = yield* ctx.sessions.messages({ sessionID })
-      expect(messages.find((msg) => msg.info.id === user.messageID)?.info).toMatchObject({
-        agent: "build",
-        model: { ...ref, variant: "low" },
-      })
-      expect(yield* ctx.llm.calls).toBe(1)
-    }),
-  { git: true },
-  120_000,
-)
+        yield* ctx.prompt.unpause({
+          sessionID,
+          ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          selection: { agent: "plan", model: other },
+        })
+        yield* Deferred.succeed(gate, undefined)
+        yield* settledWithin(ctx, sessionID, Fiber.join(turn), "the turn never ended")
+        yield* idle(sessionID)
+
+        const messages = yield* ctx.sessions.messages({ sessionID })
+        expect(messages.find((msg) => msg.info.id === user.messageID)?.info).toMatchObject({
+          agent: "build",
+          model: { ...ref, variant: "low" },
+        })
+        expect(yield* ctx.sessions.get(sessionID)).toMatchObject({ agent: before.agent, model: before.model })
+        expect(yield* ctx.llm.calls).toBe(1)
+      }),
+    { git: true },
+    120_000,
+  )
+}
 
 it.instance(
   "unpause at async admission answers the held prompt even before its activity update",
@@ -2324,7 +2346,9 @@ it.instance(
 
       yield* ctx.llm.textMatch(firstUser("root work"), "root recovered")
       yield* ctx.llm.textMatch(firstUser("active child work"), "grandchild recovered")
-      yield* ctx.prompt.unpause({ sessionID: root })
+      const rootPause = yield* ctx.pauses.get(root)
+      if (!rootPause) throw new Error("expected the root to remain parked")
+      yield* ctx.prompt.unpause({ sessionID: root, expectedPauseAt: rootPause.at, expectedPauseSource: rootPause.source })
       const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn")
       expect(answer.info).toMatchObject({ role: "assistant", parentID: childInput.messageID })
       expect(answerTexts([answer])).toEqual(["grandchild recovered"])
@@ -2610,11 +2634,16 @@ it.instance(
       yield* idle(sessionID)
       for (const child of children) expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
 
-      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      const selectedPause = yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
       const again = text(sessionID, "held again")
       yield* ctx.prompt.prompt(again)
       yield* ctx.llm.text("resumed again")
-      yield* bounded(ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } }))
+      yield* bounded(ctx.prompt.unpause({
+        sessionID,
+        expectedPauseAt: selectedPause.pause.at,
+        expectedPauseSource: selectedPause.pause.source,
+        selection: { agent: "plan", model: other },
+      }))
       yield* idle(sessionID)
       expect((yield* MessageV2.get({ sessionID, messageID: again.messageID })).info).toMatchObject({
         agent: "plan",

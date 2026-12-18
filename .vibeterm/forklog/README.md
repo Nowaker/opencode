@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Guarded unpause refuses an archived session](./features/2026-12-17-unpause-refuses-archived.md)
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
 - [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
 - [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)

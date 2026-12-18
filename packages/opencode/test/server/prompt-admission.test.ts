@@ -240,6 +240,16 @@ test("owner health advertises the atomic unpaused admission capability", async (
   expect(await response.json()).toMatchObject({ healthy: true, "inbox.admission.unpaused-guard.v1": true })
 }, 60_000)
 
+test("owner health advertises only the admission-time archived unpause capability", async () => {
+  await using server = await fixture()
+  const response = await server.health()
+  expect(response.status).toBe(200)
+  const health = await response.json()
+  const key = "session.unpause.archived-guard.v2"
+  expect(health).toMatchObject({ healthy: true, [key]: true })
+  expect(Object.keys(health).filter((name) => name.startsWith("session.unpause.archived-guard."))).toEqual([key])
+}, 60_000)
+
 test("async admission reports a staged transfer as rejected while history is readable", async () => {
   await using server = await fixture()
   const original = await server.request("/prompt_async", { parts: [{ type: "text", text: "existing" }], noReply: true })
