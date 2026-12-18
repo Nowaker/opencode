@@ -32,6 +32,7 @@ const LABELS: Record<string, (detail: string | undefined) => string | undefined>
   "permission.wait": (detail) => `waiting for permission ${detail ?? ""}`.trim(),
   "question.wait": () => "waiting for an answer",
   "pause.wait": () => "paused",
+  "sqlite.query": (detail) => `sqlite ${detail ?? ""}`.trim(),
 }
 
 export function stageLabel(node: SessionStageNode) {
@@ -44,9 +45,16 @@ export function stageLabel(node: SessionStageNode) {
  * One line for the spinner row: the open work from outermost to innermost, then how long the innermost has run.
  * It fits `width` by dropping the outermost text first, so the part that says where a turn is stuck stays visible.
  */
-export function formatStage(stage: SessionStage | undefined, now: number, width: number) {
+export function formatStage(stage: SessionStage | undefined, now: number, width: number): string {
   const innermost = stage?.path.at(-1)
   if (!stage || !innermost || width <= 0) return ""
+  // A blocked event loop is why the work looks slow: the work that held it is named, and keeps at least half the row.
+  if (stage.blocked) {
+    const block = ` · blocked ${formatDuration(Math.max(1, Math.round(stage.blocked.ms / 1000)))} by ${stage.blocked.by}`
+    const main = formatStage({ path: stage.path, ...(stage.also && { also: stage.also }) }, now, Math.max(Math.ceil(width / 2), width - block.length))
+    const room = width - main.length
+    return room <= 1 ? main : main + (block.length <= room ? block : `${block.slice(0, room - 1)}…`)
+  }
   const labels = stage.path.flatMap((node) => {
     const label = stageLabel(node)
     return label ? [label] : []

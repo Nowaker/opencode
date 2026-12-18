@@ -3,6 +3,7 @@ import path from "node:path"
 import { threadId } from "node:worker_threads"
 import { Cause, Context, Effect, Exit } from "effect"
 import { Global } from "@opencode-ai/core/global"
+import { SlowStatement } from "@opencode-ai/core/database/slow-statement"
 import type { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
 
 /*
@@ -71,11 +72,28 @@ const LOG_MIN_MS = 1
 const LOG_MAX_BYTES = 8 * 1024 * 1024
 const NOTIFY_MS = 250
 const WRITE_MS = 1000
+// The writer running this much later than due means the event loop was blocked; a block is recorded and blamed.
+const BLOCK_MS = 1000
+// A block is shown with a session's stage while it is this recent and happened during the stage's innermost work.
+const BLOCK_SHOWN_MS = 10 * 60_000
+const BLOCKS = 10
+const RING = 256
 
 let seq = 0
 const open = new Map<number, Span>()
 const recent: Finished[] = []
 const unlogged: Finished[] = []
+// What ran lately, for blaming a block: slow SQLite statements, and work that finished.
+const slowRing: { readonly span: Span; readonly end: number }[] = []
+const endedRing: { readonly span: Span; readonly end: number }[] = []
+const blocks: Block[] = []
+
+export interface Block {
+  readonly at: number
+  readonly ms: number
+  /** The work that held the thread, with the work around it: `sqlite.query select message · ... < http.request ...`. */
+  readonly by: string
+}
 const dirty = new Set<string>()
 const listeners = new Set<Listener>()
 let notifyTimer: ReturnType<typeof setTimeout> | undefined
@@ -117,7 +135,37 @@ export function exit(span: Span | undefined, outcome: Outcome = "ok") {
     span.parent.children--
     if (span.parent.cursor === span) span.parent.cursor = undefined
   }
-  const end = Date.now()
+  finish(span, Date.now(), outcome)
+  changed(span)
+}
+
+/**
+ * Records work that is known only once it is over, such as a slow SQLite statement, as a finished span under
+ * `parent`. It never opens, so it changes no stage.
+ */
+export function record(name: string, options: Options & { readonly start: number; readonly end: number; readonly outcome?: Outcome }) {
+  const parent = live(options.parent)
+  const span: Span = {
+    id: ++seq,
+    name,
+    detail: options.detail,
+    session: options.session ?? parent?.session,
+    parent,
+    start: options.start,
+    background: options.background ?? parent?.background ?? false,
+    quiet: false,
+    children: 0,
+    closed: true,
+    cursor: undefined,
+  }
+  finish(span, options.end, options.outcome ?? "ok")
+  state.start()
+  return span
+}
+
+function finish(span: Span, end: number, outcome: Outcome) {
+  endedRing.push({ span, end })
+  if (endedRing.length > RING) endedRing.shift()
   const kept = outcome !== "ok" || ALWAYS_RECENT.has(span.name)
   const record: Finished = {
     id: span.id,
@@ -135,7 +183,58 @@ export function exit(span: Span | undefined, outcome: Outcome = "ok") {
     if (recent.length > RECENT) recent.splice(0, recent.length - RECENT)
   }
   if (kept || end - span.start >= (span.quiet ? RECENT_MIN_MS : LOG_MIN_MS)) unlogged.push(record)
-  changed(span)
+}
+
+// A statement over the threshold held the thread for its whole run; it is recorded under the work that issued it.
+SlowStatement.observe((slow) => {
+  const current = Context.get(slow.fiber.context, Current)
+  const span = record("sqlite.query", {
+    parent: live(current?.cursor) ?? live(current),
+    start: slow.started,
+    end: slow.started + slow.ms,
+    detail: `${slow.label} · ${slow.rows} rows ${(slow.bytes / 1_048_576).toFixed(1)} MB`,
+    outcome: slow.failed ? "error" : "ok",
+  })
+  slowRing.push({ span, end: slow.started + slow.ms })
+  if (slowRing.length > RING) slowRing.shift()
+})
+
+/** The work that held the event loop from `from` to `to`, and what it was done for. */
+function blame(from: number, to: number) {
+  const inside = (start: number, end: number) => Math.min(end, to) - Math.max(start, from)
+  // A slow statement is certain: it ran synchronously for its whole length.
+  const statement = slowRing
+    .map((item) => ({ span: item.span, overlap: inside(item.span.start, item.end) }))
+    .filter((item) => item.overlap > 0)
+    .sort((a, b) => b.overlap - a.overlap)[0]?.span
+  if (statement) return describeChain(statement)
+  // Otherwise the work that finished during the block and spent most of it running: synchronous code holds the
+  // thread until it returns, and the span around it closes right after.
+  const ended = endedRing
+    .filter((item) => item.end >= from && item.end <= to && item.span.name !== "loop.blocked" && item.span.name !== "sqlite.query")
+    .sort((a, b) => inside(b.span.start, b.end) - inside(a.span.start, a.end))[0]?.span
+  if (ended) return `${describeChain(ended)} (finished as the block ended)`
+  return "unattributed: no recorded work ran or finished during it"
+}
+
+function describeChain(span: Span) {
+  const label = (item: Span) => (item.detail ? `${item.name} ${item.detail}` : item.name)
+  const chain = [label(span)]
+  for (let parent = span.parent; parent && chain.length < 4; parent = parent.parent) chain.push(label(parent))
+  return chain.join(" < ")
+}
+
+function blocked(from: number, to: number, ms: number) {
+  const block: Block = { at: to, ms, by: blame(from, to) }
+  blocks.push(block)
+  if (blocks.length > BLOCKS) blocks.shift()
+  record("loop.blocked", { start: to - ms, end: to, detail: `by ${block.by}` })
+  // Every session with open work waited through it; their stages now say why.
+  for (const span of open.values()) if (span.session && !span.quiet) dirty.add(span.session)
+  if (!notifyTimer) {
+    notifyTimer = setTimeout(notify, NOTIFY_MS)
+    notifyTimer.unref?.()
+  }
 }
 
 /** Closes `previous` and opens its successor in one move: a model request going from its first byte to text. */
@@ -205,7 +304,10 @@ export function stage(session: string): SessionStatusEvent.Stage | undefined {
   for (let span: Span | undefined = primary; span; span = span.parent) if (!span.closed) chain.add(span)
   // A request waiting for the turn it started (the TUI's own prompt call) is not work beside it.
   const also = leaves.filter((span) => !chain.has(span) && span.name !== "http.request").slice(-3).map(node)
-  return { path: [...chain].reverse().map(node), ...(also.length && { also }) }
+  // The latest block that fell during the innermost work explains why that work is taking so long.
+  const block = blocks.at(-1)
+  const blocked = block && block.at >= primary.start && Date.now() - block.at < BLOCK_SHOWN_MS ? block : undefined
+  return { path: [...chain].reverse().map(node), ...(also.length && { also }), ...(blocked && { blocked }) }
 }
 
 export function snapshot() {
@@ -226,6 +328,7 @@ export function snapshot() {
       return value ? [[id, value]] : []
     })),
     recent: [...recent],
+    blocks: [...blocks],
   }
 }
 
@@ -296,6 +399,8 @@ const state = (() => {
   const started = Date.now()
   let timer: ReturnType<typeof setInterval> | undefined
   let expected = 0
+  // When the writer last ran: a block lies between it and the late run that noticed it.
+  let last = 0
   let lag = 0
   let maxLag = 0
   let ready = false
@@ -340,6 +445,8 @@ const state = (() => {
     lag = Math.max(0, now - expected)
     maxLag = Math.max(maxLag, lag)
     expected = now + WRITE_MS
+    if (lag >= BLOCK_MS) blocked(last, now, lag)
+    last = now
     // A full disk or a read-only state directory must not take the engine down; the HTTP view reports the failure.
     try {
       write()
@@ -360,7 +467,8 @@ const state = (() => {
     },
     start() {
       if (disabled || failure || timer) return
-      expected = Date.now() + WRITE_MS
+      last = Date.now()
+      expected = last + WRITE_MS
       timer = setInterval(tick, WRITE_MS)
       timer.unref?.()
     },

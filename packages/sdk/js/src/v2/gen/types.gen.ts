@@ -772,9 +772,16 @@ export type SessionStageNode = {
   since: number
 }
 
+export type SessionStageBlock = {
+  at: number
+  ms: number
+  by: string
+}
+
 export type SessionStage = {
   path: Array<SessionStageNode>
   also?: Array<SessionStageNode>
+  blocked?: SessionStageBlock
 }
 
 export type SessionStatus =
@@ -2290,6 +2297,7 @@ export type GlobalBusy = {
     [key: string]: SessionStage
   }
   recent: Array<BusyFinished>
+  blocks: Array<SessionStageBlock>
   stateFile: {
     path: string
     log: string

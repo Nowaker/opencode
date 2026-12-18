@@ -20,9 +20,19 @@ export type StageNode = Schema.Schema.Type<typeof StageNode>
 
 // What a busy session is doing right now: `path` runs from the outermost open work to the innermost, `also` lists
 // other work running at the same time (a background snapshot beside the model request).
+// The latest time the process's event loop was blocked during the innermost work: when it ended (`at`, epoch ms), for
+// how long, and the work that held it (`sqlite.query select message · ... < http.request ...`).
+export const StageBlock = Schema.Struct({
+  at: NonNegativeInt,
+  ms: NonNegativeInt,
+  by: Schema.String,
+}).annotate({ identifier: "SessionStageBlock" })
+export type StageBlock = Schema.Schema.Type<typeof StageBlock>
+
 export const Stage = Schema.Struct({
   path: Schema.Array(StageNode),
   also: optional(Schema.Array(StageNode)),
+  blocked: optional(StageBlock),
 }).annotate({ identifier: "SessionStage" })
 export type Stage = Schema.Schema.Type<typeof Stage>
 

@@ -126,6 +126,7 @@ const GlobalBusy = Schema.Struct({
   open: Schema.Array(BusySpan),
   stages: Schema.Record(Schema.String, SessionStatusEvent.Stage),
   recent: Schema.Array(BusyFinished),
+  blocks: Schema.Array(SessionStatusEvent.StageBlock),
   stateFile: Schema.Struct({ path: Schema.String, log: Schema.String, failure: Schema.optionalKey(Schema.String) }),
 }).annotate({ identifier: "GlobalBusy" })
 

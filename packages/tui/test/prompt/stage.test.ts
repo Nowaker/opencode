@@ -42,4 +42,26 @@ describe("formatStage", () => {
   test("shows an unknown span by its engine name", () => {
     expect(formatStage({ path: [{ name: "custom.work", detail: "x", since: now }] }, now, 200)).toBe("custom.work x")
   })
+
+  test("names the work that blocked the event loop beside the waiting stage, keeping half the row for the stage", () => {
+    const blocked = {
+      path: [
+        { name: "session.step", detail: "1 · anthropic/claude-opus-5-5", since: now - 600_000 },
+        { name: "llm.request", detail: "anthropic/claude-opus-5-5", since: now - 595_000 },
+        { name: "llm.wait", since: now - 595_000 },
+      ],
+      blocked: {
+        at: now - 1_000,
+        ms: 62_000,
+        by: "sqlite.query select message · 512 rows 26.7 MB < history.page < http.request GET /session/:ses/message · oh-my-openagent",
+      },
+    }
+    const wide = formatStage(blocked, now, 400)
+    expect(wide).toContain("waiting for first byte 9m 55s · blocked 1m 2s by sqlite.query select message")
+    expect(wide.endsWith("oh-my-openagent")).toBe(true)
+    const narrow = formatStage(blocked, now, 80)
+    expect(narrow).toHaveLength(80)
+    expect(narrow).toContain("waiting for first byte 9m 55s · blocked 1m 2s by sqlite")
+    expect(narrow.endsWith("…")).toBe(true)
+  })
 })
