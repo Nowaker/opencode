@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)
 - [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
 - [A prompt whose model cannot resolve fails visibly instead of wedging the session](./features/2026-12-17-unresolvable-prompt-model.md)
 - [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
@@ -184,6 +185,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-17 the live stage of a busy session](./sessions/2026-12-17-busy-stages.md) - `806dec6687` opens a nested span for every logical piece of work, carries the stage on `session.status`, shows it beside the TUI spinner, serves `/global/busy` and writes a per-process busy-state file that opencode-tools `64cef96` reads into the stuck detector and `[info]`; vt-843 on the mini.
 - [2026-12-17 unpause held m4max's shared write lock for up to 78 s](./sessions/2026-12-17-unpause-write-lock.md) - one transaction walked every subagent's inherited pause and, for a composer selection, read the whole history; `e013116e27` clears only the root under the lock, releases children one short transaction each and reads history before the lock; largest transaction 569 -> at most 80 statements in the regression fixture; not installed.
 - [2026-12-17 managed Meridian data-route trust](./sessions/2026-12-17-meridian-route-trust.md) - exact Claude-to-GPT replay and Opus return through the managed proxy, while keeping the management address separate.
 - [2026-12-17 a prompt on an unresolvable model wedged the session](./sessions/2026-12-17-unresolvable-prompt-model.md) - `b6bcbdd251e` answers such a prompt with its `Model not found` error so later prompts run; producer fixed in the OMO fork.
