@@ -241,18 +241,27 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   const parent = last && msgs.find((msg) => msg.info.id === last.parentID)?.info
   const step = last && msgs.find((msg) => msg.info.id === last.id)
   const active = !pinned && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
-  const oldestAfter = (after: SessionV1.Info | undefined, accept: (user: SessionV1.User) => boolean) => {
+  const oldestAfter = (
+    after: SessionV1.Info | undefined,
+    accept: (user: SessionV1.User, msg: SessionV1.WithParts) => boolean,
+  ) => {
     let oldest: SessionV1.User | undefined
     for (const msg of msgs) {
       const user = msg.info
       if (user.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg)) continue
       if (after && compareMessageTime(user, after) <= 0) continue
-      if ((!oldest || compareMessageTime(user, oldest) < 0) && accept(user)) oldest = user
+      if ((!oldest || compareMessageTime(user, oldest) < 0) && accept(user, msg)) oldest = user
     }
     return oldest
   }
-  const first = active ? parent : oldestAfter(parent, () => true)
-  const cutoff = !pinned && first?.role === "user" ? oldestAfter(first, (user) => !sameProfile(user, first)) : undefined
+  // With other input waiting, queued machine input takes that input's profile instead of opening a turn on whatever
+  // profile its sender stamped (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-17: after an abort, two notices stamped with
+  // an earlier GPT agent ran ahead of three Opus prompts the person had typed since).
+  const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
+  const first = active ? parent : steer ?? oldestAfter(parent, () => true)
+  const cutoff = !pinned && first?.role === "user"
+    ? oldestAfter(first, (user, msg) => (!steer || !isMachineInput(msg)) && !sameProfile(user, first))
+    : undefined
   const kept = pinned || cutoff
     ? msgs.filter((msg) => {
         if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg)) return true
@@ -260,7 +269,36 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
         return !cutoff || compareMessageTime(msg.info, cutoff) < 0
       })
     : msgs
-  return !active && last ? answerAfterTurn(kept) : kept
+  const answered = steer ? adoptProfile(kept, steer, parent) : kept
+  return !active && last ? answerAfterTurn(answered) : answered
+}
+
+const INTERNAL_INITIATOR = /<!--\s*OMO_INTERNAL_INITIATOR\s*-->/
+
+/*
+ * Input a machine queued for the session, stamped with the profile its sender saw when it queued it. A Vibeterm
+ * delivery (finish and bash notices, schedules, other sessions' prompts) binds Vibeterm provenance to its text and
+ * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker.
+ */
+function isMachineInput(msg: SessionV1.WithParts) {
+  return msg.parts.some((part) =>
+    part.type === "text" && (
+      part.metadata?.vibetermInboxReceipt !== undefined ||
+      (isRecord(part.metadata?.vibeterm) && part.metadata.vibeterm.provenance !== undefined) ||
+      INTERNAL_INITIATOR.test(part.text)
+    ),
+  )
+}
+
+// The turn reads its agent and model from its newest input, so queued machine input answered with other input is
+// projected onto that input's profile. Only what the loop reads changes; stored rows keep their own stamp.
+function adoptProfile(msgs: SessionV1.WithParts[], steer: SessionV1.User, after: SessionV1.Info | undefined) {
+  return msgs.map((msg) => {
+    const info = msg.info
+    if (info.role !== "user" || sameProfile(info, steer) || !isMachineInput(msg)) return msg
+    if (MessageV2.isNotice(msg) || isLoopTask(msg) || (after && compareMessageTime(info, after) <= 0)) return msg
+    return { ...msg, info: { ...info, agent: steer.agent, model: steer.model } }
+  })
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {

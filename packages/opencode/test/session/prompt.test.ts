@@ -744,6 +744,41 @@ it.instance("loop calls LLM and returns assistant message", () =>
   }),
 )
 
+it.instance("a person's queued prompt sets the profile for machine input queued around it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const queue = (agent: string, parts: SessionPrompt.PromptInput["parts"]) =>
+      prompt.prompt({ sessionID: chat.id, agent, model: ref, noReply: true, parts })
+    const delivery = (text: string) => ({
+      type: "text" as const,
+      text,
+      metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } },
+    })
+    yield* queue("plan", [{ type: "text", text: "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }])
+    yield* queue("plan", [delivery("inbox notice before")])
+    const person = yield* queue("build", [{ type: "text", text: "person prompt" }])
+    yield* queue("plan", [delivery("inbox notice after")])
+    yield* llm.text("answered")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.hits).toHaveLength(1)
+    const body = JSON.stringify((yield* llm.hits)[0]?.body)
+    for (const text of ["omo notice", "inbox notice before", "person prompt", "inbox notice after"])
+      expect(body).toContain(text)
+    expect(result.info.role === "assistant" && result.info.agent).toBe("build")
+    const stored = yield* sessions.messages({ sessionID: chat.id })
+    expect(stored.flatMap(({ info }) => info.role === "user" ? [info.agent] : [])).toEqual(["plan", "plan", "build", "plan"])
+    expect(person.info.agent).toBe("build")
+  }),
+)
+
 it.instance("persists the original HEIC and never sends raw HEIC to the model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => {
