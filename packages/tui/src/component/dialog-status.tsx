@@ -5,6 +5,7 @@ import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { useSync } from "../context/sync"
 import { For, Match, Switch, Show, createMemo } from "solid-js"
+import { isClick } from "../ui/click"
 
 export type DialogStatusProps = {}
 
@@ -47,7 +48,7 @@ export function DialogStatus() {
         <text fg={theme.text} attributes={TextAttributes.BOLD}>
           Status
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>

@@ -7,6 +7,7 @@ import { useBindings } from "../keymap"
 import { errorMessage } from "../util/error"
 import { Spinner } from "./spinner"
 import { openUrl } from "@opencode-ai/core/open"
+import { isClick } from "../ui/click"
 
 export const V2_ANNOUNCEMENT_URL = "https://anoma.ly/notes/opencode-2-0"
 
@@ -102,7 +103,7 @@ export function DialogUpdate(props: {
               ? "Update available"
               : "Update"}
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -145,7 +146,8 @@ export function DialogUpdate(props: {
                     <text
                       fg={theme.textMuted}
                       wrapMode="word"
-                      onMouseUp={() => {
+                      onMouseUp={(event) => {
+                        if (!isClick(event)) return
                         openUrl(V2_ANNOUNCEMENT_URL).catch(() => {})
                       }}
                     >
@@ -179,7 +181,7 @@ export function DialogUpdate(props: {
                 paddingLeft={1}
                 paddingRight={1}
                 backgroundColor={active() === index() ? theme.primary : undefined}
-                onMouseUp={() => void button.run()}
+                onMouseUp={(event) => isClick(event) && void button.run()}
               >
                 <text fg={active() === index() ? theme.selectedListItemText : theme.textMuted}>{button.label}</text>
               </box>

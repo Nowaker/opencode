@@ -1,4 +1,5 @@
-import { TextAttributes } from "@opentui/core"
+import { TextAttributes, type MouseEvent } from "@opentui/core"
+import { isClick } from "./click"
 import { useTheme } from "../context/theme"
 import { useDialog, type DialogContext } from "./dialog"
 import { useBindings } from "../keymap"
@@ -32,7 +33,7 @@ export function DialogAlert(props: DialogAlertProps) {
         <text attributes={TextAttributes.BOLD} fg={theme.text}>
           {props.title}
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -44,7 +45,8 @@ export function DialogAlert(props: DialogAlertProps) {
           paddingLeft={3}
           paddingRight={3}
           backgroundColor={theme.primary}
-          onMouseUp={() => {
+          onMouseUp={(event: MouseEvent) => {
+            if (!isClick(event)) return
             props.onConfirm?.()
             dialog.clear()
           }}

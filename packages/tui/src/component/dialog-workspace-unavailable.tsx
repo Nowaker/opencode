@@ -4,6 +4,7 @@ import { For } from "solid-js"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { useBindings } from "../keymap"
+import { isClick } from "../ui/click"
 
 export function DialogWorkspaceUnavailable(props: { onRestore?: () => boolean | void | Promise<boolean | void> }) {
   const dialog = useDialog()
@@ -37,7 +38,7 @@ export function DialogWorkspaceUnavailable(props: { onRestore?: () => boolean | 
         <text attributes={TextAttributes.BOLD} fg={theme.text}>
           Workspace Unavailable
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -54,7 +55,8 @@ export function DialogWorkspaceUnavailable(props: { onRestore?: () => boolean | 
               paddingLeft={2}
               paddingRight={2}
               backgroundColor={item === store.active ? theme.primary : undefined}
-              onMouseUp={() => {
+              onMouseUp={(event) => {
+                if (!isClick(event)) return
                 setStore("active", item)
                 void confirm()
               }}

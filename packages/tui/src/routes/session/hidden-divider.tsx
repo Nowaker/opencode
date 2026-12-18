@@ -1,4 +1,5 @@
-import { useRenderer } from "@opentui/solid"
+import type { MouseEvent } from "@opentui/core"
+import { isClick } from "../../ui/click"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { HIDDEN_PAGE_SIZES, type HiddenEdge, type HiddenMessages } from "../../context/sync"
 import { useTheme } from "../../context/theme"
@@ -49,7 +50,6 @@ export function HiddenMessagesDivider(props: {
   onLoad: (edge: HiddenEdge, size?: number) => void
 }) {
   const { theme } = useTheme()
-  const renderer = useRenderer()
   const layout = createMemo(() => hiddenDivider(props.hidden.count, props.width))
   const loading = (action: HiddenAction) =>
     props.hidden.loading?.edge === action.edge && props.hidden.loading.size === action.size
@@ -69,9 +69,9 @@ export function HiddenMessagesDivider(props: {
         fg={props.hidden.loading ? theme.textMuted : hover() ? theme.text : theme.primary}
         onMouseOver={() => setHover(true)}
         onMouseOut={() => setHover(false)}
-        onMouseUp={() => {
+        onMouseUp={(event: MouseEvent) => {
           if (props.hidden.loading) return
-          if (renderer.getSelection()?.getSelectedText()) return
+          if (!isClick(event)) return
           props.onLoad(action.edge, action.size)
         }}
       >

@@ -6,6 +6,7 @@ import { useClipboard } from "../context/clipboard"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { useExit } from "../context/exit"
 import { describeOS, describeTerminal } from "../util/system"
+import { isClick } from "../ui/click"
 
 export function ErrorComponent(props: { error: Error; reset: () => void; mode?: "dark" | "light" }) {
   const term = useTerminalDimensions()
@@ -139,7 +140,7 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
                 <box flexDirection="column" alignItems="center" flexShrink={0}>
                   <box
                     onMouseDown={() => setSelected(index())}
-                    onMouseUp={() => action.onUse()}
+                    onMouseUp={(event) => isClick(event) && action.onUse()}
                     backgroundColor={isCopied() ? colors.success : isSelected() ? colors.primary : colors.element}
                     minWidth={15}
                     alignItems="center"

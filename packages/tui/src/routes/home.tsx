@@ -17,6 +17,7 @@ import { useUpdateNotification } from "../context/update-notification"
 import { useTheme } from "../context/theme"
 import { useExit } from "../context/exit"
 import { TuiLayout } from "../layout"
+import { isClick } from "../ui/click"
 
 let once = false
 
@@ -207,7 +208,8 @@ function UpdateNotification(props: { width?: number; onHeight: (rows: number) =>
           backgroundColor={hovered() ? theme.backgroundElement : undefined}
           onMouseOver={() => setHovered(true)}
           onMouseOut={() => setHovered(false)}
-          onMouseUp={() => {
+          onMouseUp={(event) => {
+            if (!isClick(event)) return
             if (state.type === "installed") return exit()
             update.open?.()
           }}

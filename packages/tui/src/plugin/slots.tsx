@@ -171,8 +171,10 @@ export function createSlots() {
        * whatever is under the pointer at the first drag event, which can be a gap between
        * sections or another one. Drag events then go to that capture only, so a drag is
        * recognized from the `over` events (they carry `source` while a capture drag is in
-       * progress). A drag that started on selectable text is a text selection, which sends
-       * neither, so only the header's unselectable name and blank cells are the handle.
+       * progress). A drag that started on text that starts selections is a text selection,
+       * which sends neither, so only the header's name, arrow and blank cells are the handle.
+       * Their press prevents its default, which keeps the renderer from turning the drag into
+       * a selection the way it does for a drag from any other blank cell.
        */
       const wrap = (name: string, content: SidebarRenderer<RuntimeSlotMap, TuiSlotContext>) =>
         ((ctx, props) => {
@@ -187,6 +189,8 @@ export function createSlots() {
               }
               onMouseDown={function (event) {
                 pressed = event.y === this.y ? name : undefined
+                // The header row drags the section; a drag from it must not start a text selection.
+                if (pressed) event.preventDefault()
               }}
               onMouseDrag={(event) => {
                 if (!event.isDragging && pressed) setDragging(pressed)

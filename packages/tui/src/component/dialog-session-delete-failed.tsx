@@ -4,6 +4,7 @@ import { useDialog } from "../ui/dialog"
 import { createStore } from "solid-js/store"
 import { For } from "solid-js"
 import { useBindings } from "../keymap"
+import { isClick } from "../ui/click"
 
 export function DialogSessionDeleteFailed(props: {
   session: string
@@ -56,7 +57,7 @@ export function DialogSessionDeleteFailed(props: {
         <text attributes={TextAttributes.BOLD} fg={theme.text}>
           Failed to Delete Session
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -76,7 +77,8 @@ export function DialogSessionDeleteFailed(props: {
               paddingTop={1}
               paddingBottom={1}
               backgroundColor={item.id === store.active ? theme.primary : undefined}
-              onMouseUp={() => {
+              onMouseUp={(event) => {
+                if (!isClick(event)) return
                 setStore("active", item.id)
                 void confirm()
               }}

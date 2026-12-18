@@ -202,6 +202,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
               exitOnCtrlC: false,
               useKittyKeyboard: {},
               autoFocus: false,
+              selectionStartsAnywhere: true,
               openConsoleOnError: false,
               useMouse: !Flag.OPENCODE_DISABLE_MOUSE && input.config.mouse,
               consoleOptions: {
@@ -1163,6 +1164,10 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       }}
       onMouseUp={(evt) => {
         if (idClick.onMouseUp(evt)) return
+        if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard)
+      }}
+      // The release of a drag selection comes as a drag end, which runs no click handler on the way up.
+      onMouseDragEnd={() => {
         if (!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT) Selection.copy(renderer, toast, clipboard)
       }}
     >

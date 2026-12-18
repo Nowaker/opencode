@@ -12,19 +12,15 @@ export function transcriptClick(input: {
   // Takes a click before the plugins do, as a click on a written time does.
   time?: (event: MouseEvent) => boolean
 }) {
-  let press: { x: number; y: number; target: MouseEvent["target"] } | undefined
+  let press: { target: MouseEvent["target"] } | undefined
   return {
     onMouseDown(event: MouseEvent) {
-      press = plainLeft(event) ? { x: event.x, y: event.y, target: event.target } : undefined
-    },
-    onMouseDrag() {
-      press = undefined
+      press = plainLeft(event) ? { target: event.target } : undefined
     },
     onMouseUp(event: MouseEvent) {
       const start = press
       press = undefined
-      if (!plainLeft(event) || start?.x !== event.x || start.y !== event.y) return false
-      if (input.renderer.getSelection()?.getSelectedText()) return false
+      if (!start || !plainLeft(event) || !input.renderer.pointerClick) return false
       const target = event.target
       if (!target || target !== start.target) return false
       if (input.time?.(event)) {

@@ -9,6 +9,7 @@ import { useClipboard } from "../context/clipboard"
 import { useToast } from "../ui/toast"
 import { useBindings } from "../keymap"
 import { describeOS, describeTerminal } from "../util/system"
+import { isClick } from "../ui/click"
 
 export function DialogDebug() {
   const { theme } = useTheme()
@@ -56,7 +57,7 @@ export function DialogDebug() {
         <text fg={theme.text} attributes={TextAttributes.BOLD}>
           Debug
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -78,7 +79,7 @@ export function DialogDebug() {
       </box>
       <box flexDirection="row" justifyContent="space-between">
         <text fg={theme.textMuted}>Share this when reporting an issue.</text>
-        <text onMouseUp={copy}>
+        <text onMouseUp={(event) => isClick(event) && copy()}>
           <span style={{ fg: copied() ? theme.success : theme.text }}>
             <b>{copied() ? "✓ copied" : "copy"}</b>{" "}
           </span>

@@ -24,6 +24,8 @@ function color(value: InstantFrame.Rgb | undefined, fallback: RGBA) {
 export function mountInstantScreen(renderer: CliRenderer, cursor: TuiConfig.Resolved["cursor"]) {
   const pointer = (action: "press" | "drag" | "release") => (event: MouseEvent) => {
     if (event.button !== MouseButton.LEFT) return
+    // The instant prompt selects and copies on its own; the renderer must not start a selection too.
+    if (action === "press") event.preventDefault()
     InstantPrompt.mouse({ type: "mouse", button: 0, x: event.x, y: event.y, action })
   }
   const box = new BoxRenderable(renderer, {

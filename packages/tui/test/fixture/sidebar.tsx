@@ -90,6 +90,8 @@ export async function mountSidebar(input: {
   }
 
   const app = await testRender(() => <Harness />, { width: input.width ?? 40, height: input.height ?? 12 })
+  // As in the app, a drag may start a selection from any cell the press does not claim.
+  app.renderer.selectionStartsAnywhere = true
   // KV and the theme load asynchronously; sections render once both are ready.
   const contexts = await ready(() => mounted)
   await app.renderOnce()

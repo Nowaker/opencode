@@ -4,6 +4,7 @@ import { Show } from "solid-js"
 import { useTheme } from "../context/theme"
 import { useBindings } from "../keymap"
 import { useDialog } from "../ui/dialog"
+import { isClick } from "../ui/click"
 
 export function DialogSessionArchived(props: {
   archive: SessionArchive.Details
@@ -55,10 +56,10 @@ export function DialogSessionArchived(props: {
         )}
       </Show>
       <box flexDirection="row" justifyContent="flex-end" gap={2}>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           Cancel [esc]
         </text>
-        <text fg={theme.primary} onMouseUp={confirm}>
+        <text fg={theme.primary} onMouseUp={(event) => isClick(event) && confirm()}>
           Unarchive and send [enter/u]
         </text>
       </box>
