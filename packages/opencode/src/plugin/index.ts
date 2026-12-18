@@ -162,11 +162,7 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
   return id ? "other" : "unknown"
 }
 
-type InvokePlugin = (
-  identity: IdleIdentity,
-  caller: string,
-  invoke: (input: PluginInput) => Promise<Hooks>,
-) => Promise<Hooks>
+type InvokePlugin = (identity: IdleIdentity, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
 
 // The plugin each hooks object came from, so a hook's busy span can say whose code is running.
 const pluginNames = new WeakMap<Hooks, string>()
@@ -185,18 +181,16 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
     await resolvePluginId(load.source, load.spec, load.target, id, load.pkg)
     const server = getServerPlugin(plugin)
     if (!server) throw new TypeError(`Plugin ${load.spec} has no callable server`)
-    const name = pluginName(load, id)
-    const result = await invoke(await idleIdentity(load, id), name, (input) => Reflect.apply(server, plugin, [input, load.options]))
-    pluginNames.set(result, name)
+    const result = await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options]))
+    pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
     return
   }
 
   const servers = getLegacyPlugins(load.mod)
   for (const { server, id } of servers) {
-    const name = pluginName(load, id)
-    const result = await invoke(await idleIdentity(load, id), name, (input) => server(input, load.options))
-    pluginNames.set(result, name)
+    const result = await invoke(await idleIdentity(load, id), (input) => server(input, load.options))
+    pluginNames.set(result, pluginName(load, id))
     hooks.push(result)
   }
 }
@@ -268,19 +262,19 @@ const layer = Layer.effect(
         const { Server } = yield* Effect.promise(() => import("../server/server"))
 
         const serverUrl = Server.url
-        // Each plugin's client names it on every request, so the HTTP busy span says whose call is being served.
-        const clientFor = (caller: string) =>
-          createOpencodeClient({
-            baseUrl: serverUrl?.toString() ?? "http://localhost:4096",
-            directory: ctx.directory,
-            headers: { ...ServerAuth.headers(), [Busy.CALLER_HEADER]: caller },
-            ...(serverUrl ? {} : { fetch: async (...args) => Server.Default().app.fetch(...args) }),
-          })
+        // One client for every plugin of this instance. OMO and Vibeterm find each other's registrations by its identity
+        // (`__vibetermContinuationConsumersV1`); with a client per plugin, Vibeterm refuses every question answer.
+        const client = createOpencodeClient({
+          baseUrl: serverUrl?.toString() ?? "http://localhost:4096",
+          directory: ctx.directory,
+          headers: ServerAuth.headers(),
+          ...(serverUrl ? {} : { fetch: async (...args) => Server.Default().app.fetch(...args) }),
+        })
         const cfg = yield* config.get()
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })
         const approvedAction = WorkerApprovedAction.forPlugin({ ctx, db, bridge, signal: lifetime.signal, sessions, status })
         abortBeforeDispose = approvedAction !== undefined
-        const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>, caller: string): PluginInput => ({
+        const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
@@ -307,7 +301,7 @@ const layer = Layer.effect(
                 ),
               ),
           },
-          client: clientFor(caller),
+          client,
           project: ctx.project,
           worktree: ctx.worktree,
           directory: ctx.directory,
@@ -322,17 +316,19 @@ const layer = Layer.effect(
           // @ts-expect-error
           $: typeof Bun === "undefined" ? undefined : Bun.$,
         })
-        const invokePlugin: InvokePlugin = async (identity, caller, invoke) => {
+        const input = makeInput(omoIdle.control)
+        const omoInput = makeInput({ ...omoIdle.control, omoIdleV1: omoIdle.participant })
+        const invokePlugin: InvokePlugin = async (identity, invoke) => {
           if (identity === "unknown") identifiedInvocations = false
-          if (identity !== "omo" || ++omoInvocations > 1) return invoke(makeInput(omoIdle.control, caller))
-          const result = await invoke(makeInput({ ...omoIdle.control, omoIdleV1: omoIdle.participant }, caller))
+          if (identity !== "omo" || ++omoInvocations > 1) return invoke(input)
+          const result = await invoke(omoInput)
           omoHooks = result
           return result
         }
 
         for (const plugin of flags.disableDefaultPlugins ? [] : internalPlugins(flags)) {
           const init = yield* Effect.tryPromise({
-            try: () => OwnerQuiescence.runPromise(() => plugin(makeInput(omoIdle.control, plugin.name || "internal"))),
+            try: () => OwnerQuiescence.runPromise(() => plugin(input)),
             catch: errorMessage,
           }).pipe(
             Effect.tapError((error) => Effect.logError("failed to load internal plugin", { name: plugin.name, error })),

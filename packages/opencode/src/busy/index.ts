@@ -68,9 +68,6 @@ export interface Finished {
 
 export type Listener = (sessions: ReadonlySet<string>) => void
 
-/** The header a plugin's SDK client sends with the plugin's name, read into the HTTP span's detail. */
-export const CALLER_HEADER = "x-opencode-caller"
-
 const RECENT = 200
 // Spans shorter than this are not kept in the recent list, which would otherwise fill with instant hooks (every
 // request runs `chat.params` once per plugin). A turn and its steps are always kept, since they mark its boundaries,
