@@ -2,7 +2,7 @@ export * as Database from "./database"
 
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 import { layer as sqliteLayer } from "#sqlite"
-import { Context, Effect, Layer, Schedule } from "effect"
+import { Context, Effect, Layer, Schedule, Semaphore } from "effect"
 import { Global } from "../global"
 import { Flag } from "../flag/flag"
 import { DatabaseMigration } from "./migration"
@@ -20,6 +20,11 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/storage/Database") {}
+
+// bun:sqlite blocks the thread while a statement waits on a lock, so two connections of one process must never
+// contend for the write lock: one held across an Effect yield cannot commit while the other waits in SQLite's busy
+// handler, and init stalled for the whole busy timeout. Embedded runtimes that open one path twice initialize in turn.
+const initialization = Semaphore.makeUnsafe(1)
 
 export const walSizeLimitPragma = `PRAGMA main.journal_size_limit = ${64 * 1024 * 1024}`
 
@@ -46,8 +51,7 @@ const layer = Layer.effect(
     yield* db.run("PRAGMA foreign_keys = ON")
     yield* db.run(walSizeLimitPragma)
     yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
-    yield* DatabaseMigration.apply(db)
-    yield* SessionMaintenance.install(db)
+    yield* initialization.withPermit(Effect.andThen(DatabaseMigration.apply(db), SessionMaintenance.install(db)))
 
     return { db }
   }).pipe(Effect.orDie),
