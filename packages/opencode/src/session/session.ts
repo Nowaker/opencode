@@ -229,6 +229,7 @@ function forkMetadata(metadata: Info["metadata"], sessionId: SessionID, forkedFr
   delete result.vibeterm.transferHome
   delete result.vibeterm.transferPending
   delete result.vibeterm.transferReplica
+  delete result.vibeterm.transferSourceHold
   // A pause belongs to the session that was paused, never to its copy.
   delete result.pause
   return result
@@ -1092,7 +1093,8 @@ const layer: Layer.Layer<
           const current = yield* get(input.sessionID)
           const { messageHistory: ignoredHistory, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
-          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
+          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, lastExecution, transferHome, transferPending, transferReplica,
+            transferSourceHold } = previous ?? {}
           const {
             autoSwitch: ignoredPreference,
             autoSwitchEpisode: ignoredEpisode,
@@ -1101,6 +1103,7 @@ const layer: Layer.Layer<
             transferHome: ignoredHome,
             transferPending: ignoredPending,
             transferReplica: ignoredReplica,
+            transferSourceHold: ignoredSourceHold,
             approvedCallbackClaim: ignoredClaim,
             ...vibeterm
           } = incoming.vibeterm ?? previous ?? {}
@@ -1119,6 +1122,7 @@ const layer: Layer.Layer<
                 ...(transferHome !== undefined && { transferHome }),
                 ...(transferPending !== undefined && { transferPending }),
                 ...(transferReplica !== undefined && { transferReplica }),
+                ...(transferSourceHold !== undefined && { transferSourceHold }),
               },
             }),
           }

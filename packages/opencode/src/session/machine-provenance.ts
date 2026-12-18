@@ -36,7 +36,7 @@ export const executionAuthority = {
       JOIN json_each(CASE WHEN ${namespace} AND envelope.type = 'object' THEN envelope.value ELSE '{}' END) AS field
       WHERE field.key COLLATE BINARY IN (
         'autoSwitch', 'autoSwitchEpisode', 'cybersecPreservation', 'cybersecEscalation', 'approvedCallbackClaim',
-        'transferPending', 'transferHome', 'transferReplica', 'homeTransfer', 'lastExecution', 'continuationAuthority', 'successor'
+        'transferPending', 'transferHome', 'transferReplica', 'transferSourceHold', 'homeTransfer', 'lastExecution', 'continuationAuthority', 'successor'
       )
       GROUP BY field.key COLLATE BINARY HAVING count(*) > 1
     )

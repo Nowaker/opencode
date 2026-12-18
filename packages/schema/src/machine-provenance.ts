@@ -45,6 +45,25 @@ export function transferPendingFor(sessionId: string, metadata: unknown) {
   return pending._tag === "Some" && pending.value.sessionId === sessionId ? pending.value : undefined
 }
 
+const decodeTransferSourceHold = Schema.decodeUnknownOption(Schema.Struct({
+  sessionId: Schema.String,
+  root: Schema.String,
+  jobId: Schema.String,
+  machineId: Schema.String,
+  target: Schema.String,
+  targetMachineId: Schema.String,
+}))
+
+/**
+ * The hold a Vibeterm transfer puts on its source copy from its pause until its flip or rollback. It binds only the
+ * machine it names; a process with no machine identity cannot prove it is elsewhere, so it is held too.
+ */
+export function transferSourceHoldFor(sessionId: string, metadata: unknown, machineId: string | undefined) {
+  const hold = decodeTransferSourceHold(record(record(metadata).vibeterm).transferSourceHold)
+  if (hold._tag !== "Some" || hold.value.sessionId !== sessionId) return undefined
+  return machineId === undefined || hold.value.machineId === machineId ? hold.value : undefined
+}
+
 export function latest(sessionId: string, ...values: readonly unknown[]) {
   const decode = Schema.decodeUnknownOption(LastExecution)
   return values
