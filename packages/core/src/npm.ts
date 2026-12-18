@@ -98,6 +98,10 @@ const layer = Layer.effect(
           progress: false,
           savePrefix: "",
           ignoreScripts: true,
+          // npm audits by default. Nobody reads the report of a plugin or config-directory install, and checking
+          // every advisory's version ranges ran synchronously for 40-70 s on a loaded Mac, blocking the event loop.
+          audit: false,
+          fund: false,
         })
         return yield* Effect.tryPromise({
           try: () =>
