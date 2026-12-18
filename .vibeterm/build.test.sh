@@ -21,8 +21,9 @@ printf 'original retry test\n' > "$RETRY_TEST"
 printf 'original v1 lock\n' > "$SOURCE/bun.lock"
 touch "$SOURCE/packages/opencode/script/build.ts"
 cp "$SCRIPT" "$SOURCE/.vibeterm/build.sh"
+if [ -f "$HERE/build-stage-scratch.py" ]; then cp "$HERE/build-stage-scratch.py" "$SOURCE/.vibeterm/"; fi
 git init -q "$SOURCE"
-git -C "$SOURCE" add -- .vibeterm/build.sh bun.lock packages
+git -C "$SOURCE" add -- .vibeterm bun.lock packages
 TREE="$(git -C "$SOURCE" write-tree)"
 commit() { git -C "$SOURCE" commit-tree "$TREE" -m "$1" "${@:2}"; }
 FIRST="$(commit first)"
@@ -66,8 +67,11 @@ fi
 if [[ "$PWD" == */packages/opencode ]]; then
   [ "$#" = 2 ] && [ "$1" = ./script/build.ts ] || exit 39
   if [ -n "${BUILD_TEST_HOLD_DIR-}" ]; then
-    printf 'ready\n' > "$BUILD_TEST_HOLD_DIR/ready"
-    read -r -t 15 release < "$BUILD_TEST_HOLD_DIR/release"
+    if [ -f "$BUILD_TEST_HOLD_DIR/close-lease" ]; then
+      for fd in {19..63}; do eval "exec $fd<&-"; done
+    fi
+    printf '%s\n' "$PWD" > "$BUILD_TEST_HOLD_DIR/ready"
+    read -r -t 60 release < "$BUILD_TEST_HOLD_DIR/release"
   fi
   case "$2" in
     --single)
@@ -215,6 +219,7 @@ invoke() {
     BUILD_TEST_FAIL_INSTALL="$FAIL_INSTALL" BUILD_TEST_WRONG_TARGET="$WRONG_TARGET" BUILD_TEST_DROP_MARKER="$DROP_MARKER" \
     BUN_INSTALL_CACHE_DIR="$CACHE_OVERRIDE" \
     OPENCODE_RETRY_CAP_PATCH="$RETRY_PATCH_OVERRIDE" OPENCODE_ALLOW_MISSING_RETRY_CAP="$ALLOW_MISSING_CAP" OPENCODE_TAG_REMOTE="$TAG_REMOTE_OVERRIDE" \
+    OPENCODE_UPSTREAM_REF="${UPSTREAM_REF_OVERRIDE-}" \
     VIBETERM_V2_PROBE="$PROBE_OVERRIDE" BUILD_TEST_PROBE_FAILURE="$ROOT/fail-probe" \
     BUILD_TEST_EXPECTED_BINARY="${SRC_OVERRIDE:-$MANAGED}/packages/cli/dist/cli-native/bin/opencode" \
     XDG_DATA_HOME="$ROOT/live-data" XDG_CONFIG_HOME="$ROOT/live-config" \
@@ -523,33 +528,169 @@ run --build-only --target darwin-arm64 --output-dir "$ROOT/patch-changed"
 status 0
 [ -x "$ROOT/patch-changed/opencode" ]
 
-HOLD_DIR="$ROOT/killed-build"
-mkdir "$HOLD_DIR"
-mkfifo "$HOLD_DIR/ready" "$HOLD_DIR/release"
-exec 7<>"$HOLD_DIR/ready" 8<>"$HOLD_DIR/release"
-# Put the invocation in its own job group so the fault injection stops the
-# wrapper and its compiler together, then reap the job before assertions.
-set -m
-invoke --build-only --target darwin-arm64 --output-dir "$ROOT/killed" > "$ROOT/killed-out" &
-holder=$!
-ready=""
-read -r -t 15 ready <&7 || true
-if kill -KILL -- "-$holder" 2>/dev/null; then killed=0; else killed=$?; fi
-STATUS=0
-wait "$holder" 2>/dev/null || STATUS=$?
-set +m
-exec 7>&- 8>&-
-equal "$ready" ready
-equal "$killed" 0
-equal "$STATUS" 137
-[ ! -e "$ROOT/killed" ]
-retry_unchanged 'SIGKILL after patch application'
-HOLD_DIR=""
-run --build-only --target darwin-arm64 --output-dir "$ROOT/killed"
-status 0
-[ -x "$ROOT/killed/opencode" ]
+wait_for_group_exit() {
+  python3 -I - "$1" <<'PY'
+import os
+import sys
+import time
+
+group = int(sys.argv[1])
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        sys.exit(0)
+    time.sleep(0.02)
+sys.exit(f"fixture group {group} is still present")
+PY
+}
+
+interruptions=(group wrapper)
+if [ "$(uname -s)" = Darwin ]; then interruptions+=(prior-boot); fi
+for interruption in "${interruptions[@]}"; do
+  HOLD_DIR="$ROOT/killed-$interruption-build"
+  mkdir "$HOLD_DIR"
+  if [ "$interruption" = wrapper ]; then touch "$HOLD_DIR/close-lease"; fi
+  output="$ROOT/killed-$interruption"
+  mkfifo "$HOLD_DIR/ready" "$HOLD_DIR/release"
+  exec 7<>"$HOLD_DIR/ready" 8<>"$HOLD_DIR/release"
+  # Isolate only fixture processes in a shell job group, never a production build.
+  set -m
+  invoke --build-only --target darwin-arm64 --output-dir "$output" > "$HOLD_DIR/stdout" &
+  holder=$!
+  ready=""
+  read -r -t 15 ready <&7 || true
+  scratch="${ready%/source/packages/opencode}"
+  victim="-$holder"
+  if [ "$interruption" = wrapper ] && [ -n "$ready" ]; then
+    victim="$holder"
+    (
+      HOLD_DIR=""
+      run --build-only --target darwin-arm64 --output-dir "$ROOT/while-wrapper-live"
+      status 0
+      [ -d "$scratch" ] && [ ! -e "$output" ]
+    ) && live=0 || live=$?
+  fi
+  if kill -KILL -- "$victim" 2>/dev/null; then killed=0; else killed=$?; fi
+  STATUS=0
+  wait "$holder" 2>/dev/null || STATUS=$?
+  set +m
+  if [ "$victim" = "$holder" ]; then
+    (
+      HOLD_DIR=""
+      [ -d "$scratch" ] || exit 1
+      python3 -I - "$scratch.lease" <<'PY' || exit 1
+import fcntl
+import sys
+
+with open(sys.argv[1], "rb") as lease:
+    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PY
+      run --build-only --target darwin-arm64 --output-dir "$ROOT/while-compiler-live"
+      status 0
+      [ -d "$scratch" ] && [ ! -e "$output" ]
+    ) && survived=0 || survived=$?
+    printf 'release\n' >&8
+  fi
+  exec 7>&- 8>&-
+  wait_for_group_exit "$holder"
+  [[ "$ready" = */source/packages/opencode ]]
+  equal "$killed" 0
+  equal "$STATUS" 137
+  [ ! -e "$output" ]
+  retry_unchanged 'SIGKILL after patch application'
+  HOLD_DIR=""
+
+  if [ "$interruption" = wrapper ]; then
+    equal "$live" 0
+    equal "$survived" 0
+    exec 6<"$scratch.lease"
+    python3 -I -c 'import fcntl; fcntl.flock(6, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+    run --build-only --target darwin-arm64 --output-dir "$ROOT/while-lease-held"
+    exec 6<&-
+    status 0
+    [ -d "$scratch" ] && [ ! -e "$output" ] || exit 1
+    printf 'PASS: an independently held lease prevents removal even after the recorded group exits\n'
+
+    published="$ROOT/killed-group/opencode"
+    published_digest="$(digest "$published")"
+    IFS=' ' read -r view group job_inode host location < "$scratch.lease"
+    printf '%s 1 %s %s %s\n' "$view" "$job_inode" "$host" "$location" > "$scratch.lease"
+    run --build-only --target darwin-arm64 --output-dir "$ROOT/pid-one-stage"
+    status 0
+    [ -d "$scratch" ] && [ ! -e "$output" ] || exit 1
+    printf 'linux:%064d %s %s - -\n' 0 "$group" "$job_inode" > "$scratch.lease"
+    unrelated="$ROOT/unrelated-scratch"
+    mkdir "$unrelated" "$ROOT/.opencode-build.legacy" "$ROOT/.opencode-stage.legacy"
+    printf 'keep\n' > "$unrelated/keep"
+    namespace="$(dirname "$scratch")"
+    linked="$namespace/job-00000000000000000000000000000000"
+    malformed="$namespace/job-11111111111111111111111111111111"
+    orphan="$namespace/job-22222222222222222222222222222222"
+    ln -s "$unrelated" "$linked"
+    mkdir -m 700 "$malformed" "$orphan"
+    (umask 077; printf '%s %s %s %s %s\n' "$view" "$group" "$(inode "$unrelated")" "$host" "$location" > "$linked.lease"
+      printf 'incomplete\n' > "$malformed.lease")
+
+    run --build-only --target darwin-arm64 --output-dir "$ROOT/foreign-domain-stage"
+    status 0
+    [ -d "$scratch" ] && [ ! -e "$output" ] || exit 1
+    [ -L "$linked" ] && [ -f "$linked.lease" ] && [ -d "$malformed" ] && [ -f "$malformed.lease" ] || exit 1
+    [ -d "$orphan" ] && [ ! -e "$orphan.lease" ] || exit 1
+    [ -d "$ROOT/.opencode-build.legacy" ] && [ -d "$ROOT/.opencode-stage.legacy" ] || exit 1
+    equal "$(<"$unrelated/keep")" keep
+    equal "$(digest "$published")" "$published_digest"
+    printf '%s %s %s %s %s\n' "$view" "$group" "$job_inode" "$host" "$location" > "$scratch.lease"
+    printf 'PASS: PID-1 or foreign-domain jobs, malformed or linked jobs, legacy scratch and published output are untouched\n'
+  fi
+  if [ "$interruption" = prior-boot ]; then
+    IFS=' ' read -r view group job_inode host location < "$scratch.lease"
+    if [[ "$view" != darwin:* || "${#host}" != 64 || "${#location}" != 64 ]]; then
+      printf 'FAIL: prior-boot fixture requires a physical Mac on internal APFS\n' >&2
+      exit 1
+    fi
+    previous_boot="darwin:$(printf '%064d' 1)"
+    printf '%s %s %s %064d %s\n' "$previous_boot" "$group" "$job_inode" 0 "$location" > "$scratch.lease"
+    run --build-only --target darwin-arm64 --output-dir "$ROOT/foreign-host-stage"
+    status 0
+    [ -d "$scratch" ] && [ -f "$scratch.lease" ] || exit 1
+
+    printf '%s %s %s %s %s\n' "$previous_boot" "$group" "$job_inode" "$host" "$location" > "$scratch.lease"
+    other_parent="$ROOT/other-output-parent"
+    namespace="${scratch%/*}"
+    other_namespace="$other_parent/${namespace##*/}"
+    moved="$other_namespace/${scratch##*/}"
+    mkdir -p -m 700 "$other_namespace"
+    mv -- "$scratch" "$moved"
+    mv -- "$scratch.lease" "$moved.lease"
+    run --build-only --target darwin-arm64 --output-dir "$other_parent/staged"
+    status 0
+    [ -d "$moved" ] && [ -f "$moved.lease" ] || exit 1
+    mv -- "$moved" "$scratch"
+    mv -- "$moved.lease" "$scratch.lease"
+
+    exec 6<"$scratch.lease"
+    python3 -I -c 'import fcntl; fcntl.flock(6, fcntl.LOCK_EX | fcntl.LOCK_NB)'
+    run --build-only --target darwin-arm64 --output-dir "$ROOT/prior-boot-lease-held"
+    exec 6<&-
+    status 0
+    [ -d "$scratch" ] && [ -f "$scratch.lease" ] && [ ! -e "$output" ] || exit 1
+    printf 'PASS: prior-boot scratch with a foreign host, a moved path or a held lease is retained\n'
+  fi
+
+  run --build-only --target darwin-arm64 --output-dir "$output"
+  status 0
+  [ -x "$output/opencode" ]
+  if [ -e "$scratch" ] || [ -e "$scratch.lease" ]; then
+    printf 'FAIL: retry left abandoned scratch after %s death: %s\n' "$interruption" "$scratch" >&2
+    exit 1
+  fi
+done
+if [ "$(uname -s)" = Darwin ]; then printf 'PASS: retry reclaims scratch from a prior boot of the same physical Mac and namespace\n'; fi
 equal "$regression_failed" 0
-printf 'PASS: a changed patch and SIGKILL never mutate either source file or publish an output; both requests can retry\n'
+printf 'PASS: a changed patch and SIGKILL never mutate either source file or publish an output; retry reclaims abandoned scratch\n'
+printf 'PASS: an unlocked lease with a surviving compiler protects the job until the entire group exits\n'
 
 ln -s "$SOURCE" "$ROOT/source-alias"
 SRC_OVERRIDE="$ROOT/source-alias"
@@ -604,6 +745,95 @@ TAG_REMOTE_OVERRIDE=""
 VERSION_OVERRIDE=""
 printf 'PASS: staging keeps registered upstream fork stamps and accepts a supplied guest stamp without fetching\n'
 
+(
+  stamp_source="$SOURCE"
+  SOURCE="$ROOT/fork-mirrors"
+  for mirror in "$ROOT/mirror-origin" "$ROOT/mirror-github"; do
+    git init -q --bare "$mirror"
+    git -C "$mirror" fetch -q --no-tags -- "$stamp_source" \
+      refs/heads/fork:refs/heads/fork refs/heads/v1:refs/tags/v1.98.0
+  done
+  git init -q "$SOURCE"
+  git -C "$SOURCE" remote add -t fork origin "$ROOT/mirror-origin"
+  git -C "$SOURCE" remote add -t fork nowaker-github "$ROOT/mirror-github"
+  git -C "$SOURCE" fetch -q --tags origin
+  git -C "$SOURCE" checkout -q --detach "$HEAD"
+  git -C "$SOURCE" update-ref refs/remotes/origin/v1 "$FIRST"
+  before_config="$(digest "$SOURCE/.git/config")"
+  before_index="$(digest "$SOURCE/.git/index")"
+  before_fetch="$(digest "$SOURCE/.git/FETCH_HEAD")"
+
+  for stamp_case in stale missing offline; do
+    case "$stamp_case" in
+      missing) git -C "$SOURCE" update-ref -d refs/remotes/origin/v1 ;;
+      offline) mv "$ROOT/mirror-origin" "$ROOT/offline-origin"; mv "$ROOT/mirror-github" "$ROOT/offline-github" ;;
+    esac
+    before_refs="$(git -C "$SOURCE" show-ref)"
+    stage="$ROOT/mirror-stamp-$stamp_case"
+    run --build-only --target darwin-arm64 --output-dir "$stage"
+    status 1
+    error="$(<"$ERROR_FILE")"
+    [[ "$error" == *OPENCODE_VERSION* && "$error" == *OPENCODE_UPSTREAM_REF* ]] || { printf '%s\n' "$error" >&2; exit 1; }
+    [ ! -e "$stage" ]
+    equal "$(git -C "$SOURCE" show-ref)" "$before_refs"
+    if [ "$stamp_case" = missing ]; then
+      UPSTREAM_REF_OVERRIDE="$FORK" run --build-only --target darwin-arm64 --output-dir "$ROOT/mirror-explicit-stamp"
+      status 0
+      equal "$(<"$ROOT/mirror-explicit-stamp/opencode")" "darwin-arm64 1.98.0-vt-1-${FORK:0:10}"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+    fi
+  done
+
+  VERSION_OVERRIDE=1.98.0-vt-7-0123456789
+  run --build-only --target linux-x64 --output-dir "$ROOT/mirror-supplied-stamp"
+  status 0
+  equal "$(<"$ROOT/mirror-supplied-stamp/opencode")" "linux-x64 $VERSION_OVERRIDE"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+  VERSION_OVERRIDE=""
+
+  mv "$ROOT/offline-origin" "$ROOT/mirror-origin"
+  git -C "$ROOT/mirror-origin" fetch -q --no-tags -- "$stamp_source" refs/heads/fork:refs/tags/v1.99.0
+  run --build-only --target darwin-arm64 --output-dir "$ROOT/mirror-release-stamp"
+  status 0
+  equal "$(<"$ROOT/mirror-release-stamp/opencode")" 'darwin-arm64 1.99.0'$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+
+  equal "$(git -C "$SOURCE" show-ref)" "$before_refs"
+  equal "$(digest "$SOURCE/.git/config")" "$before_config"
+  equal "$(digest "$SOURCE/.git/index")" "$before_index"
+  equal "$(digest "$SOURCE/.git/FETCH_HEAD")" "$before_fetch"
+  equal "$(git --no-optional-locks -C "$SOURCE" status --porcelain)" ''
+)
+printf 'PASS: fork mirrors without v1 refuse implicit fork stamps (stale, absent, or unreachable) without writing source or publishing\n'
+printf 'PASS: explicit ref, offline supplied version, and fetched exact tag still stage from fork mirrors without v1\n'
+
+(
+  origin="$SOURCE"
+  SOURCE="$ROOT/origin-only"
+  git init -q "$SOURCE"
+  git -C "$SOURCE" fetch -q --no-tags -- "$origin" \
+    refs/heads/fork:refs/heads/fork refs/heads/v1:refs/heads/v1 \
+    refs/tags/v9.99.0:refs/tags/v1.99.0
+  git -C "$SOURCE" checkout -q --detach "$HEAD"
+  git -C "$SOURCE" remote add -t fork origin "$SOURCE"
+  git -C "$SOURCE" update-ref refs/remotes/origin/v1 "$FIRST"
+  before_refs="$(git -C "$SOURCE" show-ref)"
+  before_index="$(digest "$SOURCE/.git/index")"
+  before_fetch="$(digest "$SOURCE/.git/FETCH_HEAD")"
+
+  run --build-only --target darwin-arm64 --output-dir "$ROOT/origin-stamp"
+  status 0
+  equal "$(<"$ROOT/origin-stamp/opencode")" "darwin-arm64 1.99.0-vt-2-${UPSTREAM:0:10}"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+
+  UPSTREAM_REF_OVERRIDE="$FORK" run --build-only --target darwin-arm64 --output-dir "$ROOT/explicit-upstream-stamp"
+  status 0
+  equal "$(<"$ROOT/explicit-upstream-stamp/opencode")" "darwin-arm64 1.99.0-vt-1-${FORK:0:10}"$'\n# OPENCODE_RETRY_MAX_HEADER_DELAY_MS'
+
+  equal "$(git -C "$SOURCE" show-ref)" "$before_refs"
+  equal "$(digest "$SOURCE/.git/index")" "$before_index"
+  equal "$(digest "$SOURCE/.git/FETCH_HEAD")" "$before_fetch"
+  equal "$(git --no-optional-locks -C "$SOURCE" status --porcelain)" ''
+)
+printf 'PASS: origin-only staging uses origin/v1 without changing the source checkout\n'
+printf 'PASS: origin fallback preserves an explicit upstream ref\n'
+
 for args in '--build-only' '--target darwin-arm64' '--output-dir nowhere' \
   '--build-only --output-dir nowhere' '--build-only --target darwin-arm64' \
   '--build-only --target nope --output-dir nowhere' \
@@ -630,6 +860,57 @@ done
 equal "$(inode "$INSTALL_ROOT/opencode")" "$PREVIOUS_INODE"
 equal "$(digest "$INSTALL_ROOT/opencode")" "$PREVIOUS_DIGEST"
 printf 'PASS: invalid mode combinations and occupied or install paths are refused\n'
+
+mkdir "$ROOT/unsafe-stage-parent" "$ROOT/untouched-namespace-target"
+ln -s "$ROOT/untouched-namespace-target" "$ROOT/unsafe-stage-parent/.opencode-scratch-v1"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/unsafe-stage-parent/publish"
+status 1
+[ ! -e "$ROOT/unsafe-stage-parent/publish" ]
+equal "$(ls -A "$ROOT/untouched-namespace-target")" ''
+run --build-only --target darwin-arm64 --output-dir "$ROOT/.opencode-scratch-v1/reserved"
+status 1
+[ ! -e "$ROOT/.opencode-scratch-v1/reserved" ]
+printf 'PASS: refuses a namespace symlink and never publishes into the scratch namespace\n'
+
+mkdir "$ROOT/reserved-name-parent"
+run --build-only --target darwin-arm64 --output-dir "$ROOT/reserved-name-parent/.opencode-scratch-v1"
+status 1
+[ ! -e "$ROOT/reserved-name-parent/.opencode-scratch-v1" ]
+
+mkdir "$ROOT/ancestor-output-parent"
+job="$(python3 -I "$SOURCE/.vibeterm/build-stage-scratch.py" allocate "$ROOT/ancestor-output-parent/staged")"
+mkdir -p "$job/work/nested"
+case_alias="$ROOT/ancestor-output-parent/.OPENCODE-SCRATCH-V1/${job##*/}/work/nested"
+if [[ "$case_alias" -ef "$job/work/nested" ]]; then
+  run --build-only --target darwin-arm64 --output-dir "$case_alias/published"
+  status 1
+  [[ "$(<"$ROOT/error")" == *'staging destination is inside the reserved scratch namespace'* ]]
+  [ ! -e "$job/work/nested/published" ]
+  [ ! -e "$job/work/nested/.opencode-scratch-v1" ]
+  printf 'PASS: a case alias of a scratch ancestor cannot receive staged output\n'
+
+  for protected in source install git; do
+    checkout="$SOURCE"
+    case "$protected" in
+      source) physical="$SOURCE"; alias_root="$ROOT/SOURCE" ;;
+      install) physical="${INSTALL_ROOT%/bin}"; alias_root="$ROOT/OPENCODE-BUILD" ;;
+      git) physical="$SOURCE/.git"; alias_root="$SOURCE/.GIT"; checkout="$MANAGED" ;;
+    esac
+    parent="$physical/placement-fixture/nested"
+    mkdir -p "$parent"
+    printf 'protected directory\n' > "$parent/sentinel"
+    alias_parent="$alias_root/placement-fixture/nested"
+    [[ "$alias_parent" -ef "$parent" ]]
+    SOURCE="$checkout" run --build-only --target darwin-arm64 --output-dir "$alias_parent/published"
+    status 1
+    [[ "$(<"$ROOT/error")" == *'staging directory must be outside source, install and build output paths'* ]]
+    equal "$(ls -A "$parent")" sentinel
+    equal "$(<"$parent/sentinel")" 'protected directory'
+  done
+  printf 'PASS: case aliases of the source checkout, install root and shared Git directory cannot receive staged output\n'
+else
+  printf 'SKIP: fixture filesystem has no case alias for the scratch ancestor\n'
+fi
 
 hold="$ROOT/hold"
 mkdir "$hold"
@@ -666,7 +947,7 @@ concurrent_stage_status="$STATUS"
 printf 'release\n' >&8
 wait "$holder"
 exec 7>&- 8>&-
-equal "$ready" ready
+equal "$ready" "$SOURCE/packages/opencode"
 equal "$contender_status" 1
 [[ "$contender_error" == *'another build already holds the checkout lock'* ]]
 equal "$contender_v2_status" 1
