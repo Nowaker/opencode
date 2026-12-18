@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Busy } from "@/busy"
 import { llmClient } from "@opencode-ai/core/effect/app-node-platform"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Provider } from "@/provider/provider"
@@ -158,7 +159,7 @@ const live: Layer.Layer<
           auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
-      )
+      ).pipe(Busy.track("llm.language"))
 
       const isWorkflow = standardLanguage instanceof GitLabWorkflowLanguageModel
       const prepared = yield* LLMRequestPrep.prepare({
@@ -169,7 +170,7 @@ const live: Layer.Layer<
         flags,
         isWorkflow,
         autoSwitch: input.autoSwitch,
-      })
+      }).pipe(Busy.track("llm.prepare", { detail: `${input.messages.length} messages` }))
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system

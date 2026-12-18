@@ -3090,11 +3090,17 @@ const layer = Layer.effect(
               }
 
               const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
-                sys.skills(agent),
-                sys.environment(model),
-                instruction.system().pipe(Effect.orDie),
-                sys.mcp(agent, session.permission),
-                projected ? Effect.succeed(projected.messages) : MessageV2.toModelMessagesEffect(promptMsgs, model),
+                sys.skills(agent).pipe(Busy.track("prompt.system", { detail: "skills" })),
+                sys.environment(model).pipe(Busy.track("prompt.system", { detail: "environment" })),
+                instruction.system().pipe(Effect.orDie, Busy.track("prompt.system", { detail: "instructions" })),
+                sys.mcp(agent, session.permission).pipe(Busy.track("prompt.system", { detail: "mcp" })),
+                projected
+                  ? Effect.succeed(projected.messages)
+                  : MessageV2.toModelMessagesEffect(promptMsgs, model).pipe(
+                      Busy.track("prompt.messages", {
+                        detail: `${promptMsgs.length} messages · ${promptMsgs.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
+                      }),
+                    ),
               ]).pipe(Busy.track("prompt.build"))
               const system = [
                 ...env,

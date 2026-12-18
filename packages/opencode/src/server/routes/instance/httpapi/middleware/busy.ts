@@ -18,7 +18,7 @@ export const busyLayer = HttpRouter.middleware<{ handles: unknown }>()((effect) 
     const queryIndex = request.url.indexOf("?")
     const path = queryIndex === -1 ? request.url : request.url.slice(0, queryIndex)
     if (STREAMING_PATHS.has(path)) return yield* effect
-    const agent = request.headers["user-agent"]
+    const agent = request.headers[Busy.CALLER_HEADER] ?? request.headers["user-agent"]
     return yield* effect.pipe(
       // Beside a session's own work, never its stage: a client polling a busy session would otherwise replace it.
       Busy.track("http.request", {
