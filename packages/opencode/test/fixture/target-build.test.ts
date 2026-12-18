@@ -10,7 +10,7 @@ if (process.platform === "linux") {
 
       expect(await fixture.embeddedPage()).toBe("<main>Fixture Web UI</main>\n")
       expect(await fixture.nativePayloads()).toEqual(["fixture core\n", "fixture watcher\n", "fixture finder\n"])
-      expect(await fixture.manifests()).toEqual(fixture.originalManifests)
+      expect(await fixture.manifests()).toEqual([...fixture.originalManifests])
       expect(await fixture.lockExists()).toBe(false)
     })
   }
