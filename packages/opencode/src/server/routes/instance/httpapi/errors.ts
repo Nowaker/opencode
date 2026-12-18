@@ -211,7 +211,7 @@ export class SendNowRefusedError extends Schema.TaggedErrorClass<SendNowRefusedE
   "SendNowRefusedError",
   {
     sessionID: Schema.String,
-    reason: Schema.Literals(["busy", "empty", "paused"]),
+    reason: Schema.Literals(["busy", "empty", "paused", "archived"]),
     message: Schema.String,
   },
   { httpApiStatus: 409 },

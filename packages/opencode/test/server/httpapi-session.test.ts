@@ -4,7 +4,7 @@ import { NodeHttpServer, NodeServices } from "@effect/platform-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
-import { Cause, Config, Effect, Exit, Fiber, Latch, Layer } from "effect"
+import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -26,7 +26,7 @@ import { SessionPaths } from "../../src/server/routes/instance/httpapi/groups/se
 import { Session } from "@/session/session"
 import { SessionRunState } from "@/session/run-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import type { SessionPause } from "@/session/pause"
+import { SessionPause } from "@/session/pause"
 import { MessageID, PartID, SessionID, type SessionID as SessionIDType } from "../../src/session/schema"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable, SessionInputTable, SessionMessageTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -39,7 +39,7 @@ import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, provideInstanceEffect, TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { TestLLMServer } from "../lib/llm-server"
 import { testProviderConfig } from "../lib/test-provider"
-import { pollWithTimeout, testEffect } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const originalWorkspaces = Flag.OPENCODE_EXPERIMENTAL_WORKSPACES
 const noopBootstrapLayer = Layer.succeed(
@@ -1162,6 +1162,60 @@ describe("session HttpApi", () => {
     { git: true, config: { formatter: false, lsp: false } },
   )
 
+  it.live("send now refuses archived queued work and PATCH zero unarchives it", () =>
+    Effect.gen(function* () {
+      const llm = yield* TestLLMServer
+      yield* llm.text("first answer")
+      const directory = yield* tmpdirScoped({ git: true, config: testProviderConfig(llm.url) })
+      yield* Effect.gen(function* () {
+        const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+        const session = yield* createSession({ title: "Archived queued work" })
+        const route = (path: string) => pathFor(path, { sessionID: session.id })
+        const model = { providerID: "test", modelID: "test-model" }
+        yield* requestJson(route(SessionPaths.prompt), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ agent: "build", model, parts: [{ type: "text", text: "first prompt" }] }),
+        })
+        const messageID = MessageID.ascending()
+        yield* requestJson(route(SessionPaths.prompt), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            messageID,
+            noReply: true,
+            agent: "build",
+            model,
+            parts: [{ type: "text", text: "queued while idle" }],
+          }),
+        })
+        const before = yield* Session.use.messages({ sessionID: session.id })
+        const archive = (archived: number) => requestJson<Session.Info>(route(SessionPaths.update), {
+          method: "PATCH", headers, body: JSON.stringify({ time: { archived } }),
+        })
+        const send = request(route(SessionPaths.sendNow), { method: "POST", headers })
+
+        yield* archive(Date.now())
+        const refused = yield* send
+        expect(refused.status).toBe(409)
+        expect(yield* responseJson(refused)).toMatchObject({ _tag: "SendNowRefusedError", reason: "archived" })
+        expect(yield* Session.use.messages({ sessionID: session.id })).toEqual(before)
+        expect(yield* llm.calls).toBe(1)
+
+        expect((yield* archive(0)).time.archived).toBeUndefined()
+        const { db } = yield* Database.Service
+        const row = yield* db.select({ archived: SessionTable.time_archived }).from(SessionTable)
+          .where(eq(SessionTable.id, session.id)).get()
+        expect(row?.archived).toBeNull()
+        yield* llm.text("answer to the queued prompt")
+        const accepted = yield* send
+        expect(accepted.status).toBe(200)
+        expect(yield* responseJson(accepted)).toEqual({ sessionID: session.id, messageIDs: [messageID] })
+        yield* awaitWithTimeout(llm.wait(2), "Send Now did not dispatch the queued prompt after unarchive")
+      }).pipe(provideInstanceEffect(directory))
+    }).pipe(Effect.provide(TestLLMServer.layer)),
+  )
+
   it.instance(
     "pause, unpause and discard an idle session over HTTP; status lists it as idle and paused",
     () =>
@@ -1267,6 +1321,212 @@ describe("session HttpApi", () => {
           : { sessionID: session.id, discarded: 0 })
       }),
       { git: true, config: { formatter: false, lsp: false } },
+    )
+  }
+
+  for (const guard of ["both", "timestamp", "source", "none", "unarchived"] as const) {
+    it.live(`unpause after a racing PATCH archive with guard: ${guard}`, () =>
+      Effect.gen(function* () {
+        const llm = yield* TestLLMServer
+        yield* llm.text("answer to the first prompt")
+        const directory = yield* tmpdirScoped({ git: true, config: testProviderConfig(llm.url) })
+        yield* Effect.gen(function* () {
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const session = yield* createSession()
+          const route = (path: string) => pathFor(path, { sessionID: session.id })
+          const { pause: identity } = yield* requestJson<{ pause: SessionPause.Info }>(route(SessionPaths.pause), {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ source: { kind: "api", client: "vibeterm.start-queue" } }),
+          })
+          const messageID = MessageID.ascending()
+          const held = yield* requestJson<SessionV1.WithParts>(route(SessionPaths.prompt), {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              messageID,
+              agent: "build",
+              model: { providerID: "test", modelID: "test-model" },
+              parts: [{ type: "text", text: "held first prompt" }],
+            }),
+          })
+          expect(held.info).toMatchObject({ id: messageID, role: "user" })
+          const observed = yield* requestJson<Session.Info>(route(SessionPaths.get), { headers })
+          const pause = observed.metadata?.pause
+          expect(pause?.held).toMatchObject([{ messageID }])
+          const before = yield* Session.use.messages({ sessionID: session.id })
+          const body = JSON.stringify({
+            ...(guard !== "source" && guard !== "none" && { expectedPauseAt: identity.at }),
+            ...(guard !== "timestamp" && guard !== "none" && { expectedPauseSource: identity.source }),
+          })
+          const archivedAt = Date.now()
+          const archive = requestJson<Session.Info>(route(SessionPaths.update), {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ time: { archived: archivedAt } }),
+          })
+
+          const result = yield* Effect.gen(function* () {
+            if (guard === "unarchived") return yield* request(route(SessionPaths.unpause), { method: "POST", headers, body })
+            // Hold the in-flight unpause request open until the archive response confirms its write committed.
+            const sending = Latch.makeUnsafe()
+            const archived = Latch.makeUnsafe()
+            const bodyStream = Stream.make(new TextEncoder().encode(body)).pipe(
+              Stream.concat(Stream.fromEffect(sending.open.pipe(
+                Effect.andThen(archived.await),
+                Effect.as(new Uint8Array(0)),
+              ))),
+            )
+            const release = yield* HttpClientRequest.post(route(SessionPaths.unpause)).pipe(
+              HttpClientRequest.setHeaders(headers),
+              HttpClientRequest.bodyStream(bodyStream, { contentType: "application/json" }),
+              HttpClient.execute,
+              Effect.forkChild,
+            )
+            yield* sending.await
+            const patched = yield* archive
+            expect(patched.time.archived).toBe(archivedAt)
+            expect(patched.metadata?.pause).toEqual(pause)
+            yield* archived.open
+            return yield* Fiber.join(release)
+          })
+          if (guard === "none" || guard === "unarchived") {
+            expect(result.status).toBe(200)
+            expect(yield* responseJson(result)).toMatchObject({ changed: true })
+            yield* llm.wait(1)
+            const after = yield* Session.use.get(session.id)
+            expect(after.metadata?.pause).toBeNull()
+            expect(after.time.archived).toBe(guard === "none" ? archivedAt : undefined)
+            return
+          }
+          expect(result.status).toBe(409)
+          expect(yield* responseJson(result)).toMatchObject({ _tag: "PauseChangedError", sessionID: session.id })
+          const after = yield* Session.use.get(session.id)
+          expect(after.metadata?.pause).toEqual(pause)
+          expect(after.time.archived).toBe(archivedAt)
+          expect(yield* Session.use.messages({ sessionID: session.id })).toEqual(before)
+          expect(yield* llm.calls).toBe(0)
+        }).pipe(provideInstanceEffect(directory))
+      }).pipe(Effect.provide(TestLLMServer.layer)),
+    )
+  }
+
+  for (const scenario of ["parked child", "selection", "newer pause and clear", "archived parked child", "archived selection"] as const) {
+    it.live(`guarded unpause commits admission with the pause clear: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const previousMachine = process.env.VIBETERM_MACHINE_ID
+        yield* Effect.acquireRelease(
+          Effect.sync(() => { process.env.VIBETERM_MACHINE_ID = "archive-race-fixture" }),
+          () => Effect.sync(() => {
+            if (previousMachine === undefined) delete process.env.VIBETERM_MACHINE_ID
+            else process.env.VIBETERM_MACHINE_ID = previousMachine
+          }),
+        )
+        const llm = yield* TestLLMServer
+        const config = testProviderConfig(llm.url)
+        const testProvider = config.provider.test
+        const directory = yield* tmpdirScoped({ git: true, config: {
+          ...config,
+          provider: { test: { ...testProvider, models: {
+            ...testProvider.models,
+            "resume-model": { ...testProvider.models["test-model"], id: "resume-model", name: "Resume model" },
+          } } },
+        } })
+        yield* Effect.gen(function* () {
+          const child = scenario === "parked child" || scenario === "archived parked child"
+          const selection = scenario === "selection" || scenario === "archived selection"
+          const archiveFirst = scenario === "archived parked child" || scenario === "archived selection"
+          const parent = child ? yield* createSession({ title: "Parent" }) : undefined
+          const session = yield* createSession({ title: "Archive race", parentID: parent?.id })
+          const route = (path: string) => pathFor(path, { sessionID: session.id })
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const model = { providerID: "test", modelID: "test-model" }
+          const messageID = MessageID.ascending()
+          const prompt = JSON.stringify({ messageID, agent: "build", model, parts: [{ type: "text", text: "answer me" }] })
+          if (child) {
+            yield* llm.error(429, { error: {
+              type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account: fixture",
+            } })
+            const response = yield* request(route(SessionPaths.promptAsync), { method: "POST", headers, body: prompt })
+            expect(response.status).toBe(204)
+            yield* pollWithTimeout(Session.use.get(session.id).pipe(
+              Effect.map((row) => SessionPause.read(row.metadata)?.waiter),
+            ), "the Meridian child did not park and register its waiter")
+          } else {
+            yield* requestJson(route(SessionPaths.pause), { method: "POST", headers })
+            yield* requestJson(route(SessionPaths.prompt), { method: "POST", headers, body: prompt })
+          }
+          yield* llm.text("resumed")
+          const before = yield* Session.use.get(session.id)
+          const pause = SessionPause.read(before.metadata)
+          if (!pause) throw new Error("fixture did not pause")
+          const transcript = yield* Session.use.messages({ sessionID: session.id })
+          const patch = (payload: object) => requestJson<Session.Info>(route(SessionPaths.update), {
+            method: "PATCH", headers, body: JSON.stringify(payload),
+          })
+          const archivedAt = Date.now()
+          const archive = patch({ time: { archived: archivedAt } })
+          const events = yield* EventV2Bridge.Service
+          const client = yield* HttpClient.HttpClient
+          const sessions = yield* Session.Service
+          const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+          const commits: Session.Info[] = []
+          const off = yield* events.listen((event) => {
+            if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+            const update = decode(event.data)
+            if (update.sessionID !== session.id || update.pause !== null || commits.length) return Effect.void
+            // Keep the old unpause request here while another request archives the committed row.
+            return Effect.gen(function* () {
+              commits.push(yield* sessions.get(session.id))
+              if (scenario === "newer pause and clear") {
+                const newer = { ...pause, at: pause.at + 1, source: { kind: "tui" } }
+                yield* patch({ metadata: { ...before.metadata, pause: newer } })
+                yield* patch({ metadata: { ...before.metadata, pause: null } })
+              }
+              yield* archive
+              if (child) yield* awaitWithTimeout(llm.wait(2), "the parked child did not poll and resume", "15 seconds")
+            }).pipe(Effect.provideService(HttpClient.HttpClient, client), Effect.orDie)
+          })
+          yield* Effect.addFinalizer(() => off)
+          if (archiveFirst) yield* archive
+          const reply = yield* request(route(SessionPaths.unpause), {
+            method: "POST", headers,
+            body: JSON.stringify({
+              expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+              ...(selection && { selection: { agent: "plan", model: { ...model, modelID: "resume-model" } } }),
+            }),
+          })
+          const after = yield* Session.use.get(session.id)
+          expect(after.time.archived).toBe(archivedAt)
+          if (archiveFirst || reply.status === 409) {
+            expect(reply.status).toBe(409)
+            expect(yield* responseJson(reply)).toMatchObject({ _tag: "PauseChangedError" })
+            if (child) expect(yield* llm.calls).toBe(1)
+            if (selection) {
+              expect(yield* Session.use.messages({ sessionID: session.id })).toEqual(transcript)
+              expect(after.agent).toBe(before.agent)
+              expect(after.model).toEqual(before.model)
+            }
+            expect(after.metadata?.pause).toEqual(scenario === "newer pause and clear" ? null : before.metadata?.pause)
+            expect(commits).toEqual([])
+            return
+          }
+          expect(reply.status, JSON.stringify(yield* responseJson(reply))).toBe(200)
+          expect(commits).toHaveLength(1)
+          expect(commits[0]?.metadata?.pause).toBeNull()
+          expect(commits[0]?.metadata?.vibeterm?.lastExecution?.executionId).toEqual(expect.any(String))
+          expect(commits[0]?.metadata?.vibeterm?.lastExecution?.executionId)
+            .not.toBe(before.metadata?.vibeterm?.lastExecution?.executionId)
+          expect(after.metadata?.pause).toBeNull()
+          if (selection) {
+            expect(commits[0]?.agent).toBe("plan")
+            expect(commits[0]?.model).toMatchObject({ id: "resume-model" })
+            const messages = yield* Session.use.messages({ sessionID: session.id })
+            expect(messages.find(({ info }) => info.id === messageID)?.info)
+              .toMatchObject({ agent: "plan", model: { modelID: "resume-model" } })
+          }
+        }).pipe(provideInstanceEffect(directory))
+      }).pipe(Effect.provide(TestLLMServer.layer)),
     )
   }
 

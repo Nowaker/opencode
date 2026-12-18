@@ -356,7 +356,7 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.update",
             summary: "Update session",
-            description: "Update properties of an existing session, such as title or other metadata.",
+            description: "Update properties of an existing session, such as title or other metadata. Set time.archived to 0 to unarchive it.",
           }),
         ),
         HttpApiEndpoint.post("fork", SessionPaths.fork, {
@@ -673,7 +673,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.sendNow",
             summary: "Send now",
             description:
-              "Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused.",
+              "Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused or archived.",
           }),
         ),
         HttpApiEndpoint.post("pause", SessionPaths.pause, {
@@ -709,7 +709,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.unpause",
             summary: "Unpause session",
             description:
-              "Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or running tools.",
+              "Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause is unchanged.",
           }),
         ),
         HttpApiEndpoint.post("discard", SessionPaths.discard, {

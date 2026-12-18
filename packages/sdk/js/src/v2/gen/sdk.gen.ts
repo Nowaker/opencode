@@ -4008,7 +4008,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Update session
    *
-   * Update properties of an existing session, such as title or other metadata.
+   * Update properties of an existing session, such as title or other metadata. Set time.archived to 0 to unarchive it.
    */
   public update<ThrowOnError extends boolean = false>(
     parameters: {
@@ -4968,7 +4968,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Send now
    *
-   * Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused.
+   * Start a turn that reads every message stored after the last assistant message, such as notes delivered without starting a turn. Queued messages keep their IDs and content; the turn runs in the background and appends its own messages, as the turn of a prompt does. Fails with 409 when a turn is already running, nothing is queued, or the session is paused or archived.
    */
   public sendNow<ThrowOnError extends boolean = false>(
     parameters: {
@@ -5043,7 +5043,7 @@ export class Session2 extends HeyApiClient {
   /**
    * Unpause session
    *
-   * Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or running tools.
+   * Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause is unchanged.
    */
   public unpause<ThrowOnError extends boolean = false>(
     parameters: {

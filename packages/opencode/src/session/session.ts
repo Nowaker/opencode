@@ -585,7 +585,11 @@ export interface Interface {
   readonly removeMany: (sessionIDs: readonly SessionID[]) => Effect.Effect<void, RemovalError>
   readonly updateMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T>
   readonly createMessage: <T extends SessionV1.Info>(msg: T) => Effect.Effect<T, MachineProvenance.ExecutionError>
-  readonly recordExecution: (sessionID: SessionID) => Effect.Effect<void, MachineProvenance.ExecutionError>
+  /** Check admission against the current session row under the execution write lock. */
+  readonly recordExecution: (
+    sessionID: SessionID,
+    admit?: (session: Info) => Effect.Effect<boolean>,
+  ) => Effect.Effect<boolean, MachineProvenance.ExecutionError>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
   readonly removePart: (input: { sessionID: SessionID; messageID: MessageID; partID: PartID }) => Effect.Effect<PartID>
   readonly getPart: (input: {
@@ -1178,17 +1182,25 @@ const layer: Layer.Layer<
         }),
       )
 
-    const recordExecution = Effect.fn("Session.recordExecution")(function* (sessionID: SessionID) {
-      yield* live.guard(
+    const recordExecution: Interface["recordExecution"] = Effect.fn("Session.recordExecution")(function* (
+      sessionID,
+      admit,
+    ) {
+      return yield* live.guard(
         sessionID,
         DatabaseTransaction.batch(db, Effect.gen(function* () {
-          const { metadata } = yield* requireExecutionHome(sessionID)
+          const session = yield* requireExecutionHome(sessionID)
+          if (admit && !(yield* admit(session))) return false
           const stamp = MachineProvenance.execution(sessionID)
-          if (!stamp) return
-          yield* publishPatch(sessionID, {
-            metadata: { ...metadata, vibeterm: { ...metadata?.vibeterm, lastExecution: stamp } },
-            time: { updated: stamp.at },
-          }).pipe(Effect.orDie)
+          if (stamp || admit) {
+            yield* publishPatch(sessionID, {
+              ...(stamp && {
+                metadata: { ...session.metadata, vibeterm: { ...session.metadata?.vibeterm, lastExecution: stamp } },
+              }),
+              time: { updated: stamp?.at ?? Date.now() },
+            }).pipe(Effect.orDie)
+          }
+          return true
         })),
       ).pipe(Effect.catchTag("SqlError", Effect.die))
     })
