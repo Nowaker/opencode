@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@opencode-ai/sdk/v2"
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
-import { onHeaderClick } from "./click"
+import { headingText, onHeaderClick } from "./click"
 import { onClick } from "../../ui/click"
 import type { MouseEvent } from "@opentui/core"
 import { createMemo, createSignal, Show } from "solid-js"
@@ -114,10 +114,10 @@ function View(props: {
         fallback={
           <>
             <box flexDirection="row" gap={1} {...onHeaderClick(toggle)}>
-              <text fg={theme().text} selectable={false}>
+              <text fg={theme().text} ref={headingText}>
                 ▼
               </text>
-              <text fg={theme().text} selectable={false}>
+              <text fg={theme().text} ref={headingText}>
                 <b>Context</b>
               </text>
             </box>
@@ -130,7 +130,7 @@ function View(props: {
         }
       >
         <box flexDirection="row" gap={1} {...onHeaderClick(toggle)}>
-          <text fg={theme().text} selectable={false}>
+          <text fg={theme().text} ref={headingText}>
             ▶
           </text>
           {/* The values open /status; the arrow and the rest of the heading fold it. */}

@@ -5,8 +5,10 @@ import { InputRenderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
+import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import type { ApprovedActivitySource } from "../../src/routes/session/approved-action"
 import { tmpdir } from "./fixture"
+import { pluginMeta, withSlots } from "./sidebar"
 import { createTuiResolvedConfig } from "./tui-runtime"
 import { createEventSource, createFetch, directory, json } from "./tui-sdk"
 
@@ -83,6 +85,8 @@ export async function withApp(
     cybersecPreservation?: () => Response
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
+    /** Built-in plugins to load, such as sidebar sections; the rig loads none by default. */
+    plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
   },
@@ -92,7 +96,14 @@ export async function withApp(
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
   const setup = await createTestRenderer({ width: options.width, height: 40, useThread: false })
   const core = await import("@opentui/core")
-  mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
+  mock.module("@opentui/core", () => ({
+    ...core,
+    // The app's own mouse settings reach the test renderer, so its selections behave as they do on a terminal.
+    createCliRenderer: async (config: { selectionStartsAnywhere?: boolean }) => {
+      setup.renderer.selectionStartsAnywhere = config.selectionStartsAnywhere ?? false
+      return setup.renderer
+    },
+  }))
   const server = {
     session: { ...session, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
     messages: transcript,
@@ -172,6 +183,13 @@ export async function withApp(
     },
     { preconnect: globalThis.fetch.preconnect },
   )
+  // What the TUI copied, in order; the system clipboard is left alone.
+  const copied: string[] = []
+  const clipboard = {
+    async write(text: string) {
+      copied.push(text)
+    },
+  }
   const started = Promise.withResolvers<TuiPluginApi>()
 
   try {
@@ -184,10 +202,13 @@ export async function withApp(
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
+        clipboard,
         args: { continue: true },
         pluginHost: {
           async start(input) {
-            input.runtime.setupSlots(input.api)
+            const host = input.runtime.setupSlots(input.api)
+            for (const plugin of options.plugins ?? [])
+              await plugin.tui(withSlots(input.api, host, plugin.id), undefined, pluginMeta(plugin.id))
             started.resolve(input.api)
           },
           async dispose() {},
@@ -214,7 +235,7 @@ export async function withApp(
     setup.renderer.on("focused_renderable", check)
     for (const type of ["session.updated", "session.status", "message.removed"] as const)
       api.event.on(type, () => queueMicrotask(check))
-    const rig = createRig({ api, setup, server, requests, gates, checks, emit: events.emit })
+    const rig = createRig({ api, setup, server, requests, gates, checks, copied, emit: events.emit })
     await body(rig)
     api.keymap.dispatchCommand("app.exit")
     await task
@@ -250,6 +271,7 @@ function createRig(input: {
   requests: { method: string; path: string; body?: string }[]
   gates: Map<string, PromiseWithResolvers<Response>[]>
   checks: Set<() => void>
+  copied: string[]
   emit: (event: GlobalEvent) => void
 }) {
   const renderer = input.setup.renderer
@@ -298,6 +320,8 @@ function createRig(input: {
   }
   return {
     api: input.api,
+    mouse: input.setup.mockMouse,
+    copied: input.copied,
     frame,
     until,
     press,

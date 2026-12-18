@@ -1,6 +1,6 @@
 import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "../builtins"
-import { onHeaderClick } from "./click"
+import { headingText, onHeaderClick } from "./click"
 import { createMemo, For, Show, createSignal } from "solid-js"
 
 const id = "internal:sidebar-lsp"
@@ -15,11 +15,11 @@ function View(props: { api: TuiPluginApi }) {
     <box>
       <box flexDirection="row" gap={1} {...onHeaderClick(() => list().length > 2 && setOpen((x) => !x))}>
         <Show when={list().length > 2}>
-          <text fg={theme().text} selectable={false}>
+          <text fg={theme().text} ref={headingText}>
             {open() ? "▼" : "▶"}
           </text>
         </Show>
-        <text fg={theme().text} selectable={false}>
+        <text fg={theme().text} ref={headingText}>
           <b>{off() ? "LSPs" : "LSP"}</b>
         </text>
         <Show when={off()}>
