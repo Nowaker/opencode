@@ -149,6 +149,13 @@ function identity(name: string) {
   return name.toLowerCase().split(/ \(| - /)[0]
 }
 
+export function gptCounterpart(agent: string, route: { readonly providerID: string; readonly modelID: string }) {
+  const gpt = route.providerID === "openai" ||
+    (MeridianRouting.routeProvider(route.providerID) === "chatgpt" && /(^|\/)gpt-/.test(route.modelID))
+  if (!gpt) return
+  if (agent.toLowerCase() === "sisyphus" || agent === "Sisyphus - ultraworker") return "Hephaestus - Deep Agent"
+}
+
 export function sameCandidate(candidate: AutoSwitchSchema.Route, resolved: AutoSwitchSchema.Route) {
   return (
     same(candidate, resolved) ||

@@ -1077,13 +1077,26 @@ const layer = Layer.effect(
       }
     })
 
+    const effectivePrimaryAgent = Effect.fnUntraced(function* (profile: Profile) {
+      const counterpart = AutoSwitch.gptCounterpart(profile.agent, profile.model)
+      if (!counterpart) return profile.agent
+      const agent = (yield* agents.get(counterpart)) ?? (yield* agents.get("hephaestus"))
+      if (agent && agent.mode !== "subagent") return agent.name
+      throw new NamedError.Unknown({ message: `Agent not found: "${counterpart}". GPT turns from Sisyphus require Hephaestus.` })
+    })
+
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const agentName = input.agent
-      const ag = agentName ? yield* agents.get(agentName) : yield* agents.defaultInfo()
+      const ag = agentName
+        ? (yield* agents.get(agentName)) ??
+          (input.model && AutoSwitch.gptCounterpart(agentName, input.model)
+            ? yield* agents.get("Sisyphus - ultraworker")
+            : undefined)
+        : yield* agents.defaultInfo()
       if (!ag) {
         const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
         const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
@@ -1442,6 +1455,9 @@ const layer = Layer.effect(
         },
         { message: info, parts: resolvedParts },
       )
+
+      // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).
+      info.agent = yield* effectivePrimaryAgent(info)
 
       const parts = yield* Effect.forEach(resolvedParts, (part) =>
         part.type === "file" && part.mime.startsWith("image/")
@@ -1991,12 +2007,13 @@ const layer = Layer.effect(
     const release = Effect.fnUntraced(function* (input: UnpauseInput) {
       yield* sessions.requireExecutionHome(input.sessionID)
       if (!input.selection) return yield* finishRelease(input, yield* clearPause(input))
+      const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       const observed = yield* observeHistory(input.sessionID)
       const committed = yield* Deferred.make<boolean>()
       const holding = (yield* config.get()).queued_prompts === "turn_end"
       const root = yield* live.guard(
         input.sessionID,
-        DatabaseTransaction.batch(db, clearPause(input, { kind: "selection", committed, holding, observed })).pipe(
+        DatabaseTransaction.batch(db, clearPause({ ...input, selection }, { kind: "selection", committed, holding, observed })).pipe(
           Effect.catchTag("SqlError", Effect.die),
           Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
         ),
@@ -2755,7 +2772,11 @@ const layer = Layer.effect(
               history: msgs,
             }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
 
-          const preferredRoute = { ...lastUser.model, agent: lastUser.agent, variant: lastUser.model.variant ?? null }
+          const preferredRoute = {
+            ...lastUser.model,
+            agent: yield* effectivePrimaryAgent(lastUser),
+            variant: lastUser.model.variant ?? null,
+          }
           let switchState = yield* inspectSwitch(sessionID)
           let episode = switchState?.episode
           const plannedAlternate = !!switchState?.policy?.enabled && AutoSwitch.same(switchState.source, preferredRoute) &&
@@ -2987,7 +3008,7 @@ const layer = Layer.effect(
           if (!selectedAgent) {
             const available = (yield* agents.list()).filter((a) => !a.hidden).map((a) => a.name)
             const hint = available.length ? ` Available agents: ${available.join(", ")}` : ""
-            const error = new NamedError.Unknown({ message: `Agent not found: "${lastUser.agent}".${hint}` })
+            const error = new NamedError.Unknown({ message: `Agent not found: "${effectiveRoute.agent}".${hint}` })
             yield* events.publish(Session.Event.Error, { sessionID, error: error.toObject() })
             throw error
           }
@@ -3028,7 +3049,9 @@ const layer = Layer.effect(
                     variant: input.route.variant ?? undefined,
                   },
                 }
-              : lastUser
+              : preferredRoute.agent === lastUser.agent
+                ? lastUser
+                : { ...lastUser, agent: preferredRoute.agent }
             const switched = !AutoSwitch.same(input.route, preferredRoute)
             const routeContext = switched
               ? { version: 1 as const, preferred: preferredRoute, effective: input.route }
