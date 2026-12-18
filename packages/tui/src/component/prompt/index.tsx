@@ -64,6 +64,7 @@ import type {
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
+import { formatStage } from "../../prompt/stage"
 import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
@@ -263,6 +264,20 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  // What the running turn is doing, beside the spinner; its clock ticks only while a stage is shown.
+  const stage = createMemo(() => {
+    const value = status()
+    return value.type === "busy" ? value.stage : undefined
+  })
+  const [stageNow, setStageNow] = createSignal(Date.now())
+  const [stageWidth, setStageWidth] = createSignal(0)
+  createEffect(() => {
+    if (!stage()) return
+    setStageNow(Date.now())
+    const timer = setInterval(() => setStageNow(Date.now()), 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const stageText = createMemo(() => formatStage(stage(), stageNow(), stageWidth()))
   const history = usePromptHistory()
   const stash = usePromptStash()
   const admission = usePromptAdmission()
@@ -2890,6 +2905,19 @@ export function Prompt(props: PromptProps) {
                     })()}
                   </box>
                 </box>
+                <Show when={status().type === "busy"}>
+                  <box
+                    flexGrow={1}
+                    flexShrink={1}
+                    onSizeChange={function () {
+                      setStageWidth(this.width)
+                    }}
+                  >
+                    <text fg={theme.textMuted} wrapMode="none">
+                      {stageText()}
+                    </text>
+                  </box>
+                </Show>
                 <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} flexShrink={1}>
                   <box flexShrink={0}>
                     <Show when={paused()?.state === "pending" && !aborting()}>

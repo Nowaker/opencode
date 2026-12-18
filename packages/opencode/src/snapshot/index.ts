@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Busy } from "@/busy"
 import { Cause, Clock, Duration, Effect, Layer, Option, Random, Schedule, Schema, Context } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { formatPatch, structuredPatch } from "diff"
@@ -586,7 +587,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             const started = input.track?.started ?? (yield* Clock.currentTimeNanos)
             const measure = Effect.gen(function* () {
               const acquired = yield* Clock.currentTimeNanos
-              const outcome = yield* fx
+              const outcome = yield* fx.pipe(Busy.track("snapshot.git", { detail: input.op }))
               const finished = yield* Clock.currentTimeNanos
               return { outcome, acquired, finished }
             })
@@ -1225,12 +1226,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       cleanup: Effect.fn("Snapshot.cleanup")(function* () {
         return yield* InstanceState.useEffect(state, (s) => s.cleanup())
       }),
+      // Without a `snapshot.git` child the span is waiting for the store's queue or lock.
       track: Effect.fn("Snapshot.track")(function* (sessionID?: string) {
         return yield* InstanceState.useEffect(state, (s) => s.track(sessionID))
-      }),
+      }, (work, sessionID) => work.pipe(Busy.track("snapshot.track", { session: sessionID, background: true }))),
       patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID))
-      }),
+      }, (work, _hash, sessionID) => work.pipe(Busy.track("snapshot.patch", { session: sessionID, background: true }))),
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))
       }),

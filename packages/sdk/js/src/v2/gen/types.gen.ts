@@ -766,6 +766,17 @@ export type SessionPause = {
   }
 }
 
+export type SessionStageNode = {
+  name: string
+  detail?: string
+  since: number
+}
+
+export type SessionStage = {
+  path: Array<SessionStageNode>
+  also?: Array<SessionStageNode>
+}
+
 export type SessionStatus =
   | {
       type: "idle"
@@ -785,10 +796,12 @@ export type SessionStatus =
       }
       next: number
       paused?: SessionPause
+      stage?: SessionStage
     }
   | {
       type: "busy"
       paused?: SessionPause
+      stage?: SessionStage
     }
 
 export type QuestionOption = {
@@ -2245,6 +2258,41 @@ export type Config = {
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
     policies?: Array<ConfigV2ExperimentalPolicy>
+  }
+}
+
+export type BusySpan = {
+  id: number
+  name: string
+  detail?: string
+  session?: string
+  parent?: number
+  since: number
+  background?: boolean
+}
+
+export type BusyFinished = {
+  id: number
+  name: string
+  detail?: string
+  session?: string
+  parent?: number
+  start: number
+  end: number
+  outcome: "ok" | "error" | "interrupt"
+  background?: boolean
+}
+
+export type GlobalBusy = {
+  pid: number
+  open: Array<BusySpan>
+  stages: {
+    [key: string]: SessionStage
+  }
+  recent: Array<BusyFinished>
+  stateFile: {
+    path: string
+    failure?: string
   }
 }
 
@@ -8223,6 +8271,31 @@ export type GlobalMemoryResponses = {
 }
 
 export type GlobalMemoryResponse = GlobalMemoryResponses[keyof GlobalMemoryResponses]
+
+export type GlobalBusyData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/global/busy"
+}
+
+export type GlobalBusyErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type GlobalBusyError = GlobalBusyErrors[keyof GlobalBusyErrors]
+
+export type GlobalBusyResponses = {
+  /**
+   * What this process is busy with
+   */
+  200: GlobalBusy
+}
+
+export type GlobalBusyResponse = GlobalBusyResponses[keyof GlobalBusyResponses]
 
 export type EventSubscribeData = {
   body?: never

@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Busy } from "@/busy"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { InstanceState } from "@/effect/instance-state"
@@ -109,7 +110,7 @@ const layer = Layer.effect(
         Effect.sync(() => {
           pending.delete(id)
         }),
-      )
+      ).pipe(Busy.track("permission.wait", { session: info.sessionID, detail: info.permission }))
     })
 
     const reply = Effect.fn("Permission.reply")(function* (input: PermissionV1.ReplyInput) {

@@ -1,0 +1,57 @@
+import type { SessionStage, SessionStageNode } from "@opencode-ai/sdk/v2"
+import { formatDuration } from "../util/format"
+
+// Short words for the engine's span names; a name not listed here is shown as the engine wrote it.
+const LABELS: Record<string, (detail: string | undefined) => string | undefined> = {
+  "session.turn": () => undefined,
+  "session.step": (detail) => `step ${detail?.split(" · ")[0] ?? ""}`.trim(),
+  "session.history": () => "history",
+  "history.scan": (detail) => (detail ? `reading ${detail}` : "reading history"),
+  "history.page": (detail) => (detail ? `reading ${detail}` : "reading history"),
+  "prompt.admit": () => "admitting prompt",
+  "prompt.tools": () => "resolving tools",
+  "prompt.build": () => "building prompt",
+  "plugin.hook": (detail) => `hook ${detail ?? ""}`.trim(),
+  "llm.request": (detail) => `request ${detail ?? ""}`.trim(),
+  "llm.wait": () => "waiting for first byte",
+  "llm.reasoning": () => "thinking",
+  "llm.text": () => "writing",
+  "llm.tool-input": (detail) => `writing ${detail ?? "tool"} call`,
+  "tool.run": (detail) => `tool ${detail ?? ""}`.trim(),
+  "snapshot.wait": () => "waiting for snapshots",
+  "snapshot.track": () => "snapshot",
+  "snapshot.patch": () => "snapshot patch",
+  "snapshot.git": (detail) => `git ${detail ?? ""}`.trim(),
+  "compaction.run": () => "compaction",
+  "compaction.select": (detail) => `selecting ${detail ?? ""}`.trim(),
+  "retry.wait": (detail) => `retry wait ${detail ?? ""}`.trim(),
+  "permission.wait": (detail) => `waiting for permission ${detail ?? ""}`.trim(),
+  "question.wait": () => "waiting for an answer",
+  "pause.wait": () => "paused",
+}
+
+export function stageLabel(node: SessionStageNode) {
+  const label = LABELS[node.name]
+  if (label) return label(node.detail)
+  return node.detail ? `${node.name} ${node.detail}` : node.name
+}
+
+/**
+ * One line for the spinner row: the open work from outermost to innermost, then how long the innermost has run.
+ * It fits `width` by dropping the outermost text first, so the part that says where a turn is stuck stays visible.
+ */
+export function formatStage(stage: SessionStage | undefined, now: number, width: number) {
+  const innermost = stage?.path.at(-1)
+  if (!stage || !innermost || width <= 0) return ""
+  const labels = stage.path.flatMap((node) => {
+    const label = stageLabel(node)
+    return label ? [label] : []
+  })
+  const elapsed = formatDuration(Math.floor((now - innermost.since) / 1000))
+  const also = stage.also?.length ? ` +${stage.also.length}` : ""
+  const suffix = `${elapsed ? ` ${elapsed}` : ""}${also}`
+  const text = labels.join(" › ")
+  const room = width - suffix.length
+  if (room <= 1) return suffix.trimStart().slice(0, width)
+  return (text.length <= room ? text : `…${text.slice(text.length - room + 1)}`) + suffix
+}

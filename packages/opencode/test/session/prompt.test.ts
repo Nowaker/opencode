@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { expect, spyOn } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
@@ -61,6 +61,7 @@ import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { reply, TestLLMServer } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
+import { Busy } from "@/busy"
 import { Runner } from "@/effect/runner"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -4506,3 +4507,119 @@ it.instance(
   { git: true },
   30_000,
 )
+
+describe("busy stage", () => {
+  const stageOf = (sessionID: SessionID, last: string) =>
+    pollWithTimeout(
+      Effect.gen(function* () {
+        const status = yield* SessionStatus.Service
+        const value = yield* status.get(sessionID)
+        return value.type === "busy" && value.stage?.path.at(-1)?.name === last ? value.stage : undefined
+      }),
+      `stage never reached ${last}`,
+      "10 seconds",
+    )
+  const names = (stage: { path: readonly { name: string }[] }) => stage.path.map((node) => node.name)
+  const finished = (sessionID: SessionID) =>
+    Busy.snapshot().recent.flatMap((span) => (span.session === sessionID ? [span.name] : []))
+
+  it.instance("publishes a running turn's stage and records its finished steps", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
+      const events = yield* EventV2Bridge.Service
+      const chat = yield* sessions.create({ title: "Stage" })
+      const published: SessionStatus.Info[] = []
+      yield* events.listen((event) =>
+        Effect.sync(() => {
+          if (event.type !== SessionStatus.Event.Status.type) return
+          const data = event.data as { sessionID: string; status: SessionStatus.Info }
+          if (data.sessionID === chat.id) published.push(data.status)
+        }),
+      )
+      const gate = yield* Deferred.make<void>()
+      yield* llm.hold("done", deferredAsPromise(gate))
+
+      const turn = yield* prompt
+        .prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "hello" }] })
+        .pipe(Effect.forkChild)
+      const waiting = yield* stageOf(chat.id, "llm.wait")
+      expect(names(waiting)).toEqual(["session.turn", "session.step", "llm.request", "llm.wait"])
+      expect(waiting.path[1].detail).toBe("1 · test/test-model")
+      expect(waiting.path[2].detail).toBe("test/test-model")
+      yield* pollWithTimeout(
+        Effect.sync(() =>
+          published.some((item) => item.type === "busy" && item.stage?.path.at(-1)?.name === "llm.wait") ? true : undefined,
+        ),
+        "the stage was never published",
+      )
+
+      yield* Deferred.succeed(gate, undefined)
+      expect((yield* Fiber.join(turn)).info.role).toBe("assistant")
+      // Work under 5 ms is left out of the recent list; the held request and the turn around it are not.
+      expect(finished(chat.id)).toEqual(expect.arrayContaining(["llm.wait", "llm.request", "session.step", "session.turn"]))
+      expect(Busy.snapshot().open.filter((span) => span.session === chat.id)).toEqual([])
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+    }),
+  )
+
+  it.instance("shows a tool call waiting for permission under the model request", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const permission = yield* Permission.Service
+      const chat = yield* sessions.create({
+        title: "Tool stage",
+        permission: [
+          { permission: "*", pattern: "*", action: "allow" },
+          { permission: "glob", pattern: "*", action: "ask" },
+        ],
+      })
+      yield* llm.tool("glob", { pattern: "**/*.txt" })
+      yield* llm.text("done")
+
+      const turn = yield* prompt
+        .prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: "find files" }] })
+        .pipe(Effect.forkChild)
+      const asking = yield* stageOf(chat.id, "permission.wait")
+      expect(names(asking)).toEqual(["session.turn", "session.step", "llm.request", "tool.run", "permission.wait"])
+      expect(asking.path[3].detail).toBe("glob")
+      expect(asking.path[4].detail).toBe("glob")
+
+      const request = yield* pollWithTimeout(
+        permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === chat.id))),
+        "permission was never asked",
+      )
+      yield* permission.reply({ requestID: request.id, reply: "once" })
+      yield* Fiber.join(turn)
+      // The answer comes within milliseconds, so only the tool call outlasts the recent list's 5 ms floor.
+      expect(finished(chat.id)).toEqual(expect.arrayContaining(["tool.run"]))
+    }),
+  )
+
+  it.instance("nests a compaction's summary request under the compaction", () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const compaction = yield* SessionCompaction.Service
+      const chat = yield* sessions.create({ title: "Compaction stage" })
+      yield* llm.text("first answer")
+      yield* prompt.prompt({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "first" }] })
+
+      const gate = yield* Deferred.make<void>()
+      yield* llm.hold("summary of the work", deferredAsPromise(gate))
+      yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      const compact = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+      const summarizing = yield* stageOf(chat.id, "llm.wait")
+      expect(names(summarizing)).toEqual(["session.turn", "session.step", "compaction.run", "llm.request", "llm.wait"])
+
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(compact)
+      expect(finished(chat.id)).toEqual(expect.arrayContaining(["llm.wait", "compaction.run"]))
+    }),
+  )
+})

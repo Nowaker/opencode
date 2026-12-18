@@ -89,6 +89,7 @@ import { MachineProvenance } from "./machine-provenance"
 import { Question } from "@/question"
 import { isRecord } from "@/util/record"
 import { errorMessage } from "@/util/error"
+import { Busy } from "@/busy"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -2238,6 +2239,7 @@ const layer = Layer.effect(
       })
       // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
       yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
+        Busy.track("pause.wait", { session: sessionID }),
         Effect.ensuring(
           Effect.sync(() => {
             if (waiting.get(sessionID) === signal) waiting.delete(sessionID)
@@ -2533,7 +2535,9 @@ const layer = Layer.effect(
       admission: Deferred.Deferred<void, AdmissionError>,
       expectedPause?: PauseIdentity,
     ) {
-      const { message, held, cleared } = yield* createUserMessage(input, expectedPause)
+      const { message, held, cleared } = yield* createUserMessage(input, expectedPause).pipe(
+        Busy.track("prompt.admit", { session: input.sessionID, root: true }),
+      )
       yield* Deferred.succeed(admission, undefined)
       if (cleared) {
         const released = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
@@ -2577,8 +2581,12 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
+        const turnSpan = yield* Busy.Current
+        let stepSpan: Busy.Span | undefined
 
         turnLoop: while (true) {
+          stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
+          Busy.focus(turnSpan, stepSpan)
           yield* input?.advance() ?? Effect.void
           yield* sessions.requireExecutionHome(sessionID)
           yield* status.set(sessionID, { type: "busy" })
@@ -2776,6 +2784,7 @@ const layer = Layer.effect(
           }
           const model = resolved.value
           const task = tasks.pop()
+          Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
             yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
@@ -3020,6 +3029,7 @@ const layer = Layer.effect(
                 Effect.provideService(Truncate.Service, truncate),
                 Effect.provideService(RuntimeFlags.Service, flags),
                 Effect.provideService(Config.Service, config),
+                Busy.track("prompt.tools"),
               )
 
               // A call the model asks for once the session is paused is recorded with its input and not started.
@@ -3085,7 +3095,7 @@ const layer = Layer.effect(
                 instruction.system().pipe(Effect.orDie),
                 sys.mcp(agent, session.permission),
                 projected ? Effect.succeed(projected.messages) : MessageV2.toModelMessagesEffect(promptMsgs, model),
-              ])
+              ]).pipe(Busy.track("prompt.build"))
               const system = [
                 ...env,
                 ...instructions,
@@ -3497,6 +3507,7 @@ const layer = Layer.effect(
           }
           continue
         }
+        Busy.exit(stepSpan)
 
         yield* input?.advance() ?? Effect.void
         run.drained = true
@@ -3545,6 +3556,7 @@ const layer = Layer.effect(
         lastAssistant(sessionID),
         tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider), Effect.ensuring(processor.settle(sessionID)),
+          Busy.track("session.turn", { session: sessionID, root: true }),
         )),
         again ?? (messageID ? unread(sessionID, messageID) : undefined),
       )

@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Busy } from "@/busy"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
@@ -231,7 +232,10 @@ const layer = Layer.effect(
 
     const settle = Effect.fn("SessionProcessor.settle")(function* (sessionID: SessionID) {
       const entries = pending.get(sessionID)
-      if (entries?.size) yield* Effect.forEach([...entries], awaitSnapshot, { concurrency: "unbounded", discard: true })
+      if (entries?.size)
+        yield* Effect.forEach([...entries], awaitSnapshot, { concurrency: "unbounded", discard: true }).pipe(
+          Busy.track("snapshot.wait", { session: sessionID }),
+        )
     })
 
     const hashOf = (entry: SnapshotWork<string | undefined>) =>
@@ -248,6 +252,15 @@ const layer = Layer.effect(
       let routeRefusal: MeridianRouting.Refusal | undefined
       let attempts = 0
       let streamAttempt: object | undefined
+      // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
+      let request: Busy.Span | undefined
+      let phase: Busy.Span | undefined
+      let retryWait: Busy.Span | undefined
+      const setPhase = (name: string | undefined, detail?: string) => {
+        if (!request || request.closed) return
+        phase = name ? Busy.swap(phase, name, { parent: request, detail }) : (Busy.exit(phase), undefined)
+        Busy.focus(request, phase)
+      }
       const observeTool = <Args extends unknown[], A>(callback: (...args: Args) => A) =>
         function (this: unknown, ...args: Args): A {
           hasEffects = true
@@ -813,6 +826,7 @@ const layer = Layer.effect(
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
         switch (value.type) {
           case "reasoning-start":
+            setPhase("llm.reasoning")
             yield* mutate(
               Effect.gen(function* () {
                 if (value.id in ctx.reasoningMap) return
@@ -860,6 +874,7 @@ const layer = Layer.effect(
             return
 
           case "tool-input-start":
+            setPhase("llm.tool-input", value.name)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
@@ -878,6 +893,7 @@ const layer = Layer.effect(
             return
 
           case "tool-input-end": {
+            setPhase(undefined)
             yield* mutateTool(ensureToolCall(value))
             return
           }
@@ -1060,6 +1076,7 @@ const layer = Layer.effect(
           }
 
           case "step-finish": {
+            setPhase(undefined)
             yield* Effect.forEach(Object.keys(ctx.reasoningMap), finishReasoning)
             // Anthropic reports thinking blocks it removed before the model saw the
             // prompt. Prefix mismatches mean opencode changed history behind a signed
@@ -1124,6 +1141,7 @@ const layer = Layer.effect(
           }
 
           case "text-start":
+            setPhase("llm.text")
             yield* mutate(
               Effect.gen(function* () {
                 boundary = stopSequences && textStop(stopSequences)
@@ -1302,7 +1320,13 @@ const layer = Layer.effect(
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {
           const observed = { ...tool }
-          if (tool.execute) observed.execute = observeTool(tool.execute)
+          const execute = tool.execute
+          if (execute)
+            observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              return Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
+                execute.apply(this, args),
+              )
+            })
           if (tool.onInputStart) observed.onInputStart = observeTool(tool.onInputStart)
           if (tool.onInputDelta) observed.onInputDelta = observeTool(tool.onInputDelta)
           if (tool.onInputAvailable) observed.onInputAvailable = observeTool(tool.onInputAvailable)
@@ -1310,8 +1334,12 @@ const layer = Layer.effect(
         }))
 
         return yield* Effect.gen(function* () {
+          const outer = yield* Busy.here
           yield* Effect.gen(function* () {
             attempts++
+            Busy.exit(retryWait)
+            request = yield* Busy.Current
+            setPhase("llm.wait")
             const attempt = {}
             yield* mutateTool(
               Effect.sync(() => {
@@ -1363,6 +1391,7 @@ const layer = Layer.effect(
               Effect.scoped,
             )
           }).pipe(
+            Busy.track("llm.request", { session: ctx.sessionID, detail: `${input.model.providerID}/${input.model.id}` }),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => completingText ? Effect.die(Cause.squash(cause)) : Effect.fail(Cause.squash(cause)),
@@ -1372,6 +1401,11 @@ const layer = Layer.effect(
                 provider: input.model.providerID,
                 parse,
                 set: (info) => {
+                  retryWait = Busy.swap(retryWait, "retry.wait", {
+                    parent: outer,
+                    session: ctx.sessionID,
+                    detail: `attempt ${info.attempt}`,
+                  })
                   return status.set(ctx.sessionID, {
                     type: "retry",
                     attempt: info.attempt,
@@ -1410,7 +1444,10 @@ const layer = Layer.effect(
               (cause) => Effect.fail(Cause.squash(cause)),
             ),
             Effect.catch((error) => halt(error, replacement)),
-            Effect.ensuring(cleanup()),
+            Effect.ensuring(Effect.suspend(() => {
+              Busy.exit(retryWait)
+              return cleanup()
+            })),
           )
 
           if (ctx.refusal || dispatchBlocked) return "stop"

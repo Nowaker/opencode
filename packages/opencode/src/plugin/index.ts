@@ -45,6 +45,7 @@ import { dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Filesystem } from "@/util/filesystem"
 import { isRecord } from "@/util/record"
+import { Busy } from "@/busy"
 
 type State = {
   hooks: Hooks[]
@@ -163,6 +164,16 @@ async function idleIdentity(load: PluginLoader.Loaded, id?: string): Promise<Idl
 
 type InvokePlugin = (identity: IdleIdentity, invoke: (input: PluginInput) => Promise<Hooks>) => Promise<Hooks>
 
+// The plugin each hooks object came from, so a hook's busy span can say whose code is running.
+const pluginNames = new WeakMap<Hooks, string>()
+
+function pluginName(load: PluginLoader.Loaded, id?: string) {
+  if (id) return id
+  const name = load.pkg?.json.name
+  if (typeof name === "string" && name.trim()) return name.trim()
+  return load.spec.split(/[\\/]/).filter(Boolean).at(-1) ?? load.spec
+}
+
 async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hooks: Hooks[]) {
   const plugin = readV1Plugin(load.mod, load.spec, "server", "detect")
   if (plugin) {
@@ -170,13 +181,17 @@ async function applyPlugin(load: PluginLoader.Loaded, invoke: InvokePlugin, hook
     await resolvePluginId(load.source, load.spec, load.target, id, load.pkg)
     const server = getServerPlugin(plugin)
     if (!server) throw new TypeError(`Plugin ${load.spec} has no callable server`)
-    hooks.push(await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options])))
+    const result = await invoke(await idleIdentity(load, id), (input) => Reflect.apply(server, plugin, [input, load.options]))
+    pluginNames.set(result, pluginName(load, id))
+    hooks.push(result)
     return
   }
 
   const servers = getLegacyPlugins(load.mod)
   for (const { server, id } of servers) {
-    hooks.push(await invoke(await idleIdentity(load, id), (input) => server(input, load.options)))
+    const result = await invoke(await idleIdentity(load, id), (input) => server(input, load.options))
+    pluginNames.set(result, pluginName(load, id))
+    hooks.push(result)
   }
 }
 
@@ -317,7 +332,10 @@ const layer = Layer.effect(
             Effect.tapError((error) => Effect.logError("failed to load internal plugin", { name: plugin.name, error })),
             Effect.option,
           )
-          if (init._tag === "Some") hooks.push(init.value)
+          if (init._tag === "Some") {
+            pluginNames.set(init.value, plugin.name || "internal")
+            hooks.push(init.value)
+          }
         }
 
         const plugins = flags.pure ? [] : (cfg.plugin_origins ?? [])
@@ -401,7 +419,13 @@ const layer = Layer.effect(
           return Effect.sync(() => {
             for (const hook of hooks) {
               if (!hook.event) continue
-              void OwnerQuiescence.whenReleased(async () => hook["event"]?.({ event: { id: event.id, type: event.type, properties: event.data } as any }))
+              void OwnerQuiescence.whenReleased(() =>
+                Busy.within(
+                  "plugin.event",
+                  { detail: `${event.type} · ${pluginNames.get(hook) ?? "plugin"}`, quiet: true },
+                  async () => hook["event"]?.({ event: { id: event.id, type: event.type, properties: event.data } as any }),
+                ),
+              )
             }
           })
         })
@@ -429,7 +453,7 @@ const layer = Layer.effect(
         const invoke = async () => fn(input, output)
         yield* OwnerQuiescence.promise(
           worktree === undefined ? invoke : () => snapshotWriters.runPromise(worktree, invoke),
-        )
+        ).pipe(Busy.track("plugin.hook", { detail: `${name} · ${pluginNames.get(hook) ?? "plugin"}` }))
       }
       return output
     })

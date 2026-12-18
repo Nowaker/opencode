@@ -36,7 +36,7 @@ it.instance("first attachment includes completed reasoning, partial text and the
     const reader = attachment.frames.getReader()
     const frame = (yield* Effect.promise(() => reader.read())).value
     if (frame?.type !== "vibeterm.stream.snapshot") throw new Error("expected snapshot")
-    expect(frame.properties.status).toEqual({ type: "busy" })
+    expect(frame.properties.status).toMatchObject({ type: "busy" })
     expect(frame.properties.messages.map((message) => message.info.id)).toEqual([user.id, assistant.id])
     expect(frame.properties.messages[1].info).toMatchObject({ cost: 0 })
     const parts = frame.properties.messages[1].parts

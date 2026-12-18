@@ -1,0 +1,345 @@
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import path from "node:path"
+import { threadId } from "node:worker_threads"
+import { Cause, Context, Effect, Exit } from "effect"
+import { Global } from "@opencode-ai/core/global"
+import type { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
+
+/*
+ * What this process is busy with. Every logical piece of work (a turn's step, a snapshot, a plugin hook, the wait for
+ * a model's first byte, an HTTP request) opens a span here and closes it when it ends. Open spans nest: the stage a
+ * session is in is the path from its outermost open span to the newest innermost one. Opening and closing are a Map
+ * operation; listeners hear about changed sessions at most every 250 ms, and the state file Vibeterm reads for portless
+ * tabs is rewritten at most once a second while anything is open.
+ */
+
+export type Outcome = "ok" | "error" | "interrupt"
+
+export interface Span {
+  readonly id: number
+  readonly name: string
+  detail: string | undefined
+  readonly session: string | undefined
+  readonly parent: Span | undefined
+  readonly start: number
+  readonly background: boolean
+  readonly quiet: boolean
+  children: number
+  closed: boolean
+  /** The child that later work started under this span belongs to, such as a turn's current step. */
+  cursor: Span | undefined
+}
+
+export interface Options {
+  readonly detail?: string
+  readonly session?: string
+  readonly parent?: Span
+  /** Work beside the main path, such as a background snapshot: shown under `also`, never as the stage itself. */
+  readonly background?: boolean
+  /** Frequent work that changes no stage by itself (plugin event hooks): it notifies nobody when it opens or closes. */
+  readonly quiet?: boolean
+  /** Starts a tree of its own instead of nesting under whatever work is current, such as a session's turn. */
+  readonly root?: boolean
+}
+
+export interface Finished {
+  readonly id: number
+  readonly name: string
+  readonly detail?: string
+  readonly session?: string
+  readonly parent?: number
+  readonly start: number
+  readonly end: number
+  readonly outcome: Outcome
+  readonly background?: boolean
+}
+
+export type Listener = (sessions: ReadonlySet<string>) => void
+
+const RECENT = 200
+// Spans shorter than this are not kept in the recent list, which would otherwise fill with instant hooks (every
+// request runs `chat.params` once per plugin). A turn and its steps are always kept, since they mark its boundaries,
+// and so is anything that failed or was interrupted.
+const RECENT_MIN_MS = 5
+const ALWAYS_RECENT = new Set(["session.turn", "session.step"])
+const NOTIFY_MS = 250
+const WRITE_MS = 1000
+
+let seq = 0
+const open = new Map<number, Span>()
+const recent: Finished[] = []
+const dirty = new Set<string>()
+const listeners = new Set<Listener>()
+let notifyTimer: ReturnType<typeof setTimeout> | undefined
+
+export const Current = Context.Reference<Span | undefined>("~opencode/Busy/Current", { defaultValue: () => undefined })
+
+/** The span new work starts under: the current span, or the child it points later work at (a turn's step). */
+export const here = Current.useSync((span) => live(span?.cursor) ?? live(span))
+
+export function enter(name: string, options: Options = {}) {
+  const parent = options.root
+    ? undefined
+    : (live(options.parent) ?? (options.session ? newest(options.session) : undefined))
+  const span: Span = {
+    id: ++seq,
+    name,
+    detail: options.detail,
+    session: options.session ?? parent?.session,
+    parent,
+    start: Date.now(),
+    background: options.background ?? parent?.background ?? false,
+    quiet: options.quiet ?? false,
+    children: 0,
+    closed: false,
+    cursor: undefined,
+  }
+  if (parent) parent.children++
+  open.set(span.id, span)
+  changed(span)
+  return span
+}
+
+export function exit(span: Span | undefined, outcome: Outcome = "ok") {
+  if (!span || span.closed) return
+  exit(span.cursor, outcome)
+  span.closed = true
+  open.delete(span.id)
+  if (span.parent) {
+    span.parent.children--
+    if (span.parent.cursor === span) span.parent.cursor = undefined
+  }
+  const end = Date.now()
+  if (end - span.start >= RECENT_MIN_MS || outcome !== "ok" || ALWAYS_RECENT.has(span.name)) {
+    recent.push({
+      id: span.id,
+      name: span.name,
+      ...(span.detail !== undefined && { detail: span.detail }),
+      ...(span.session !== undefined && { session: span.session }),
+      ...(span.parent && { parent: span.parent.id }),
+      start: span.start,
+      end,
+      outcome,
+      ...(span.background && { background: true }),
+    })
+    if (recent.length > RECENT) recent.splice(0, recent.length - RECENT)
+  }
+  changed(span)
+}
+
+/** Closes `previous` and opens its successor in one move: a model request going from its first byte to text. */
+export function swap(previous: Span | undefined, name: string, options: Options = {}) {
+  exit(previous)
+  return enter(name, options)
+}
+
+/** Renames what an open span is doing without closing it, such as a step learning which model it calls. */
+export function describe(span: Span | undefined, detail: string) {
+  if (!span || span.closed || span.detail === detail) return
+  span.detail = detail
+  changed(span)
+}
+
+/** Points later work started under `span` (through `track`) at `child`; a turn does this with each step. */
+export function focus(span: Span | undefined, child: Span | undefined) {
+  if (span) span.cursor = child
+}
+
+export const track =
+  (name: string, options: Options = {}) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const current = yield* Current
+        const parent = options.root ? undefined : (options.parent ?? live(current?.cursor) ?? live(current))
+        return enter(name, { ...options, parent })
+      }),
+      (span) => self.pipe(Effect.provideService(Current, span)),
+      (span, result) => Effect.sync(() => exit(span, outcome(result))),
+    )
+
+/**
+ * Runs `work` as a span under `parent`: promise work such as a plugin hook, or a tool the AI SDK executes. A result
+ * that is not a promise (a streamed tool's iterable) is returned untouched and its span ends at once.
+ */
+export function within<T>(name: string, options: Options, work: () => T): T {
+  const span = enter(name, options)
+  try {
+    const result = work()
+    if (!isThenable(result)) {
+      exit(span)
+      return result
+    }
+    return result.then(
+      (value) => {
+        exit(span)
+        return value
+      },
+      (error: unknown) => {
+        exit(span, "error")
+        throw error
+      },
+    ) as T
+  } catch (error) {
+    exit(span, "error")
+    throw error
+  }
+}
+
+export function stage(session: string): SessionStatusEvent.Stage | undefined {
+  const leaves = [...open.values()].filter((span) => span.session === session && span.children === 0)
+  const primary = leaves.findLast((span) => !span.background) ?? leaves.at(-1)
+  if (!primary) return
+  const chain = new Set<Span>()
+  for (let span: Span | undefined = primary; span; span = span.parent) if (!span.closed) chain.add(span)
+  // A request waiting for the turn it started (the TUI's own prompt call) is not work beside it.
+  const also = leaves.filter((span) => !chain.has(span) && span.name !== "http.request").slice(-3).map(node)
+  return { path: [...chain].reverse().map(node), ...(also.length && { also }) }
+}
+
+export function snapshot() {
+  const spans = [...open.values()]
+  const sessions = [...new Set(spans.flatMap((span) => (span.session ? [span.session] : [])))]
+  return {
+    open: spans.map((span) => ({
+      id: span.id,
+      name: span.name,
+      ...(span.detail !== undefined && { detail: span.detail }),
+      ...(span.session !== undefined && { session: span.session }),
+      ...(span.parent && { parent: span.parent.id }),
+      since: span.start,
+      ...(span.background && { background: true }),
+    })),
+    stages: Object.fromEntries(sessions.flatMap((id) => {
+      const value = stage(id)
+      return value ? [[id, value]] : []
+    })),
+    recent: [...recent],
+  }
+}
+
+export function listen(listener: Listener) {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function node(span: Span): SessionStatusEvent.StageNode {
+  return { name: span.name, ...(span.detail !== undefined && { detail: span.detail }), since: span.start }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof value === "object" && value !== null && typeof (value as { then?: unknown }).then === "function"
+}
+
+function live(span: Span | undefined) {
+  return span && !span.closed ? span : undefined
+}
+
+function newest(session: string) {
+  let found: Span | undefined
+  for (const span of open.values()) if (span.session === session && !span.background) found = span
+  return found
+}
+
+function outcome(result: Exit.Exit<unknown, unknown>): Outcome {
+  if (Exit.isSuccess(result)) return "ok"
+  return Cause.hasInterruptsOnly(result.cause) ? "interrupt" : "error"
+}
+
+function changed(span: Span) {
+  state.start()
+  if (span.quiet) return
+  dirty.add(span.session ?? "")
+  if (notifyTimer) return
+  notifyTimer = setTimeout(notify, NOTIFY_MS)
+  notifyTimer.unref?.()
+}
+
+function notify() {
+  notifyTimer = undefined
+  if (dirty.size === 0) return
+  const sessions = new Set(dirty)
+  dirty.clear()
+  for (const listener of listeners) listener(sessions)
+}
+
+/*
+ * The state file of this process, `<state>/busy/<pid>.json` (`<pid>-<thread>.json` off the main thread: a TUI runs its
+ * server in a worker). It is written by rename while anything is open and once more when the process goes idle, and
+ * removed at exit. The writer's own lateness is the event loop's lag: a thread held in synchronous SQLite cannot run
+ * it, so a large `loop.lagMs` names a blocked process even when no span could say so.
+ */
+const state = (() => {
+  const disabled = process.env.OPENCODE_BUSY_STATE === "0"
+  const file = path.join(
+    process.env.OPENCODE_BUSY_STATE_DIR ?? path.join(Global.Path.state, "busy"),
+    threadId ? `${process.pid}-${threadId}.json` : `${process.pid}.json`,
+  )
+  const started = Date.now()
+  let timer: ReturnType<typeof setInterval> | undefined
+  let expected = 0
+  let lag = 0
+  let maxLag = 0
+  let ready = false
+  let failure: string | undefined
+
+  function write() {
+    if (!ready) {
+      mkdirSync(path.dirname(file), { recursive: true })
+      process.once("exit", () => rmSync(file, { force: true }))
+      ready = true
+    }
+    const tmp = `${file}.tmp`
+    writeFileSync(
+      tmp,
+      JSON.stringify({
+        version: 1,
+        pid: process.pid,
+        thread: threadId,
+        startedAt: started,
+        updatedAt: Date.now(),
+        loop: { lagMs: lag, maxLagMs: maxLag },
+        ...snapshot(),
+      }),
+    )
+    renameSync(tmp, file)
+  }
+
+  function tick() {
+    const now = Date.now()
+    lag = Math.max(0, now - expected)
+    maxLag = Math.max(maxLag, lag)
+    expected = now + WRITE_MS
+    // A full disk or a read-only state directory must not take the engine down; the HTTP view reports the failure.
+    try {
+      write()
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    if (open.size > 0 && !failure) return
+    clearInterval(timer)
+    timer = undefined
+    maxLag = 0
+  }
+
+  return {
+    file,
+    get failure() {
+      return failure
+    },
+    start() {
+      if (disabled || failure || timer) return
+      expected = Date.now() + WRITE_MS
+      timer = setInterval(tick, WRITE_MS)
+      timer.unref?.()
+    },
+  }
+})()
+
+export function stateFile() {
+  return { path: state.file, ...(state.failure && { failure: state.failure }) }
+}
+
+export * as Busy from "."

@@ -10,6 +10,24 @@ import { SessionPauseEvent } from "./session-pause-event"
 // A paused session keeps its status type; `paused` says it holds its wakes until unpause.
 const paused = optional(SessionPauseEvent.Info)
 
+// One open piece of work: `name` is `component.operation` (`snapshot.track`, `llm.wait`), `since` its start in epoch ms.
+export const StageNode = Schema.Struct({
+  name: Schema.String,
+  detail: optional(Schema.String),
+  since: NonNegativeInt,
+}).annotate({ identifier: "SessionStageNode" })
+export type StageNode = Schema.Schema.Type<typeof StageNode>
+
+// What a busy session is doing right now: `path` runs from the outermost open work to the innermost, `also` lists
+// other work running at the same time (a background snapshot beside the model request).
+export const Stage = Schema.Struct({
+  path: Schema.Array(StageNode),
+  also: optional(Schema.Array(StageNode)),
+}).annotate({ identifier: "SessionStage" })
+export type Stage = Schema.Schema.Type<typeof Stage>
+
+const stage = optional(Stage)
+
 export const Info = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("idle"),
@@ -31,10 +49,12 @@ export const Info = Schema.Union([
     ),
     next: NonNegativeInt,
     paused,
+    stage,
   }),
   Schema.Struct({
     type: Schema.Literal("busy"),
     paused,
+    stage,
   }),
 ]).annotate({ identifier: "SessionStatus" })
 export type Info = Schema.Schema.Type<typeof Info>

@@ -10,6 +10,7 @@ import semver from "semver"
 import { described } from "./metadata"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { ConflictError } from "../errors"
+import { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
 
 const GlobalHealth = Schema.Struct({
   healthy: Schema.Literal(true),
@@ -98,6 +99,36 @@ const GlobalMemoryStats = Schema.Struct({
   captured_at: Schema.String,
 })
 
+const BusySpan = Schema.Struct({
+  id: Schema.Finite,
+  name: Schema.String,
+  detail: Schema.optionalKey(Schema.String),
+  session: Schema.optionalKey(Schema.String),
+  parent: Schema.optionalKey(Schema.Finite),
+  since: Schema.Finite,
+  background: Schema.optionalKey(Schema.Boolean),
+}).annotate({ identifier: "BusySpan" })
+
+const BusyFinished = Schema.Struct({
+  id: Schema.Finite,
+  name: Schema.String,
+  detail: Schema.optionalKey(Schema.String),
+  session: Schema.optionalKey(Schema.String),
+  parent: Schema.optionalKey(Schema.Finite),
+  start: Schema.Finite,
+  end: Schema.Finite,
+  outcome: Schema.Literals(["ok", "error", "interrupt"]),
+  background: Schema.optionalKey(Schema.Boolean),
+}).annotate({ identifier: "BusyFinished" })
+
+const GlobalBusy = Schema.Struct({
+  pid: Schema.Finite,
+  open: Schema.Array(BusySpan),
+  stages: Schema.Record(Schema.String, SessionStatusEvent.Stage),
+  recent: Schema.Array(BusyFinished),
+  stateFile: Schema.Struct({ path: Schema.String, failure: Schema.optionalKey(Schema.String) }),
+}).annotate({ identifier: "GlobalBusy" })
+
 export const GlobalPaths = {
   health: "/global/health",
   event: "/global/event",
@@ -105,6 +136,7 @@ export const GlobalPaths = {
   dispose: "/global/dispose",
   upgrade: "/global/upgrade",
   memory: "/global/memory",
+  busy: "/global/busy",
   quiescence: "/global/quiescence",
 } as const
 
@@ -189,6 +221,16 @@ export const GlobalApi = HttpApi.make("global").add(
           summary: "Get memory diagnostics",
           description:
             "Returns process.memoryUsage(), bun:jsc.heapStats(), bun:jsc.memoryUsage(). Use to diagnose RSS bloat by comparing JS heap to RSS - a large gap indicates native (off-heap) memory growth.",
+        }),
+      ),
+      HttpApiEndpoint.get("busy", GlobalPaths.busy, {
+        success: described(GlobalBusy, "What this process is busy with"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "global.busy",
+          summary: "Get busy work",
+          description:
+            "Returns every piece of work this process has open (turn steps, snapshots, plugin hooks, model requests, tool calls, HTTP requests), the stage of each session with open work, and the most recently finished work with its outcome.",
         }),
       ),
     )

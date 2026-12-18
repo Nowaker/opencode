@@ -1,4 +1,5 @@
 import { Config } from "@/config/config"
+import { Busy } from "@/busy"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { ConflictError } from "../errors"
 import { GlobalBus, type GlobalEvent as GlobalBusEvent } from "@/bus/global"
@@ -180,5 +181,6 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       .handle("dispose", dispose)
       .handle("upgrade", upgrade)
       .handle("memory", memory)
+      .handle("busy", () => Effect.sync(() => ({ pid: process.pid, ...Busy.snapshot(), stateFile: Busy.stateFile() })))
   }),
 )

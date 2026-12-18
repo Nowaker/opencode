@@ -1,4 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Busy } from "@/busy"
 import { Database } from "@opencode-ai/core/database/database"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -415,7 +416,7 @@ const layer = Layer.effect(
         messages: visible,
         cfg,
         model,
-      })
+      }).pipe(Busy.track("compaction.select", { detail: `${visible.length} messages` }))
       /*
        * What the conversation keeps verbatim after a successful compaction, in continuation order: the tail
        * past the summarized head (only when the compaction message records where it starts), the overflow
@@ -716,7 +717,8 @@ const layer = Layer.effect(
     return Service.of({
       isOverflow,
       prune: (input) => OwnerQuiescence.activity(prune(input)),
-      process: (input) => OwnerQuiescence.activity(processCompaction(input)),
+      process: (input) =>
+        OwnerQuiescence.activity(processCompaction(input).pipe(Busy.track("compaction.run", { session: input.sessionID }))),
       create: (input) => OwnerQuiescence.activity(create(input)),
     })
   }),

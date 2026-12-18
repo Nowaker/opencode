@@ -1,4 +1,5 @@
 import { Database } from "@opencode-ai/core/database/database"
+import { Busy } from "@/busy"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Deferred, Effect, Layer, Schema, Context } from "effect"
@@ -124,7 +125,7 @@ const layer = Layer.effect(
         Effect.sync(() => {
           pending.delete(id)
         }),
-      )
+      ).pipe(Busy.track("question.wait", { session: input.sessionID, detail: `${input.questions.length} questions` }))
     })
 
     const finishReply = Effect.fnUntraced(function* (existing: PendingEntry, answers: ReadonlyArray<Answer>) {

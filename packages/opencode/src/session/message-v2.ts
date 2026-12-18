@@ -1,4 +1,5 @@
 import { SessionID, MessageID, PartID } from "./schema"
+import { Busy } from "@/busy"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import {
@@ -365,12 +366,32 @@ const projectedMessageColumns = {
     )))
     else ${MessageTable.data}
   end`.mapWith(MessageTable.data),
+  dataBytes: sql<number>`length(cast(${MessageTable.data} as blob))`,
 }
 
-function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$inferSelect)[], includeDiffBodies = false) {
+// What a history read cost, for the span that names its caller: message rows and their stored JSON, part rows and theirs.
+type ReadCost = { rows: number; bytes: number; parts: number; partBytes: number }
+
+const readCost = (): ReadCost => ({ rows: 0, bytes: 0, parts: 0, partBytes: 0 })
+
+function describeRead(cost: ReadCost) {
+  const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`
+  return `${cost.rows} rows ${mb(cost.bytes)} · ${cost.parts} parts ${mb(cost.partBytes)}`
+}
+
+function hydrate(
+  db: Database.Interface["db"],
+  rows: (typeof MessageTable.$inferSelect & { dataBytes?: number })[],
+  includeDiffBodies = false,
+  cost?: ReadCost,
+) {
   const ids = rows.map((row) => row.id)
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
+    if (cost) {
+      cost.rows += rows.length
+      for (const row of rows) cost.bytes += row.dataBytes ?? 0
+    }
     if (ids.length > 0) {
       const partRows = yield* db
         .select(partColumns)
@@ -379,6 +400,10 @@ function hydrate(db: Database.Interface["db"], rows: (typeof MessageTable.$infer
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
+      if (cost) {
+        cost.parts += partRows.length
+        for (const row of partRows) cost.partBytes += row.dataBytes
+      }
       for (const row of partRows) {
         const next = partCache.read(row)
         const list = partByMessage.get(row.message_id)
@@ -783,7 +808,9 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
 
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
-  const items = yield* hydrate(db, slice, input.includeDiffBodies)
+  const cost = readCost()
+  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost)
+  Busy.describe(yield* Busy.Current, describeRead(cost))
   if (!ascending) items.reverse()
   const tail = slice.at(-1)
   return {
@@ -791,7 +818,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
     more,
     cursor: more && tail ? cursor.encode({ id: tail.id, time: tail.time_created }) : undefined,
   }
-})
+}, (work, input) => work.pipe(Busy.track("history.page", { session: input.sessionID })))
 
 export const total = Effect.fn("MessageV2.total")(function* (sessionID: SessionID) {
   const { db } = yield* Database.Service
@@ -828,6 +855,8 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
   const size = 50
   const session = eq(MessageTable.session_id, sessionID)
   const result: WithParts[] = []
+  const span = yield* Busy.Current
+  const cost = readCost()
   let before: Cursor | undefined
   while (true) {
     const rows = yield* db
@@ -840,14 +869,17 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
       .pipe(Effect.orDie)
     const tail = rows.at(-1)
     if (!tail) return result
-    for (const msg of yield* hydrate(db, rows)) {
+    const page = yield* hydrate(db, rows, false, cost)
+    Busy.describe(span, describeRead(cost))
+    for (const msg of page) {
       result.push(msg)
       if (stop?.(msg)) return result
     }
     if (rows.length < size) return result
     before = { id: tail.id, time: tail.time_created }
   }
-})
+}, (work, sessionID: SessionID, _stop?: (msg: WithParts) => boolean) =>
+  work.pipe(Busy.track("history.scan", { session: sessionID })))
 
 export function parts(messageID: MessageID) {
   return Effect.gen(function* () {
@@ -902,8 +934,10 @@ export function filterCompacted(msgs: Iterable<WithParts>) {
 }
 
 export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: SessionID) {
-  return orderCompacted(yield* scanNewest(sessionID, compactionCut()))
-})
+  const messages = orderCompacted(yield* scanNewest(sessionID, compactionCut()))
+  Busy.describe(yield* Busy.Current, `${messages.length} messages`)
+  return messages
+}, (work, sessionID) => work.pipe(Busy.track("session.history", { session: sessionID })))
 
 function compactionCut() {
   const completed = new Set<MessageID>()

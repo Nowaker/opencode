@@ -80,6 +80,8 @@ import type {
   FindTextResponses,
   FormatterStatusErrors,
   FormatterStatusResponses,
+  GlobalBusyErrors,
+  GlobalBusyResponses,
   GlobalConfigGetErrors,
   GlobalConfigGetResponses,
   GlobalConfigUpdateErrors,
@@ -1522,6 +1524,18 @@ export class Global extends HeyApiClient {
   public memory<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
     return (options?.client ?? this.client).get<GlobalMemoryResponses, GlobalMemoryErrors, ThrowOnError>({
       url: "/global/memory",
+      ...options,
+    })
+  }
+
+  /**
+   * Get busy work
+   *
+   * Returns every piece of work this process has open (turn steps, snapshots, plugin hooks, model requests, tool calls, HTTP requests), the stage of each session with open work, and the most recently finished work with its outcome.
+   */
+  public busy<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<GlobalBusyResponses, GlobalBusyErrors, ThrowOnError>({
+      url: "/global/busy",
       ...options,
     })
   }

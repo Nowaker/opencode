@@ -714,8 +714,14 @@ OpenCode can be configured using environment variables.
 | `OPENCODE_SERVER_PASSWORD`            | string  | Enable basic auth for `serve`/`web`               |
 | `OPENCODE_SERVER_USERNAME`            | string  | Override basic auth username (default `opencode`) |
 | `OPENCODE_MODELS_URL`                 | string  | Custom URL for fetching models configuration      |
+| `OPENCODE_BUSY_STATE`                 | boolean | `0` stops writing the busy-state file (below)     |
+| `OPENCODE_BUSY_STATE_DIR`             | string  | Directory for busy-state files                    |
 
 ---
+
+### Busy state
+
+Each OpenCode process writes what it is busy with to `$XDG_STATE_HOME/opencode/busy/<pid>.json` (`<pid>-<thread>.json` for a TUI's server thread), at most once a second while work is open and once more when it goes idle, and removes it at exit. The file lists every open piece of work (`name` is `component.operation`, such as `snapshot.track`, `plugin.hook` or `llm.wait`, with its `detail`, `session`, `parent` and start time), the stage of each session with open work, the last 200 finished pieces of at least 5 ms (and every failed or interrupted one) with their outcome, and the event loop's lag in `loop.lagMs`. `GET /global/busy` returns the same without the file, and a busy session's `session.status` carries its `stage`.
 
 ### Experimental
 
