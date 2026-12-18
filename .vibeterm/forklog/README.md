@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A task child's internal first prompt records the profile its session lacks](./features/2026-12-18-task-child-records-profile.md)
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
 - [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
 - [Copied TUI text matches the screen, and a drag selects from any cell](./features/2026-12-17-tui-copy-fidelity.md)
