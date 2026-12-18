@@ -60,4 +60,12 @@
   in `session-maintenance-startup.test.ts` (red before, green after); 60
   maintenance and transaction tests pass; installed `1.19.0-vt-248` repro in
   the session record.
+- 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) -
+  `6ff29dcc2d`: maintenance install runs under the same in-process permit as
+  the migration. Two layers opening one path in one process (embedded
+  runtimes) had run install side by side: one held `BEGIN IMMEDIATE` across an
+  Effect yield while the other's `BEGIN IMMEDIATE` blocked the thread in the
+  busy handler, so init stalled the whole 5 s `busy_timeout`. Red since
+  `1eccd8068e` (its parent passes). Evidence: concurrent pair 5.4 s → 63 ms;
+  `database-migration.test.ts` 21 pass twice; core suite 1277 pass, 0 fail.
 

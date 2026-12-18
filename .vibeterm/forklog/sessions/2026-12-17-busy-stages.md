@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages`
 - Upstream base: `006d837c50` (`v1.19.5`)
-- Source result commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`
+- Source result commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `94ca5be96d`, `6ff29dcc2d`
 - Forklog commit(s): `9fffff6f2e` (slice 1) and this update
 
 ## User requests
@@ -43,6 +43,8 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
 | Feature | Outcome | Evidence |
 |---|---|---|
 | [Show and record what keeps a session busy](../features/2026-12-17-busy-stages.md) | new, then extended | tests, the isolated TUI run and the live readings below |
+| [Plugin and config package installs skip npm's audit](../features/2026-12-17-npm-install-no-audit.md) | new (`94ca5be96d`) | red test fixed; timings below |
+| [Session maintenance](../features/session-maintenance.md) | changed (`6ff29dcc2d`) | red test fixed; timings below |
 
 ## Other delivered work
 
@@ -52,6 +54,7 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
 - opencode-tools `6082699`: collector step `busy logs` reads every log by inode cursor, at most 4 MB a tick, and keeps ten-minute and hourly buckets with a powers-of-two duration histogram, plus whole rows only for spans of 100 ms or more or failed ones. On the mini's 2.6 h of logs, 166,488 spans became 8,041 rows and 2,532 buckets (1.7 MB) at about 40 ms per tick. The live collector (pid 91709, later 50707) had counted 183,304 spans within minutes.
 - opencode-tools `2c6dc93`, `bcb6739`, `4932a11`: dashboard stage 20 "Busy" (`GET /api/busy`, page `#/busy`); client built; dashboard restarted 67925 → 84569 through `vibeterm-services ensure`. The page itself was built by background task `ses_d784e4a37ffeUSY8L2jPqv6yGW` and checked in a separate signed-in instance against a copy of the collector store.
 - opencode-tools `e192666`: fixed the red `prompt-window-boundary.test.ts`, broken by `7d2f8f885`; FYI sent to `ses_ece665e85ffelkAECvyddQtMdF`.
+- opencode-tools `e0038c9`: fixed the red dashboard `system-views.test.tsx` Status sort, broken by `010d6150b`; FYI sent to `ses_dad21cf42ffel1NLYpKC8z9aTP`.
 
 ## Verification
 
@@ -68,17 +71,20 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
 - Blocking attribution: `packages/opencode` `test/busy` 9 pass twice (a 3 s recursive SQLite count under `history.page` is recorded as `sqlite.query with n · 1 rows` under it, and the late state writer blames the block on it and puts it on a waiting session's `stage.blocked`); `packages/core` `database-write-hold.test.ts` 7 pass; focused session suites 169 pass, one `compaction.test.ts` timeout at load 16-20 that passes 2/2 alone. Typecheck clean in core, opencode, tui and schema.
 - First live reading on the mini (vt-847, 2026-12-17 23:13): blocks of 1-10 s blamed on `http.request GET /session/:ses`, `GET /experimental/console` and `GET /config`; no statement crossed 100 ms. In the last hour before 00:14 the store holds 54 blocks totalling 5m 36s; the longest was blamed on `prompt.tools`.
 
+- Red tests assigned by the coordinator (2026-12-18, still this workday): `94ca5be96d` turns npm's audit off for Arborist installs (plugin client's first call 75.9 s → 7.7 s at load 23; `server-url.test.ts` 2/2 at its 30 s limit) and moves core's test TMPDIR out of the repository (5 `npm-config` tests green). `6ff29dcc2d` serializes in-process maintenance install with migration (concurrent init of one path 5.4 s → 63 ms; bisect: red since `1eccd8068e`). Core suite 1277 pass, 0 fail; 7 opencode database-contention files 80 pass; typecheck clean in core and opencode.
+
 ## Build and install
 
 - Build command: `./.vibeterm/build.sh` in the mini's Vibeterm-managed checkout `/Volumes/projects/nowaker/opencode`, fast-forwarded to `806dec6687`. The v2 migration guard gate passed against the built v1, `opencode-ai@1.19.6` and `@opencode/cli@2.6.3`.
 - Installed artifact: `1.19.5-vt-843-006d837c50` at `/Volumes/projects/nowaker/opencode-build/bin/opencode`; the previous binary was archived as `opencode.prev-1797559869`. `.vibeterm/smoke.sh` on it: `SMOKE OK`. The binary contains `OPENCODE_BUSY_STATE_DIR` and the retry-cap marker `OPENCODE_RETRY_MAX_HEADER_DELAY_MS`. An isolated `serve` on a free loopback port answered `GET /global/busy`.
-- Later installs from the same checkout: vt-845 (`36e200a8e3`), vt-846 (`b3eddebf90`), vt-847 (`1f483f87e2`); the guard gate passed and `smoke.sh` printed `SMOKE OK` each time. The coordinator installed vt-846 and then vt-849 (which contains `1f483f87e2`) on m4max.
+- Later installs from the same checkout: vt-845 (`36e200a8e3`), vt-846 (`b3eddebf90`), vt-847 (`1f483f87e2`); the guard gate passed and `smoke.sh` printed `SMOKE OK` each time. The coordinator installed vt-846 and then vt-849 (which contains `1f483f87e2`) on m4max. vt-854 (`94ca5be96d`) and vt-855 (`6ff29dcc2d`) on the mini, guard gate passed and `SMOKE OK` each.
 - Running services: no tab, serve unit or Meridian was restarted. Running TUIs keep their old executable until restarted; rollout to m4max is the coordinator's decision.
 
 ## Commit provenance
 
 - `806dec6687` - slice 1 source.
 - `36e200a8e3`, `b3eddebf90`, `1f483f87e2` - slices 2, 2b and blocking attribution.
+- `94ca5be96d`, `6ff29dcc2d` - red-test fixes: npm audit off, in-process database init serialized.
 - Required trailer: `AI-Session-ID: ses_d796085acffep5eLopLOaiGt75`
 
 ```sh
@@ -90,5 +96,4 @@ git log --format='%H %(trailers:key=AI-Session-ID,valueonly)' -- \
 
 - Portal's stage display is with [`ses_d790f58dcffe51EpvwTLLbXP68`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d790f58dcffe51EpvwTLLbXP68).
 - A block still in progress cannot be named; until it ends, readers show the process as not updating.
-- `test/plugin/server-url.test.ts` fails on the mini at `d7c6684563` and later: each case spends about 40 s in one event-loop block with no span open (cold plugin load under load 16-26). Not fixed.
 - In fork worktrees on the mini, `tree-sitter-powershell` does not install, so the bash-dependent tests fail on unchanged code too.

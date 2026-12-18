@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)
+- [Plugin and config package installs skip npm's audit](./features/2026-12-17-npm-install-no-audit.md)
 - [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
 - [A prompt whose model cannot resolve fails visibly instead of wedging the session](./features/2026-12-17-unresolvable-prompt-model.md)
 - [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
