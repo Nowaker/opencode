@@ -2,7 +2,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
-import { and, eq, inArray, or, sql } from "drizzle-orm"
+import { and, eq, gte, inArray, or, sql } from "drizzle-orm"
 import { Effect, Layer, Context, Option, Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -93,14 +93,15 @@ const layer = Layer.effect(
     const messageRole = sql<string>`json_extract(${MessageTable.data}, '$.role')`
     const readUserDiffs = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
       const row = yield* database.db
-        .select({ data: MessageTable.data })
+        .select({ data: MessageTable.data, created: MessageTable.time_created })
         .from(MessageTable)
         .where(
           and(eq(MessageTable.session_id, input.sessionID), eq(MessageTable.id, input.messageID), eq(messageRole, "user")),
         )
         .get()
         .pipe(Effect.orDie)
-      if (row) return { diffs: typeof row.data.summary === "object" ? row.data.summary?.diffs : undefined }
+      if (row)
+        return { diffs: typeof row.data.summary === "object" ? row.data.summary?.diffs : undefined, created: row.created }
 
       const session = yield* database.db
         .select({ id: SessionTable.id })
@@ -161,6 +162,9 @@ const layer = Layer.effect(
         .where(
           and(
             eq(MessageTable.session_id, input.sessionID),
+            // Replies come after their prompt. Without this bound the filter below parses every message of the
+            // session: a second of JSON per turn for a 16k-message session, minutes on a loaded host (2026-12-18).
+            gte(MessageTable.time_created, target.created),
             or(
               eq(MessageTable.id, input.messageID),
               and(eq(messageRole, "assistant"), eq(sql`json_extract(${MessageTable.data}, '$.parentID')`, input.messageID)),

@@ -22,10 +22,12 @@ export interface Slow {
   readonly failed: boolean
 }
 
-const observers = new Set<(slow: Slow) => void>()
+const limit = threshold()
+const observers = new Map<(slow: Slow) => void, number>()
 
-export function observe(observer: (slow: Slow) => void) {
-  observers.add(observer)
+/** `minimumMs` defaults to the process threshold; 0 reports every statement, for measuring what an operation runs. */
+export function observe(observer: (slow: Slow) => void, minimumMs = limit) {
+  observers.set(observer, minimumMs)
   return () => {
     observers.delete(observer)
   }
@@ -36,8 +38,6 @@ export function threshold(value = process.env.OPENCODE_SQLITE_SLOW_MS) {
   const parsed = Number(value)
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_THRESHOLD_MS
 }
-
-const limit = threshold()
 
 export function time<T>(fiber: Fiber.Fiber<unknown, unknown>, query: string, run: () => T): T {
   if (observers.size === 0) return run()
@@ -51,10 +51,14 @@ export function time<T>(fiber: Fiber.Fiber<unknown, unknown>, query: string, run
     return result
   } finally {
     const ms = performance.now() - begin
-    if (ms >= limit) {
-      const size = measure(result)
-      const slow = { fiber, label: label(query), started, ms: Math.round(ms), rows: size.rows, bytes: size.bytes, failed }
-      for (const observer of observers) observer(slow)
+    let slow: Slow | undefined
+    for (const [observer, minimumMs] of observers) {
+      if (ms < minimumMs) continue
+      if (!slow) {
+        const size = measure(result)
+        slow = { fiber, label: label(query), started, ms: Math.round(ms), rows: size.rows, bytes: size.bytes, failed }
+      }
+      observer(slow)
     }
   }
 }

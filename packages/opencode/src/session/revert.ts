@@ -190,14 +190,32 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
+    const newerThan = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
+      const result: SessionV1.WithParts[] = []
+      let after: string = messageID
+      while (true) {
+        const page = yield* MessageV2.page({ sessionID, limit: 100, after }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.orDie,
+        )
+        result.push(...page.items)
+        if (!page.more || !page.cursor) return result
+        after = page.cursor
+      }
+    })
+
     const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
       if (!session.revert) return
       const sessionID = session.id
-      const msgs = yield* sessions.messages({ sessionID }).pipe(Effect.orDie)
       const messageID = session.revert.messageID
-      const index = msgs.findIndex((msg) => msg.info.id === messageID)
-      const target = index < 0 ? undefined : msgs[index]
-      const remove = index < 0 ? [] : msgs.slice(index + (session.revert.partID ? 1 : 0))
+      // Prompt admission runs this inside its write transaction, so it reads only the reverted tail, not the history.
+      const target = Option.getOrUndefined(
+        yield* MessageV2.get({ sessionID, messageID }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.option,
+        ),
+      )
+      const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
       for (const msg of remove) {
         yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
       }

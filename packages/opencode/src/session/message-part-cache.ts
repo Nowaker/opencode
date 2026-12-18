@@ -20,6 +20,10 @@ export function createPartCache(buildPart: (row: PartRow) => Part) {
 
   return {
     forget,
+    cached(row: { readonly id: PartRow["id"]; readonly time_updated: number }) {
+      const entry = entries.get(row.id)
+      return entry && entry.time_updated === row.time_updated ? entry.part : undefined
+    },
     read(row: PartRow & { readonly dataBytes: number }) {
       const cached = entries.get(row.id)
       if (cached && cached.time_updated === row.time_updated) return cached.part

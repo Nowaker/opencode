@@ -186,12 +186,17 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
   return user
 }
 
+const cachedInfo = (row: { id: MessageID; time_updated: number }) => {
+  const cached = infoCache.get(row.id)
+  return cached && cached.time_updated === row.time_updated ? cached.info : undefined
+}
+
 const info = (row: typeof MessageTable.$inferSelect, includeDiffBodies: boolean): Info => {
   const role = row.data.role
   // Exact summaries must neither consume projected cache entries nor retain diff bodies globally.
   if (includeDiffBodies && role !== "assistant" && row.data.summary !== undefined) return buildUserInfo(row)
-  const cached = infoCache.get(row.id)
-  if (cached && cached.time_updated === row.time_updated) return cached.info
+  const cached = cachedInfo(row)
+  if (cached) return cached
   const fresh = role === "assistant" ? buildAssistantInfo(row) : buildUserInfo(row)
   infoCache.set(row.id, { time_updated: row.time_updated, info: fresh })
   evictOldest(infoCache, INFO_CACHE_MAX)
@@ -368,53 +373,143 @@ const projectedMessageColumns = {
   end`.mapWith(MessageTable.data),
   dataBytes: sql<number>`length(cast(${MessageTable.data} as blob))`,
 }
+/*
+ * A message's columns without its JSON. `data` is the row's last column, so these come from the index and the row's
+ * header and never touch the overflow pages of a large row. A long session's user messages can carry megabytes of
+ * diff bodies each (ses_db3847fb5ffejnoEK26vSvBe4c: 175 rows held 684 of its 698 MB, 2026-12-18), and the projection
+ * above parses all of it on every read; `hydrate` reads `data` only for rows the info cache does not already hold.
+ */
+const keyColumns = {
+  id: MessageTable.id,
+  session_id: MessageTable.session_id,
+  time_created: MessageTable.time_created,
+  time_updated: MessageTable.time_updated,
+  // octet_length reads a text value's size from the record header; length(cast(... as blob)) loads the whole value.
+  dataBytes: sql<number>`octet_length(${MessageTable.data})`,
+}
 
-// What a history read cost, for the span that names its caller: message rows and their stored JSON, part rows and theirs.
-type ReadCost = { rows: number; bytes: number; parts: number; partBytes: number }
+// The same for parts: a 512-message page of that session has 6.2 MB of part JSON, mostly already in the part cache.
+const partKeyColumns = {
+  id: PartTable.id,
+  message_id: PartTable.message_id,
+  time_updated: PartTable.time_updated,
+  dataBytes: sql<number>`octet_length(${PartTable.data})`,
+}
+// Part ids per statement, well under SQLite's variable limit however large a page is.
+const PART_FETCH = 2000
 
-const readCost = (): ReadCost => ({ rows: 0, bytes: 0, parts: 0, partBytes: 0 })
+type MessageRow = typeof MessageTable.$inferSelect & { dataBytes?: number }
+type MessageKey = Omit<MessageRow, "data">
+
+// What a history read cost, for the span that names its caller: message rows and their stored JSON, the rows whose
+// JSON had to be read (the rest came from the cache), and the same for parts.
+type ReadCost = {
+  rows: number
+  bytes: number
+  read: number
+  readBytes: number
+  parts: number
+  partBytes: number
+  partsRead: number
+  partReadBytes: number
+}
+
+const readCost = (): ReadCost => ({
+  rows: 0,
+  bytes: 0,
+  read: 0,
+  readBytes: 0,
+  parts: 0,
+  partBytes: 0,
+  partsRead: 0,
+  partReadBytes: 0,
+})
 
 function describeRead(cost: ReadCost) {
   const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`
-  return `${cost.rows} rows ${mb(cost.bytes)} · ${cost.parts} parts ${mb(cost.partBytes)}`
+  return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)})`
 }
 
+// Rows without `data` are answered from the info cache, or read with one statement; one removed in between is left out.
 function hydrate(
   db: Database.Interface["db"],
-  rows: (typeof MessageTable.$inferSelect & { dataBytes?: number })[],
+  keys: (MessageKey | MessageRow)[],
   includeDiffBodies = false,
   cost?: ReadCost,
 ) {
-  const ids = rows.map((row) => row.id)
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
+    // Taken once: building info for fetched rows below can evict entries a second lookup would miss.
+    const cached = new Map(keys.flatMap((row) => {
+      const hit = "data" in row ? undefined : cachedInfo(row)
+      return hit ? [[row.id, hit] as const] : []
+    }))
+    const missing = keys.filter((row) => !("data" in row) && !cached.has(row.id)).map((row) => row.id)
+    const fetched =
+      missing.length === 0
+        ? []
+        : yield* db
+            .select(projectedMessageColumns)
+            .from(MessageTable)
+            .where(inArray(MessageTable.id, missing))
+            .all()
+            .pipe(Effect.orDie)
+    const byID = new Map(fetched.map((row) => [row.id, row]))
+    const rows = keys.flatMap((row) => {
+      if ("data" in row) return [{ row, info: info(row, includeDiffBodies) }]
+      const hit = cached.get(row.id)
+      if (hit) return [{ row, info: hit }]
+      const full = byID.get(row.id)
+      return full ? [{ row: full, info: info(full, false) }] : []
+    })
+    const ids = rows.map((item) => item.row.id)
     if (cost) {
       cost.rows += rows.length
-      for (const row of rows) cost.bytes += row.dataBytes ?? 0
+      for (const item of rows) cost.bytes += item.row.dataBytes ?? 0
+      for (const row of keys) if ("data" in row) (cost.read++, (cost.readBytes += row.dataBytes ?? 0))
+      for (const row of fetched) (cost.read++, (cost.readBytes += row.dataBytes))
     }
     if (ids.length > 0) {
-      const partRows = yield* db
-        .select(partColumns)
+      const partKeys = yield* db
+        .select(partKeyColumns)
         .from(PartTable)
         .where(inArray(PartTable.message_id, ids))
         .orderBy(PartTable.message_id, PartTable.id)
         .all()
         .pipe(Effect.orDie)
-      if (cost) {
-        cost.parts += partRows.length
-        for (const row of partRows) cost.partBytes += row.dataBytes
+      const partHits = new Map(partKeys.flatMap((row) => {
+        const hit = partCache.cached(row)
+        return hit ? [[row.id, hit] as const] : []
+      }))
+      const partMissing = partKeys.filter((row) => !partHits.has(row.id)).map((row) => row.id)
+      const partFetched: Part[] = []
+      for (let i = 0; i < partMissing.length; i += PART_FETCH) {
+        const fetchedParts = yield* db
+          .select(partColumns)
+          .from(PartTable)
+          .where(inArray(PartTable.id, partMissing.slice(i, i + PART_FETCH)))
+          .all()
+          .pipe(Effect.orDie)
+        if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
+        for (const row of fetchedParts) partFetched.push(partCache.read(row))
       }
-      for (const row of partRows) {
-        const next = partCache.read(row)
+      const partByID = new Map(partFetched.map((part) => [part.id, part]))
+      if (cost) {
+        cost.parts += partKeys.length
+        for (const row of partKeys) cost.partBytes += row.dataBytes
+      }
+      for (const row of partKeys) {
+        const next = partHits.get(row.id) ?? partByID.get(row.id)
+        if (!next) continue
         const list = partByMessage.get(row.message_id)
         if (list) list.push(next)
         else partByMessage.set(row.message_id, [next])
       }
     }
 
-    return rows.map((row) => ({
-      info: info(row, includeDiffBodies),
-      parts: partByMessage.get(row.id) ?? [],
+    return rows.map((item) => ({
+      info: item.info,
+      parts: partByMessage.get(item.row.id) ?? [],
     }))
   })
 }
@@ -785,7 +880,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   const anchor = anchorValue ? yield* resolveAnchor(db, input.sessionID, anchorValue) : undefined
   const session = eq(MessageTable.session_id, input.sessionID)
   const rows = yield* db
-    .select(input.includeDiffBodies ? messageColumns : projectedMessageColumns)
+    .select(input.includeDiffBodies ? messageColumns : keyColumns)
     .from(MessageTable)
     .where(anchor ? and(session, ascending ? newer(anchor) : older(anchor)) : session)
     .orderBy(
@@ -860,7 +955,7 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
   let before: Cursor | undefined
   while (true) {
     const rows = yield* db
-      .select(projectedMessageColumns)
+      .select(keyColumns)
       .from(MessageTable)
       .where(before ? and(session, older(before)) : session)
       .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
