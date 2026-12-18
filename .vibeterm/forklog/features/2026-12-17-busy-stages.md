@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages` (worktree off `dev-nowaker`)
 - First local commit: `806dec6687`
-- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`
+- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none yet. Fork-only.
@@ -34,7 +34,7 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 
 - Profiler-level tracing of every `Effect.fn`.
 - Any write to `opencode.db` per span.
-- A CPU profiler: a block is attributed from timing alone, and only once it ends, because the recorder runs on the blocked thread.
+- A CPU profiler for everything: JavaScriptCore's sampler runs at 10 ms only to name the code behind a block (`645b30883a`); a block is still only known once it ends, because the recorder runs on the blocked thread.
 
 ## Rationale and constraints
 
@@ -55,6 +55,7 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 | `36e200a8e3` | 2026-12-17 | finished-span log | `Busy` log writer in `busy/index.ts` (`<pid>[-<thread>].jsonl`, rotation to `.1.jsonl`) |
 | `b3eddebf90` | 2026-12-17 | sub-spans and plugin caller tag | `prompt.system`, `prompt.messages` in `session/prompt.ts`; `llm.language`, `llm.prepare` in `session/llm.ts`; `Busy.CALLER_HEADER` (`x-opencode-caller`) sent by each plugin's SDK client in `plugin/index.ts` and read by `middleware/busy.ts` |
 | `1f483f87e2` | 2026-12-17 | blocking attribution | `packages/core/src/database/slow-statement.ts` (`SlowStatement.observe/threshold/time`, `OPENCODE_SQLITE_SLOW_MS`, default 100) wrapped around `hold(...)` in `sqlite.bun.ts`/`sqlite.node.ts`; `sqlite.query` spans, `loop.blocked`, `blame`, `blocks` and `Stage.blocked` in `busy/index.ts`; `StageBlock` in `session-status-event.ts`; `blocks` on `GlobalBusy`; the TUI's ` · blocked Xs by …` suffix in `prompt/stage.ts` |
+| `645b30883a` | 2026-12-17 | a block is named by the code that held the thread: JavaScriptCore stacks sampled at 10 ms while the writer ticks (drained each tick, so a block's tick holds its samples), a promise hook's synchronous part of 100 ms or more recorded as `js.sync` and blamed with certainty, quiet spans (plugin event hooks) never credited for a block they waited through; fork builds keep identifiers so sampled frames carry names | `blame`, `describeSamples`, `frame`, `held` and the profiler start/drain in `state.start`/`tick` of `packages/opencode/src/busy/index.ts`; `OPENCODE_BUSY_PROFILE=0`; the `bun:jsc` `samplingProfilerStackTraces` declaration there; `minify` in `packages/opencode/script/build.ts`; tests in `test/busy/blocked.test.ts` |
 
 The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
@@ -67,6 +68,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 1 (live stage): registry, instrumentation, status field, TUI line, `/global/busy`, state file; opencode-tools stuck-detector evidence.
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 2 (finished-span log, `vibeterm-busy`), 2b (sub-spans, plugin caller tag), blocking attribution, slice 3 (collector aggregates, dashboard Busy page).
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - `SlowStatement.observe(observer, minimumMs)`; `history.page`/`history.scan` details add `(N read X MB)` for the rows whose JSON was read (Vibeterm groups these spans with an empty key, so aggregates are unchanged).
+- 2026-12-17 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-17-status-block.md) - blame no longer credits the plugin event hooks that waited through a block (1,851 m4max blocks, 3,942 s, were blamed on `plugin.event session.status · internal`); sampled stacks and `js.sync` name the holder.
 
 ## Current maintenance notes
 
