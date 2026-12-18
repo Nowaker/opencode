@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
 - [A prompt whose model cannot resolve fails visibly instead of wedging the session](./features/2026-12-17-unresolvable-prompt-model.md)
 - [Exact-owner abort and question routes](./features/2026-12-13-exact-owner-abort-question.md)
 - [Unconfirmed prompts in the transcript and a truthful provenance expander](./features/2026-12-02-tui-prompt-acceptance-provenance.md)
@@ -183,6 +184,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-17 unpause held m4max's shared write lock for up to 78 s](./sessions/2026-12-17-unpause-write-lock.md) - one transaction walked every subagent's inherited pause and, for a composer selection, read the whole history; `e013116e27` clears only the root under the lock, releases children one short transaction each and reads history before the lock; largest transaction 569 -> at most 80 statements in the regression fixture; not installed.
 - [2026-12-17 managed Meridian data-route trust](./sessions/2026-12-17-meridian-route-trust.md) - exact Claude-to-GPT replay and Opus return through the managed proxy, while keeping the management address separate.
 - [2026-12-17 a prompt on an unresolvable model wedged the session](./sessions/2026-12-17-unresolvable-prompt-model.md) - `b6bcbdd251e` answers such a prompt with its `Model not found` error so later prompts run; producer fixed in the OMO fork.
 - [2026-12-14 composer queue transcript](./sessions/composer-queue-inbox.md) - unread API-queued prompts show INBOX and keep raw provenance behind expansion; exact Mini receipt at `8d9e1a4145`.

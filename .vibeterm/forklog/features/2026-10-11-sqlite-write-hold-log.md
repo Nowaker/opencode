@@ -88,6 +88,9 @@ approved "Add holder logging"):
 
 ## Timeline
 
+- 2026-12-17 [`ses_d793f6b2fffekdondqy2SVSZv2`](../sessions/2026-12-17-unpause-write-lock.md) -
+  `e013116e27` adds `WriteHold.observe`, which reports every released hold with
+  its statement count; the pause tests bound transactions with it.
 - 2026-10-11 [`ses_ed3cd4757ffe8sS7yvGpXbfu87`](../sessions/2026-10-11-sqlite-write-hold-log.md) -
   initial build, upstream PR #54580, installs on desktop and m4max
   (`1.19.0-vt-220-dfb56f76c7`).
