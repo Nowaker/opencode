@@ -320,6 +320,8 @@ function isMachineInput(msg: SessionV1.WithParts) {
  * Input whose profile nobody chose: an OMO background notice copies the stamp of the session's recent messages.
  * Admitting it must not rewrite the session's chosen profile; OMO's wakes had turned
  * ses_db3847fb5ffejnoEK26vSvBe4c's back to GPT, and every Vibeterm notice inherits that profile.
+ * OMO's task() launch prompt carries the same marker, so a session with no chosen profile still takes the stamp:
+ * otherwise a task child never records its agent.
  */
 function isDerivedInput(parts: readonly SessionV1.Part[]) {
   return parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))
@@ -1540,7 +1542,7 @@ const layer = Layer.effect(
             parts.some((part) => part.type === "text" && part.metadata?.pause)
           if (
             !pauseNotice &&
-            !isDerivedInput(parts) &&
+            !(isDerivedInput(parts) && chosenProfile(current) !== undefined) &&
             (current.agent !== info.agent ||
               current.model?.providerID !== info.model.providerID ||
               current.model?.id !== info.model.modelID ||

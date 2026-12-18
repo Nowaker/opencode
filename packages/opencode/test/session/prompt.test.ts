@@ -845,6 +845,63 @@ it.instance("with no person input visible, machine input follows the session's c
   }),
 )
 
+it.instance("a task child's internal first prompt records the agent and model its session lacks", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    // OMO's task() creates the child with a model and no agent, then sends its launch prompt with the internal marker.
+    const child = yield* sessions.create({
+      title: "Task child",
+      model: { id: ref.modelID, providerID: ref.providerID },
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    expect(child.agent).toBeUndefined()
+
+    yield* prompt.prompt({
+      sessionID: child.id,
+      agent: "plan",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "launch the task\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+
+    const stored = yield* sessions.get(child.id)
+    expect(stored.agent).toBe("plan")
+    expect(stored.model).toEqual({ id: ref.modelID, providerID: ref.providerID, variant: "default" })
+  }),
+)
+
+it.instance("an OMO notice leaves the session's chosen agent and model alone", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Chosen",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* sessions.setAgentModel({
+      sessionID: chat.id,
+      agent: "build",
+      model: { id: ref.modelID, providerID: ref.providerID, variant: "default" },
+      time: Date.now(),
+    })
+
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "plan",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "omo wake\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+
+    const stored = yield* sessions.get(chat.id)
+    expect(stored.agent).toBe("build")
+    expect(stored.model).toEqual({ id: ref.modelID, providerID: ref.providerID, variant: "default" })
+  }),
+)
+
 it.instance("persists the original HEIC and never sends raw HEIC to the model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => {
