@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { existsSync, readFileSync } from "node:fs"
 import { Effect } from "effect"
 import { Busy } from "@/busy"
 
@@ -107,5 +108,35 @@ describe("Busy", () => {
     expect(heard).not.toContain(quietID)
     Busy.exit(span)
     stop()
+  })
+
+  test("finished work of a millisecond or more goes to the process's log; instant work does not", async () => {
+    const id = session()
+    const turn = Busy.enter("session.turn", { session: id, root: true })
+    Busy.exit(Busy.enter("plugin.hook", { parent: turn, detail: "chat.params · instant" }))
+    const hook = Busy.enter("plugin.hook", { parent: turn, detail: "experimental.chat.messages.transform · slow" })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    Busy.exit(hook)
+    Busy.exit(turn)
+    const log = Busy.stateFile().log
+    const lines = await new Promise<string[]>((resolve, reject) => {
+      const deadline = Date.now() + 5_000
+      const poll = () => {
+        const found = existsSync(log)
+          ? readFileSync(log, "utf8").split("\n").filter((line) => line.includes(id))
+          : []
+        if (found.some((line) => line.includes("session.turn"))) return resolve(found)
+        if (Date.now() > deadline) return reject(new Error("the log never got the turn"))
+        setTimeout(poll, 50)
+      }
+      poll()
+    })
+    const records = lines.map((line) => JSON.parse(line) as Busy.Finished)
+    expect(records.map((record) => [record.name, record.detail])).toEqual([
+      ["plugin.hook", "experimental.chat.messages.transform · slow"],
+      ["session.turn", undefined],
+    ])
+    expect(records[0].end - records[0].start).toBeGreaterThanOrEqual(1)
+    expect(records[0].parent).toBe(records[1].id)
   })
 })

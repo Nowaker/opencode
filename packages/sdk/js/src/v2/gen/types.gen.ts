@@ -2292,6 +2292,7 @@ export type GlobalBusy = {
   recent: Array<BusyFinished>
   stateFile: {
     path: string
+    log: string
     failure?: string
   }
 }

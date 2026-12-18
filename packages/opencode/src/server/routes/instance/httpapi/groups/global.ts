@@ -126,7 +126,7 @@ const GlobalBusy = Schema.Struct({
   open: Schema.Array(BusySpan),
   stages: Schema.Record(Schema.String, SessionStatusEvent.Stage),
   recent: Schema.Array(BusyFinished),
-  stateFile: Schema.Struct({ path: Schema.String, failure: Schema.optionalKey(Schema.String) }),
+  stateFile: Schema.Struct({ path: Schema.String, log: Schema.String, failure: Schema.optionalKey(Schema.String) }),
 }).annotate({ identifier: "GlobalBusy" })
 
 export const GlobalPaths = {

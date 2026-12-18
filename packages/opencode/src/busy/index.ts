@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { threadId } from "node:worker_threads"
 import { Cause, Context, Effect, Exit } from "effect"
@@ -62,12 +62,17 @@ const RECENT = 200
 // and so is anything that failed or was interrupted.
 const RECENT_MIN_MS = 5
 const ALWAYS_RECENT = new Set(["session.turn", "session.step"])
+// The log keeps every span of at least a millisecond (quiet ones from 5 ms), so averages over time cover the work
+// itself; sub-millisecond hooks would only multiply its size.
+const LOG_MIN_MS = 1
+const LOG_MAX_BYTES = 8 * 1024 * 1024
 const NOTIFY_MS = 250
 const WRITE_MS = 1000
 
 let seq = 0
 const open = new Map<number, Span>()
 const recent: Finished[] = []
+const unlogged: Finished[] = []
 const dirty = new Set<string>()
 const listeners = new Set<Listener>()
 let notifyTimer: ReturnType<typeof setTimeout> | undefined
@@ -110,20 +115,23 @@ export function exit(span: Span | undefined, outcome: Outcome = "ok") {
     if (span.parent.cursor === span) span.parent.cursor = undefined
   }
   const end = Date.now()
-  if (end - span.start >= RECENT_MIN_MS || outcome !== "ok" || ALWAYS_RECENT.has(span.name)) {
-    recent.push({
-      id: span.id,
-      name: span.name,
-      ...(span.detail !== undefined && { detail: span.detail }),
-      ...(span.session !== undefined && { session: span.session }),
-      ...(span.parent && { parent: span.parent.id }),
-      start: span.start,
-      end,
-      outcome,
-      ...(span.background && { background: true }),
-    })
+  const kept = outcome !== "ok" || ALWAYS_RECENT.has(span.name)
+  const record: Finished = {
+    id: span.id,
+    name: span.name,
+    ...(span.detail !== undefined && { detail: span.detail }),
+    ...(span.session !== undefined && { session: span.session }),
+    ...(span.parent && { parent: span.parent.id }),
+    start: span.start,
+    end,
+    outcome,
+    ...(span.background && { background: true }),
+  }
+  if (kept || end - span.start >= RECENT_MIN_MS) {
+    recent.push(record)
     if (recent.length > RECENT) recent.splice(0, recent.length - RECENT)
   }
+  if (kept || end - span.start >= (span.quiet ? RECENT_MIN_MS : LOG_MIN_MS)) unlogged.push(record)
   changed(span)
 }
 
@@ -270,6 +278,10 @@ function notify() {
  * server in a worker). It is written by rename while anything is open and once more when the process goes idle, and
  * removed at exit. The writer's own lateness is the event loop's lag: a thread held in synchronous SQLite cannot run
  * it, so a large `loop.lagMs` names a blocked process even when no span could say so.
+ *
+ * Beside it, `<pid>.jsonl` gets one line per finished span on the same tick. It outlives the process, so the history
+ * of a turn that ended with it can still be read, and is renamed to `<pid>.1.jsonl` (replacing the older one) past
+ * 8 MB. Vibeterm's collector reads these logs and removes the ones of processes that are gone.
  */
 const state = (() => {
   const disabled = process.env.OPENCODE_BUSY_STATE === "0"
@@ -277,6 +289,7 @@ const state = (() => {
     process.env.OPENCODE_BUSY_STATE_DIR ?? path.join(Global.Path.state, "busy"),
     threadId ? `${process.pid}-${threadId}.json` : `${process.pid}.json`,
   )
+  const log = file.replace(/\.json$/, ".jsonl")
   const started = Date.now()
   let timer: ReturnType<typeof setInterval> | undefined
   let expected = 0
@@ -288,9 +301,13 @@ const state = (() => {
   function write() {
     if (!ready) {
       mkdirSync(path.dirname(file), { recursive: true })
-      process.once("exit", () => rmSync(file, { force: true }))
+      process.once("exit", () => {
+        rmSync(file, { force: true })
+        flush()
+      })
       ready = true
     }
+    flush()
     const tmp = `${file}.tmp`
     writeFileSync(
       tmp,
@@ -305,6 +322,14 @@ const state = (() => {
       }),
     )
     renameSync(tmp, file)
+  }
+
+  function flush() {
+    if (unlogged.length === 0) return
+    const lines = unlogged.map((record) => JSON.stringify(record)).join("\n") + "\n"
+    unlogged.length = 0
+    appendFileSync(log, lines)
+    if (statSync(log).size > LOG_MAX_BYTES) renameSync(log, log.replace(/\.jsonl$/, ".1.jsonl"))
   }
 
   function tick() {
@@ -326,6 +351,7 @@ const state = (() => {
 
   return {
     file,
+    log,
     get failure() {
       return failure
     },
@@ -339,7 +365,7 @@ const state = (() => {
 })()
 
 export function stateFile() {
-  return { path: state.file, ...(state.failure && { failure: state.failure }) }
+  return { path: state.file, log: state.log, ...(state.failure && { failure: state.failure }) }
 }
 
 export * as Busy from "."
