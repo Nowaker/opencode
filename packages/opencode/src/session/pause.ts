@@ -3,7 +3,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
-import { and, eq, sql } from "drizzle-orm"
+import { sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
@@ -44,6 +44,15 @@ export class ChangedError extends Schema.TaggedErrorClass<ChangedError>()("Pause
 
 const decode = Schema.decodeUnknownOption(Info)
 const decodeRetryMessageID = Schema.decodeUnknownOption(MessageID)
+const decodeJson = Schema.decodeUnknownOption(Schema.UnknownFromJsonString)
+
+// Exactly the predicate of `vt_session_paused_idx`, the partial index on session(id) that Vibeterm's collector builds:
+// SQLite uses a partial index only for its own expression.
+const PAUSED = sql`(CASE WHEN json_valid(${SessionTable.metadata}) THEN json_type(${SessionTable.metadata}, '$.pause') = 'object' ELSE 0 END)`
+const PAUSED_INDEX = "vt_session_paused_idx"
+const PAUSED_INDEX_DEFINITION = `CREATE INDEX ${PAUSED_INDEX} ON session(id) WHERE (CASE WHEN json_valid(session.metadata) THEN json_type(session.metadata, '$.pause') = 'object' ELSE 0 END)`
+
+type PausedRow = { readonly id: string; readonly pause: string }
 
 export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const value = metadata?.pause
@@ -272,25 +281,63 @@ const layer = Layer.effect(
         }),
       ).pipe(Effect.catchTag("SqlError", Effect.die))
 
+    /*
+     * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
+     * second; reading every paused row's whole metadata held m4max's event loop for 175 ms at the median. A commit
+     * changes `data_version` (made by another connection) or `total_changes()` (by this one), so while neither moved
+     * the last answer still holds. No read sees uncommitted rows: this connection's queries outside a transaction
+     * wait for an open one to end. The same probe reads the partial index's definition, which Vibeterm may build or
+     * drop at any time.
+     */
+    const listed = new Map<
+      string,
+      {
+        readonly key: string
+        readonly pauses: Map<SessionID, Info>
+        // Each paused row's decoded pause by its stored text, so a re-read decodes only the pauses that changed.
+        readonly decoded: Map<string, { readonly text: string; readonly pause: Info | undefined }>
+      }
+    >()
+
     const list = Effect.fn("SessionPause.list")(function* () {
       const ctx = yield* InstanceState.context
-      const rows = yield* db
-        .select({ id: SessionTable.id, metadata: SessionTable.metadata })
-        .from(SessionTable)
-        .where(
-          and(
-            eq(SessionTable.project_id, ctx.project.id),
-            sql`json_valid(${SessionTable.metadata}) and json_extract(${SessionTable.metadata}, '$.pause') is not null`,
-          ),
+      const probe = yield* db
+        .get<{ data: number; changes: number; index: string | null }>(
+          sql`select (select data_version from pragma_data_version) as data, total_changes() as changes,
+            (select sql from sqlite_schema where type = 'index' and name = ${PAUSED_INDEX} collate nocase) as "index"`,
         )
-        .all()
         .pipe(Effect.orDie)
-      return new Map(
-        rows.flatMap((row) => {
-          const pause = read(row.metadata ?? undefined)
-          return pause ? [[SessionID.make(row.id), pause] as const] : []
+      const indexed = probe?.index?.replace(/\s+/g, " ").trim() === PAUSED_INDEX_DEFINITION
+      const key = probe ? `${probe.data}:${probe.changes}:${indexed}` : ""
+      const cached = listed.get(ctx.project.id)
+      if (key && cached?.key === key) return new Map(cached.pauses)
+      const unindexed = db
+        .all<PausedRow>(
+          sql`select id, json_extract(${SessionTable.metadata}, '$.pause') as pause from ${SessionTable}
+            where project_id = ${ctx.project.id} and ${PAUSED}`,
+        )
+        .pipe(Effect.orDie)
+      const rows = indexed
+        ? yield* db
+            .all<PausedRow>(
+              sql`select id, json_extract(${SessionTable.metadata}, '$.pause') as pause from ${SessionTable}
+                indexed by vt_session_paused_idx where ${PAUSED} and project_id = ${ctx.project.id}`,
+            )
+            .pipe(Effect.catchCause(() => unindexed))
+        : yield* unindexed
+      const decoded = new Map(
+        rows.map((row) => {
+          const known = cached?.decoded.get(row.id)
+          if (known?.text === row.pause) return [row.id, known] as const
+          const value = Option.getOrUndefined(decodeJson(row.pause))
+          return [row.id, { text: row.pause, pause: isRecord(value) ? read({ pause: value }) : undefined }] as const
         }),
       )
+      const pauses = new Map(
+        [...decoded].flatMap(([id, entry]) => (entry.pause ? [[SessionID.make(id), entry.pause] as const] : [])),
+      )
+      listed.set(ctx.project.id, { key, pauses, decoded })
+      return new Map(pauses)
     })
 
     const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID) {
