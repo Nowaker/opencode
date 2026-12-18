@@ -254,13 +254,16 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
     }
     return oldest
   }
-  // With other input waiting, queued machine input takes that input's profile instead of opening a turn on whatever
-  // profile its sender stamped (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-17: after an abort, two notices stamped with
-  // an earlier GPT agent ran ahead of three Opus prompts the person had typed since).
+  // Queued machine input never picks a turn's profile while the session has other input to follow: the oldest waiting
+  // one, else the newest already answered. Its sender stamped whatever profile it saw when it queued it
+  // (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-17: after an abort, notices stamped with an earlier GPT agent ran ahead of
+  // three Opus prompts the person had typed since, and later ones reopened GPT turns after those were answered).
   const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
+  const governing = !active && !pinned ? steer ?? newestUser(msgs, (msg) => !isMachineInput(msg)) : undefined
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
-  const cutoff = !pinned && first?.role === "user"
-    ? oldestAfter(first, (user, msg) => (!steer || !isMachineInput(msg)) && !sameProfile(user, first))
+  const profile = governing ?? first
+  const cutoff = !pinned && first?.role === "user" && profile?.role === "user"
+    ? oldestAfter(first, (user, msg) => (!governing || !isMachineInput(msg)) && !sameProfile(user, profile))
     : undefined
   const kept = pinned || cutoff
     ? msgs.filter((msg) => {
@@ -269,8 +272,18 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
         return !cutoff || compareMessageTime(msg.info, cutoff) < 0
       })
     : msgs
-  const answered = steer ? adoptProfile(kept, steer, parent) : kept
+  const answered = governing ? adoptProfile(kept, governing, parent) : kept
   return !active && last ? answerAfterTurn(answered) : answered
+}
+
+function newestUser(msgs: SessionV1.WithParts[], accept: (msg: SessionV1.WithParts) => boolean) {
+  let newest: SessionV1.User | undefined
+  for (const msg of msgs) {
+    const user = msg.info
+    if (user.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg) || !accept(msg)) continue
+    if (!newest || compareMessageTime(user, newest) > 0) newest = user
+  }
+  return newest
 }
 
 const INTERNAL_INITIATOR = /<!--\s*OMO_INTERNAL_INITIATOR\s*-->/
