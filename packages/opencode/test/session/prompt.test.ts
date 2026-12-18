@@ -814,6 +814,37 @@ it.instance("machine input queued after a person's answered prompt keeps that pr
   }),
 )
 
+it.instance("with no person input visible, machine input follows the session's chosen profile and leaves it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* sessions.setAgentModel({
+      sessionID: chat.id,
+      agent: "build",
+      model: { id: ref.modelID, providerID: ref.providerID, variant: "default" },
+      time: Date.now(),
+    })
+    const queue = (parts: SessionPrompt.PromptInput["parts"]) =>
+      prompt.prompt({ sessionID: chat.id, agent: "plan", model: ref, noReply: true, parts })
+    yield* queue([{ type: "text", text: "first omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }])
+    yield* queue([{ type: "text", text: "second omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }])
+    yield* llm.text("answered")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.hits).toHaveLength(1)
+    const body = JSON.stringify((yield* llm.hits)[0]?.body)
+    for (const text of ["first omo notice", "second omo notice"]) expect(body).toContain(text)
+    expect(result.info.role === "assistant" && result.info.agent).toBe("build")
+    expect((yield* sessions.get(chat.id)).agent).toBe("build")
+  }),
+)
+
 it.instance("persists the original HEIC and never sends raw HEIC to the model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => {

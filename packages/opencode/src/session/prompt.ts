@@ -233,7 +233,7 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
 
 // Raw row order can differ from model order after compaction. Select each cohort by its stored chronology,
 // then move its waiting inputs behind the turn they were held by without changing their stored IDs.
-function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID) {
+function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID, chosen?: Profile) {
   const target = exact && msgs.find((msg) => msg.info.id === exact)?.info
   const pinned = target?.role === "user" ? target : undefined
   if (!pinned && turnEnd) return answerAfterTurn(holdForTurnEnd(msgs))
@@ -262,17 +262,18 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   // three Opus prompts the person had typed since, and later ones reopened GPT turns after those were answered).
   // A turn that machine input opened keeps that profile for every later step of its tool chain; the opening input's
   // own stamp would switch it back mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0, then GPT).
+  // When no such input is visible, as after a compaction, the session's chosen profile governs instead.
   const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
-  const governing = pinned
+  const governing: Profile | undefined = pinned
     ? undefined
     : active
       ? parentMsg && isMachineInput(parentMsg)
-        ? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0)
+        ? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0) ?? chosen
         : undefined
-      : steer ?? newestUser(msgs, (msg) => !isMachineInput(msg))
+      : steer ?? newestUser(msgs, (msg) => !isMachineInput(msg)) ?? chosen
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
-  const profile = governing ?? first
-  const cutoff = !pinned && first?.role === "user" && profile?.role === "user"
+  const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
+  const cutoff = !pinned && first?.role === "user" && profile
     ? oldestAfter(first, (user, msg) => (!governing || !isMachineInput(msg)) && !sameProfile(user, profile))
     : undefined
   const kept = pinned || cutoff
@@ -315,11 +316,35 @@ function isMachineInput(msg: SessionV1.WithParts) {
   )
 }
 
+/*
+ * Input whose profile nobody chose: an OMO background notice copies the stamp of the session's recent messages.
+ * Admitting it must not rewrite the session's chosen profile; OMO's wakes had turned
+ * ses_db3847fb5ffejnoEK26vSvBe4c's back to GPT, and every Vibeterm notice inherits that profile.
+ */
+function isDerivedInput(parts: readonly SessionV1.Part[]) {
+  return parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))
+}
+
+type Profile = Pick<SessionV1.User, "agent" | "model">
+
+function chosenProfile(session: Session.Info): Profile | undefined {
+  if (!session.agent || !session.model) return undefined
+  const variant = session.model.variant && session.model.variant !== "default" ? session.model.variant : undefined
+  return {
+    agent: session.agent,
+    model: {
+      providerID: ProviderV2.ID.make(session.model.providerID),
+      modelID: ModelV2.ID.make(session.model.id),
+      ...(variant ? { variant } : {}),
+    },
+  }
+}
+
 // The turn reads its agent and model from its newest input, so queued machine input answered with other input is
 // projected onto that input's profile. Only what the loop reads changes; stored rows keep their own stamp.
 function adoptProfile(
   msgs: SessionV1.WithParts[],
-  steer: SessionV1.User,
+  steer: Profile,
   answered: (info: SessionV1.Info) => boolean,
 ) {
   return msgs.map((msg) => {
@@ -361,7 +386,7 @@ function sameRoute(left: Route, right: Route) {
   return left.providerID === right.providerID && left.modelID === right.modelID
 }
 
-function sameProfile(left: SessionV1.User, right: SessionV1.User) {
+function sameProfile(left: Profile, right: Profile) {
   return (
     left.agent === right.agent &&
     sameRoute(left.model, right.model) &&
@@ -1499,6 +1524,7 @@ const layer = Layer.effect(
             parts.some((part) => part.type === "text" && part.metadata?.pause)
           if (
             !pauseNotice &&
+            !isDerivedInput(parts) &&
             (current.agent !== info.agent ||
               current.model?.providerID !== info.model.providerID ||
               current.model?.id !== info.model.modelID ||
@@ -2603,7 +2629,7 @@ const layer = Layer.effect(
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
           Busy.focus(turnSpan, stepSpan)
           yield* input?.advance() ?? Effect.void
-          yield* sessions.requireExecutionHome(sessionID)
+          const chosen = chosenProfile(yield* sessions.requireExecutionHome(sessionID))
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -2616,7 +2642,7 @@ const layer = Layer.effect(
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
-          const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID)
+          const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
