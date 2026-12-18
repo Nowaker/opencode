@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages` (worktree off `dev-nowaker`)
 - First local commit: `806dec6687`
-- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`
+- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`, `bed8cd9b85`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none yet. Fork-only.
@@ -56,6 +56,7 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 | `b3eddebf90` | 2026-12-17 | sub-spans and plugin caller tag | `prompt.system`, `prompt.messages` in `session/prompt.ts`; `llm.language`, `llm.prepare` in `session/llm.ts`; `Busy.CALLER_HEADER` (`x-opencode-caller`) sent by each plugin's SDK client in `plugin/index.ts` and read by `middleware/busy.ts` |
 | `1f483f87e2` | 2026-12-17 | blocking attribution | `packages/core/src/database/slow-statement.ts` (`SlowStatement.observe/threshold/time`, `OPENCODE_SQLITE_SLOW_MS`, default 100) wrapped around `hold(...)` in `sqlite.bun.ts`/`sqlite.node.ts`; `sqlite.query` spans, `loop.blocked`, `blame`, `blocks` and `Stage.blocked` in `busy/index.ts`; `StageBlock` in `session-status-event.ts`; `blocks` on `GlobalBusy`; the TUI's ` · blocked Xs by …` suffix in `prompt/stage.ts` |
 | `645b30883a` | 2026-12-17 | a block is named by the code that held the thread: JavaScriptCore stacks sampled at 10 ms while the writer ticks (drained each tick, so a block's tick holds its samples), a promise hook's synchronous part of 100 ms or more recorded as `js.sync` and blamed with certainty, quiet spans (plugin event hooks) never credited for a block they waited through; fork builds keep identifiers so sampled frames carry names | `blame`, `describeSamples`, `frame`, `held` and the profiler start/drain in `state.start`/`tick` of `packages/opencode/src/busy/index.ts`; `OPENCODE_BUSY_PROFILE=0`; the `bun:jsc` `samplingProfilerStackTraces` declaration there; `minify` in `packages/opencode/script/build.ts`; tests in `test/busy/blocked.test.ts` |
+| `bed8cd9b85` | 2026-12-18 | plugin caller tag withdrawn: every plugin of an instance gets one SDK client again, because OMO and Vibeterm find each other's continuation registrations by that client's identity; HTTP spans name the caller's user agent, as before `b3eddebf90` | the shared `client`, `input` and `omoInput` in `packages/opencode/src/plugin/index.ts`; `CALLER_HEADER` removed from `busy/index.ts` and `middleware/busy.ts`; `test/plugin/shared-client.test.ts` |
 
 The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
@@ -69,12 +70,14 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 2 (finished-span log, `vibeterm-busy`), 2b (sub-spans, plugin caller tag), blocking attribution, slice 3 (collector aggregates, dashboard Busy page).
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - `SlowStatement.observe(observer, minimumMs)`; `history.page`/`history.scan` details add `(N read X MB)` for the rows whose JSON was read (Vibeterm groups these spans with an empty key, so aggregates are unchanged).
 - 2026-12-17 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-17-status-block.md) - blame no longer credits the plugin event hooks that waited through a block (1,851 m4max blocks, 3,942 s, were blamed on `plugin.event session.status · internal`); sampled stacks and `js.sync` name the holder.
+- 2026-12-18 [`ses_d753eecc6ffeciIlh4MuXxhkbG`](../sessions/2026-12-18-shared-plugin-client.md) - the per-plugin SDK client of `b3eddebf90` made Vibeterm refuse every answer to a session tab's question; `bed8cd9b85` restores one client per instance and drops the caller tag.
 
 ## Current maintenance notes
 
 - After a schema change to `Stage`, rerun `./packages/sdk/js/script/build.ts`; `packages/client` generation produced no changes for this feature.
 - `test/session/live-events-processor.test.ts` compares the busy status with `toMatchObject`, since it now carries `stage`.
 - Span names are a wire vocabulary: the TUI's `LABELS` in `prompt/stage.ts` and Vibeterm's readers key on them. Rename one only together with both.
+- Every plugin of an instance must receive the same `client` object: OMO registers its continuation consumer in `__vibetermContinuationConsumersV1` (a WeakMap keyed by client) and Vibeterm's question admission looks it up by its own client. Attributing HTTP calls per plugin needs a mechanism that keeps one client; `test/plugin/shared-client.test.ts` fails otherwise.
 
 ### Upstream integration checklist
 
