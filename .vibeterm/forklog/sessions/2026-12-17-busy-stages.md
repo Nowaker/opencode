@@ -1,4 +1,4 @@
-# Show what keeps a session busy: slice 1, the live stage
+# Show what keeps a session busy: the live stage, its history, blocking attribution and long-term aggregates
 
 ## Identity
 
@@ -9,8 +9,8 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages`
 - Upstream base: `006d837c50` (`v1.19.5`)
-- Source result commit(s): `806dec6687`
-- Forklog commit: this file's introducing commit
+- Source result commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`
+- Forklog commit(s): `9fffff6f2e` (slice 1) and this update
 
 ## User requests
 
@@ -19,6 +19,10 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
 ## Goals
 
 - Slice 1: the stage a session is in, live, in the TUI, over HTTP and in a file the stuck detector reads.
+- Slice 2: a log of finished work per process and a reader for a session's last turns, minutes or messages.
+- Slice 2b: name the sub-stages of prompt building and request prep, and which plugin made each HTTP call.
+- Blocking attribution, asked by the coordinator on 2026-12-18 02:54Z: "Time each synchronous SQLite statement … record it as a `sqlite.query` span … Have the loop-lag sampler record each blocked interval over a threshold as `loop.blocked` … Show the culprit in `vibeterm-busy now` and the TUI stage line".
+- Slice 3: long-term aggregates in the collector and a dashboard page.
 
 ## Constraints and non-goals
 
@@ -30,18 +34,24 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
 
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
-| `opencode` | `dev-nowaker` | `d7c6684563` | `806dec6687` + this record | rebase onto origin, fast-forward, pushed to `origin` and `nowaker-github` |
-| `opencode-tools` | `master` | `521d8992d` | `64cef96` | `busy-stage-evidence` landed |
+| `opencode` | `dev-nowaker` | `d7c6684563` | `806dec6687` + `9fffff6f2e` | slice 1; pushed to `origin` and `nowaker-github` |
+| `opencode` | `dev-nowaker` | `9fffff6f2e` | `36e200a8e3`, `b3eddebf90`, `1f483f87e2` | slices 2, 2b, blocking; each landed from `turn-stages`, pushed to both remotes, `ls-remote` tips equal |
+| `opencode-tools` | `master` | `521d8992d` | `64cef96`, `b2a5aee`, `8924e04`, `aac1da7`, `ce34cf7`, `6082699`, `2c6dc93`, `bcb6739`, `4932a11` | one worktree per change, landed with `vibeterm_worktree_land` |
 
 ## Features touched
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [Show and record what keeps a session busy](../features/2026-12-17-busy-stages.md) | new | tests and the isolated TUI run below |
+| [Show and record what keeps a session busy](../features/2026-12-17-busy-stages.md) | new, then extended | tests, the isolated TUI run and the live readings below |
 
 ## Other delivered work
 
 - opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads `<state>/opencode/busy/*.json`; `computeHybridStatusEvidence` returns `busyStage`; stuck rows carry it; the title bar's `[info]` shows an "Engine stage" section. `bun test _lib/vibeterm-status/` and the attention report: 279 pass; `_lib/vibeterm-unstucker/`: 253 pass; `bun run typecheck`: 0 errors across 4 projects.
+
+- opencode-tools `ce34cf7`: `vibeterm-busy now` prints `blocked Xs by … (ended Ns ago)` per process; `[info]` "blocked by" row; vibeterm-api carries `stage.blocked`. 950 tests pass; typecheck 0 errors. Mini vibeterm-api restarted (pid 77503 → 58745).
+- opencode-tools `6082699`: collector step `busy logs` reads every log by inode cursor, at most 4 MB a tick, and keeps ten-minute and hourly buckets with a powers-of-two duration histogram, plus whole rows only for spans of 100 ms or more or failed ones. On the mini's 2.6 h of logs, 166,488 spans became 8,041 rows and 2,532 buckets (1.7 MB) at about 40 ms per tick. The live collector (pid 91709, later 50707) had counted 183,304 spans within minutes.
+- opencode-tools `2c6dc93`, `bcb6739`, `4932a11`: dashboard stage 20 "Busy" (`GET /api/busy`, page `#/busy`); client built; dashboard restarted 67925 → 84569 through `vibeterm-services ensure`. The page itself was built by background task `ses_d784e4a37ffeUSY8L2jPqv6yGW` and checked in a separate signed-in instance against a copy of the collector store.
+- opencode-tools `e192666`: fixed the red `prompt-window-boundary.test.ts`, broken by `7d2f8f885`; FYI sent to `ses_ece665e85ffelkAECvyddQtMdF`.
 
 ## Verification
 
@@ -55,15 +65,20 @@ Quoted verbatim in the [feature record](../features/2026-12-17-busy-stages.md#or
   - `⠸ step 1 › request fake/slow-model › writing 1s  esc interrupt`
   The state file `busy/<pid>-1.json` listed the open spans. Vibeterm's reader against it printed `in plugin.hook experimental.chat.messages.transform · slow-plugin.ts for 3s (session.turn > session.step 1 · fake/slow-model)`, then `in llm.wait for 3s (...)`.
 
+- Blocking attribution: `packages/opencode` `test/busy` 9 pass twice (a 3 s recursive SQLite count under `history.page` is recorded as `sqlite.query with n · 1 rows` under it, and the late state writer blames the block on it and puts it on a waiting session's `stage.blocked`); `packages/core` `database-write-hold.test.ts` 7 pass; focused session suites 169 pass, one `compaction.test.ts` timeout at load 16-20 that passes 2/2 alone. Typecheck clean in core, opencode, tui and schema.
+- First live reading on the mini (vt-847, 2026-12-17 23:13): blocks of 1-10 s blamed on `http.request GET /session/:ses`, `GET /experimental/console` and `GET /config`; no statement crossed 100 ms. In the last hour before 00:14 the store holds 54 blocks totalling 5m 36s; the longest was blamed on `prompt.tools`.
+
 ## Build and install
 
 - Build command: `./.vibeterm/build.sh` in the mini's Vibeterm-managed checkout `/Volumes/projects/nowaker/opencode`, fast-forwarded to `806dec6687`. The v2 migration guard gate passed against the built v1, `opencode-ai@1.19.6` and `@opencode/cli@2.6.3`.
 - Installed artifact: `1.19.5-vt-843-006d837c50` at `/Volumes/projects/nowaker/opencode-build/bin/opencode`; the previous binary was archived as `opencode.prev-1797559869`. `.vibeterm/smoke.sh` on it: `SMOKE OK`. The binary contains `OPENCODE_BUSY_STATE_DIR` and the retry-cap marker `OPENCODE_RETRY_MAX_HEADER_DELAY_MS`. An isolated `serve` on a free loopback port answered `GET /global/busy`.
+- Later installs from the same checkout: vt-845 (`36e200a8e3`), vt-846 (`b3eddebf90`), vt-847 (`1f483f87e2`); the guard gate passed and `smoke.sh` printed `SMOKE OK` each time. The coordinator installed vt-846 and then vt-849 (which contains `1f483f87e2`) on m4max.
 - Running services: no tab, serve unit or Meridian was restarted. Running TUIs keep their old executable until restarted; rollout to m4max is the coordinator's decision.
 
 ## Commit provenance
 
 - `806dec6687` - slice 1 source.
+- `36e200a8e3`, `b3eddebf90`, `1f483f87e2` - slices 2, 2b and blocking attribution.
 - Required trailer: `AI-Session-ID: ses_d796085acffep5eLopLOaiGt75`
 
 ```sh
@@ -73,6 +88,7 @@ git log --format='%H %(trailers:key=AI-Session-ID,valueonly)' -- \
 
 ## Unknowns and blocked verification
 
-- Slices 2 (finished-span log and a reader for the last turns, minutes or messages) and 3 (collector aggregates and a dashboard page) wait for the coordinator's answer on the plan.
-- Portal does not show the stage yet; the wire shape was handed to a Portal session.
+- Portal's stage display is with [`ses_d790f58dcffe51EpvwTLLbXP68`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d790f58dcffe51EpvwTLLbXP68).
+- A block still in progress cannot be named; until it ends, readers show the process as not updating.
+- `test/plugin/server-url.test.ts` fails on the mini at `d7c6684563` and later: each case spends about 40 s in one event-loop block with no span open (cold plugin load under load 16-26). Not fixed.
 - In fork worktrees on the mini, `tree-sitter-powershell` does not install, so the bash-dependent tests fail on unchanged code too.

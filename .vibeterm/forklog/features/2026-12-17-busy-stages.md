@@ -6,10 +6,10 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages` (worktree off `dev-nowaker`)
 - First local commit: `806dec6687`
-- Current local commit(s): `806dec6687`
+- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
-- Upstream: none yet. Fork-only until the shape settles (slices 2 and 3 pending).
+- Upstream: none yet. Fork-only.
 
 ## Original request
 
@@ -27,12 +27,14 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 - A busy session's `session.status` carries its stage: the path from its outermost open work to the innermost, plus what runs beside it.
 - The TUI shows that stage beside the spinner with the innermost work's elapsed time.
 - `GET /global/busy` and a per-process state file expose every open span, each session's stage, recent finished work and event-loop lag, so a portless TUI can be read by Vibeterm's stuck detector.
+- Every finished span is appended to a per-process log, so a session's last turns can be replayed as timed trees and the collector can keep long-term aggregates.
+- A blocked event loop is blamed on the work that held the thread (a slow SQLite statement or the span that finished as the block ended), not on the work waiting behind it.
 
 ## Non-goals
 
 - Profiler-level tracing of every `Effect.fn`.
 - Any write to `opencode.db` per span.
-- Slice 2 (a finished-span log and a `vibeterm-busy` reader) and slice 3 (collector aggregates and a dashboard page) are planned separately and not part of this commit.
+- A CPU profiler: a block is attributed from timing alone, and only once it ends, because the recorder runs on the blocked thread.
 
 ## Rationale and constraints
 
@@ -41,6 +43,8 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 - Nesting follows a `Context.Reference` (`Busy.Current`). A turn points later work at its current step through `Busy.focus`. Promise code (AI SDK tool execution, plugin hooks) passes its parent explicitly. Work with no parent joins its session's newest open work.
 - HTTP spans are `background` and `quiet`, so a client polling a busy session never replaces its stage. A request that only waits for the turn it started is left out of `also`.
 - A `retry` status is never republished for a stage change, because consumers count each retry status as an attempt (the pause suite caught this).
+- The finished-span log is flushed once a second and rotates at 8 MB, keeping one `.1.jsonl`. Spans under 5 ms are logged too; the collector counts them into buckets instead of keeping rows.
+- Blocking attribution came from m4max `ses_db3847fb5ffe` on 2026-12-18 02:53Z: `vibeterm-busy now` showed 62-69 s of event-loop lag while an innocent `plugin.hook experimental.chat.system.transform · opencode-agents-md-ancestors-plugin` span looked guilty for 54 s. `SlowStatement` times statements where `WriteHold` already wraps them, so it adds one `performance.now()` pair per statement.
 
 ## Changes
 
@@ -48,7 +52,11 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 |---|---|---|---|
 | `806dec6687` | 2026-12-17 | span registry, instrumentation, `stage` on `session.status`, TUI line, `/global/busy`, state file, docs | `packages/opencode/src/busy/index.ts` (`Busy.enter/exit/swap/focus/track/within/stage/snapshot/listen`); `Stage`/`StageNode` in `packages/schema/src/session-status-event.ts`; `SessionStatus` `decorate`/`strip` and the `Busy.listen` republish in `session/status.ts`; spans in `session/prompt.ts` (`session.turn` in `drive`, `session.step` in `runLoop`, `prompt.admit`, `prompt.tools`, `prompt.build`, `pause.wait`), `session/processor.ts` (`llm.request` per attempt, `setPhase` for `llm.wait/reasoning/text/tool-input`, `tool.run` in the `observeTool` wrapper, `retry.wait`, `snapshot.wait` in `settle`), `session/message-v2.ts` (`session.history`, `history.scan`, `history.page`, `dataBytes`/`ReadCost`), `snapshot/index.ts` (`snapshot.track`/`patch`, `snapshot.git` in `timedLocked`), `session/compaction.ts` (`compaction.run`, `compaction.select`), `plugin/index.ts` (`plugin.hook`/`plugin.event` with `pluginNames`), `permission/index.ts`, `question/index.ts`, `middleware/busy.ts` (`http.request`); `global.busy` endpoint; `formatStage` in `packages/tui/src/prompt/stage.ts` and the stage box in `component/prompt/index.tsx`; `OPENCODE_BUSY_STATE`, `OPENCODE_BUSY_STATE_DIR` in `cli.mdx` |
 
-The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`.
+| `36e200a8e3` | 2026-12-17 | finished-span log | `Busy` log writer in `busy/index.ts` (`<pid>[-<thread>].jsonl`, rotation to `.1.jsonl`) |
+| `b3eddebf90` | 2026-12-17 | sub-spans and plugin caller tag | `prompt.system`, `prompt.messages` in `session/prompt.ts`; `llm.language`, `llm.prepare` in `session/llm.ts`; `Busy.CALLER_HEADER` (`x-opencode-caller`) sent by each plugin's SDK client in `plugin/index.ts` and read by `middleware/busy.ts` |
+| `1f483f87e2` | 2026-12-17 | blocking attribution | `packages/core/src/database/slow-statement.ts` (`SlowStatement.observe/threshold/time`, `OPENCODE_SQLITE_SLOW_MS`, default 100) wrapped around `hold(...)` in `sqlite.bun.ts`/`sqlite.node.ts`; `sqlite.query` spans, `loop.blocked`, `blame`, `blocks` and `Stage.blocked` in `busy/index.ts`; `StageBlock` in `session-status-event.ts`; `blocks` on `GlobalBusy`; the TUI's ` · blocked Xs by …` suffix in `prompt/stage.ts` |
+
+The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
 ## Verification
 
@@ -57,6 +65,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 ## Timeline
 
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 1 (live stage): registry, instrumentation, status field, TUI line, `/global/busy`, state file; opencode-tools stuck-detector evidence.
+- 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 2 (finished-span log, `vibeterm-busy`), 2b (sub-spans, plugin caller tag), blocking attribution, slice 3 (collector aggregates, dashboard Busy page).
 
 ## Current maintenance notes
 
@@ -67,8 +76,9 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 ### Upstream integration checklist
 
 - Locate every seam listed under Changes; upstream changes to `runLoop`, `SessionProcessor.process`, `Plugin.trigger`, `MessageV2.scanNewest/page` and `Snapshot.timedLocked` need their spans carried over.
-- Run `bun run test test/busy test/session/prompt.test.ts -t "busy stage"` in `packages/opencode` and `bun test test/prompt/stage.test.ts` in `packages/tui`.
-- Run `bun typecheck` in `packages/opencode` and `packages/tui`.
+- `SlowStatement.time` must keep wrapping every bun:sqlite statement; an upstream change to `sqlite.bun.ts`/`sqlite.node.ts` `run`/`runValues` needs it carried over beside `WriteHold`.
+- Run `bun run test test/busy test/session/prompt.test.ts -t "busy stage"` in `packages/opencode`, `bun test test/database-write-hold.test.ts` in `packages/core` and `bun test test/prompt/stage.test.ts` in `packages/tui`.
+- Run `bun typecheck` in `packages/core`, `packages/schema`, `packages/opencode` and `packages/tui`.
 
 ## Supersession or removal
 
