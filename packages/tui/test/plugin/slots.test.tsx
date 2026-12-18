@@ -265,13 +265,14 @@ const mcpMeta = {
 test("a section header toggles on click but not after a drag or a drop", () => {
   let toggles = 0
   const header = onHeaderClick(() => toggles++)
-  header.onMouseDown({ x: 3, y: 10, button: 0 })
-  header.onMouseUp({ x: 3, y: 10, button: 0 })
+  const still = { ctx: { pointerClick: true } }
+  header.onMouseDown({ x: 3, y: 10, button: 0, target: still })
+  header.onMouseUp({ x: 3, y: 10, button: 0, target: still })
   expect(toggles).toBe(1)
-  header.onMouseDown({ x: 3, y: 10, button: 0 })
-  header.onMouseUp({ x: 3, y: 5, button: 0 })
+  header.onMouseDown({ x: 3, y: 10, button: 0, target: still })
+  header.onMouseUp({ x: 3, y: 5, button: 0, target: { ctx: { pointerClick: false } } })
   expect(toggles).toBe(1)
-  header.onMouseUp({ x: 3, y: 10, button: 0 })
+  header.onMouseUp({ x: 3, y: 10, button: 0, target: still })
   expect(toggles).toBe(1)
 })
 

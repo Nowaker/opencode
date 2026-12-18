@@ -16,6 +16,7 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { useTuiConfig } from "../../config"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
+import { isClick } from "../../ui/click"
 
 type PermissionStage = "permission" | "always" | "reject"
 
@@ -684,7 +685,8 @@ function Prompt<const T extends Record<string, string>>(props: {
                 paddingRight={1}
                 backgroundColor={option === store.selected ? theme.warning : theme.backgroundMenu}
                 onMouseOver={() => setStore("selected", option)}
-                onMouseUp={() => {
+                onMouseUp={(event) => {
+                  if (!isClick(event)) return
                   setStore("selected", option)
                   props.onSelect(option)
                 }}

@@ -1,6 +1,7 @@
 import type { JSX } from "solid-js"
 import type { RGBA } from "@opentui/core"
 import { openUrl } from "@opencode-ai/core/open"
+import { isClick } from "./click"
 
 export interface LinkProps {
   href: string
@@ -24,7 +25,8 @@ export function Link(props: LinkProps) {
       bg={props.bg}
       width={props.width}
       wrapMode={props.wrapMode}
-      onMouseUp={() => {
+      onMouseUp={(event) => {
+        if (!isClick(event)) return
         openUrl(props.href).catch(() => {})
       }}
     >

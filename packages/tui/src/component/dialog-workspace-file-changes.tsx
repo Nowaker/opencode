@@ -8,6 +8,7 @@ import { useTheme } from "../context/theme"
 import { useTuiConfig } from "../config"
 import { useDialog, type DialogContext } from "../ui/dialog"
 import { getScrollAcceleration } from "../util/scroll"
+import { isClick } from "../ui/click"
 
 const options = ["no", "yes"] as const
 
@@ -71,7 +72,7 @@ export function DialogWorkspaceFileChanges(props: {
         <text attributes={TextAttributes.BOLD} fg={theme.text}>
           {props.title ?? "File Changes Found"}
         </text>
-        <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+        <text fg={theme.textMuted} onMouseUp={(event) => isClick(event) && dialog.clear()}>
           esc
         </text>
       </box>
@@ -115,7 +116,8 @@ export function DialogWorkspaceFileChanges(props: {
               paddingLeft={2}
               paddingRight={2}
               backgroundColor={item === store.active ? theme.primary : undefined}
-              onMouseUp={() => {
+              onMouseUp={(event) => {
+                if (!isClick(event)) return
                 setStore("active", item)
                 props.onSelect(item)
                 dialog.clear()

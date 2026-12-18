@@ -1,12 +1,12 @@
 import { createStore } from "solid-js/store"
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import { useRenderer } from "@opentui/solid"
 import type { MouseEvent, TextareaRenderable } from "@opentui/core"
 import { selectedForeground, tint, useTheme } from "../../context/theme"
 import type { QuestionAnswer, QuestionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
 import { useSync } from "../../context/sync"
 import { SplitBorder } from "../../ui/border"
+import { isClick } from "../../ui/click"
 import { useTuiConfig } from "../../config"
 import { useBindings, useOpencodeModeStack } from "../../keymap"
 import { timeUnder } from "../../ui/in-text-time"
@@ -18,7 +18,6 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
   const sdk = useSDK()
   const sync = useSync()
   const { theme } = useTheme()
-  const renderer = useRenderer()
   const tuiConfig = useTuiConfig()
   const modeStack = useOpencodeModeStack()
 
@@ -47,7 +46,7 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
   })
   const format = () => tuiConfig.datetime_format
   // A click on a time says what it was, and does not also pick the row it sits in.
-  const onTime = (event: MouseEvent) => !!renderer.getSelection()?.getSelectedText() || !!timeUnder(event, true)
+  const onTime = (event: MouseEvent) => !isClick(event) || !!timeUnder(event, true)
 
   const question = createMemo(() => questions()[store.tab])
   const confirm = createMemo(() => !single() && store.tab === questions().length)
@@ -360,8 +359,8 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
               }
               onMouseOver={() => setTabHover("confirm")}
               onMouseOut={() => setTabHover(null)}
-              onMouseUp={() => {
-                if (renderer.getSelection()?.getSelectedText()) return
+              onMouseUp={(event: MouseEvent) => {
+                if (!isClick(event)) return
                 selectTab(questions().length)
               }}
             >
@@ -429,8 +428,8 @@ export function QuestionPrompt(props: { request: QuestionRequest; directory?: st
                 <box
                   onMouseOver={() => moveTo(options().length)}
                   onMouseDown={() => moveTo(options().length)}
-                  onMouseUp={() => {
-                    if (renderer.getSelection()?.getSelectedText()) return
+                  onMouseUp={(event: MouseEvent) => {
+                    if (!isClick(event)) return
                     selectOption()
                   }}
                 >

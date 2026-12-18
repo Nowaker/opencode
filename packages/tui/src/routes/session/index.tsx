@@ -178,7 +178,7 @@ import { genericOutputIsData } from "../../util/generic-output"
 import type { TuiTextClickHandler } from "@opencode-ai/plugin/tui"
 import { secondTicker } from "../../util/ticker"
 import { RunningToolProgress } from "./tool-live-progress"
-import { onClick } from "../../ui/click"
+import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
@@ -1704,7 +1704,6 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
             <Show when={session()}>
               <scrollbox
                 onMouseDown={textClick.onMouseDown}
-                onMouseDrag={textClick.onMouseDrag}
                 onMouseUp={textClick.onMouseUp}
                 ref={(r) => {
                   scroll = r
@@ -1790,7 +1789,9 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                                 onMouseOver={() => setHover(true)}
                                 onMouseOut={() => setHover(false)}
                                 onMouseUp={(event) => {
-                                  if (!textClick.onMouseUp(event)) void handleUnrevert()
+                                  // Only a click redoes; a click plugin that takes it keeps it.
+                                  if (!isClick(event) || textClick.onMouseUp(event)) return
+                                  void handleUnrevert()
                                 }}
                                 marginTop={1}
                                 flexShrink={0}
@@ -1874,7 +1875,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                             index={index()}
                             onMouseUp={(event) => {
                               if (textClick.onMouseUp(event)) return
-                              if (renderer.getSelection()?.getSelectedText()) return
+                              if (!isClick(event)) return
                               if (idUnder(renderer.currentRenderBuffer, event)) return
                               // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
                               const humanPrompt = () => {
@@ -2459,6 +2460,7 @@ const INLINE_TOOL_ICON_WIDTH = 2
 function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: AssistantMessage }) {
   const { theme } = useTheme()
   const ctx = use()
+  const renderer = useRenderer()
   // Collapsed by default in hide mode: a single line throughout, so the
   // layout never shifts. Click to open the full markdown block, click to close.
   const [expanded, setExpanded] = createSignal(false)
@@ -2499,7 +2501,7 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
         flexDirection="column"
         flexShrink={0}
       >
-        <box onMouseUp={(event) => !ctx.textClick(event) && toggle()}>
+        <box onMouseUp={(event) => isClick(event) && !ctx.textClick(event) && toggle()}>
           <ReasoningHeader
             toggleable={inMinimal() && !opaque()}
             open={!inMinimal() || expanded()}
@@ -3229,7 +3231,7 @@ function InlineTool(props: {
       onMouseOut={() => setHover(false)}
       onMouseUp={(event) => {
         if (ctx.textClick(event)) return
-        if (renderer.getSelection()?.getSelectedText()) return
+        if (!isClick(event)) return
         if (idUnder(renderer.currentRenderBuffer, event)) return
         if (failed()) {
           setErrorExpanded((value) => !value)
@@ -3382,7 +3384,7 @@ function BlockTool(props: {
       onMouseOut={() => setHover(false)}
       onMouseUp={(event: MouseEvent) => {
         if (ctx.textClick(event)) return
-        if (renderer.getSelection()?.getSelectedText()) return
+        if (!isClick(event)) return
         if (idUnder(renderer.currentRenderBuffer, event)) return
         props.onClick?.()
       }}

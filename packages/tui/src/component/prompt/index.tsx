@@ -102,6 +102,7 @@ import { usePromptRef } from "../../context/prompt"
 import { codePoints, createComposerTyping, type TypingBuffer } from "./typing"
 import "./textarea"
 import { discardLine } from "../../util/line-discard"
+import { isClick } from "../../ui/click"
 
 registerOpencodeSpinner()
 
@@ -1347,7 +1348,7 @@ export function Prompt(props: PromptProps) {
     <Switch>
       <Match when={unconfirmed()[0]}>
         {(entry) => (
-          <box onMouseUp={resendUnconfirmed}>
+          <box onMouseUp={(event) => isClick(event) && resendUnconfirmed()}>
             <text fg={theme.warning} wrapMode="word">
               Prompt may not have been received: {entry().error ?? "no response"}
               <span style={{ fg: theme.textMuted }}> · click or {paletteShortcut()} "Resend unconfirmed prompt"</span>
@@ -2897,7 +2898,7 @@ export function Prompt(props: PromptProps) {
 
                       return (
                         <Show when={retry()}>
-                          <box onMouseUp={handleMessageClick}>
+                          <box onMouseUp={(event) => isClick(event) && handleMessageClick()}>
                             <text fg={theme.error}>{retryText()}</text>
                           </box>
                         </Show>

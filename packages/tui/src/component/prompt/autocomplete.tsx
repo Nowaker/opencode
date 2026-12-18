@@ -24,6 +24,7 @@ import { useBindings, useCommandSlashes, useOpencodeModeStack } from "../../keym
 import { displayCharAt } from "../../prompt/display"
 import { mentionTriggerOffset } from "../../prompt/mention"
 import type { FileSystemEntry } from "@opencode-ai/sdk/v2"
+import { isClick } from "../../ui/click"
 
 function removeLineRange(input: string) {
   const hashIndex = input.lastIndexOf("#")
@@ -762,7 +763,7 @@ export function Autocomplete(props: {
                 setStore("input", "mouse")
                 moveTo(index)
               }}
-              onMouseUp={() => select()}
+              onMouseUp={(event) => isClick(event) && select()}
             >
               <text fg={index === store.selected ? selectedForeground(theme) : theme.text} flexShrink={0}>
                 {option().display}

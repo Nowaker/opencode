@@ -5,6 +5,7 @@ import { tint } from "../../context/theme"
 import { createEffect, createMemo, For, Match, Switch } from "solid-js"
 import { buildFileTree, flattenFileTree, type FileTreeItem, type FileTreeRow } from "./diff-viewer-file-tree-utils"
 import { Panel } from "./diff-viewer-ui"
+import { isClick } from "../../ui/click"
 
 const FILE_TREE_STATUS_WIDTH = 2
 
@@ -83,7 +84,7 @@ export function DiffViewerFileTree(props: DiffViewerFileTreeProps) {
                     flexDirection="row"
                     width="100%"
                     backgroundColor={highlighted() ? props.theme.primary : undefined}
-                    onMouseUp={() => props.onRowClick?.(row)}
+                    onMouseUp={(event) => isClick(event) && props.onRowClick?.(row)}
                   >
                     <text fg={highlighted() ? props.theme.background : fadedColor()} wrapMode="none" flexShrink={0}>
                       {prefix()}

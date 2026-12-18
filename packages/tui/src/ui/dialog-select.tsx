@@ -13,9 +13,10 @@ import { useTheme, selectedForeground } from "../context/theme"
 import { entries, filter, flatMap, groupBy, pipe } from "remeda"
 import { batch, createEffect, createMemo, createSignal, For, Show, type JSX, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
-import { useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { useTerminalDimensions } from "@opentui/solid"
 import * as fuzzysort from "fuzzysort"
 import { isDeepEqual } from "remeda"
+import { isClick } from "./click"
 import { useDialog, type DialogContext } from "./dialog"
 import { Locale } from "../util/locale"
 import { getScrollAcceleration } from "../util/scroll"
@@ -99,7 +100,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   type VisibleAction = (Action & { label: string }) | FooterHint
 
   const dialog = useDialog()
-  const renderer = useRenderer()
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
@@ -560,7 +560,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       <box
         flexDirection="row"
         backgroundColor={active() ? theme.primary : RGBA.fromInts(0, 0, 0, 0)}
-        onMouseUp={() => triggerAction(item)}
+        onMouseUp={(event: MouseEvent) => isClick(event) && triggerAction(item)}
       >
         <text
           fg={disabled() ? theme.textMuted : active() ? fg : theme.text}
@@ -582,7 +582,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               {props.title}
             </text>
           )}
-          <text fg={theme.textMuted} onMouseUp={() => dialog.clear()}>
+          <text fg={theme.textMuted} onMouseUp={(event: MouseEvent) => isClick(event) && dialog.clear()}>
             esc
           </text>
         </box>
@@ -670,11 +670,12 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
                           }}
                           onMouseUp={(event: MouseEvent) => {
                             if (props.locked) return
+                            // A release that ends a drag copies what it selected; only a click chooses the row.
+                            if (!isClick(event)) return
                             // A time in the row says what it was instead of choosing the row; the app's own
                             // time click stands down while a dialog is open.
                             const time = timeUnder(event, true)
                             if (time) {
-                              if (renderer.getSelection()?.getSelectedText()) return
                               void DialogAlert.show(dialog, "Time", describe(time, Date.now(), tuiConfig.datetime_format))
                               return
                             }

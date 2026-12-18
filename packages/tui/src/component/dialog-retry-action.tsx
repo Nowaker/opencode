@@ -6,6 +6,7 @@ import { useDialog, type DialogContext } from "../ui/dialog"
 import { Link } from "../ui/link"
 import { BgPulse } from "./bg-pulse"
 import { useBindings } from "../keymap"
+import { isClick } from "../ui/click"
 
 const GO_URL = "https://opencode.ai/go"
 const PAD_X = 3
@@ -88,7 +89,7 @@ export function DialogRetryAction(props: DialogRetryActionProps) {
           <text attributes={TextAttributes.BOLD} fg={theme.text} bg={textBg()}>
             {props.title}
           </text>
-          <text fg={theme.textMuted} bg={textBg()} onMouseUp={() => dialog.clear()}>
+          <text fg={theme.textMuted} bg={textBg()} onMouseUp={(event) => isClick(event) && dialog.clear()}>
             esc
           </text>
         </box>
@@ -116,7 +117,7 @@ export function DialogRetryAction(props: DialogRetryActionProps) {
             paddingRight={2}
             backgroundColor={selected() === "dismiss" ? theme.primary : RGBA.fromInts(0, 0, 0, 0)}
             onMouseOver={() => setSelected("dismiss")}
-            onMouseUp={() => dismiss(props, dialog)}
+            onMouseUp={(event) => isClick(event) && dismiss(props, dialog)}
           >
             <text
               fg={selected() === "dismiss" ? fg : theme.textMuted}
@@ -131,7 +132,7 @@ export function DialogRetryAction(props: DialogRetryActionProps) {
             paddingRight={2}
             backgroundColor={selected() === "action" ? theme.primary : RGBA.fromInts(0, 0, 0, 0)}
             onMouseOver={() => setSelected("action")}
-            onMouseUp={() => runAction(props, dialog)}
+            onMouseUp={(event) => isClick(event) && runAction(props, dialog)}
           >
             <text
               fg={selected() === "action" ? fg : theme.text}

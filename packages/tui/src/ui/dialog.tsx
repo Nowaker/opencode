@@ -1,7 +1,8 @@
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { batch, createContext, createEffect, onCleanup, Show, useContext, type JSX, type ParentProps } from "solid-js"
 import { useTheme } from "../context/theme"
-import { MouseButton, Renderable, RGBA } from "@opentui/core"
+import { MouseButton, Renderable, RGBA, type MouseEvent } from "@opentui/core"
+import { isClick } from "./click"
 import { createStore } from "solid-js/store"
 import { useToast } from "./toast"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -30,8 +31,9 @@ export function Dialog(
       onMouseDown={() => {
         dismiss = !!renderer.getSelection()
       }}
-      onMouseUp={() => {
-        if (dismiss) {
+      onMouseUp={(event: MouseEvent) => {
+        // A drag, even one between blank cells, is not a dismissing click.
+        if (dismiss || !isClick(event)) {
           dismiss = false
           return
         }
@@ -48,10 +50,10 @@ export function Dialog(
       backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
     >
       <box
-        onMouseUp={(e: { stopPropagation(): void }) => {
-          // A selection release must bubble up to the copy-on-select handler in
-          // DialogProvider; the backdrop's dismiss flag keeps it from closing the dialog.
-          if (renderer.getSelection()?.getSelectedText()) return
+        onMouseUp={(e: MouseEvent) => {
+          // A click inside the panel must not reach the backdrop, which would close the dialog. A drag's
+          // release may bubble on; the backdrop does not take it as a click either.
+          if (!isClick(e)) return
           dismiss = false
           e.stopPropagation()
         }}
@@ -211,6 +213,8 @@ export function DialogProvider(props: ParentProps) {
           evt.stopPropagation()
         }}
         onMouseUp={!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT ? copySelection : undefined}
+        // The release of a drag selection comes as a drag end, which runs no click handler on the way up.
+        onMouseDragEnd={!Flag.OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT ? copySelection : undefined}
       >
         <Show when={value.stack.length}>
           <Dialog onClose={() => value.clear()} size={value.size}>

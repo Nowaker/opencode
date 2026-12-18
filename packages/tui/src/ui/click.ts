@@ -4,24 +4,30 @@ type Pointer = {
   x: number
   y: number
   button: number
-  target?: { ctx: { getSelection(): { getSelectedText(): string } | null } } | null
+  target: { ctx: { pointerClick: boolean } } | null
 }
 
-// Mouse handlers that run an action on a plain left click. A press dragged off
-// its cell, or one that ended up selecting text, is a selection rather than a
-// click, so drag-to-copy and drag-to-reorder keep working on the same element.
-// The release goes to the action, and what the action returns comes back from
-// onMouseUp, so a handler sharing an element can tell whether it ran.
+// Whether a release is a click: of the left button, ending a gesture the renderer saw pressed and judged a
+// click (it did not move off its cell, extend a selection with ctrl, or lose terminal focus). A release with
+// no press behind it is no click. A release handler that runs an action asks this, so drag-to-copy and
+// drag-to-reorder keep working on the same element and other buttons run nothing.
+export function isClick(event: Pointer) {
+  return event.button === MouseButton.LEFT && !!event.target?.ctx.pointerClick
+}
+
+// Mouse handlers that run an action on a plain left click, pressed and released on the same element. The
+// release goes to the action, and what the action returns comes back from onMouseUp, so a handler sharing
+// an element can tell whether it ran.
 export function onClick<E extends Pointer, R>(run: (event: E) => R) {
-  let press: { x: number; y: number } | undefined
+  let pressed = false
   return {
     onMouseDown: (event: E) => {
-      press = event.button === MouseButton.LEFT ? { x: event.x, y: event.y } : undefined
+      pressed = event.button === MouseButton.LEFT
     },
     onMouseUp: (event: E) => {
-      const same = press?.x === event.x && press.y === event.y
-      press = undefined
-      if (!same || event.target?.ctx.getSelection()?.getSelectedText()) return
+      const click = pressed && isClick(event)
+      pressed = false
+      if (!click) return
       return run(event)
     },
   }
