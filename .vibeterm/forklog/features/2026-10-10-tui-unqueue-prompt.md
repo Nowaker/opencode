@@ -46,8 +46,22 @@ the user:
 - `runs` in `SessionPrompt` keeps per running loop the prompts read (`seen`)
   and withdrawn. `pickUp` filters and records in one synchronous step after
   the read; `unqueue` checks and withdraws in another, so a prompt is read or
-  withdrawn, never both. A prompt created before the run started is refused
-  (`idle`), so compacted-away history is never deleted.
+  withdrawn, never both. A prompt a reply already answered is refused
+  (`idle`) by `MessageV2.answered`, the TUI badge rule: an assistant message
+  answers it or a newer user message. A prompt compacted out of the history
+  counts as answered, so compacted-away history is never deleted. A prompt
+  older than the running turn is not refused for its age: a turn can hold one
+  back unread (another profile's cohort, a pinned input).
+- The history read in `unqueue` yields, so it checks the run captured
+  before the read and reads again if another run took over. Withdrawals are
+  kept per session across runs (`withdrawals`), so a deletion committing
+  after its run ended stays hidden from the next run's read.
+- A compaction step hands the summarizer the stored history, wider than its
+  projection, so it marks every prompt in it as read (`pickUp(run, history)`)
+  before yielding; unqueue then refuses those as `started`.
+- A summary counts as answering every prompt stored before it, though its
+  parent is the compaction marker: compaction re-stores held prompts after
+  the summary, so anything older than a summary was summarized.
 - The fork restores into the composer with item 22's `mergeFailedPrompt`
   (above typed text, `--` separator). Upstream lacks it, so PR #54437 stashes
   the typed text instead.
@@ -57,6 +71,7 @@ the user:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `ddfb911883` | 2026-10-10 | Unqueue route, loop pickup guard, `PromptNotQueuedError`, TUI "Unqueue" action and composer restore, docs | `SessionPrompt.unqueue`, `runs`/`tracked`/`pickUp` in `packages/opencode/src/session/prompt.ts`; `POST /session/:id/message/:messageID/unqueue` (`session.unqueue`); `PromptNotQueuedError` in `httpapi/errors.ts`; `DialogMessage` `queued`/`restorePrompt`; generated `session.unqueue` |
+| `8865ff426d` | 2026-12-17 | Unqueue accepts a prompt held unread behind a turn that started after it; "already read" follows the TUI badge rule instead of the run's start time | `MessageV2.answered` in `packages/opencode/src/session/message-v2.ts`; `SessionPrompt.unqueue` |
 
 ## Verification
 
@@ -84,6 +99,11 @@ Session [`ses_ed759a0b4ffeCubC9xxc8hYgHY`](../sessions/2026-10-10-revert-unqueue
   Evidence: patch-identical in `git range-diff`; that session's gates.
 - 2026-10-12 [`ses_ece4671adffe4Y4d8Yv35NSjXh`](../sessions/2026-10-12-v1-v2-patch-rig.md) -
   rig run: `v1-unqueue-prompt` applies on `v1.19.0`; v2 superseded: the Queued prompts dialog on `github/dev` has "undo" (`queued_prompt.undo`), which cancels the prompt and returns it to the prompt box. See the [matrix](../README.md#tui-patches-on-v1-and-v2).
+
+- 2026-12-17 [`ses_ef8235798ffejGr4sa22eXmVNv`](../sessions/2026-12-17-unqueue-held-prompt.md) -
+  unqueue of a QUEUED prompt held behind another profile's turn was refused
+  as "not queued behind a running turn"; fixed by `MessageV2.answered`.
+  Evidence: `8865ff426d`.
 
 ## Current maintenance notes
 
