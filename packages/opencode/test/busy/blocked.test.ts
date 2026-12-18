@@ -14,6 +14,21 @@ const slow = (to: number) =>
 
 const session = () => `ses_blocked_${Math.random().toString(36).slice(2)}`
 
+// Synchronous JavaScript that holds the thread, as a large JSON parse or a history projection would.
+function holdTheThread(ms: number) {
+  const end = Date.now() + ms
+  let spins = 0
+  while (Date.now() < end) spins++
+  return spins
+}
+
+const nextBlock = (before: number) =>
+  pollWithTimeout(
+    Effect.sync(() => Busy.snapshot().blocks.slice(before).at(-1)),
+    "the late writer never recorded the block",
+    "5 seconds",
+  )
+
 describe("blocking attribution", () => {
   it.live("records a slow statement under the work whose fiber issued it", () =>
     Effect.gen(function* () {
@@ -55,6 +70,39 @@ describe("blocking attribution", () => {
       expect(Busy.stage(waiting)?.blocked).toEqual(block)
       expect(Busy.snapshot().recent.some((span) => span.name === "loop.blocked" && span.detail === `by ${block.by}`)).toBe(true)
       Busy.exit(wait)
+      Busy.exit(turn)
+    }),
+  )
+
+  it.live("blames a plugin hook whose synchronous part held the thread, with certainty", () =>
+    Effect.gen(function* () {
+      const turn = Busy.enter("session.turn", { session: session(), root: true })
+      const before = Busy.snapshot().blocks.length
+      yield* Effect.promise(() =>
+        Busy.within("plugin.event", { detail: "session.status · omo", quiet: true }, async () => holdTheThread(2_000)),
+      )
+
+      const block = yield* nextBlock(before)
+      expect(block.by).toBe("js.sync < plugin.event session.status · omo")
+      Busy.exit(turn)
+    }),
+  )
+
+  it.live("names the code that held the thread from sampled stacks, not the event hooks that waited through it", () =>
+    Effect.gen(function* () {
+      const turn = Busy.enter("session.turn", { session: session(), root: true })
+      const before = Busy.snapshot().blocks.length
+      // Hooks of an event published just before the block: they resume, and finish, only as it ends.
+      const waiting = Busy.within("plugin.event", { detail: "session.status · internal", quiet: true }, () =>
+        new Promise((resolve) => setTimeout(resolve, 0)),
+      )
+      yield* Effect.sync(() => holdTheThread(2_000))
+      yield* Effect.promise(() => waiting)
+
+      const block = yield* nextBlock(before)
+      expect(block.by).toStartWith("js ")
+      expect(block.by).toContain("holdTheThread@blocked.test.ts")
+      expect(block.by).not.toContain("plugin.event")
       Busy.exit(turn)
     }),
   )

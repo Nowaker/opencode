@@ -5,6 +5,17 @@ import { Cause, Context, Effect, Exit } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { SlowStatement } from "@opencode-ai/core/database/slow-statement"
 import type { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
+import { samplingProfilerStackTraces, startSamplingProfiler } from "bun:jsc"
+
+// Bun ships this reader without a declaration. It returns, and clears, the stacks sampled since the last call.
+declare module "bun:jsc" {
+  function samplingProfilerStackTraces(): {
+    readonly interval: number
+    readonly traces: readonly {
+      readonly frames: readonly { readonly name: string; readonly sourceURL: string; readonly line: number; readonly column: number }[]
+    }[]
+  }
+}
 
 /*
  * What this process is busy with. Every logical piece of work (a turn's step, a snapshot, a plugin hook, the wait for
@@ -78,6 +89,13 @@ const BLOCK_MS = 1000
 const BLOCK_SHOWN_MS = 10 * 60_000
 const BLOCKS = 10
 const RING = 256
+// Synchronous code a promise hook runs before its first await holds the thread; this long is recorded and blamed.
+const SYNC_MS = 100
+// JavaScriptCore samples the thread's stack this often (µs) from the first tick on, which costs about 1 ms of CPU a
+// second; only running JavaScript and native calls made from it are sampled, so the stacks drained on the tick that
+// noticed a block are the block's.
+const PROFILE_INTERVAL_US = 10_000
+const SAMPLED_MIN = 3
 
 let seq = 0
 const open = new Map<number, Span>()
@@ -200,21 +218,60 @@ SlowStatement.observe((slow) => {
 })
 
 /** The work that held the event loop from `from` to `to`, and what it was done for. */
-function blame(from: number, to: number) {
+function blame(from: number, to: number, samples: Samples | undefined) {
   const inside = (start: number, end: number) => Math.min(end, to) - Math.max(start, from)
-  // A slow statement is certain: it ran synchronously for its whole length.
+  // A slow statement or a hook's long synchronous part is certain: it held the thread for its whole length.
   const statement = slowRing
     .map((item) => ({ span: item.span, overlap: inside(item.span.start, item.end) }))
     .filter((item) => item.overlap > 0)
     .sort((a, b) => b.overlap - a.overlap)[0]?.span
   if (statement) return describeChain(statement)
-  // Otherwise the work that finished during the block and spent most of it running: synchronous code holds the
-  // thread until it returns, and the span around it closes right after.
+  // Otherwise the stacks sampled during it name the code that ran.
+  const sampled = samples && describeSamples(samples, to - from)
+  if (sampled) return sampled
+  // Without samples, the work that finished during the block and spent most of it running: synchronous code holds
+  // the thread until it returns, and the span around it closes right after. A quiet span (a plugin's event hook)
+  // only waited: every one queued before the block resumes as it ends, whatever held the thread.
   const ended = endedRing
-    .filter((item) => item.end >= from && item.end <= to && item.span.name !== "loop.blocked" && item.span.name !== "sqlite.query")
+    .filter(
+      (item) =>
+        item.end >= from &&
+        item.end <= to &&
+        !item.span.quiet &&
+        !["loop.blocked", "sqlite.query", "js.sync"].includes(item.span.name),
+    )
     .sort((a, b) => inside(b.span.start, b.end) - inside(a.span.start, a.end))[0]?.span
   if (ended) return `${describeChain(ended)} (finished as the block ended)`
   return "unattributed: no recorded work ran or finished during it"
+}
+
+type Samples = ReturnType<typeof samplingProfilerStackTraces>
+
+/**
+ * The stacks seen most often during a block, innermost frame first: `js parse@native < fromRow@chunk-3.js:1:4521 <
+ * page@chunk-3.js:1:9932 (61%), ... · 84 samples over 1.9 s`. Time the sampler never saw (garbage collection, the
+ * sampler itself starved) shows as the gap between samples and the block's length.
+ */
+function describeSamples(samples: Samples, ms: number) {
+  if (samples.traces.length < SAMPLED_MIN) return
+  const counts = new Map<string, number>()
+  for (const trace of samples.traces) {
+    const key = trace.frames.slice(0, 3).map(frame).join(" < ") || "(no frames)"
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const top = [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([key, count]) => `${key} (${Math.round((count / samples.traces.length) * 100)}%)`)
+  const seen = Math.min(100, Math.round(((samples.traces.length * samples.interval * 1000) / ms) * 100))
+  return `js ${top.join(", ")} · ${samples.traces.length} samples, ${seen}% of the block`
+}
+
+function frame(item: Samples["traces"][number]["frames"][number]) {
+  const name = item.name || "(anonymous)"
+  // Native functions carry no position (line 2^32 - 1).
+  if (!item.sourceURL || item.line >= 0xffffffff) return `${name}@native`
+  return `${name}@${path.basename(item.sourceURL)}:${item.line}:${item.column}`
 }
 
 function describeChain(span: Span) {
@@ -224,8 +281,8 @@ function describeChain(span: Span) {
   return chain.join(" < ")
 }
 
-function blocked(from: number, to: number, ms: number) {
-  const block: Block = { at: to, ms, by: blame(from, to) }
+function blocked(from: number, to: number, ms: number, samples: Samples | undefined) {
+  const block: Block = { at: to, ms, by: blame(from, to, samples) }
   blocks.push(block)
   if (blocks.length > BLOCKS) blocks.shift()
   record("loop.blocked", { start: to - ms, end: to, detail: `by ${block.by}` })
@@ -274,8 +331,10 @@ export const track =
  */
 export function within<T>(name: string, options: Options, work: () => T): T {
   const span = enter(name, options)
+  const begin = performance.now()
   try {
     const result = work()
+    held(span, begin)
     if (!isThenable(result)) {
       exit(span)
       return result
@@ -291,9 +350,19 @@ export function within<T>(name: string, options: Options, work: () => T): T {
       },
     ) as T
   } catch (error) {
+    held(span, begin)
     exit(span, "error")
     throw error
   }
+}
+
+// The synchronous part of `within`'s work, when long, is certain blame like a slow statement: nothing else ran.
+function held(span: Span, begin: number) {
+  const ms = performance.now() - begin
+  if (ms < SYNC_MS) return
+  const end = Date.now()
+  slowRing.push({ span: record("js.sync", { parent: span, start: end - Math.round(ms), end }), end })
+  if (slowRing.length > RING) slowRing.shift()
 }
 
 export function stage(session: string): SessionStatusEvent.Stage | undefined {
@@ -405,6 +474,7 @@ const state = (() => {
   let maxLag = 0
   let ready = false
   let failure: string | undefined
+  let profiling = false
 
   function write() {
     if (!ready) {
@@ -442,10 +512,11 @@ const state = (() => {
 
   function tick() {
     const now = Date.now()
+    const samples = profiling ? samplingProfilerStackTraces() : undefined
     lag = Math.max(0, now - expected)
     maxLag = Math.max(maxLag, lag)
     expected = now + WRITE_MS
-    if (lag >= BLOCK_MS) blocked(last, now, lag)
+    if (lag >= BLOCK_MS) blocked(last, now, lag, samples)
     last = now
     // A full disk or a read-only state directory must not take the engine down; the HTTP view reports the failure.
     try {
@@ -467,6 +538,12 @@ const state = (() => {
     },
     start() {
       if (disabled || failure || timer) return
+      // Stacks sampled while no writer ran belong to no block it can notice.
+      if (profiling) samplingProfilerStackTraces()
+      if (!profiling && process.env.OPENCODE_BUSY_PROFILE !== "0") {
+        startSamplingProfiler(undefined, PROFILE_INTERVAL_US)
+        profiling = true
+      }
       last = Date.now()
       expected = last + WRITE_MS
       timer = setInterval(tick, WRITE_MS)
