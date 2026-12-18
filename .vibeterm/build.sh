@@ -101,6 +101,12 @@
 #                    The directory must not exist and its parent must exist.
 #                    Run the wrapper from the source checkout; build a private
 #                    copy of its committed HEAD with a fresh frozen install.
+#                    Check at most 256 scratch entries before each build.
+#                    Reclaim unlocked jobs with a dead group in this boot and
+#                    PID view, or from a prior boot of the same physical Mac
+#                    and internal APFS namespace. No cross-boot cleanup for
+#                    Linux or shared/unknown storage. Group 1, legacy scratch,
+#                    and incomplete leases are never swept.
 #                    No install or release. Validate the binary on its target OS.
 #                    Incompatible with --v2, --print-version and OPENCODE_INSTALL.
 #   -h, --help       show this help (must be used alone).
@@ -206,12 +212,16 @@ if [ "$BUILD_ONLY" = 1 ]; then
   OUTPUT_DIR="${OUTPUT_PARENT%/}/$(basename -- "$OUTPUT_DIR")"
   for directory in "$SRC/packages/opencode/dist" "$SRC/packages/app/dist" "$BUILD_ROOT" "$BUILD_ROOT/bin" "$SRC" "$GIT_COMMON"; do
     PROTECTED_DIR="$(canonical_path "$directory")"
-    case "$OUTPUT_DIR/" in
-      "$PROTECTED_DIR/"*)
+    ancestor="$OUTPUT_DIR"
+    while :; do
+      if [[ "$ancestor" == "$PROTECTED_DIR" || "$ancestor" -ef "$PROTECTED_DIR" ]]; then
         echo "error: staging directory must be outside source, install and build output paths: $OUTPUT_DIR" >&2
         exit 1
-        ;;
-    esac
+      fi
+      [ "$ancestor" != / ] || break
+      ancestor="${ancestor%/*}"
+      ancestor="${ancestor:-/}"
+    done
   done
   if [ -e "$OUTPUT_DIR" ] || [ -L "$OUTPUT_DIR" ]; then
     echo "error: staging destination already exists: $OUTPUT_DIR" >&2
@@ -234,14 +244,11 @@ if [ -z "${OPENCODE_TAG_REMOTE-}" ] && ! git -C "$SRC" remote get-url github >/d
   OPENCODE_TAG_REMOTE=upstream
 fi
 TAG_REMOTE="${OPENCODE_TAG_REMOTE:-github}"
-UPSTREAM_REF="${OPENCODE_UPSTREAM_REF:-$TAG_REMOTE/v1}"
-[ "$V2" = 0 ] || UPSTREAM_REF="${OPENCODE_UPSTREAM_REF:-$TAG_REMOTE/dev}"
 LOCKFILE="$SRC/bun.lock"
 LOCKFILE_BACKUP=""
 V2_SCRATCH=""
 RETRY_CAP_MARKER=OPENCODE_RETRY_MAX_HEADER_DELAY_MS
 RETRY_CAP_APPLIED=""
-STAGE_DIR=""
 BUILD_SCRATCH=""
 PATCH_INPUT=""
 
@@ -300,8 +307,9 @@ finish_native() {
 finish_staging() {
   local status=$?
   trap '' HUP INT TERM
-  if [ -n "$STAGE_DIR" ]; then rm -rf -- "$STAGE_DIR" || status=1; fi
-  if [ -n "$BUILD_SCRATCH" ]; then rm -rf -- "$BUILD_SCRATCH" || status=1; fi
+  if [ -n "$BUILD_SCRATCH" ]; then
+    python3 -I "$SCRATCH_HELPER" finish "$BUILD_SCRATCH" "$SCRATCH_LEASE_FD" || status=1
+  fi
   exit "$status"
 }
 
@@ -363,7 +371,19 @@ fetch_version_tags() {
 detect_version() {
   (
     cd "$SRC"
-    fetch_version_tags
+    local upstream_ref="$UPSTREAM_REF"
+    if [ "$BUILD_ONLY" = 1 ] && [ -z "${OPENCODE_UPSTREAM_REF-}" ]; then
+      upstream_ref=""
+      # An optional refspec fetches tags even without v1. Only the exact branch
+      # fetched into this fresh namespace counts, regardless of copied refs or refspecs.
+      if [ -n "$STAMP_URL" ] \
+        && git fetch --tags --refmap= -- "$TAG_REMOTE" 'refs/heads/v1*:refs/vibeterm/stamp/v1*' >&2 \
+        && git show-ref --verify --quiet refs/vibeterm/stamp/v1; then
+        upstream_ref=refs/vibeterm/stamp/v1
+      fi
+    elif [ "$BUILD_ONLY" = 0 ] || [ -n "$STAMP_URL" ]; then
+      fetch_version_tags
+    fi
 
     local tag
     local version
@@ -374,6 +394,12 @@ detect_version() {
           return 0
         fi
       done < <(git describe --tags --exact-match --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD 2>/dev/null || true)
+    fi
+
+    if [ -z "$upstream_ref" ]; then
+      echo "error: could not verify refs/heads/v1 on staging remote '$TAG_REMOTE'" >&2
+      echo "       set OPENCODE_VERSION, set OPENCODE_UPSTREAM_REF to a known v1 baseline, or use OPENCODE_TAG_REMOTE to select an upstream remote that advertises v1" >&2
+      return 1
     fi
 
     # Upstream cuts each release as a single "release: vX.Y.Z" commit on
@@ -395,7 +421,7 @@ detect_version() {
     fi
 
     local upstream
-    if ! upstream="$(git merge-base HEAD "$UPSTREAM_REF")"; then
+    if ! upstream="$(git merge-base HEAD "$upstream_ref")"; then
       echo "error: HEAD shares no history with $UPSTREAM_REF in $SRC" >&2
       return 1
     fi
@@ -413,9 +439,25 @@ if [ "$BUILD_ONLY" = 1 ]; then
   trap 'exit 143' TERM
   SOURCE_DIR="$SRC"
   SOURCE_COMMIT="$(git -C "$SOURCE_DIR" rev-parse --verify 'HEAD^{commit}')"
-  BUILD_SCRATCH="$(mktemp -d "$OUTPUT_PARENT/.opencode-build.XXXXXX")"
+  SCRATCH_HELPER="$WRAPPER_SRC/.vibeterm/build-stage-scratch.py"
+  SCRATCH_LEASE_FD=""
+  for fd in {19..63}; do
+    if ! { true <&"$fd"; } 2>/dev/null; then
+      SCRATCH_LEASE_FD="$fd"
+      break
+    fi
+  done
+  if [ -z "$SCRATCH_LEASE_FD" ]; then
+    echo "error: no free descriptor for the staging scratch lease" >&2
+    exit 1
+  fi
+  RESERVED_SCRATCH="$(python3 -I "$SCRATCH_HELPER" allocate "$OUTPUT_DIR")"
+  eval 'exec '"$SCRATCH_LEASE_FD"'<"$RESERVED_SCRATCH.lease"'
+  python3 -I "$SCRATCH_HELPER" hold "$RESERVED_SCRATCH" "$SCRATCH_LEASE_FD"
+  BUILD_SCRATCH="$RESERVED_SCRATCH"
   SRC="$BUILD_SCRATCH/source"
   git init -q --template= --object-format="$(git -C "$SOURCE_DIR" rev-parse --show-object-format)" "$SRC"
+  git -C "$SRC" config maintenance.auto false
   # Read the pinned objects without sharing an index, refs, config or worktree registration.
   printf '%s\n' "$GIT_COMMON/objects" > "$SRC/.git/objects/info/alternates"
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$SRC" checkout --quiet --detach "$SOURCE_COMMIT"
@@ -435,16 +477,19 @@ if [ "$BUILD_ONLY" = 1 ]; then
       STAMP_REMOTE="$(git -C "$SOURCE_DIR" config --get "branch.$STAMP_BRANCH.remote" || printf origin)"
       TAG_REMOTE="$STAMP_REMOTE"
     fi
-    STAMP_URL="$(git -C "$SOURCE_DIR" remote get-url "$STAMP_REMOTE")"
-    git -C "$SRC" config "remote.$STAMP_REMOTE.url" "$STAMP_URL"
-    while IFS= read -r refspec; do
-      git -C "$SRC" config --add "remote.$STAMP_REMOTE.fetch" "$refspec"
-    done < <(git -C "$SOURCE_DIR" config --get-all "remote.$STAMP_REMOTE.fetch")
+    if STAMP_URL="$(git -C "$SOURCE_DIR" remote get-url "$STAMP_REMOTE" 2>/dev/null)"; then
+      git -C "$SRC" config "remote.$STAMP_REMOTE.url" "$STAMP_URL"
+      while IFS= read -r refspec; do
+        git -C "$SRC" config --add "remote.$STAMP_REMOTE.fetch" "$refspec"
+      done < <(git -C "$SOURCE_DIR" config --get-all "remote.$STAMP_REMOTE.fetch")
+    fi
   fi
   export OPENCODE_SRC="$SRC" BUN_INSTALL_CACHE_DIR="$BUILD_SCRATCH/bun-cache"
 elif [ "$PRINT_VERSION" = 0 ]; then
   lock_checkout
 fi
+UPSTREAM_REF="${OPENCODE_UPSTREAM_REF:-$TAG_REMOTE/v1}"
+[ "$V2" = 0 ] || UPSTREAM_REF="${OPENCODE_UPSTREAM_REF:-$TAG_REMOTE/dev}"
 VERSION="${OPENCODE_VERSION:-$(detect_version)}"
 
 if [ "$PRINT_VERSION" = 1 ]; then
@@ -550,17 +595,12 @@ echo "Building opencode @ $VERSION from $SRC ..."
 if [ "$V2" = 1 ]; then
   (cd "$SRC" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun install --frozen-lockfile)
   (cd "$SRC/packages/cli" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun ./script/build.ts --single)
+elif [ "$BUILD_ONLY" = 1 ]; then
+  (cd "$SRC" && exec bun install --frozen-lockfile)
+  (cd "$SRC/packages/opencode" && OPENCODE_RELEASE="" OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown \
+    exec bun ./script/build.ts "--target=$TARGET")
 else
-  if [ "$BUILD_ONLY" = 1 ]; then (cd "$SRC" && bun install --frozen-lockfile); fi
-  (
-    cd "$SRC/packages/opencode"
-    BUILD_TARGET=--single
-    if [ "$BUILD_ONLY" = 1 ]; then
-      BUILD_TARGET="--target=$TARGET"
-      export OPENCODE_RELEASE=""
-    fi
-    OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown bun ./script/build.ts "$BUILD_TARGET"
-  )
+  (cd "$SRC/packages/opencode" && OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown bun ./script/build.ts --single)
 fi
 
 shopt -s nullglob
@@ -581,19 +621,18 @@ if [ "$BUILD_ONLY" = 1 ]; then
     exit 1
   fi
   retry_cap_gate || exit 1
-  STAGE_DIR="$(mktemp -d "$OUTPUT_PARENT/.opencode-stage.XXXXXX")"
+  STAGE_DIR="$BUILD_SCRATCH/output"
+  mkdir -m 700 -- "$STAGE_DIR"
   cp "$BUILT" "$STAGE_DIR/opencode"
   chmod u+x "$STAGE_DIR/opencode"
-  rm -rf -- "$SRC" "$BUN_INSTALL_CACHE_DIR"
+  python3 -I "$SCRATCH_HELPER" prune "$BUILD_SCRATCH" "$SCRATCH_LEASE_FD"
   if [ -n "$PATCH_INPUT" ] && ! cmp -s -- "$PATCH_INPUT" "$BUILD_SCRATCH/retry-cap.patch"; then
     echo "error: retry-header cap patch changed during the build: $PATCH_INPUT" >&2
     exit 1
   fi
-  rm -rf -- "$BUILD_SCRATCH"
-  BUILD_SCRATCH=""
+  rm -f -- "$BUILD_SCRATCH/retry-cap.patch"
   trap '' HUP INT TERM
   publish_stage
-  STAGE_DIR=""
   printf 'Staged %s for %s: %s\n' "$VERSION" "$TARGET" "$OUTPUT_DIR/opencode"
   exit 0
 fi
