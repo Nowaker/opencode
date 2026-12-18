@@ -116,6 +116,10 @@ quoting the user:
   [tui.json over remembered toggles](./2026-10-12-tui-config-toggle-precedence.md): `sidebar.order` set in tui.json decides; a drag lasts until exit and toasts once; **Reset sidebar order** drops it.
   Evidence: `267cb17a0e`; branch `tui-sidebar-drag` `93af7f8caf`.
 
+- 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](../sessions/2026-12-17-tui-copy-fidelity.md) -
+  [copy fidelity and drag from any cell](./2026-12-17-tui-copy-fidelity.md): section names and arrows are selectable again so a selection dragged across them copies them (`headingText` refuses to start a selection there); the `wrap` box calls `preventDefault` on a header press, which keeps the reorder drag now that the renderer starts selections from blank cells.
+  Evidence: `d5fc6a33ff`, `0fdb726376`; `sidebar-sections.test.tsx`.
+
 ## Current maintenance notes
 
 - Drop the fork commits once #53201 / #53217 (or equivalents) land upstream.

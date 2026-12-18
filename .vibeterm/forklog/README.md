@@ -36,6 +36,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
 - [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
+- [Copied TUI text matches the screen, and a drag selects from any cell](./features/2026-12-17-tui-copy-fidelity.md)
 - [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)
 - [Plugin and config package installs skip npm's audit](./features/2026-12-17-npm-install-no-audit.md)
 - [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
