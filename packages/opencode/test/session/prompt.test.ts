@@ -4508,6 +4508,52 @@ it.instance(
   30_000,
 )
 
+it.instance(
+  "with queued_prompts turn_end, a held prompt a mid-turn compaction summarizes can no longer be unqueued",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), queued_prompts: "turn_end" as const }))
+      const first = yield* Deferred.make<void>()
+      const second = yield* Deferred.make<void>()
+      const summarizing = yield* Deferred.make<void>()
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const compaction = yield* SessionCompaction.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(first)))
+      yield* llm.push(reply().tool("first", { value: "b" }).wait(deferredAsPromise(second)))
+      yield* llm.hold("summary of the work", deferredAsPromise(summarizing))
+      yield* llm.text("after compaction")
+      yield* llm.text("answer to the held prompt")
+
+      const turn = yield* prompt
+        .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+        .pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      const queuedID = MessageID.ascending()
+      const queued = yield* prompt.prompt(queuedPrompt(chat.id, queuedID, "queued words")).pipe(Effect.forkChild)
+      yield* stored(chat.id, queuedID)
+      yield* Deferred.succeed(first, void 0)
+      yield* llm.wait(2)
+      yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      const compact = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+      yield* Deferred.succeed(second, void 0)
+      yield* llm.wait(3)
+      expect(yield* sentToModel("queued words")).toBe(1)
+
+      const exit = yield* prompt.unqueue({ sessionID: chat.id, messageID: queuedID }).pipe(Effect.exit)
+      expect(unqueueReason(exit)).toBe("started")
+
+      yield* Deferred.succeed(summarizing, void 0)
+      yield* Fiber.await(turn)
+      yield* Fiber.await(compact)
+      yield* Fiber.await(queued)
+      expect((yield* sessions.messages({ sessionID: chat.id })).some((msg) => msg.info.id === queuedID)).toBe(true)
+    }),
+  { git: true },
+  30_000,
+)
+
 describe("busy stage", () => {
   const stageOf = (sessionID: SessionID, last: string) =>
     pollWithTimeout(

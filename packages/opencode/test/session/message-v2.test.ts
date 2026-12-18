@@ -2001,3 +2001,51 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks[0]).toMatchObject({ type: "subtask", prompt: "inspect" })
   })
 })
+
+describe("session.message-v2.answered", () => {
+  const at = <T extends SessionV1.Info>(info: T, created: number): SessionV1.WithParts => ({
+    info: { ...info, time: { ...info.time, created } },
+    parts: [],
+  })
+
+  test("a prompt held behind an older prompt's turn is unanswered even though it is older than that turn's steps", () => {
+    const history = [
+      at(userInfo("msg_running"), 1),
+      at(userInfo("msg_held"), 2),
+      at(assistantInfo("msg_step1", "msg_running"), 3),
+      at(assistantInfo("msg_step2", "msg_running"), 4),
+    ]
+    expect(MessageV2.answered(history, "msg_held")).toBe(false)
+    expect(MessageV2.answered(history, "msg_running")).toBe(true)
+  })
+
+  test("a prompt read together with a newer one is answered", () => {
+    const history = [
+      at(userInfo("msg_older"), 1),
+      at(userInfo("msg_newer"), 2),
+      at(assistantInfo("msg_reply", "msg_newer"), 3),
+    ]
+    expect(MessageV2.answered(history, "msg_older")).toBe(true)
+  })
+
+  test("a prompt compacted out of the history is answered", () => {
+    expect(MessageV2.answered([at(userInfo("msg_other"), 1)], "msg_gone")).toBe(true)
+  })
+
+  test("a summary answers every prompt stored before it, though its parent is the older compaction marker", () => {
+    const summary = { ...assistantInfo("msg_summary", "msg_marker"), summary: true } as SessionV1.Assistant
+    const history = [
+      at(userInfo("msg_marker"), 1),
+      at(userInfo("msg_summarized"), 2),
+      at(summary, 3),
+      at(userInfo("msg_after"), 4),
+    ]
+    expect(MessageV2.answered(history, "msg_summarized")).toBe(true)
+    expect(MessageV2.answered(history, "msg_after")).toBe(false)
+  })
+
+  test("a reply whose parent is outside the history answers everything older than itself", () => {
+    const history = [at(userInfo("msg_prompt"), 1), at(assistantInfo("msg_reply", "msg_compacted"), 2)]
+    expect(MessageV2.answered(history, "msg_prompt")).toBe(true)
+  })
+})

@@ -1539,20 +1539,30 @@ const layer = Layer.effect(
       readonly committed: Deferred.Deferred<boolean>
     }
     type Run = {
-      readonly started: number
       readonly seen: Set<MessageID>
       readonly withdrawn: Set<MessageID>
       resume?: PendingResume
       drained?: boolean
     }
     const runs = new Map<SessionID, Run>()
+    // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
+    // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
+    // for that reason (it holds only IDs a person unqueued).
+    const withdrawals = new Map<SessionID, Set<MessageID>>()
+    const withdrawn = (sessionID: SessionID) => {
+      const known = withdrawals.get(sessionID)
+      if (known) return known
+      const fresh = new Set<MessageID>()
+      withdrawals.set(sessionID, fresh)
+      return fresh
+    }
 
     const tracked = (
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { started: Date.now(), seen: new Set(), withdrawn: new Set() }
+        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
         return work(run).pipe(
           Effect.ensuring(
@@ -1572,16 +1582,26 @@ const layer = Layer.effect(
       messageID: MessageID
     }) {
       const message = yield* MessageV2.get(input).pipe(Effect.provideService(Database.Service, database))
-      const run = runs.get(input.sessionID)
-      if (
-        !run || message.info.role !== "user" || message.info.time.created < run.started ||
-        message.parts.some(ApprovedActionReceiptPart.ownsPart)
-      )
+      if (message.info.role !== "user" || message.parts.some(ApprovedActionReceiptPart.ownsPart))
         return yield* new NotQueuedError({ ...input, reason: "idle" })
-      if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
-      run.withdrawn.add(input.messageID)
-      yield* sessions.removeMessage(input)
-      return message
+      // The history read yields. The run it is checked against must be the one that was running before the read,
+      // or a reply a run wrote and ended with could be missing from it while the next run has not read the prompt
+      // yet. A run that changed meanwhile means reading again.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const run = runs.get(input.sessionID)
+        if (!run) return yield* new NotQueuedError({ ...input, reason: "idle" })
+        const history = yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.orDie,
+        )
+        if (runs.get(input.sessionID) !== run) continue
+        if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
+        if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
+        run.withdrawn.add(input.messageID)
+        yield* sessions.removeMessage(input)
+        return message
+      }
+      return yield* new NotQueuedError({ ...input, reason: "started" })
     })
 
     // Starts the turn a waking prompt would have started, over the messages already stored. Nothing is written
@@ -2606,6 +2626,10 @@ const layer = Layer.effect(
 
           const turn = turnAt(msgs)
           const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
+          // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
+          // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
+          // the summary already holds.
+          if (tasks.at(-1)?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
