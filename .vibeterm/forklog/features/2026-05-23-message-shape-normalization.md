@@ -53,6 +53,8 @@ TBD - no surviving original prompt found. The recovered session title is:
 
 ## Timeline
 
+- 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - history reads select keys first and consult the info and part caches before reading any JSON (`createPartCache().cached`); [feature record](./2026-12-17-history-read-cost.md).
+
 - 2026-10-06 [`ses_eeda1d251ffel81U5Y42j4kb33`](../sessions/fork-audit.md) -
   add production hydration/cache regression proof and identify rejected-summary
   cache poisoning. Fix, tests and limitations are in the linked inventory.

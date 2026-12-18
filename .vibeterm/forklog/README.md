@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
+- [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
 - [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)
 - [Plugin and config package installs skip npm's audit](./features/2026-12-17-npm-install-no-audit.md)
 - [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
@@ -188,6 +189,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Session records
 
 - [2026-12-18 GPT primary-agent enforcement](./sessions/2026-12-18-gpt-primary-agent.md)
+- [2026-12-17 history reads re-parsed every message's diff JSON](./sessions/2026-12-17-history-read-cost.md) - OMO's `GET /session/:ses/message` polling and each turn's history scan re-ran the `summary.diffs` projection and re-read every part on each page; `cf6e8e698a` reads keys first and JSON only for cache misses, revert cleanup reads only the reverted tail, and the turn summary's reply query is bounded by the prompt's time; a repeat 512-message page of the 16k-message session: 27 ms and 6.2 MB -> 2 ms and 0.1 MB.
 - [2026-12-17 the live stage of a busy session](./sessions/2026-12-17-busy-stages.md) - `806dec6687` opens a nested span for every logical piece of work, carries the stage on `session.status`, shows it beside the TUI spinner, serves `/global/busy` and writes a per-process busy-state file that opencode-tools `64cef96` reads into the stuck detector and `[info]`; vt-843 on the mini.
 - [2026-12-17 unpause held m4max's shared write lock for up to 78 s](./sessions/2026-12-17-unpause-write-lock.md) - one transaction walked every subagent's inherited pause and, for a composer selection, read the whole history; `e013116e27` clears only the root under the lock, releases children one short transaction each and reads history before the lock; largest transaction 569 -> at most 80 statements in the regression fixture; not installed.
 - [2026-12-17 managed Meridian data-route trust](./sessions/2026-12-17-meridian-route-trust.md) - exact Claude-to-GPT replay and Opus return through the managed proxy, while keeping the management address separate.

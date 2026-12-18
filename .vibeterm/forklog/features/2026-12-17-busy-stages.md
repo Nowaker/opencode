@@ -66,6 +66,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 1 (live stage): registry, instrumentation, status field, TUI line, `/global/busy`, state file; opencode-tools stuck-detector evidence.
 - 2026-12-17 [`ses_d796085acffep5eLopLOaiGt75`](../sessions/2026-12-17-busy-stages.md) - slice 2 (finished-span log, `vibeterm-busy`), 2b (sub-spans, plugin caller tag), blocking attribution, slice 3 (collector aggregates, dashboard Busy page).
+- 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - `SlowStatement.observe(observer, minimumMs)`; `history.page`/`history.scan` details add `(N read X MB)` for the rows whose JSON was read (Vibeterm groups these spans with an empty key, so aggregates are unchanged).
 
 ## Current maintenance notes
 
