@@ -239,7 +239,8 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   if (!pinned && turnEnd) return answerAfterTurn(holdForTurnEnd(msgs))
 
   const last = MessageV2.latest(msgs).assistant
-  const parent = last && msgs.find((msg) => msg.info.id === last.parentID)?.info
+  const parentMsg = last && msgs.find((msg) => msg.info.id === last.parentID)
+  const parent = parentMsg?.info
   const step = last && msgs.find((msg) => msg.info.id === last.id)
   const active = !pinned && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
   const oldestAfter = (
@@ -259,8 +260,16 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   // one, else the newest already answered. Its sender stamped whatever profile it saw when it queued it
   // (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-17: after an abort, notices stamped with an earlier GPT agent ran ahead of
   // three Opus prompts the person had typed since, and later ones reopened GPT turns after those were answered).
+  // A turn that machine input opened keeps that profile for every later step of its tool chain; the opening input's
+  // own stamp would switch it back mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0, then GPT).
   const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
-  const governing = !active && !pinned ? steer ?? newestUser(msgs, (msg) => !isMachineInput(msg)) : undefined
+  const governing = pinned
+    ? undefined
+    : active
+      ? parentMsg && isMachineInput(parentMsg)
+        ? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0)
+        : undefined
+      : steer ?? newestUser(msgs, (msg) => !isMachineInput(msg))
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
   const profile = governing ?? first
   const cutoff = !pinned && first?.role === "user" && profile?.role === "user"
@@ -273,7 +282,9 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
         return !cutoff || compareMessageTime(msg.info, cutoff) < 0
       })
     : msgs
-  const answered = governing ? adoptProfile(kept, governing, parent) : kept
+  const answered = governing
+    ? adoptProfile(kept, governing, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
+    : kept
   return !active && last ? answerAfterTurn(answered) : answered
 }
 
@@ -306,11 +317,15 @@ function isMachineInput(msg: SessionV1.WithParts) {
 
 // The turn reads its agent and model from its newest input, so queued machine input answered with other input is
 // projected onto that input's profile. Only what the loop reads changes; stored rows keep their own stamp.
-function adoptProfile(msgs: SessionV1.WithParts[], steer: SessionV1.User, after: SessionV1.Info | undefined) {
+function adoptProfile(
+  msgs: SessionV1.WithParts[],
+  steer: SessionV1.User,
+  answered: (info: SessionV1.Info) => boolean,
+) {
   return msgs.map((msg) => {
     const info = msg.info
     if (info.role !== "user" || sameProfile(info, steer) || !isMachineInput(msg)) return msg
-    if (MessageV2.isNotice(msg) || isLoopTask(msg) || (after && compareMessageTime(info, after) <= 0)) return msg
+    if (MessageV2.isNotice(msg) || isLoopTask(msg) || answered(info)) return msg
     return { ...msg, info: { ...info, agent: steer.agent, model: steer.model } }
   })
 }

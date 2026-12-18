@@ -800,14 +800,17 @@ it.instance("machine input queued after a person's answered prompt keeps that pr
       text: "bash notice",
       metadata: { vibeterm: { schema: 1, provenance: { modelText: "bash notice" } } },
     }])
+    yield* llm.tool("first", { value: "first" })
     yield* llm.text("second answer")
 
     const result = yield* prompt.loop({ sessionID: chat.id })
 
-    expect(yield* llm.hits).toHaveLength(2)
+    expect(yield* llm.hits).toHaveLength(3)
     const body = JSON.stringify((yield* llm.hits)[1]?.body)
     for (const text of ["omo notice", "bash notice"]) expect(body).toContain(text)
     expect(result.info.role === "assistant" && result.info.agent).toBe("build")
+    const stored = yield* sessions.messages({ sessionID: chat.id })
+    expect(stored.flatMap(({ info }) => info.role === "assistant" ? [info.agent] : [])).toEqual(["build", "build", "build"])
   }),
 )
 
