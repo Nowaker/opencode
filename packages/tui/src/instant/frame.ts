@@ -4,6 +4,7 @@ import { TuiLayout } from "../layout"
 import { logo } from "../logo"
 import { abbreviateHome } from "../runtime"
 import { InstantEditor } from "./editor"
+import { optionsSummary, showsOptionsSummary } from "../component/prompt/prompt-options"
 import type { InstantCache } from "./cache"
 import type { InstantConfig } from "./config"
 
@@ -35,6 +36,8 @@ export type Input = {
   // Whether the home screen shows a tip (TuiLayout.homeTipsShown); shown when unset.
   tips?: boolean
   shortcuts: { agents: string; commands: string }
+  // The prompt_options key, shown in the advanced options summary.
+  optionsKey: string
   cwd: string
   home: string
   version: string
@@ -117,7 +120,7 @@ function promptGeometry(input: Input, promptWidth: number, space: number) {
   const textWidth = promptWidth - P.borderWidth - 2 * P.paddingX
   const lines = InstantEditor.layout(input.editor.text, textWidth)
   const status = statusRow(input, promptWidth)
-  const chrome = TuiLayout.promptChromeRows(status.rows)
+  const chrome = TuiLayout.promptChromeRows(status.rows, optionsRows(input))
   const rows = TuiLayout.promptRows({
     min: (input.session ? undefined : input.config.homePromptMinHeight) ?? input.config.promptMinHeight,
     max: (input.session ? undefined : input.config.homePromptMaxHeight) ?? input.config.promptMaxHeight,
@@ -142,7 +145,8 @@ export function layout(input: Input) {
   const promptWidth = Math.min(inner, TuiLayout.homePromptMaxWidth(input.config.promptMaxWidth, input.width))
   const promptX = Math.round(H.paddingX + (inner - promptWidth) / 2)
   const logoShown =
-    input.config.homeLogo !== false && TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0 })
+    input.config.homeLogo !== false &&
+    TuiLayout.homeLogoFits({ height: homeHeight, logo: logo.left.length, notice: 0, optionsRows: optionsRows(input) })
   const logoHeight = logoShown ? logo.left.length : 0
   const geometry = promptGeometry(
     input,
@@ -265,7 +269,9 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   const contentX = prompt.x + P.borderWidth
   const contentWidth = prompt.width - P.borderWidth
   const metaY = prompt.y + P.paddingTop + prompt.textRows + P.metaPaddingTop
-  for (let y = prompt.y; y <= metaY; y++) {
+  const summaryRows = optionsRows(input)
+  const optionsY = metaY + summaryRows
+  for (let y = prompt.y; y <= optionsY; y++) {
     c.put(prompt.x, y, "┃", { fg: border })
     c.fill(contentX, y, contentWidth, element)
   }
@@ -309,7 +315,18 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
-  const bottomY = metaY + 1
+  // Nothing has been chosen before the TUI loads, so the summary names no option. Clipped at the prompt's
+  // right padding, as the TUI's row is.
+  if (summaryRows > 0) {
+    const optionsRoom = Math.max(0, contentX + contentWidth - P.paddingX - prompt.textX)
+    const summary = optionsSummary([], input.optionsKey)
+    const optionsLabel = summary.lead.slice(0, optionsRoom)
+    const optionsHint = summary.hint.slice(0, optionsRoom - optionsLabel.length)
+    const optionsEnd = c.put(prompt.textX, optionsY, optionsLabel, { fg: text, bg: element })
+    c.target(prompt.textX, optionsY, c.put(optionsEnd, optionsY, optionsHint, { fg: muted, bg: element }), "prompt.options")
+  }
+
+  const bottomY = optionsY + 1
   c.put(prompt.x, bottomY, element ? "╹" : " ", { fg: border })
   for (let x = contentX; x < contentX + contentWidth; x++) c.put(x, bottomY, element ? "▀" : " ", { fg: element })
 
@@ -518,4 +535,8 @@ export function spinnerFrame(output: Output, frame: number) {
   return (
     output.spinner.map((at) => `\x1b[${at.y + 1};${at.x + 1}H${at.style}${spinnerGlyph(frame)}`).join("") + "\x1b[0m"
   )
+}
+
+function optionsRows(input: Input) {
+  return TuiLayout.optionsSummaryRows(showsOptionsSummary(input.config.optionsSummary, []))
 }

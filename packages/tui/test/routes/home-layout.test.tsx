@@ -19,8 +19,9 @@ function measure(frame: string) {
     rows,
     logo: logo === -1 ? undefined : logo - 1,
     prompt: bars[0],
-    // The bar runs down the padding, the text, the padding and the agent/model row.
-    textRows: bars.length - 3,
+    // The bar runs down the padding, the text, the padding, the agent/model row and, when shown, the
+    // advanced options summary.
+    textRows: bars.length - 3 - (rows.some((row) => row.includes("▸ Advanced")) ? 1 : 0),
     // The frame's bottom edge spans the prompt's width.
     width: (() => {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
@@ -68,6 +69,7 @@ function instantInput(options: Options): InstantFrame.Input {
     homeLogo: config.home?.logo,
     homeTips: config.home?.tips,
     homePromptPosition: config.home?.prompt_position,
+    optionsSummary: config.prompt?.options_summary,
   }
   return {
     width: options.width,
@@ -76,6 +78,7 @@ function instantInput(options: Options): InstantFrame.Input {
     entry: { branch: "main", at: 0 },
     tips: config.home?.tips,
     shortcuts: { agents: "tab", commands: "ctrl+p" },
+    optionsKey: "ctrl+o",
     cwd: directory,
     home: "/nonexistent",
     version: "local",
@@ -216,10 +219,19 @@ describe("home screen layout", () => {
     expect(empty.textRows).toBe(4)
   }, 60_000)
 
+  test("prompt.options_summary always gives the summary a row of its own, the TUI and the instant screen alike", async () => {
+    const tall = (summary: "always" | "changed") =>
+      home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999, options_summary: summary } } })
+    const shown = await tall("always")
+    expect(shown.rows.some((row) => row.includes("▸ Advanced options (ctrl+o)"))).toBe(true)
+    expect(shown.textRows).toBe((await tall("changed")).textRows - 1)
+  }, 30_000)
+
   const cases: Options[] = [
     { width: 100, height: 30, config: { home: { tips: false } } },
     { width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999 }, home: { tips: false } } },
     { width: 60, height: 16, lines: 20, config: { home: { tips: false } } },
+    { width: 100, height: 30, lines: 40, config: { prompt: { options_summary: "always" }, home: { tips: false } } },
     {
       width: 120,
       height: 50,

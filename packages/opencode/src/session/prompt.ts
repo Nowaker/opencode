@@ -489,7 +489,6 @@ const layer = Layer.effect(
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const provider = yield* Provider.Service
-    const inspectSwitch = (sessionID: SessionID) => AutoSwitch.inspect(sessions, sessionID)
     const processor = yield* SessionProcessor.Service
     const compaction = yield* SessionCompaction.Service
     const plugin = yield* Plugin.Service
@@ -1130,6 +1129,7 @@ const layer = Layer.effect(
         },
         system: input.system,
         format: input.format,
+        ...(input.promptOptions === undefined ? {} : { promptOptions: input.promptOptions }),
       }
 
       yield* Effect.addFinalizer(() => instruction.clear(info.id))
@@ -2845,7 +2845,8 @@ const layer = Layer.effect(
             agent: yield* effectivePrimaryAgent(lastUser),
             variant: lastUser.model.variant ?? null,
           }
-          let switchState = yield* inspectSwitch(sessionID)
+          const inspectSwitch = () => AutoSwitch.inspect(sessions, sessionID, lastUser.promptOptions)
+          let switchState = yield* inspectSwitch()
           let episode = switchState?.episode
           const plannedAlternate = !!switchState?.policy?.enabled && AutoSwitch.same(switchState.source, preferredRoute) &&
             switchState.policy.alternates.some((route) => AutoSwitch.eligiblePair(preferredRoute, route))
@@ -3391,7 +3392,7 @@ const layer = Layer.effect(
             preferredReturn: !!returning,
             beforeDispatch: returning ? () => Effect.gen(function* () {
               if (!(yield* latestInputIsCurrent())) return false
-              const fresh = yield* inspectSwitch(sessionID)
+              const fresh = yield* inspectSwitch()
               if (!fresh?.policy?.enabled || !AutoSwitch.returnEnabled(fresh) ||
                 fresh.revision !== returning.revision || fresh.policy.policyRevision !== returning.policyRevision ||
                 (returning.preservationRevision !== undefined &&
@@ -3417,7 +3418,7 @@ const layer = Layer.effect(
                       }))
                     )
                       return false
-                    const fresh = yield* inspectSwitch(sessionID)
+                    const fresh = yield* inspectSwitch()
                     if (
                       fresh?.revision !== switchState?.revision ||
                       fresh?.policy?.policyRevision !== switchState?.policy?.policyRevision
@@ -3435,16 +3436,16 @@ const layer = Layer.effect(
             continue
           }
           if (returning) {
-            switchState = yield* inspectSwitch(sessionID)
+            switchState = yield* inspectSwitch()
             episode = switchState?.episode
             sticky = undefined
           }
-          if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky)
+          if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky, lastUser.promptOptions)
           if (outcome === "blocked") {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "route-ineligible")
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
             if (sticky && (yield* latestInputIsCurrent())) {
-              const current = yield* inspectSwitch(sessionID)
+              const current = yield* inspectSwitch()
               if (
                 current?.revision !== switchState?.revision ||
                 current?.policy?.policyRevision !== switchState?.policy?.policyRevision
@@ -3584,7 +3585,7 @@ const layer = Layer.effect(
                           }))
                         )
                           return false
-                        const current = yield* inspectSwitch(sessionID)
+                        const current = yield* inspectSwitch()
                         if (
                           !current ||
                           current.revision !== switchState.revision ||
@@ -3618,6 +3619,7 @@ const layer = Layer.effect(
                       sessions,
                       claim,
                       !!attempt.handle.refusal || !!attempt.handle.message.error,
+                      lastUser.promptOptions,
                     )
                     if (attempt.handle.refusal) {
                       yield* park({
@@ -3682,7 +3684,12 @@ const layer = Layer.effect(
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
     const result = yield* lastAssistant(sessionID)
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
-          const finished = yield* inspectSwitch(sessionID)
+          const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.option,
+          )
+          const info = Option.getOrUndefined(parent)?.info
+          const finished = yield* AutoSwitch.inspect(sessions, sessionID, info?.role === "user" ? info.promptOptions : undefined)
           if (finished?.episode?.state === "active") {
             if (finished.episode.returnCooldown && finished.episode.turnID !== result.info.parentID &&
               finished.episode.target.providerID === result.info.providerID && finished.episode.target.modelID === result.info.modelID) {
@@ -4121,6 +4128,7 @@ export const PromptInput = Schema.Struct({
       "@deprecated tools and permissions have been merged, you can set permissions on the session itself now",
   }),
   format: Schema.optional(SessionV1.Format),
+  promptOptions: Schema.optionalKey(SessionV1.PromptOptions),
   promptOrigin: Schema.optionalKey(SessionV1.PromptOrigin).pipe(
     Schema.catchDecoding(() => Effect.succeed(Option.none())),
   ),

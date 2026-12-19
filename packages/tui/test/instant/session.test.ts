@@ -112,6 +112,17 @@ describe("instant session", () => {
     expect(session.action).toBe("session.rename")
   })
 
+  test("prompt.options_summary always paints the advanced options summary, and a click on it opens the options", () => {
+    const init = create().init
+    const always = InstantSession.create({ ...init, config: { ...init.config, optionsSummary: "always" } })
+    const frame = always.compute(120, 40)
+    const target = frame.targets.find((item) => item.command === "prompt.options")!
+    const row = frame.grid[target.y].map((cell) => cell.ch).join("")
+    expect(row).toContain("▸ Advanced options (ctrl+o)")
+    always.input(bytes(`\x1b[<0;${target.x + 1};${target.y + 1}M\x1b[<0;${target.x + 1};${target.y + 1}m`))
+    expect(always.action).toBe("prompt.options")
+  })
+
   test("a press dragged off its cell queues nothing", () => {
     const session = create()
     const model = session.compute(120, 40).targets.find((target) => target.command === "model.list")!

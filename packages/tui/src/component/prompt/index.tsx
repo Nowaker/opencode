@@ -16,8 +16,11 @@ import type {
   TuiComposerAdmissionRequest,
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
+  TuiPromptOptions,
+  TuiSessionOptionRow,
+  TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match } from "solid-js"
+import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -77,6 +80,7 @@ import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
 import { DialogWorkspaceUnavailable } from "../dialog-workspace-unavailable"
 import { DialogSessionArchived } from "../dialog-session-archived"
+import { DialogAdvancedOptions } from "../dialog-prompt-options"
 import { DialogCybersecSession } from "../dialog-cybersec"
 import { cybersecUsage, parseCybersecCommand, saveCybersec, type CybersecCommand } from "../cybersec-preservation"
 import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archive"
@@ -88,6 +92,17 @@ import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
+import {
+  DefaultPromptPriority,
+  changedPromptOptions,
+  changedSessionOptions,
+  optionsSummary,
+  promptOptionsRequest,
+  readPromptOptions,
+  showsOptionsSummary,
+  withEngineSessionRows,
+} from "./prompt-options"
+import { usePluginRuntime } from "../../plugin/runtime"
 import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
@@ -101,6 +116,8 @@ import { copyText, onClick } from "../../ui/click"
 import { usePromptRef } from "../../context/prompt"
 import { codePoints, createComposerTyping, type TypingBuffer } from "./typing"
 import "./textarea"
+import type { PromptTextareaRenderable } from "./textarea"
+import { DEFAULT_INDENT_WIDTH } from "../../util/markdown-continuation"
 import { discardLine } from "../../util/line-discard"
 import { isClick } from "../../ui/click"
 
@@ -147,12 +164,13 @@ export type PromptRef = {
     readonly ready: boolean
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }): void
+    presetPromptOptions?(take: TakePromptOptions): void
     caret?(): TuiComposerCaret
     place?(caret: TuiComposerCaret): void
   }
   focused: boolean
-  current: PromptInfo
-  set(prompt: PromptInfo): void
+  current: PromptInfo & { promptOptions?: TuiPromptOptions }
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }): void
   reset(): void
   blur(): void
   focus(): void
@@ -160,6 +178,7 @@ export type PromptRef = {
 }
 
 type ExpectedPrompt = { readonly input: string; readonly parts: number }
+type TakePromptOptions = () => TuiPromptOptions | undefined
 type PromptSubmission = {
   readonly expected?: ExpectedPrompt
   readonly unarchive?: boolean
@@ -245,7 +264,7 @@ const pasteOrigins = new Map<string, PasteOrigin>()
 let lastPaste: { input: string; origin: PasteOrigin } | undefined
 
 export function Prompt(props: PromptProps) {
-  let input: TextareaRenderable
+  let input: PromptTextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
 
@@ -381,6 +400,89 @@ export function Prompt(props: PromptProps) {
   function autoSwitchAction(run: () => string | undefined) {
     const refusal = run()
     if (refusal) toast.show({ message: refusal, variant: "info", duration: 3000 })
+  }
+
+  // This prompt's own priority, auto-switch and auto-return. They go with the next submit and then reset.
+  const [promptOptions, setPromptOptions] = createSignal<TuiPromptOptions>({})
+  const defaultPriority = () => tuiConfig.prompt?.default_priority ?? DefaultPromptPriority
+  const promptOptionsKey = useCommandShortcut("prompt.options")
+  function choosePromptOption<K extends keyof TuiPromptOptions>(key: K, value: TuiPromptOptions[K]) {
+    const next = { ...promptOptions(), [key]: key === "priority" && value === defaultPriority() ? undefined : value }
+    setPromptOptions(readPromptOptions(next))
+  }
+
+  // The session's own advanced options, from a host's options source (Vibeterm registers one). Read when the
+  // session changes, when the modal opens and after a write, never on a keypress.
+  const pluginRuntime = usePluginRuntime()
+  const [sessionOptions, setSessionOptions] = createSignal<TuiSessionOptions>()
+  let optionsRead = 0
+  function readSessionOptions() {
+    const source = pluginRuntime.sessionOptions()
+    const read = ++optionsRead
+    if (!source) return setSessionOptions(undefined)
+    const model = local.model.current()
+    const target = props.sessionID
+      ? { sessionID: props.sessionID }
+      : {
+          agent: local.agent.current()?.name,
+          model: model ? `${model.providerID}/${model.modelID}` : undefined,
+          variant: local.model.variant.current(),
+        }
+    void source.read(target).then(
+      (options) => read === optionsRead && setSessionOptions(options),
+      () => read === optionsRead && setSessionOptions(undefined),
+    )
+  }
+  createEffect(on([() => props.sessionID, () => pluginRuntime.sessionOptions()], readSessionOptions))
+  createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  // The modal's session rows: the host's, completed with this engine's own auto-switch state.
+  const modalOptions = createMemo(() => {
+    const sessionID = props.sessionID
+    if (!sessionID) return sessionOptions()
+    const view = autoSwitch.view()
+    return withEngineSessionRows(sessionOptions(), {
+      sessionID,
+      autoSwitch: view,
+      autoReturn: view.autoReturn,
+      preference: autoSwitch.state.status?.preference,
+      returnPreference: autoSwitch.state.status?.returnPreference,
+    })
+  })
+  const changedOptions = createMemo(() => [
+    ...changedPromptOptions(promptOptions(), defaultPriority()),
+    ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
+  ])
+  const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
+  const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
+    const sessionID = props.sessionID
+    if (!sessionID) return
+    if (row.key === "session.autoSwitch" || row.key === "session.autoReturn") {
+      const preference = (["inherit", "on", "off"] as const).find((known) => known === value)
+      if (preference) autoSwitchAction(() => autoSwitch.set(row.key === "session.autoSwitch" ? "switch" : "auto-return", preference))
+      return
+    }
+    const write = pluginRuntime.sessionOptions()?.write
+    if (!write) return
+    void write({ sessionID, key: row.key, value }).then(
+      (options) => {
+        if (options) setSessionOptions(options)
+      },
+      (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
+    )
+  }
+  function openAdvancedOptions() {
+    readSessionOptions()
+    dialog.replace(() => (
+      <DialogAdvancedOptions
+        options={promptOptions}
+        defaultPriority={defaultPriority}
+        session={Boolean(props.sessionID)}
+        catalog={modalOptions}
+        onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
+        onSession={chooseSessionOption}
+      />
+    ))
   }
 
   event.on("tui.prompt.append", (evt, { workspace }) => {
@@ -840,6 +942,14 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
+        title: "Advanced options",
+        desc: "This prompt's priority, auto-switch and auto-return, and the session's own options",
+        name: "prompt.options",
+        category: "Prompt",
+        slashName: "prompt-options",
+        run: openAdvancedOptions,
+      },
+      {
         title: "Cybersec preservation",
         desc: "Keep this session's Claude quota off the CVP accounts, or not",
         name: "session.cybersec",
@@ -1012,6 +1122,27 @@ export function Prompt(props: PromptProps) {
     ]),
   }))
 
+  // Tab and shift+tab edit the prompt only where it has list or indent work for them; anywhere
+  // else the command declines and the key falls through to agent cycling (agent_cycle).
+  const indentLines = (outdent: boolean) =>
+    store.mode === "normal" && !auto()?.visible && typing.capture(() => input.indentLines(outdent))
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !disabled() && (tuiConfig.prompt?.lists ?? true),
+    commands: [
+      { name: "prompt.indent", title: "Indent list item or selected lines", category: "Prompt", hidden: true, run: () => indentLines(false) },
+      { name: "prompt.outdent", title: "Unindent line or selected lines", category: "Prompt", hidden: true, run: () => indentLines(true) },
+    ],
+    bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
+  }))
+
+  // Only while the prompt has focus: the model dialog binds the same key to cybersec preservation.
+  useBindings(() => ({
+    target: inputTarget,
+    enabled: inputTarget() !== undefined && !disabled(),
+    bindings: tuiConfig.keybinds.gather("prompt.options", ["prompt.options"]),
+  }))
+
   // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
@@ -1063,21 +1194,12 @@ export function Prompt(props: PromptProps) {
   }
   function placeCaret(caret: TuiComposerCaret) {
     if (!input || input.isDestroyed) return
-    input.gotoBufferEnd()
-    const end = input.cursorOffset
-    const cell = (offset: number) => {
-      let low = 0
-      let high = end
-      while (low < high) {
-        const middle = Math.ceil((low + high) / 2)
-        if (input.getTextRange(0, middle).length <= offset) low = middle
-        else high = middle - 1
-      }
-      return low
-    }
+    const cell = (offset: number) => input.cellAt(offset)
     input.cursorOffset = cell(caret.offset)
     if (caret.selection) input.setSelection(cell(caret.selection.start), cell(caret.selection.end))
   }
+  // The choices belong to the prompt being written for this session, not to the next one shown.
+  createEffect(on(() => props.sessionID, () => setPromptOptions({}), { defer: true }))
   const ref: PromptRef = {
     get handoff() {
       return {
@@ -1095,6 +1217,11 @@ export function Prompt(props: PromptProps) {
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
         submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
+        // A composer's preset fills the visible control, where later edits keep it and the person can change it.
+        presetPromptOptions(take: TakePromptOptions) {
+          const preset = take()
+          if (preset) setPromptOptions(readPromptOptions(preset))
+        },
         caret: readCaret,
         place: placeCaret,
       }
@@ -1103,7 +1230,14 @@ export function Prompt(props: PromptProps) {
       return input.focused
     },
     get current() {
-      return { ...store.prompt, input: input.plainText, mode: store.mode, draftID: typing.draftID }
+      const options = promptOptions()
+      return {
+        ...store.prompt,
+        input: input.plainText,
+        mode: store.mode,
+        draftID: typing.draftID,
+        ...(Object.keys(options).length > 0 && { promptOptions: options }),
+      }
     },
     focus() {
       input.focus()
@@ -1115,8 +1249,10 @@ export function Prompt(props: PromptProps) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        setStore("prompt", prompt)
+        const { promptOptions: options, ...info } = prompt
+        setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
+        if (options !== undefined) setPromptOptions(readPromptOptions(options))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
       })
@@ -1131,6 +1267,7 @@ export function Prompt(props: PromptProps) {
           parts: [],
         })
         setStore("extmarkToPartIndex", new Map())
+        setPromptOptions({})
       })
     },
     submit(startup) {
@@ -2089,6 +2226,7 @@ export function Prompt(props: PromptProps) {
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,
           unarchive,
+          ...promptOptionsRequest(promptOptions(), defaultPriority()),
         },
         claim: admissionRequest,
         typed: options.typed,
@@ -2110,6 +2248,7 @@ export function Prompt(props: PromptProps) {
       parts: [],
     })
     setStore("extmarkToPartIndex", new Map())
+    setPromptOptions({})
     props.onSubmit?.()
 
     // temporary hack to make sure the message is sent
@@ -2556,7 +2695,7 @@ export function Prompt(props: PromptProps) {
   })
   // Rows the prompt takes around its text area, measured once it is laid out: the status row can
   // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1, TuiLayout.optionsSummaryRows(showSummary())))
   const measureChrome = () =>
     queueMicrotask(() => {
       if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
@@ -2657,8 +2796,10 @@ export function Prompt(props: PromptProps) {
               }
               await whilePending(() => pasteInputText(normalizedText))
             }}
-            ref={(r: TextareaRenderable) => {
+            ref={(r: PromptTextareaRenderable) => {
               input = r
+              r.listEditing = tuiConfig.prompt?.lists ?? true
+              r.indentWidth = tuiConfig.prompt?.indent_width ?? DEFAULT_INDENT_WIDTH
               const handleKeyPress = r.handleKeyPress.bind(r)
               r.handleKeyPress = (key) => typing.capture(() => handleKeyPress(key), {
                 replaceSelection: !key.ctrl && !key.meta && !key.super && !key.hyper && /^[^\u0000-\u001f\u007f-\u009f]+$/u.test(key.sequence),
@@ -2725,7 +2866,7 @@ export function Prompt(props: PromptProps) {
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
                         <Show when={showVariant()}>
@@ -2736,40 +2877,10 @@ export function Prompt(props: PromptProps) {
                             </span>
                           </text>
                         </Show>
-                        <Show when={props.sessionID}>
-                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
-                          <text
-                            flexShrink={0}
-                            fg={fadeColor(autoSwitch.view().on ? theme.success : theme.textMuted, modelMetaAlpha())}
-                            {...onClick(() => autoSwitchAction(autoSwitch.toggle))}
-                          >
-                            {autoSwitch.view().text}
-                          </text>
-                          <Show when={autoSwitch.view().detail}>
-                            {(detail) => <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{detail()}</text>}
-                          </Show>
-                          <Show when={autoSwitch.view().autoReturn}>
-                            {(toggle) => (
-                              <>
-                                <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
-                                <text
-                                  flexShrink={0}
-                                  fg={fadeColor(toggle().on ? theme.success : theme.textMuted, modelMetaAlpha())}
-                                  {...onClick(() => autoSwitchAction(autoSwitch.toggleAutoReturn))}
-                                >
-                                  {toggle().text}
-                                </text>
-                                <Show when={toggle().detail}>
-                                  {(detail) => <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{detail()}</text>}
-                                </Show>
-                              </>
-                            )}
-                          </Show>
-                          <Show when={autoSwitch.view().notice}>
-                            {(notice) => (
-                              <text fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
-                            )}
-                          </Show>
+                        <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
+                          {(notice) => (
+                            <text fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
+                          )}
                         </Show>
                       </box>
                     </Show>
@@ -2786,6 +2897,15 @@ export function Prompt(props: PromptProps) {
               </box>
             </Show>
           </box>
+          <Show when={store.mode === "normal" && showSummary()}>
+            <box flexDirection="row" flexShrink={0} overflow="hidden">
+              <text wrapMode="none" {...onClick(openAdvancedOptions)}>
+                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>{summary().lead}</span>
+                <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{summary().changed}</span>
+                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>{summary().hint}</span>
+              </text>
+            </box>
+          </Show>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>

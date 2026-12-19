@@ -734,6 +734,32 @@ export const Prompt = Schema.Struct({
     description:
       "How many steps of prompt edits input_undo can take back (default: 500). Typing is grouped by word, and a paste, a line delete or a submit is one step",
   }),
+  lists: Schema.optional(Schema.Boolean).annotate({
+    description: [
+      "Markdown list editing in the prompt (default: true): a newline continues a numbered or bulleted list,",
+      "backspace right after a marker the prompt added removes the whole marker, tab nests an empty list item,",
+      "shift+tab unindents an indented line, and tab or shift+tab indent or unindent the selected lines.",
+      "Elsewhere tab and shift+tab keep cycling agents. false leaves them to agent cycling everywhere and a",
+      "newline plain, except that a code fence still closes",
+    ].join(" "),
+  }),
+  indent_width: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThanOrEqualTo(16))).annotate({
+    description: "Spaces one tab or shift+tab indents or unindents by in the prompt (default: 2)",
+  }),
+  default_priority: Schema.optional(Schema.Literals(["P0", "P1", "P2", "P3"])).annotate({
+    description: [
+      "The priority a prompt starts with in the prompt's advanced options (default: 'P1').",
+      "Vibeterm sets it from its prompts.defaultPriority setting",
+    ].join(" "),
+  }),
+  options_summary: Schema.optional(Schema.Literals(["always", "changed", "never"])).annotate({
+    description: [
+      "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
+      "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
+      "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
+      "Vibeterm sets 'always'",
+    ].join(" "),
+  }),
 }).annotate({ description: "Prompt settings" })
 
 export const Input = Schema.Struct({

@@ -67,6 +67,7 @@ export function createPromptControl(
       generation, revision: handoff?.revision ?? 0, ready: reason === "ready", reason, sessionID: flags.sessionID,
       mode: current?.mode ?? "normal", input: current?.input ?? "", parts: current?.parts ?? [],
       ...(current?.draftID === undefined ? {} : { draftID: current.draftID }),
+      ...(current?.promptOptions === undefined ? {} : { promptOptions: structuredClone(current.promptOptions) }),
       caret: handoff?.caret?.() ?? null,
     }
   }
@@ -82,6 +83,7 @@ export function createPromptControl(
       partsSha256: createHash("sha256").update(JSON.stringify(current?.parts ?? [])).digest("hex"),
       inputBytes: Buffer.byteLength(current?.input ?? ""), parts: current?.parts.length ?? 0,
       mode: current?.mode ?? "normal",
+      ...(handoff?.presetPromptOptions ? { acceptsPromptOptions: true } : {}),
       ...(composerSeal && typeof busy === "boolean" ? { busy: busy || composerSeal.busy() } : {}),
     }
   }
@@ -168,6 +170,7 @@ export function createPromptControl(
         request.caret ?? null,
         request.draftID ?? null,
         request.mode ?? "normal",
+        request.promptOptions === undefined ? null : canonicalJson(request.promptOptions),
       ])
       const replacement = replacements.get(request.correlationId)
       if (replacement) {
@@ -176,6 +179,7 @@ export function createPromptControl(
       }
       if (!matches(request, current)) return { status: "conflict", snapshot: current }
       if (!current.ready || !active) return { status: "not-ready", snapshot: current }
+      if (request.promptOptions !== undefined && !current.acceptsPromptOptions) return { status: "not-ready", snapshot: current }
       active.set({
         input: request.text,
         parts: structuredClone(parts),
@@ -190,6 +194,19 @@ export function createPromptControl(
         && accepted.generation === current.generation && accepted.mode === (request.mode ?? "normal")
         && (request.draftID === undefined || active.current.draftID === request.draftID)
       const receipt: TuiComposerResult = { status: exact ? "accepted" : "mismatch", snapshot: accepted }
+      if (exact && active) {
+        const options = request.promptOptions && structuredClone(request.promptOptions)
+        const draftID = active.current.draftID
+        let available = options !== undefined
+        active.handoff?.presetPromptOptions?.(() => {
+          if (!available) return undefined
+          available = false
+          const latest = snapshot()
+          return latest.sessionID === accepted.sessionID && latest.mode === accepted.mode &&
+            latest.revision === accepted.revision && active?.current.draftID === draftID && matches(accepted, latest)
+            ? options : undefined
+        })
+      }
       replacements.set(request.correlationId, { key: requestKey, receipt })
       return receipt
     },

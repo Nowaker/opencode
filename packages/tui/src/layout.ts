@@ -30,6 +30,8 @@ export const Prompt = {
   paddingTop: 1,
   metaPaddingTop: 1,
   metaGap: 1,
+  // The advanced options summary under the agent/model row, when prompt.options_summary shows it.
+  optionsRows: 1,
   statusGap: 2,
   defaultMaxWidth: 75,
   autoWidthRatio: 0.7,
@@ -138,10 +140,16 @@ export function homePromptMaxWidth(configured: Size | "auto" | undefined, termin
   return size(configured, terminalWidth - 2 * Home.paddingX) ?? Prompt.defaultMaxWidth
 }
 
-// Rows the prompt adds around its text: the padding above it, the padding and agent/model row
-// below it, the frame's bottom edge and the status row, which can wrap to `statusRows`.
-export function promptChromeRows(statusRows: number) {
-  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + statusRows
+// Rows the prompt adds around its text: the padding above it, the padding, agent/model row and
+// options summary (`optionsRows`, 0 or 1) below it, the frame's bottom edge and the status row, which
+// can wrap to `statusRows`.
+export function promptChromeRows(statusRows: number, optionsRows: number) {
+  return Prompt.paddingTop + Prompt.metaPaddingTop + 2 + optionsRows + statusRows
+}
+
+// The rows the advanced options summary takes: none while it is hidden.
+export function optionsSummaryRows(shown: boolean) {
+  return shown ? Prompt.optionsRows : 0
 }
 
 // The text area starts `min` rows tall and grows with its text up to `max`, then scrolls. `space`
@@ -164,8 +172,8 @@ export function homePromptSpace(input: { height: number; logo: number; notice: n
 }
 
 // The logo gives way on a terminal too short for it and a prompt with one row to type in.
-export function homeLogoFits(input: { height: number; logo: number; notice: number }) {
-  return homePromptSpace(input) - promptChromeRows(1) >= 1
+export function homeLogoFits(input: { height: number; logo: number; notice: number; optionsRows: number }) {
+  return homePromptSpace(input) - promptChromeRows(1, input.optionsRows) >= 1
 }
 
 // Rows the session prompt may take, chrome included: the transcript column less its bottom

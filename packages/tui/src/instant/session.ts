@@ -91,6 +91,10 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     }
     return { agents: first("agent_cycle", "tab"), commands: first("command_list", "ctrl+p") }
   }
+  const optionsKey = () => {
+    const value = init.config.keybinds.prompt_options
+    return typeof value === "string" && value !== "none" ? value.split(",")[0].trim() : "ctrl+o"
+  }
 
   // The renderer asks for a frame on every spinner tick; the grid is rebuilt
   // only after an edit or a resize, otherwise just the spinner cells change.
@@ -111,6 +115,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       session: init.session,
       tips: init.tips,
       shortcuts: shortcuts(),
+      optionsKey: optionsKey(),
       cwd: init.cwd,
       home: init.home,
       version: init.version,

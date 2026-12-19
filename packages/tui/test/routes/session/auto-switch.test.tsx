@@ -1,6 +1,8 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
 import { ENTER, autoSwitchPath, sessionID, withApp } from "../../fixture/apply-revert"
+
+type Rig = Parameters<Parameters<typeof withApp>[1]>[0]
 import type { AutoSwitchStatus } from "../../../src/component/prompt/auto-switch"
 
 // The first test in the file also pays for starting the whole app.
@@ -26,31 +28,56 @@ function status(patch: Partial<AutoSwitchStatus> = {}): AutoSwitchStatus {
   }
 }
 
-// The row under the composer that holds the agent and model.
-const metaRow = (frame: string) => frame.split("\n").find((line) => line.includes("Auto-switch:")) ?? ""
+const line = (frame: string, text: string) => frame.split("\n").find((row) => row.includes(text)) ?? ""
+// The row under the composer that holds the agent and model, and where a save's notice shows.
+const metaRow = (frame: string) => line(frame, "Build · Model Test")
+// The session's own auto-switch state is a row under "This session" in the advanced options modal, which
+// ctrl+o opens; the rows under "This prompt" carry the next prompt's choice instead.
+const sessionRow = (frame: string, label: string) => {
+  const lines = frame.split("\n")
+  const from = lines.findIndex((row) => row.includes("This session"))
+  return from === -1 ? "" : (lines.slice(from + 1).find((row) => row.includes(label)) ?? "")
+}
+const switchRow = (frame: string) => sessionRow(frame, "Auto-switch")
+const returnRow = (frame: string) => sessionRow(frame, "Auto-return")
+const CTRL_O = "\x0f"
+const ESC = "\x1b"
+
+// Picks `value` for the session row showing `shown`: a click opens its choices, typing filters them.
+async function choose(rig: Rig, row: "Auto-switch" | "Auto-return", shown: string, value: "Inherit" | "On" | "Off") {
+  await rig.click(shown, row)
+  await rig.until(`the ${row} choices`, () => rig.frame().includes("Inherit") && !rig.frame().includes("This session"))
+  await rig.press(value)
+  await rig.press(ENTER)
+}
 
 test("the toggle beside the model saves through the owner, shows Saving, and keeps the draft", async () => {
   const server = { status: status() }
   await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the toggle", () => metaRow(rig.frame()).includes("Auto-switch: On"))
-    expect(metaRow(rig.frame())).toMatch(/Build · Model Test · Auto-switch: On default/)
-    // An owner that reports no automatic return gets no auto-return toggle, and the rest still works.
-    expect(rig.frame()).not.toContain("Auto-return")
+    // Nothing differs from the defaults, so the prompt shows no summary and the session's state stays out of sight.
+    expect(rig.frame()).not.toContain("▸ Advanced")
     rig.setDraft("half-typed thought")
+    await rig.press(CTRL_O)
+    await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
+    // An owner that reports no automatic return gets no auto-return row, and the rest still works.
+    expect(returnRow(rig.frame())).toBe("")
 
     const saved = rig.gate(autoSwitchPath)
-    await rig.click("Auto-switch: On")
+    await choose(rig, "Auto-switch", "On · default", "Off")
     await rig.until("the save to reach the owner", () => rig.posts(autoSwitchPath, "PUT") === 1)
     expect(rig.bodies(autoSwitchPath, "PUT")).toEqual([
       { action: "set-preference", preference: "off", ownerEpoch: "epoch-1", revision: 3 },
     ])
-    await rig.until("Saving with the acknowledged value", () => metaRow(rig.frame()).includes("Auto-switch: On Saving..."))
+    await rig.until("Saving with the acknowledged value", () => switchRow(rig.frame()).includes("On · Saving..."))
 
     server.status = status({ preference: "off", enabled: false, reason: "session-off", revision: 4 })
     saved.resolve(json(server.status))
-    await rig.until("the owner's acknowledgement", () => metaRow(rig.frame()).includes("Auto-switch: Off"))
-    expect(metaRow(rig.frame())).not.toContain("Saving")
+    await rig.until("the owner's acknowledgement", () => /Off\s*$/.test(switchRow(rig.frame()).trimEnd()))
+    expect(switchRow(rig.frame())).not.toContain("Saving")
+    await rig.press(ESC)
+    // A choice of the session's own now differs from what it gets by itself, so the summary names it.
+    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch off"))
     expect(rig.draft().input).toBe("half-typed thought")
   })
 })
@@ -58,20 +85,21 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
 test("a stale save shows the owner's current state and says it was not saved", async () => {
   await withApp({ width: 100, autoSwitch: () => json(status()) }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the toggle", () => metaRow(rig.frame()).includes("Auto-switch: On"))
+    await rig.press(CTRL_O)
+    await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
     const saved = rig.gate(autoSwitchPath)
-    await rig.click("Auto-switch: On")
+    await choose(rig, "Auto-switch", "On · default", "Off")
     await rig.until("the save to reach the owner", () => rig.posts(autoSwitchPath, "PUT") === 1)
     saved.resolve(json(status({ revision: 5, reason: "rule-on" }), { status: 409 }))
+    await rig.until("the owner's current state", () => switchRow(rig.frame()).includes("On · by rule"))
+    await rig.press(ESC)
     await rig.until("the conflict", () => metaRow(rig.frame()).includes("Not saved: changed elsewhere"))
-    expect(metaRow(rig.frame())).toContain("Auto-switch: On")
   })
 })
 
 test("/auto-switch toggles from the keyboard without sending a prompt", async () => {
   await withApp({ width: 100, autoSwitch: () => json(status({ enabled: false, reason: "rule-off" })) }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the toggle", () => metaRow(rig.frame()).includes("Auto-switch: Off by rule"))
     // The composer keeps its text across the tests in this file; a slash command starts an empty one.
     rig.setDraft("")
     const saved = rig.gate(autoSwitchPath)
@@ -83,7 +111,9 @@ test("/auto-switch toggles from the keyboard without sending a prompt", async ()
       { action: "set-preference", preference: "on", ownerEpoch: "epoch-1", revision: 3 },
     ])
     saved.resolve(json(status({ preference: "on", reason: "session-on", revision: 4 })))
-    await rig.until("the owner's acknowledgement", () => /Auto-switch: On(?! by rule)/.test(metaRow(rig.frame())))
+    await rig.until("the summary", () => rig.frame().includes("▸ Advanced: session auto-switch on"))
+    await rig.press(CTRL_O)
+    await rig.until("the owner's acknowledgement", () => /On\s*$/.test(switchRow(rig.frame()).trimEnd()))
     expect(rig.draft().input).toBe("")
   })
 })
@@ -91,8 +121,9 @@ test("/auto-switch toggles from the keyboard without sending a prompt", async ()
 test("an engine without the capability shows unsupported, explains it, and is never sent a session route", async () => {
   await withApp({ width: 100 }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the toggle", () => metaRow(rig.frame()).includes("Auto-switch: unsupported"))
-    await rig.click("Auto-switch: unsupported")
+    await rig.press(CTRL_O)
+    await rig.until("the session row", () => switchRow(rig.frame()).includes("unsupported"))
+    await choose(rig, "Auto-switch", "unsupported", "Off")
     await rig.until("the reason", () => rig.frame().includes("Auto-switch needs a newer engine"))
     rig.api.keymap.dispatchCommand("session.auto_switch.toggle")
     expect(rig.posts(autoSwitchPath, "GET") + rig.posts(autoSwitchPath, "PUT")).toBe(0)
@@ -124,11 +155,12 @@ test("session.updated rereads the owner's status", async () => {
   const server = { status: status() }
   await withApp({ width: 100, autoSwitch: () => json(server.status) }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("the toggle", () => metaRow(rig.frame()).includes("Auto-switch: On"))
+    await rig.press(CTRL_O)
+    await rig.until("the session row", () => switchRow(rig.frame()).includes("On · default"))
     server.status = status({ enabled: false, reason: "pinned", revision: 4 })
     rig.updated(undefined)
-    await rig.until("the reread", () => metaRow(rig.frame()).includes("Auto-switch: Off pinned"))
-    await rig.click("Auto-switch: Off")
+    await rig.until("the reread", () => switchRow(rig.frame()).includes("Off · pinned"))
+    await choose(rig, "Auto-switch", "Off · pinned", "On")
     await rig.until("the reason", () => rig.frame().includes("This session's route is pinned"))
     expect(rig.posts(autoSwitchPath, "PUT")).toBe(0)
   })
@@ -144,23 +176,25 @@ const automatic = {
 test("the auto-return toggle saves its own preference and keeps the draft", async () => {
   await withApp({ width: 120, autoSwitch: () => json(status(automatic)) }, async (rig) => {
     await rig.ready("second answer")
-    await rig.until("both toggles", () =>
-      metaRow(rig.frame()).includes("Auto-switch: On default · Auto-return: On default"),
-    )
     rig.setDraft("still typing")
+    await rig.press(CTRL_O)
+    await rig.until("both rows", () =>
+      switchRow(rig.frame()).includes("On · default") && returnRow(rig.frame()).includes("On · default"),
+    )
     const saved = rig.gate(autoSwitchPath)
-    await rig.click("Auto-return: On")
+    await choose(rig, "Auto-return", "On · default", "Off")
     await rig.until("the save to reach the owner", () => rig.posts(autoSwitchPath, "PUT") === 1)
     expect(rig.bodies(autoSwitchPath, "PUT")).toEqual([
       { action: "set-return-preference", preference: "off", ownerEpoch: "epoch-1", revision: 3 },
     ])
-    await rig.until("Saving on the auto-return toggle", () =>
-      metaRow(rig.frame()).includes("Auto-switch: On default · Auto-return: On Saving..."),
+    await rig.until("Saving on the auto-return row", () =>
+      switchRow(rig.frame()).includes("On · default") && returnRow(rig.frame()).includes("On · Saving..."),
     )
     saved.resolve(
       json(status({ ...automatic, returnPreference: "off", returnEnabled: false, returnState: "return-off", revision: 4 })),
     )
-    await rig.until("the owner's acknowledgement", () => metaRow(rig.frame()).includes("Auto-return: Off"))
+    await rig.until("the owner's acknowledgement", () => /Off\s*$/.test(returnRow(rig.frame()).trimEnd()))
+    await rig.press(ESC)
     expect(rig.draft().input).toBe("still typing")
   })
 })
