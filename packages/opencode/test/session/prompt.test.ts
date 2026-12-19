@@ -936,6 +936,57 @@ for (const [typed, chosen] of [
   )
 }
 
+it.instance("a one-turn delivery runs on its own profile, then a notice's whole tool chain stays on the session's", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "typed prompt" }] })
+    yield* llm.text("typed answer")
+    yield* prompt.loop({ sessionID: chat.id })
+    const text = "one-turn delivery"
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      promptOptions: { agent: "plan", model: other },
+      noReply: true,
+      parts: [{ type: "text", text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+    })
+    yield* llm.text("one-turn answer")
+
+    const once = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(once.info.role === "assistant" && [once.info.agent, once.info.modelID]).toEqual(["plan", other.modelID])
+    expect(yield* sessions.get(chat.id)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+    // OMO copies the newest stamp it sees, here the one-turn profile.
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "plan",
+      model: other,
+      noReply: true,
+      parts: [{ type: "text", text: "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+    yield* llm.tool("first", { value: "first" })
+    yield* llm.text("notice answered")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect((yield* llm.hits).map((hit) => (hit.body as { model?: string }).model)).toEqual([
+      ref.modelID,
+      other.modelID,
+      ref.modelID,
+      ref.modelID,
+    ])
+    expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual(["build", ref.modelID])
+    expect(yield* sessions.get(chat.id)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+  }),
+)
+
 it.instance("a pending automatic compaction runs and continues on the session's chosen profile, not its stamp", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(twoModelCfg)
