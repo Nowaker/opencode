@@ -1112,7 +1112,9 @@ const layer = Layer.effect(
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
-      const agentName = input.agent
+      // A model-only delivery to a Hephaestus session inherits Hephaestus, which OMO refuses for a non-GPT model.
+      const counterpart = input.agent && input.model && AutoSwitch.claudeCounterpart(input.agent, input.model)
+      const agentName = counterpart && (yield* agents.get(counterpart)) ? counterpart : input.agent
       const ag = agentName
         ? (yield* agents.get(agentName)) ??
           (input.model && AutoSwitch.gptCounterpart(agentName, input.model)
@@ -1470,7 +1472,7 @@ const layer = Layer.effect(
         "chat.message",
         {
           sessionID: input.sessionID,
-          agent: input.agent,
+          agent: agentName,
           model: input.model,
           messageID: input.messageID,
           variant: input.variant,
