@@ -54,6 +54,7 @@ import {
 import {
   AutoSwitchConflict,
   AutoSwitchUnavailable,
+  InvalidRequestError,
   NextTurnConflict,
   NextTurnUnsupported,
   notFound,
@@ -280,6 +281,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof UpdatePayload.Type
     }) {
       const current = yield* requireSession(ctx.params.sessionID)
+      const agent = ctx.payload.agent === undefined ? undefined : yield* explicitAgent(ctx.payload.agent, ctx.payload.model)
       if (ctx.payload.title !== undefined) {
         yield* session.setTitle({ sessionID: ctx.params.sessionID, title: ctx.payload.title })
       }
@@ -297,19 +299,44 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         yield* session.setArchived({ sessionID: ctx.params.sessionID, time: archived === 0 ? undefined : archived })
       }
       if (ctx.payload.model !== undefined) {
-        yield* session.setModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
+        if (agent === undefined) yield* session.setModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
+        else yield* session.setAgentModel({ sessionID: ctx.params.sessionID, agent, model: ctx.payload.model })
+        // Receipts tell a caller this engine applied the field; an older engine ignores `agent` and sends only the model one.
+        const receipts = agent === undefined ? ["x-vibeterm-session-model"] : ["x-vibeterm-session-model", "x-vibeterm-session-agent"]
         yield* HttpEffect.appendPreResponseHandler((_request, response) =>
           Effect.succeed(
             response.status >= 400
               ? response
               : HttpServerResponse.setHeaders(response, {
-                  "x-vibeterm-session-model": "1",
-                  "access-control-expose-headers": "x-vibeterm-session-model",
+                  ...Object.fromEntries(receipts.map((header) => [header, "1"])),
+                  "access-control-expose-headers": receipts.join(", "),
                 }),
           ),
         )
       }
       return yield* requireSession(ctx.params.sessionID)
+    })
+
+    // The agent an explicit agent-and-model choice runs as, by the rules a prompt naming both follows.
+    const explicitAgent = Effect.fnUntraced(function* (requested: string, model: typeof UpdatePayload.Type["model"]) {
+      if (model === undefined)
+        return yield* new InvalidRequestError({
+          message: "agent must be given together with model",
+          kind: "agent-without-model",
+          field: "agent",
+        })
+      const route = { providerID: model.providerID, modelID: model.id }
+      const counterpart = AutoSwitch.claudeCounterpart(requested, route)
+      const name = counterpart && (yield* agentSvc.get(counterpart)) ? counterpart : requested
+      const found =
+        (yield* agentSvc.get(name)) ??
+        (AutoSwitch.gptCounterpart(name, route) ? yield* agentSvc.get("Sisyphus - ultraworker") : undefined)
+      if (found) return found.name
+      return yield* new InvalidRequestError({
+        message: `Agent not found: "${requested}".`,
+        kind: "unknown-agent",
+        field: "agent",
+      })
     })
 
     const fork = Effect.fn("SessionHttpApi.fork")(function* (ctx: {

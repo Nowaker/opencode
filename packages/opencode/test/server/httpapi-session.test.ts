@@ -486,6 +486,87 @@ describe("session HttpApi", () => {
     )
   }
 
+  const sisyphus = "Sisyphus - ultraworker"
+  const hephaestus = "Hephaestus - Deep Agent"
+  const routeAgents = { config: { agent: { [sisyphus]: { mode: "primary" }, [hephaestus]: { mode: "primary" } } } } as const
+
+  const patchSession = (sessionID: SessionIDType, body: unknown) =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const url = new URL(pathFor(SessionPaths.update, { sessionID }), "http://localhost")
+      url.searchParams.set("directory", test.directory)
+      return yield* request(url.href, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    })
+
+  it.instance(
+    "agent and model PATCH stores the explicit choice, preserves activity and acknowledges both",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({
+          agent: sisyphus,
+          model: { id: ModelV2.ID.make("claude"), providerID: ProviderV2.ID.make("anthropic"), variant: "high" },
+        })
+        const { db } = yield* Database.Service
+        yield* db.update(SessionTable).set({ time_updated: 1234 }).where(eq(SessionTable.id, session.id)).run()
+        const before = yield* Session.use.get(session.id)
+        const model = { id: ModelV2.ID.make("gpt-6.2-sol"), providerID: ProviderV2.ID.make("openai"), variant: "high" }
+
+        const response = yield* patchSession(session.id, { agent: hephaestus, model })
+
+        expect(response.status).toBe(200)
+        expect(response.headers["x-vibeterm-session-model"]).toBe("1")
+        expect(response.headers["x-vibeterm-session-agent"]).toBe("1")
+        expect(response.headers["access-control-expose-headers"]).toContain("x-vibeterm-session-agent")
+        expect(yield* json<Session.Info>(response)).toEqual({ ...before, agent: hephaestus, model })
+        expect(yield* Session.use.get(session.id)).toEqual({ ...before, agent: hephaestus, model })
+        expect(yield* Session.use.messages({ sessionID: session.id })).toEqual([])
+      }),
+    routeAgents,
+  )
+
+  it.instance(
+    "agent PATCH follows the explicit-choice route rules: Hephaestus on a Claude model is stored as Sisyphus",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus })
+        const model = { id: ModelV2.ID.make("claude-opus-5-5"), providerID: ProviderV2.ID.make("anthropic"), variant: "high" }
+
+        const response = yield* patchSession(session.id, { agent: hephaestus, model })
+
+        expect(response.status).toBe(200)
+        expect(response.headers["x-vibeterm-session-agent"]).toBe("1")
+        expect(yield* Session.use.get(session.id)).toMatchObject({ agent: sisyphus, model })
+      }),
+    routeAgents,
+  )
+
+  for (const [name, body, field] of [
+    ["an agent without a model", { title: "not applied", agent: "build" }, "agent"],
+    ["an agent the registry does not have", {
+      title: "not applied",
+      agent: "no-such-agent",
+      model: { id: "next", providerID: "test" },
+    }, "agent"],
+  ] as const) {
+    it.instance(`agent PATCH refuses ${name} without acknowledgement or mutation`, () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ title: "preserved", agent: "build" })
+
+        const response = yield* patchSession(session.id, body)
+
+        expect(response.status).toBe(400)
+        expect(yield* responseJson(response)).toMatchObject({ _tag: "InvalidRequestError", field })
+        expect(response.headers["x-vibeterm-session-agent"]).toBeUndefined()
+        expect(response.headers["x-vibeterm-session-model"]).toBeUndefined()
+        expect(yield* Session.use.get(session.id)).toEqual(session)
+      }),
+    )
+  }
+
   it.instance("model PATCH rejects an invalid model without acknowledgement or mutation", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance

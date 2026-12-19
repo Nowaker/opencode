@@ -6972,6 +6972,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
                     }
                   ]
                 }
@@ -7015,6 +7018,9 @@
                     },
                     "required": ["id", "providerID"],
                     "additionalProperties": false
+                  },
+                  "agent": {
+                    "type": "string"
                   },
                   "metadata": {
                     "type": "object",

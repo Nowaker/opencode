@@ -33,6 +33,7 @@ import {
   NextTurnConflict,
   NextTurnUnsupported,
   ExecutionHomeElsewhereError,
+  InvalidRequestError,
   PermissionNotFoundError,
   ProtectedMessageHistoryError,
   PromptAdmissionError,
@@ -108,6 +109,10 @@ export const UpdatePayload = Schema.Struct({
   title: Schema.optional(Schema.String),
   model: Schema.optional(Session.Model).annotate({
     description: "Set the next-turn model without recording activity. A model-only PATCH preserves session timestamps and returns x-vibeterm-session-model: 1.",
+  }),
+  agent: Schema.optional(Schema.String).annotate({
+    description:
+      "Set the next-turn agent together with model, as an explicit choice: the same route rules as a prompt naming both apply, activity is not recorded, and the response carries x-vibeterm-session-agent: 1. An agent without model, or one the registry does not have, is refused with InvalidRequestError and changes nothing.",
   }),
   metadata: Schema.optional(Session.Metadata),
   permission: Schema.optional(PermissionV1.Ruleset),
@@ -384,7 +389,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: UpdatePayload,
           success: described(Session.Info, "Successfully updated session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, InvalidRequestError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.update",
