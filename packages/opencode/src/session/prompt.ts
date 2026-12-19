@@ -15,6 +15,7 @@ import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { AutoSwitch } from "./auto-switch"
+import { NextTurn } from "./next-turn"
 import { AutoSwitchAdmission } from "./auto-switch-admission"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { AutoSwitchTranscript } from "./auto-switch-transcript"
@@ -1113,14 +1114,50 @@ const layer = Layer.effect(
       throw new NamedError.Unknown({ message: `Agent not found: "${counterpart}". GPT turns from Sisyphus require Hephaestus.` })
     })
 
+    /*
+     * The next-turn override an input runs on: the session's pending one for a person's prompt or a delivery that
+     * names no profile of its own, while this engine owns the session and nothing holds it. Derived notices (OMO,
+     * bash exits), notices and inputs without text or files never take it. An exact retry of an input that already
+     * took one runs on that one again from its receipt.
+     */
+    const takeNextTurn = Effect.fnUntraced(function* (input: PromptInput) {
+      if (MessageV2.isOneTurn({ role: "user", promptOptions: input.promptOptions })) return undefined
+      const typed = input.parts.some((part) => (part.type === "text" && !part.ignored && !part.synthetic) || part.type === "file")
+      if (!typed || input.parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))) return undefined
+      const stored = input.messageID
+        ? yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
+          .pipe(Effect.orDie)
+        : undefined
+      const applied = stored
+        ? yield* NextTurn.receiptFor(input.sessionID, stored.id).pipe(Effect.provideService(Database.Service, database))
+        : undefined
+      if (applied) return { profile: applied.profile }
+      // A plain metadata read: Session.get also asserts session maintenance, which every admission must not pay for.
+      const row = yield* db
+        .select({ metadata: SessionTable.metadata })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, input.sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      const pending = row && NextTurn.stored({ id: input.sessionID, metadata: row.metadata ?? undefined }).pending
+      if (!pending) return undefined
+      const session = yield* sessions.get(input.sessionID).pipe(Effect.option)
+      if (Option.isNone(session) || !(yield* AutoSwitch.inScope(sessions, session.value)) || (yield* pauses.get(input.sessionID))) {
+        return undefined
+      }
+      return { profile: pending.profile, pending }
+    })
+
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
+      const nextTurn = yield* takeNextTurn(input)
       // promptOptions.agent/model/variant run this turn only and win over the prompt's own fields, which stay the
       // session's choice; the stored promptOptions marks the message so selection readers skip it (MessageV2.isOneTurn).
-      const once = input.promptOptions
+      // The session's next-turn override becomes that profile for an input that names none.
+      const once = nextTurn ? { ...input.promptOptions, ...nextTurn.profile } : input.promptOptions
       const requestedAgent = once?.agent ?? input.agent
       const ownAgent = once?.agent === undefined || once.agent === input.agent
       const counterpartModel = once?.model ?? input.model
@@ -1177,7 +1214,7 @@ const layer = Layer.effect(
         },
         system: input.system,
         format: input.format,
-        ...(input.promptOptions === undefined ? {} : { promptOptions: input.promptOptions }),
+        ...(once === undefined ? {} : { promptOptions: once }),
       }
 
       yield* Effect.addFinalizer(() => instruction.clear(info.id))
@@ -1517,7 +1554,7 @@ const layer = Layer.effect(
               ),
             )
           : Effect.succeed(part),
-      ).pipe(Effect.map((parts) => parts.map(ApprovedActionReceiptPart.stripWireStamp)))
+      ).pipe(Effect.map((parts) => parts.map((part) => NextTurn.stripWireStamp(ApprovedActionReceiptPart.stripWireStamp(part)))))
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
@@ -1575,6 +1612,14 @@ const layer = Layer.effect(
               message: paused ? "Session paused before admission" : "Vibeterm inbox route park changed before admission",
             })
           }
+          // The override this input took must still be the owner's, on a session nothing holds; the admission
+          // refuses rather than run a profile it can no longer clear.
+          const nextTurnRevision = NextTurn.stored(current).revision
+          if (nextTurn?.pending && (
+            NextTurn.stored(current).pending?.id !== nextTurn.pending.id || (yield* pauses.get(input.sessionID)) !== undefined
+          )) {
+            return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
+          }
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
@@ -1610,6 +1655,17 @@ const layer = Layer.effect(
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
+          if (nextTurn?.pending) {
+            yield* sessions.updateNextTurn({
+              sessionID: input.sessionID,
+              revision: nextTurnRevision,
+              pending: null,
+              current: () => Effect.succeed(true),
+            })
+            const receipt = NextTurn.receipt({ info: admittedInfo, pending: nextTurn.pending })
+            yield* sessions.createMessage(receipt.info)
+            yield* sessions.updatePart(receipt.part)
+          }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           return { message, held, cleared }
         }).pipe((write) =>
