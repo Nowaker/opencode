@@ -17,6 +17,8 @@ import type { useToast } from "../ui/toast"
 import * as Keymap from "../keymap"
 import { createCommandShim } from "./command-shim"
 import { createPromptControl, type PromptSend } from "./prompt-control"
+import { createPromptProfile } from "./prompt-profile"
+import type { useLocal } from "../context/local"
 import type { usePromptRef } from "../context/prompt"
 import type { ComposerSeal } from "../context/composer-seal"
 import type { PluginRoutes } from "./api"
@@ -34,6 +36,7 @@ type Input = {
   event: ReturnType<typeof useEvent>
   sdk: ReturnType<typeof useSDK>
   sync: ReturnType<typeof useSync>
+  local: ReturnType<typeof useLocal>
   theme: ReturnType<typeof useTheme>
   toast: ReturnType<typeof useToast>
   renderer: TuiPluginApi["renderer"]
@@ -191,11 +194,16 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     input.composerSeal,
     input.promptSend,
   )
+  const profile = createPromptProfile(input.local, () => ({
+    ready: input.sync.ready,
+    sessionID: input.route.data.type === "session" ? input.route.data.sessionID : null,
+  }))
   return {
     app: appApi(input.version),
     attention: input.attention,
     prompt: {
       ...prompt,
+      ...profile,
       ...(promptRef
         ? {
             observeTyping: promptRef.typing.observe,

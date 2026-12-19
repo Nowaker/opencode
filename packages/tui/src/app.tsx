@@ -474,6 +474,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       event,
       sdk,
       sync,
+      local,
       theme: themeState,
       toast,
       renderer,

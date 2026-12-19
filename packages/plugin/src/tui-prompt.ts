@@ -228,6 +228,38 @@ export type TuiComposerDeliverResult =
   | { status: "submitted"; messageID: string; partID: string }
   | { status: "not-ready"; reason: TuiComposerDeliverRefusal }
 
+/** The agent, model and variant the composer's next prompt runs on, as its footer shows them. */
+export type TuiComposerProfile = {
+  agent: string | null
+  model: { providerID: string; modelID: string } | null
+  /** Null: the model's default variant. */
+  variant: string | null
+}
+
+/**
+ * Each field given is set as the agent, model and variant pickers set it; each omitted keeps its value. A new agent
+ * brings its own model, as Tab does, unless `model` is given too; a new model brings the variant last chosen for it,
+ * unless `variant` is given too. `variant: null` selects the model's default. `sessionID`, when given, must be the
+ * session the TUI shows (null: the home screen).
+ */
+export type TuiComposerProfileRequest = {
+  sessionID?: string | null
+  agent?: string
+  model?: { providerID: string; modelID: string }
+  variant?: string | null
+}
+
+/**
+ * Why `setProfile()` refused; a refusal changes nothing. `syncing`: agents and models are not loaded yet. `session`:
+ * the TUI shows another session. `agent`: not a primary agent the agent picker offers. `model`: not in the model
+ * catalog. `variant`: the model the profile would end on has no such variant. `invalid`: a malformed request.
+ */
+export type TuiComposerProfileRefusal = "syncing" | "session" | "agent" | "model" | "variant" | "invalid"
+
+export type TuiComposerProfileResult =
+  | { status: "applied"; profile: TuiComposerProfile }
+  | { status: "refused"; reason: TuiComposerProfileRefusal; profile: TuiComposerProfile }
+
 export type TuiComposerApi = {
   /**
    * Observes standard native composers, including Unicode code point edit counts and terminal focus reports
@@ -290,4 +322,14 @@ export type TuiComposerApi = {
   readonly sealsOverDialog?: true
   /** `true` when `replace()` applies `request.mode`. */
   readonly replacesMode?: true
+  /** The composer's agent, model and variant. Present when `setsProfile` is `true`. */
+  profile?(): TuiComposerProfile
+  /**
+   * Sets the composer's agent, model and variant, any subset, with the same effect as choosing them in the TUI's
+   * pickers: the next prompt runs on them, and a chosen model and variant are remembered as the pickers remember them.
+   * It does not touch the draft. Present when `setsProfile` is `true`.
+   */
+  setProfile?(request: TuiComposerProfileRequest): TuiComposerProfileResult
+  /** `true` when `profile()` and `setProfile()` are available. */
+  readonly setsProfile?: true
 }

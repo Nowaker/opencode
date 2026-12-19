@@ -237,8 +237,7 @@ export const {
         }
       })
 
-      const currentModel = createMemo(() => {
-        const a = agent.current()
+      function modelFor(a: ReturnType<typeof agent.current>) {
         return (
           getFirstValidModel(
             () => a && modelStore.model[a.name],
@@ -246,10 +245,23 @@ export const {
             fallbackModel,
           ) ?? undefined
         )
-      })
+      }
+
+      const currentModel = createMemo(() => modelFor(agent.current()))
+
+      function variantsOf(model: { providerID: string; modelID: string }) {
+        const info = sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]
+        return info?.variants ? Object.keys(info.variants) : []
+      }
 
       return {
         current: currentModel,
+        valid: isModelValid,
+        /** The model a switch to this agent would select. */
+        forAgent(name: string) {
+          return modelFor(agent.list().find((x) => x.name === name))
+        },
+        variants: variantsOf,
         get ready() {
           return modelStore.ready
         },
@@ -379,10 +391,7 @@ export const {
           list() {
             const m = currentModel()
             if (!m) return []
-            const provider = sync.data.provider.find((item) => item.id === m.providerID)
-            const info = provider?.models[m.modelID]
-            if (!info?.variants) return []
-            return Object.keys(info.variants)
+            return variantsOf(m)
           },
           set(value: string | undefined) {
             const m = currentModel()
