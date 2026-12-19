@@ -323,6 +323,28 @@ it.instance("returns to Claude on the next idle prompt with the completed Claude
   }),
 )
 
+it.instance("keeps a standing sticky alternate separate from a different one-turn profile", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("openai", refusal, "Temporary GPT answer")
+  ctx.fixture.enqueue("anthropic", "Standing alternate answer", "Standing alternate again")
+  const first = submission(ctx.sessionID, gptMax, "Establish the standing alternate.")
+  expectAnswer(yield* ctx.submit(first), claude, first.messageID, "Standing alternate answer")
+  const before = yield* ctx.sessions.get(ctx.sessionID)
+  const episode = AutoSwitch.stored(before).episode
+  expect(episode).toMatchObject({ state: "active", source: gptMax, target: claude })
+
+  const once = submission(ctx.sessionID, gptMax, "Use GPT with a different effort this time.")
+  expectAnswer(yield* ctx.submit({ ...once, promptOptions: { variant: gpt.variant } }), gpt, once.messageID, "Temporary GPT answer")
+
+  const after = yield* ctx.sessions.get(ctx.sessionID)
+  expect(AutoSwitch.preferred(after)).toEqual(gptMax)
+  expect(AutoSwitch.stored(after).episode).toEqual(episode)
+
+  const next = submission(ctx.sessionID, gptMax, "Back to the session's route.")
+  expectAnswer(yield* ctx.submit({ ...next, promptOptions: { autoReturn: "off" } }), claude, next.messageID, "Standing alternate again")
+  expectPosts(ctx.fixture, ["/v1/responses", "/v1/messages", "/v1/responses", "/v1/messages"])
+}))
+
 it.instance("returns to the exact preferred GPT Sol max wire after a Claude alternate and a fresh idle prompt", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

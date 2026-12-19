@@ -2910,10 +2910,14 @@ const layer = Layer.effect(
             switchState.policy.alternates.some((route) => AutoSwitch.sameCandidate(route, settledAlternate.target))
               ? settledAlternate
               : undefined
+          // A one-turn profile on another route than the session's runs on its own: the standing alternate is the
+          // session's, so that turn neither takes it nor ends it.
+          const detached = MessageV2.isOneTurn(lastUser) && !AutoSwitch.same(switchState?.source ?? null, preferredRoute)
           if (
             switchState &&
             settledAlternate &&
             !sticky &&
+            !detached &&
             !(yield* AutoSwitch.save(sessions, switchState, {
               episode: { ...settledAlternate, state: "returned", returnPending: false },
             }))
