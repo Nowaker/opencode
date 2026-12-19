@@ -4,6 +4,7 @@ import { $ } from "bun"
 import path from "path"
 import { fileURLToPath } from "url"
 import pkg from "../package.json"
+import { installTargetNative } from "./target-native"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -152,12 +153,13 @@ const treeSitterWorker = await Bun.file(fileURLToPath(import.meta.resolve("@open
 await $`rm -rf dist`
 
 const binaries: Record<string, string> = {}
-if (!skipInstall) {
-  const saveFlags = explicitTarget ? ["--no-save"] : []
+if (explicitTarget) {
+  await installTargetNative(dir, explicitTarget)
+} else if (!skipInstall) {
   // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
 }
 for (const item of targets) {
   const name = [
