@@ -980,7 +980,7 @@ export function Prompt(props: PromptProps) {
       },
       {
         title: "Advanced options",
-        desc: "This prompt's priority, auto-switch and auto-return, and the session's own options",
+        desc: "This prompt's priority, auto-switch and auto-return, the session's own options and its next-turn override",
         name: "prompt.options",
         category: "Prompt",
         slashName: "prompt-options",
