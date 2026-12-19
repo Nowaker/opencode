@@ -253,7 +253,8 @@ function describeSamples(samples: Samples, ms: number) {
   if (samples.traces.length < SAMPLED_MIN) return
   const counts = new Map<string, number>()
   for (const trace of samples.traces) {
-    const key = trace.frames.slice(0, 3).map(frame).join(" < ") || "(no frames)"
+    // Four frames reach past a native call and one wrapper (`run@native < run@bun:sqlite < observe@…`) to its caller.
+    const key = trace.frames.slice(0, 4).map(frame).join(" < ") || "(no frames)"
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   const top = [...counts]
@@ -513,7 +514,8 @@ const state = (() => {
     lag = Math.max(0, now - expected)
     maxLag = Math.max(maxLag, lag)
     expected = now + WRITE_MS
-    if (lag >= BLOCK_MS) blocked(last, now, lag, samples)
+    // The thread was held from when this tick was due; work that ended before then did not delay it.
+    if (lag >= BLOCK_MS) blocked(now - lag, now, lag, samples)
     last = now
     // A full disk or a read-only state directory must not take the engine down; the HTTP view reports the failure.
     try {
