@@ -88,6 +88,28 @@ describe("blocking attribution", () => {
     }),
   )
 
+  it.live("does not blame a short slow statement for a block that other code mostly held", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const turn = Busy.enter("session.turn", { session: session(), root: true })
+      const before = Busy.snapshot().blocks.length
+      // Other code holds the thread past the writer's due time (where a block begins), a status poll's statement runs
+      // past the slow threshold inside the block, and the other code holds it again for most of the block.
+      yield* Effect.sync(() => holdTheThread(1_200)).pipe(
+        Effect.andThen(db.get(slow(3_000_000))),
+        Effect.orDie,
+        Effect.tap(() => Effect.sync(() => holdTheThread(1_500))),
+        Busy.track("http.request", { detail: "GET /session/status · omo", root: true }),
+      )
+
+      const block = yield* nextBlock(before)
+      expect(block.by).toStartWith("js ")
+      expect(block.by).toContain("holdTheThread@blocked.test.ts")
+      expect(block.by).toMatch(/ · also sqlite\.query with n · 1 rows [0-9.]+ MB < http\.request GET \/session\/status · omo for \d+ ms$/)
+      Busy.exit(turn)
+    }),
+  )
+
   it.live("names the code that held the thread from sampled stacks, not the event hooks that waited through it", () =>
     Effect.gen(function* () {
       const turn = Busy.enter("session.turn", { session: session(), root: true })

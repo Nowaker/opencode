@@ -217,15 +217,18 @@ SlowStatement.observe((slow) => {
 /** The work that held the event loop from `from` to `to`, and what it was done for. */
 function blame(from: number, to: number, samples: Samples | undefined) {
   const inside = (start: number, end: number) => Math.min(end, to) - Math.max(start, from)
-  // A slow statement or a hook's long synchronous part is certain: it held the thread for its whole length.
+  // A slow statement or a hook's long synchronous part held the thread for its whole length, so when it fills most of
+  // the block it is the cause. One that only clipped the block is not: on m4max 271 of 310 blocks blamed on a
+  // statement had it run for under a fifth of the block, and the sampled stacks name what held the rest.
   const statement = slowRing
     .map((item) => ({ span: item.span, overlap: inside(item.span.start, item.end) }))
     .filter((item) => item.overlap > 0)
-    .sort((a, b) => b.overlap - a.overlap)[0]?.span
-  if (statement) return describeChain(statement)
-  // Otherwise the stacks sampled during it name the code that ran.
+    .sort((a, b) => b.overlap - a.overlap)[0]
+  if (statement && statement.overlap * 2 >= to - from) return describeChain(statement.span)
+  const share = statement && `${describeChain(statement.span)} for ${statement.overlap} ms`
   const sampled = samples && describeSamples(samples, to - from)
-  if (sampled) return sampled
+  if (sampled) return share ? `${sampled} · also ${share}` : sampled
+  if (share) return `${share} of the block`
   // Without samples, the work that finished during the block and spent most of it running: synchronous code holds
   // the thread until it returns, and the span around it closes right after. A quiet span (a plugin's event hook)
   // only waited: every one queued before the block resumes as it ends, whatever held the thread.
