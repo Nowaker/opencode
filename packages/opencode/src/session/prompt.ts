@@ -1118,8 +1118,8 @@ const layer = Layer.effect(
     /*
      * The next-turn override an input runs on: the session's pending one for a person's prompt or a delivery that
      * names no profile of its own, while this engine owns the session and nothing holds it. Derived notices (OMO,
-     * bash exits), notices and inputs without text or files never take it. An exact retry of an input that already
-     * took one runs on that one again from its receipt.
+     * bash exits), notices, turnless (noReply) input and inputs without text or files never take it. An exact retry
+     * of an input that already took one runs on that one again from its receipt.
      */
     const takeNextTurn = Effect.fnUntraced(function* (input: PromptInput) {
       if (MessageV2.isOneTurn({ role: "user", promptOptions: input.promptOptions })) return undefined
@@ -1133,6 +1133,8 @@ const layer = Layer.effect(
         ? yield* NextTurn.receiptFor(input.sessionID, stored.id).pipe(Effect.provideService(Database.Service, database))
         : undefined
       if (applied) return { profile: applied.profile }
+      // A turnless input (a queued wake=never/later delivery) starts no turn, so it leaves the override for one that does.
+      if (input.noReply === true) return undefined
       // A plain metadata read: Session.get also asserts session maintenance, which every admission must not pay for.
       const row = yield* db
         .select({ metadata: SessionTable.metadata })

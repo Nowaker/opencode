@@ -153,7 +153,7 @@ it.instance("an input with its own profile wins and leaves the override pending"
   }),
 )
 
-it.instance("derived notices, held input and a session this engine does not own never take the override", () =>
+it.instance("derived notices, turnless and held input and a session this engine does not own never take the override", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     ctx.fixture.enqueue("anthropic", "Notice answered")
@@ -161,6 +161,9 @@ it.instance("derived notices, held input and a session this engine does not own 
 
     const notice = typed(ctx.sessionID, "bash exited\n<!-- OMO_INTERNAL_INITIATOR -->")
     expect(answeredBy(yield* ctx.submit(notice))).toEqual([claude.providerID, claude.modelID, claude.variant])
+    expect(yield* ctx.read()).toEqual(set)
+
+    yield* ctx.submit({ ...typed(ctx.sessionID, "Queued note, no turn"), noReply: true })
     expect(yield* ctx.read()).toEqual(set)
 
     yield* ctx.owned(ctx.prompts.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } }))
@@ -193,10 +196,10 @@ it.instance("a write must name the owner's epoch and revision, and clearing drop
 it.instance("an exact retry of an input that took the override runs on it again without taking a newer one", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
-    ctx.fixture.enqueue("openai", "GPT retried")
+    ctx.fixture.enqueue("openai", "GPT first", "GPT retried")
     yield* ctx.set(gptProfile)
-    const input = typed(ctx.sessionID, "Stored, then sent again")
-    yield* ctx.submit({ ...input, noReply: true })
+    const input = typed(ctx.sessionID, "Sent, then sent again")
+    expect(answeredBy(yield* ctx.submit(input))).toEqual([gpt.providerID, gpt.modelID, gpt.variant])
     const newer = yield* ctx.set({ variant: claude.variant })
 
     expect(answeredBy(yield* ctx.submit(input))).toEqual([gpt.providerID, gpt.modelID, gpt.variant])
