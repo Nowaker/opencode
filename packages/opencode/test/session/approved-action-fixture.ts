@@ -111,11 +111,16 @@ export const human = (sessionID: SessionID, text: string) => ({
   parts: [{ type: "text", text }] as const,
 })
 
+// Every wait here is on a signal registered before its trigger (llm.wait counts hits, the Deferreds exist first), so it
+// cannot miss it; the bound only names a wait that never comes. A cold turn on a host at load 40-70 takes several
+// seconds to reach the model, which the 2 s default missed. The bound stays under the 30 s test timeout.
+export const signalTimeout = "20 seconds"
+
 export const admitHuman = Effect.fnUntraced(function* (input: ReturnType<typeof human>) {
   const prompt = yield* SessionPrompt.Service
   const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
   const turn = yield* prompt.prompt(input, admitted).pipe(Effect.forkChild)
-  yield* awaitWithTimeout(Deferred.await(admitted), "human prompt was not committed")
+  yield* awaitWithTimeout(Deferred.await(admitted), "human prompt was not committed", signalTimeout)
   return turn
 })
 
@@ -139,7 +144,9 @@ export function transferFence(sessionId: SessionID, mode: "held" | "moved") {
   }
 }
 
+// OwnerQuiescence publishes no change when the owner drains, so this is the one wait that has to poll.
 export const ownerIdle = pollWithTimeout(
   Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
   "the fixture runner did not drain",
+  signalTimeout,
 )
