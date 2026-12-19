@@ -5,6 +5,7 @@ import { MessageID, SessionID } from "./schema"
 export type Binding = {
   readonly sessionID: SessionID
   readonly messageID: MessageID
+  readonly machineID?: string
   readonly selection: {
     readonly agent: string
     readonly model: Readonly<SessionV1.User["model"]>
@@ -16,6 +17,7 @@ export type Binding = {
 const Stored = Schema.Struct({
   sessionID: SessionID,
   messageID: MessageID,
+  machineID: Schema.optionalKey(Schema.String),
   selection: Schema.Struct({
     agent: SessionV1.User.fields.agent,
     model: SessionV1.User.fields.model,
@@ -25,13 +27,32 @@ const Stored = Schema.Struct({
 })
 const decode = Schema.decodeUnknownOption(Stored, { onExcessProperty: "error" })
 
+const decodeCompaction = Schema.decodeUnknownOption(Schema.Struct({
+  sessionID: SessionID,
+  anchorID: MessageID,
+  tailID: Schema.optionalKey(MessageID),
+  state: Schema.Literals(["prepared", "continue", "stop"]),
+}))
+
+export function compaction(parts: readonly SessionV1.Part[]) {
+  if (!parts.some((part) => part.type === "compaction")) return undefined
+  const entries = parts.filter((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)
+  const part = entries.length === 1 ? entries[0] : undefined
+  if (part?.type !== "text" || !part.ignored || !part.synthetic) return undefined
+  const result = decodeCompaction(part.metadata?.turnRouteCompaction)
+  if (result._tag === "Some" && result.value.sessionID === part.sessionID) return { part, ...result.value }
+}
+
 export function read(session: {
   readonly id: SessionID
   readonly metadata?: Readonly<Record<string, unknown>>
 }): Binding | undefined | null {
-  if (!session.metadata || !Object.hasOwn(session.metadata, "turnRoute")) return undefined
-  const parsed = decode(session.metadata.turnRoute)
-  return parsed._tag === "Some" && parsed.value.sessionID === session.id ? parsed.value : null
+  const value = session.metadata?.turnRoute
+  if (value === undefined || value === null) return undefined
+  const parsed = decode(value)
+  if (parsed._tag === "None") return null
+  if (parsed.value.sessionID !== session.id) return undefined
+  return parsed.value.machineID === (process.env.VIBETERM_MACHINE_ID || undefined) ? parsed.value : null
 }
 
 export function same(left: Binding | null | undefined, right: Binding | null | undefined): boolean {
@@ -39,6 +60,7 @@ export function same(left: Binding | null | undefined, right: Binding | null | u
   return (
     left.sessionID === right.sessionID &&
     left.messageID === right.messageID &&
+    left.machineID === right.machineID &&
     left.kind === right.kind &&
     left.pending === right.pending &&
     left.selection.agent === right.selection.agent &&

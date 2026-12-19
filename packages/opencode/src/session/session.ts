@@ -1008,6 +1008,7 @@ const layer: Layer.Layer<
           ...(parentID && { parentID }),
         })
 
+        const checkpoint = SessionTurnRoute.compaction(msg.parts)
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
             ...(settle ? settlePart(part, settledAt) : part),
@@ -1018,6 +1019,14 @@ const layer: Layer.Layer<
           if (p.type === "compaction") {
             if (p.tail_start_id) p.tail_start_id = idMap.get(p.tail_start_id)
             if (p.continuation_message_id) p.continuation_message_id = idMap.get(p.continuation_message_id)
+          }
+          if (p.type === "text" && checkpoint?.part.id === part.id) {
+            const anchorID = idMap.get(checkpoint.anchorID)
+            if (!anchorID) continue
+            const tailID = checkpoint.tailID && idMap.get(checkpoint.tailID)
+            p.metadata = { ...p.metadata, turnRouteCompaction: {
+              sessionID: session.id, anchorID, ...(tailID && { tailID }), state: checkpoint.state,
+            } }
           }
           if (p.type === "step-finish") {
             p.cost = 0
@@ -1082,7 +1091,15 @@ const layer: Layer.Layer<
     })
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
-      yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
+      yield* writeSession(input.sessionID, Effect.gen(function* () {
+        const current = yield* get(input.sessionID)
+        yield* publishPatch(input.sessionID, {
+          time: { archived: input.time },
+          ...(input.time !== undefined && current.metadata?.turnRoute != null && {
+            metadata: { ...current.metadata, turnRoute: null },
+          }),
+        })
+      })).pipe(Effect.orDie)
     })
 
     const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>
@@ -1144,11 +1161,12 @@ const layer: Layer.Layer<
         DatabaseTransaction.batch(db, Effect.gen(function* () {
           const current = yield* requireExecutionHome(sessionID)
           const route = SessionTurnRoute.read(current)
+          if (next && current.time.archived !== undefined) return false
           if (!SessionTurnRoute.same(route, expected)) return false
           const validated = next === undefined ? undefined : SessionTurnRoute.read({ id: sessionID, metadata: { turnRoute: next } })
           if (validated === null) return false
           if (SessionTurnRoute.same(route, validated) && !options?.select && !options?.recordExecution) return true
-          const { turnRoute, ...metadata } = current.metadata ?? {}
+          const metadata = current.metadata ?? {}
           const selection = options?.select ? validated?.selection : undefined
           const stamp = options?.recordExecution ? MachineProvenance.execution(sessionID) : undefined
           yield* events.publish(SessionV1.Event.Updated, { sessionID, info: {
@@ -1159,7 +1177,7 @@ const layer: Layer.Layer<
             }),
             metadata: {
               ...metadata,
-              ...(validated && { turnRoute: validated }),
+              turnRoute: validated ?? null,
               ...(stamp && { vibeterm: { ...metadata.vibeterm, lastExecution: stamp } }),
             },
             time: options?.select || options?.recordExecution
