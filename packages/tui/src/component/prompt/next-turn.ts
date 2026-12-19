@@ -44,8 +44,11 @@ export type NextTurnSource = {
 
 export function createNextTurn(source: NextTurnSource) {
   const [states, setStates] = createSignal<ReadonlyMap<string, NextTurnState>>(new Map())
-  // The newest read per session; a read that answers after a newer one was sent is dropped.
+  // The newest read per session; a read that answers after a newer one was sent is dropped. A session is in it once
+  // this TUI asked about it, so only those follow the owner's changes.
   const reads = new Map<string, number>()
+  // The read still out for each session, by its sequence number.
+  const inFlight = new Map<string, number>()
   let sequence = 0
   const apply = (state: NextTurnState, from: NextTurnFrom): NextTurnMerge => {
     const merged = mergeNextTurn(states(), state, from)
@@ -55,6 +58,7 @@ export function createNextTurn(source: NextTurnSource) {
   function refresh(sessionID: string) {
     const read = ++sequence
     reads.set(sessionID, read)
+    inFlight.set(sessionID, read)
     void source
       .read(sessionID)
       .then((state) => {
@@ -62,13 +66,19 @@ export function createNextTurn(source: NextTurnSource) {
         apply(state, "read")
       })
       .catch(() => {})
+      .finally(() => inFlight.get(sessionID) === read && inFlight.delete(sessionID))
   }
-  // A change is settled by asking the owner, never by a pushed state the TUI cannot order against its own.
-  onCleanup(source.subscribe(refresh))
+  // A change is settled by asking the owner, never by a pushed state the TUI cannot order against its own. Changes to
+  // sessions this TUI never asked about are not its business.
+  onCleanup(source.subscribe((sessionID) => reads.has(sessionID) && refresh(sessionID)))
   return {
     get: (sessionID: string) => states().get(sessionID),
     // The subscription is open before this runs, so an event and the snapshot can only race, never leave a gap.
     refresh,
+    /** Reads a session the TUI starts showing, unless its state is held (and followed) already or being read. */
+    watch: (sessionID: string) => {
+      if (!states().has(sessionID) && !inFlight.has(sessionID)) refresh(sessionID)
+    },
     write: async (sessionID: string, profile: NextTurnProfile | null) => {
       const current = states().get(sessionID)
       if (!current) throw new Error("The next-turn override is not available for this session yet.")
@@ -120,12 +130,22 @@ export function engineNextTurn(input: {
   readonly client: () => OpencodeClient
   readonly on: (handler: (event: GlobalEvent) => void) => () => void
 }): NextTurnSource {
+  // Whether each client's engine serves the route; asked once per client, and only an answer is remembered.
+  const serves = new WeakMap<OpencodeClient, boolean>()
+  const capable = async (client: OpencodeClient) => {
+    const known = serves.get(client)
+    if (known !== undefined) return known
+    const health = await client.global.health()
+    if (!health.data) return false
+    const answer = health.data.nextTurnProfile === 1
+    serves.set(client, answer)
+    return answer
+  }
   return {
     read: async (sessionID) => {
       const client = input.client()
       // Without the capability the route is never sent: an older engine can pass it to a catch-all proxy.
-      const health = await client.global.health()
-      if (health.data?.nextTurnProfile !== 1) return undefined
+      if (!(await capable(client))) return undefined
       const result = await client.session.nextTurn.status({ sessionID })
       return result.data && fromEngine(result.data)
     },

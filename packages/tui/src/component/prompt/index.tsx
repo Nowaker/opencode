@@ -450,7 +450,7 @@ export function Prompt(props: PromptProps) {
     })
   })
   // The session's next-turn override, as its owner reports it; an engine without one leaves all of this empty.
-  createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn.refresh(sessionID)))
+  createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn.watch(sessionID)))
   const nextTurnState = createMemo(() => (props.sessionID ? sdk.nextTurn.get(props.sessionID) : undefined))
   const nextTurnRow = createMemo(() => {
     const state = nextTurnState()

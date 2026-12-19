@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { createRoot } from "solid-js"
 import {
   changedNextTurn,
@@ -79,16 +80,76 @@ describe("next-turn override", () => {
       await settled(2)
       expect(nextTurn.get("ses_1")).toEqual(cleared)
 
-      // Another session's notice never touches this one.
+      // Another session's notice never touches this one, and a session this TUI never asked about is not read.
       listeners.forEach((listener) => listener("ses_2"))
       expect(nextTurn.get("ses_1")).toEqual(cleared)
+      expect(reads).toHaveLength(3)
 
       // A write the owner refuses keeps the shown override and asks the owner what it holds.
       await expect(nextTurn.write("ses_1", null)).rejects.toThrow("changed elsewhere")
       expect(nextTurn.get("ses_1")).toEqual(cleared)
-      expect(reads.length).toBeGreaterThan(4)
+      expect(reads).toHaveLength(4)
       dispose()
     })
+  })
+
+  test("a session opened twice is read once, and only sessions the TUI asked about follow changes", async () => {
+    const reads: PromiseWithResolvers<NextTurnState>[] = []
+    const asked: string[] = []
+    const listeners = new Set<(sessionID: string) => void>()
+    const source: NextTurnSource = {
+      read: (sessionID) => {
+        asked.push(sessionID)
+        const read = Promise.withResolvers<NextTurnState>()
+        reads.push(read)
+        return read.promise
+      },
+      write: async () => {
+        throw new Error("unused")
+      },
+      subscribe: (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      applied: () => undefined,
+    }
+    await createRoot(async (dispose) => {
+      const nextTurn = createNextTurn(source)
+      // The prompt and the transcript both start showing the session.
+      nextTurn.watch("ses_1")
+      nextTurn.watch("ses_1")
+      expect(asked).toEqual(["ses_1"])
+      reads[0]!.resolve(state())
+      await reads[0]!.promise
+      nextTurn.watch("ses_1")
+      expect(asked).toEqual(["ses_1"])
+
+      listeners.forEach((listener) => listener("ses_other"))
+      expect(asked).toEqual(["ses_1"])
+      listeners.forEach((listener) => listener("ses_1"))
+      expect(asked).toEqual(["ses_1", "ses_1"])
+      dispose()
+    })
+  })
+
+  test("the engine source asks the engine's capability once per client", async () => {
+    const paths: string[] = []
+    const body = { version: 1, kind: "ready", sessionID: "ses_1", ownerEpoch: "epoch-1", revision: "0", pending: null }
+    const client = createOpencodeClient({
+      baseUrl: "http://engine.invalid",
+      fetch: Object.assign(
+        async (input: URL | RequestInfo) => {
+          const path = new URL(input instanceof Request ? input.url : input).pathname
+          paths.push(path)
+          return Response.json(path === "/global/health" ? { healthy: true, version: "1", nextTurnProfile: 1 } : body)
+        },
+        { preconnect: () => undefined },
+      ),
+    })
+    const source = engineNextTurn({ client: () => client, on: () => () => {} })
+    expect(await source.read("ses_1")).toEqual({ sessionID: "ses_1", ownerEpoch: "epoch-1", revision: "0" })
+    await source.read("ses_1")
+    expect(paths).toEqual(["/global/health", "/session/ses_1/next-turn", "/session/ses_1/next-turn"])
   })
 
   test("the engine's used override is its receipt part on that very message, and nothing else", () => {

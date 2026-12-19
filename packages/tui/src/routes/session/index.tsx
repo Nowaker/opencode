@@ -1613,7 +1613,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
   )
   onCleanup(() => sdk.approvedAction?.view())
   // The next-turn override while it waits: the owner's state, drawn below everything until a turn uses it.
-  createEffect(on(() => route.sessionID, (sessionID) => sdk.nextTurn.refresh(sessionID)))
+  createEffect(on(() => route.sessionID, (sessionID) => sdk.nextTurn.watch(sessionID)))
   const nextTurnPending = createMemo(() => {
     const pending = sdk.nextTurn.get(route.sessionID)?.pending
     return hasProfile(pending) ? pending : undefined
