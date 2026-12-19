@@ -45,7 +45,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import type { SessionAbort } from "./abort"
-import { createPartCache } from "./message-part-cache"
+import { createPartCache, type Admission } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -444,6 +444,7 @@ function hydrate(
   keys: (MessageKey | MessageRow)[],
   includeDiffBodies = false,
   cost?: ReadCost,
+  admission: Admission = "evict",
 ) {
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
@@ -499,7 +500,7 @@ function hydrate(
           .all()
           .pipe(Effect.orDie)
         if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
-        for (const row of fetchedParts) partFetched.push(partCache.read(row))
+        for (const row of fetchedParts) partFetched.push(partCache.read(row, admission))
       }
       const partByID = new Map(partFetched.map((part) => [part.id, part]))
       if (cost) {
@@ -975,7 +976,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
   const cost = readCost()
-  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost)
+  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost, anchor ? "fill" : "evict")
   Busy.describe(yield* Busy.Current, describeRead(cost))
   if (!ascending) items.reverse()
   const tail = slice.at(-1)
@@ -1035,7 +1036,7 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
       .pipe(Effect.orDie)
     const tail = rows.at(-1)
     if (!tail) return result
-    const page = yield* hydrate(db, rows, false, cost)
+    const page = yield* hydrate(db, rows, false, cost, before ? "fill" : "evict")
     Busy.describe(span, describeRead(cost))
     for (const msg of page) {
       result.push(msg)
@@ -1057,7 +1058,7 @@ export function parts(messageID: MessageID) {
       .orderBy(PartTable.id)
       .all()
       .pipe(Effect.orDie)
-    return rows.map(partCache.read)
+    return rows.map((row) => partCache.read(row))
   })
 }
 
