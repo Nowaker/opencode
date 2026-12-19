@@ -1,5 +1,5 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { and, eq, sql } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { ProjectDirectoryTable, ProjectTable } from "@opencode-ai/core/project/sql"
@@ -189,6 +189,32 @@ const layer = Layer.effect(
       ).pipe(Effect.orDie)
     })
 
+    /*
+     * Sessions of `directory` still filed under the global project, which it had before it became a repository. Every
+     * instance boot asks, so the answer comes from indexes alone and before the write lock: filtering by directory and
+     * reading each row's project made m4max hold the shared write lock 5-17 s per boot of a directory with 13k
+     * sessions, none of them global. With an index led by `directory` (Vibeterm builds one), the two indexes' rowids
+     * are intersected; without it, the global sessions' rows are read, never the directory's.
+     */
+    const globalSessionsIn = Effect.fnUntraced(function* (directory: string) {
+      const indexed = yield* db
+        .get<{ found: number }>(
+          sql`select 1 as found from pragma_index_list('session') as list join pragma_index_info(list.name) as info
+            where info.seqno = 0 and info.name = 'directory' and list.partial = 0 limit 1`,
+        )
+        .pipe(Effect.orDie)
+      const rows = yield* db
+        .all<{ id: typeof SessionTable.$inferSelect.id }>(
+          indexed
+            ? sql`select id from ${SessionTable} where rowid in (
+                select rowid from ${SessionTable} where project_id = ${ProjectV2.ID.global}
+                intersect select rowid from ${SessionTable} where directory = ${directory})`
+            : sql`select id from ${SessionTable} where project_id = ${ProjectV2.ID.global} and +directory = ${directory}`,
+        )
+        .pipe(Effect.orDie)
+      return rows.map((row) => row.id)
+    })
+
     const saveProjectDirectory = Effect.fn("Project.saveProjectDirectory")(function* (input: {
       projectID: ProjectV2.ID
       directory: string
@@ -232,6 +258,7 @@ const layer = Layer.effect(
           concurrency: "unbounded",
         }),
       )
+      const strays = projectID === ProjectV2.ID.global ? [] : yield* globalSessionsIn(data.directory)
 
       const result = yield* DatabaseTransaction.immediate(db, () =>
         Effect.gen(function* () {
@@ -258,11 +285,11 @@ const layer = Layer.effect(
             .onConflictDoUpdate({ target: ProjectTable.id, set: values })
             .run()
 
-          if (projectID !== ProjectV2.ID.global) {
+          if (strays.length > 0) {
             yield* db
               .update(SessionTable)
               .set({ project_id: projectID })
-              .where(and(eq(SessionTable.project_id, ProjectV2.ID.global), eq(SessionTable.directory, data.directory)))
+              .where(and(eq(SessionTable.project_id, ProjectV2.ID.global), inArray(SessionTable.id, strays)))
               .run()
           }
 

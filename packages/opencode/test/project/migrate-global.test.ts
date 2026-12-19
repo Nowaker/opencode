@@ -1,7 +1,8 @@
 import { describe, expect } from "bun:test"
 import { Project } from "@/project/project"
 import { Database } from "@opencode-ai/core/database/database"
-import { eq } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
+import { SlowStatement } from "@opencode-ai/core/database/slow-statement"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -140,6 +141,43 @@ describe("migrateFromGlobal", () => {
       )
       expect(row).toBeDefined()
       expect(row!.project_id).toBe(ProjectV2.ID.global)
+    }),
+  )
+
+  it.live("a boot with no global sessions to move writes no session row under the write lock, with or without a directory index", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped({ git: true })
+      const projects = yield* Project.Service
+      const { db } = yield* Database.Service
+      const { project } = yield* projects.fromDirectory(tmp)
+      yield* ensureGlobal()
+      // A busy repository: many sessions of this directory in its project, and global ones elsewhere.
+      yield* Effect.forEach(Array.from({ length: 50 }), () => seed({ id: legacySessionID(), dir: tmp, project: project.id }))
+      yield* Effect.forEach(Array.from({ length: 20 }), () =>
+        seed({ id: legacySessionID(), dir: "/some/other/dir", project: ProjectV2.ID.global }),
+      )
+
+      const boot = Effect.gen(function* () {
+        const seen: SlowStatement.Slow[] = []
+        const stop = SlowStatement.observe((statement) => seen.push(statement), 0)
+        yield* projects.fromDirectory(tmp).pipe(Effect.ensuring(Effect.sync(stop)))
+        return seen.map((statement) => statement.label)
+      })
+      const moved = (id: SessionID) =>
+        db.select().from(SessionTable).where(eq(SessionTable.id, id)).get().pipe(
+          Effect.orDie,
+          Effect.map((row) => row?.project_id),
+        )
+
+      for (const indexed of [false, true]) {
+        if (indexed) yield* db.run(sql`create index if not exists test_session_directory_idx on session(directory)`)
+        expect(yield* boot).not.toContain("update session")
+
+        const stray = legacySessionID()
+        yield* seed({ id: stray, dir: tmp, project: ProjectV2.ID.global })
+        expect(yield* boot).toContain("update session")
+        expect(yield* moved(stray)).toBe(project.id)
+      }
     }),
   )
 
