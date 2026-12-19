@@ -147,6 +147,22 @@
   rm "$linked" "$regular"
   rmdir "$other_stage"
 
+  if [ "$(id -u)" != 0 ]; then
+    blocked="$race/bin/.opencode-native-33333333333333333333333333333333"
+    mkdir -m 700 "$blocked" "$blocked/unreadable"
+    chmod 000 "$blocked/unreadable"
+    SRC_OVERRIDE="$SOURCE" INSTALL_OVERRIDE="$live" NATIVE_PAYLOAD=after-blocked-sweep run
+    chmod 700 "$blocked/unreadable"
+    if [ "$STATUS" = 0 ] && [ -d "$blocked/unreadable" ] && [ "$("$live" --version)" = after-blocked-sweep ] \
+        && grep -q 'leaving abandoned native stage .opencode-native-33333333333333333333333333333333' "$ERROR_FILE"; then
+      printf 'PASS: an abandoned stage the sweep cannot empty is reported and does not block the install\n'
+    else
+      printf 'FAIL: an unemptiable abandoned stage blocked the install (exit %s)\n%s\n' "$STATUS" "$(<"$ERROR_FILE")" >&2
+      native_regressions=1
+    fi
+    rm -r "$blocked"
+  fi
+
   for mode in cleanup stubborn; do
     gate="$race/$mode"
     mkdir "$gate" "$gate/scratch"
@@ -290,6 +306,36 @@ with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) a
             installer.kill()
 PY
   printf 'PASS: TERM after publication reports the interruption without failing the install\n'
+
+  python3 -I - "$HERE/build-native-install.py" "$race/bin/hangup-after-publish" "$live" <<'PY'
+import os
+import select
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+helper, destination, source = sys.argv[1:]
+# Block the installer on its version report after publication, then hang up and drop its stdout.
+callback = ['bash', '-c', 'if [ "$0" = version ]; then dd if=/dev/zero bs=65536 count=64 status=none; fi']
+command = [sys.executable, '-I', helper, destination, source, '', *callback]
+with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as installer:
+    try:
+        assert installer.stdout is not None and installer.stderr is not None
+        assert select.select([installer.stdout], [], [], 15)[0], 'installer did not report publication'
+        assert installer.stdout.readline() == b'\n'
+        assert installer.stdout.readline() == b'=== installed ===\n'
+        os.kill(installer.pid, signal.SIGHUP)
+        installer.stdout.close()
+        stderr = installer.stderr.read()
+        assert installer.wait(timeout=15) == 0, (installer.returncode, stderr)
+        assert Path(destination).read_bytes() == Path(source).read_bytes()
+        assert b'then interrupted' in stderr, stderr
+    finally:
+        if installer.poll() is None:
+            installer.kill()
+PY
+  printf 'PASS: a hangup that breaks the post-publication report still exits 0\n'
 
   v2="$INSTALL_ROOT/opencode2"
   before="$(inode "$v2")"

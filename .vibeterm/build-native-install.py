@@ -212,7 +212,7 @@ def sweep_stages(parent: int) -> None:
             suffix = stage.name[len(STAGE_PREFIX):]
             if len(suffix) != 32 or any(char not in "0123456789abcdef" for char in suffix):
                 continue
-            with suppress(FileNotFoundError, BlockingIOError):
+            try:
                 info = stage.stat(follow_symlinks=False)
                 if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_dev != device:
                     continue
@@ -223,6 +223,11 @@ def sweep_stages(parent: int) -> None:
                     empty_stage(directory, info)
                     if same_inode(entry(parent, stage.name), info):
                         os.rmdir(stage.name, dir_fd=parent)
+            except (FileNotFoundError, BlockingIOError):
+                continue
+            except (InstallError, OSError) as error:
+                # One stage we cannot empty must not block every later install into this directory.
+                print(f"warning: leaving abandoned native stage {stage.name}: {error}", file=sys.stderr)
 
 
 @contextmanager
@@ -331,11 +336,19 @@ def with_destination_lock(dest: Destination, request: Request, stop: Interruptio
             assert_distinct_install(dest.path, request.protected, old)
             archive = dest.publish(candidate, old, stop)
 
-    if archive is not None:
-        print(f"archived previous binary to {os.path.join(canonical, archive)}")
-    print("\n=== installed ===", flush=True)
-    _ = sys.stdout.buffer.write(version)
-    print(f"path: {dest.path if request.protected else request.requested}", flush=True)
+    try:
+        if archive is not None:
+            print(f"archived previous binary to {os.path.join(canonical, archive)}")
+        print("\n=== installed ===", flush=True)
+        _ = sys.stdout.buffer.write(version)
+        print(f"path: {dest.path if request.protected else request.requested}", flush=True)
+    except OSError as error:
+        # The binary is already published; a lost report (EPIPE/EIO after a hangup) must not fail the install.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        with suppress(OSError):
+            print(f"Installed {request.requested}, but could not report it: {error}", file=sys.stderr)
 
 
 def main() -> None:
@@ -348,7 +361,8 @@ def main() -> None:
     except (InstallError, OSError) as error:
         sys.exit(f"error: {error}")
     if stop.received:
-        print(f"Installed {requested}, then interrupted.", file=sys.stderr)
+        with suppress(OSError):
+            print(f"Installed {requested}, then interrupted.", file=sys.stderr)
 
 
 if __name__ == "__main__":

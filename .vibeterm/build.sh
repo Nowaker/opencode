@@ -716,6 +716,8 @@ native_interrupt() {
   kill -TERM "$NATIVE_INSTALL_PID" 2>/dev/null || true
   local status=0
   wait "$NATIVE_INSTALL_PID" || status=$?
+  # 127: the main wait already reaped the installer before this trap ran; report its own status there.
+  if [ "$status" = 127 ]; then return; fi
   NATIVE_INSTALL_PID=""
   if [ "$status" = 143 ]; then exit "$NATIVE_SIGNAL"; fi
   exit "$status"
@@ -734,6 +736,10 @@ NATIVE_STATUS=0
 wait "$NATIVE_INSTALL_PID" || NATIVE_STATUS=$?
 NATIVE_INSTALL_PID=""
 [ "$NATIVE_STATUS" = 0 ] || exit "$NATIVE_STATUS"
+if [ "$NATIVE_SIGNAL" != 0 ]; then
+  echo "Installed $INSTALL, then interrupted." >&2
+  exit 0
+fi
 [ "$V2" = 0 ] || exit 0
 echo ""
 echo "Restart the serve unit yourself when you're ready to pick this up:"
