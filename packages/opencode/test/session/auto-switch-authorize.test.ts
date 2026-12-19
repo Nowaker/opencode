@@ -1,0 +1,59 @@
+import { expect, test } from "bun:test"
+import { Effect } from "effect"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import type { Agent } from "@/agent/agent"
+import { Plugin } from "@/plugin"
+import { AutoSwitch } from "@/session/auto-switch"
+import type { AutoSwitchSchema } from "@/session/auto-switch-schema"
+import { SessionID } from "@/session/schema"
+
+const plugin = Plugin.Service.of({
+  init: () => Effect.void,
+  list: () =>
+    Effect.succeed([{ "experimental.chat.autoSwitch.prepare": async (_input, output) => void (output.decision = "allow") }]),
+  trigger: (_name, _input, output) => Effect.succeed(output),
+} satisfies Plugin.Interface)
+
+const registered = (name: string, providerID: string, modelID: string, variant: string): Agent.Info => ({
+  name,
+  mode: "primary",
+  prompt: `<${name}>`,
+  permission: [],
+  options: {},
+  model: { providerID: ProviderV2.ID.make(providerID), modelID: ModelV2.ID.make(modelID) },
+  variant,
+})
+const hephaestus = registered("Hephaestus - Deep Agent", "openai", "gpt-6.2-sol", "xhigh")
+const sisyphus = registered("Sisyphus - ultraworker", "anthropic", "claude-opus-5-5", "high")
+const sol = (variant: string): AutoSwitchSchema.Route => ({ agent: hephaestus.name, providerID: "openai", modelID: "gpt-6.2-sol", variant })
+const opus = (variant: string): AutoSwitchSchema.Route => ({ agent: sisyphus.name, providerID: "anthropic", modelID: "claude-opus-5-5", variant })
+
+const authorize = (source: AutoSwitchSchema.Route, target: AutoSwitchSchema.Route, sourceModel = source.modelID) =>
+  Effect.runPromise(
+    AutoSwitch.authorizeAgent({
+      sessionID: SessionID.make("ses_authorize"),
+      source: { ...source, modelID: sourceModel },
+      target,
+      sourceAgent: source.agent === hephaestus.name ? hephaestus : sisyphus,
+      targetAgent: target.agent === hephaestus.name ? hephaestus : sisyphus,
+      plugin,
+    }),
+  )
+
+test.each(["medium", "high", "xhigh"])("Sol at %s may swap to Sisyphus on its registered Opus high", async (variant) => {
+  expect(await authorize(sol(variant), opus("high"))).toBe(true)
+})
+
+test("a reverse swap to Opus at another variant than Sisyphus registers is refused", async () => {
+  expect(await authorize(sol("medium"), opus("max"))).toBe(false)
+})
+
+test("a reverse swap from another model than Hephaestus registers is refused", async () => {
+  expect(await authorize(sol("high"), opus("high"), "gpt-6.2-other")).toBe(false)
+})
+
+test("a forward swap still needs the source at Sisyphus's registered variant", async () => {
+  expect(await authorize(opus("high"), sol("xhigh"))).toBe(true)
+  expect(await authorize(opus("medium"), sol("xhigh"))).toBe(false)
+})
