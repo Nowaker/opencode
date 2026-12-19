@@ -2,7 +2,7 @@ import { afterEach, describe, expect } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { fileURLToPath, pathToFileURL } from "url"
-import { Effect, Layer, Result, Schema } from "effect"
+import { Cause, Effect, Layer, Result, Schema } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ToolRegistry } from "@/tool/registry"
 import { Tool } from "@/tool/tool"
@@ -459,6 +459,63 @@ describe("tool.registry", () => {
       expect(result.attachments).toEqual([
         { type: "file", mime: "image/png", filename: "picture.png", url: "data:image/png;base64,AAAA" },
       ])
+    }),
+  )
+
+  it.instance("decodes custom tool args through the tool's Zod schema before execute", () =>
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const customTools = path.join(test.directory, ".opencode", "tools")
+      const pluginTool = pathToFileURL(path.resolve(import.meta.dir, "../../../plugin/src/tool.ts")).href
+      yield* Effect.promise(() => fs.mkdir(customTools, { recursive: true }))
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(customTools, "decode.ts"),
+          [
+            `import { tool } from ${JSON.stringify(pluginTool)}`,
+            "export default tool({",
+            "  description: 'decode tool',",
+            "  args: {",
+            "    count: tool.schema.coerce.number(),",
+            "    mode: tool.schema.enum(['fast', 'slow']).default('slow'),",
+            "    tags: tool.schema.string().transform((value) => value.split(',')),",
+            "  },",
+            "  execute: async (args) => JSON.stringify(args),",
+            "})",
+            "",
+          ].join("\n"),
+        ),
+      )
+
+      const registry = yield* ToolRegistry.Service
+      const loaded = (yield* registry.all()).find((tool) => tool.id === "decode")
+      if (!loaded) throw new Error("custom decode tool was not loaded")
+      expect(loaded.jsonSchema).toMatchObject({
+        properties: {
+          count: { type: "number" },
+          mode: { enum: ["fast", "slow"], default: "slow" },
+          tags: { type: "string" },
+        },
+      })
+      const agents = yield* Agent.Service
+      const ctx = {
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        agent: (yield* agents.defaultInfo()).name,
+        abort: new AbortController().signal,
+        messages: [],
+        metadata: () => Effect.void,
+        ask: () => Effect.void,
+      } satisfies Tool.Context
+
+      const result = yield* loaded.execute({ count: "42", tags: "a,b", extra: true }, ctx)
+      expect(JSON.parse(result.output)).toEqual({ count: 42, mode: "slow", tags: ["a", "b"] })
+
+      const exit = yield* Effect.exit(loaded.execute({ count: "many", tags: "a" }, ctx))
+      if (exit._tag !== "Failure") throw new Error("malformed args reached execute")
+      const error = Cause.squash(exit.cause)
+      expect(error).toBeInstanceOf(Tool.InvalidArgumentsError)
+      expect((error as Tool.InvalidArgumentsError).message).toContain("count")
     }),
   )
 
