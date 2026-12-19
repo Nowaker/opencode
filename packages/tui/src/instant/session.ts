@@ -91,9 +91,11 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     }
     return { agents: first("agent_cycle", "tab"), commands: first("command_list", "ctrl+p") }
   }
+  // Unset is the default ctrl+o; "none" unbinds it, and the summary then names no key, as the TUI's does.
   const optionsKey = () => {
     const value = init.config.keybinds.prompt_options
-    return typeof value === "string" && value !== "none" ? value.split(",")[0].trim() : "ctrl+o"
+    if (value === "none") return undefined
+    return typeof value === "string" ? value.split(",")[0].trim() : "ctrl+o"
   }
 
   // The renderer asks for a frame on every spinner tick; the grid is rebuilt

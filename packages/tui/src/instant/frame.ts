@@ -36,8 +36,8 @@ export type Input = {
   // Whether the home screen shows a tip (TuiLayout.homeTipsShown); shown when unset.
   tips?: boolean
   shortcuts: { agents: string; commands: string }
-  // The prompt_options key, shown in the advanced options summary.
-  optionsKey: string
+  // The prompt_options key, shown in the advanced options summary; undefined when it is unbound.
+  optionsKey: string | undefined
   cwd: string
   home: string
   version: string

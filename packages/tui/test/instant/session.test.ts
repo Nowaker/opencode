@@ -123,6 +123,19 @@ describe("instant session", () => {
     expect(always.action).toBe("prompt.options")
   })
 
+  test("an unbound prompt_options key leaves the summary without a key hint", () => {
+    const init = create().init
+    const unbound = InstantSession.create({
+      ...init,
+      config: { ...init.config, optionsSummary: "always", keybinds: { prompt_options: "none" } },
+    })
+    const frame = unbound.compute(120, 40)
+    const target = frame.targets.find((item) => item.command === "prompt.options")!
+    const row = frame.grid[target.y].map((cell) => cell.ch).join("")
+    expect(row).toContain("▸ Advanced options")
+    expect(row).not.toContain("(")
+  })
+
   test("a press dragged off its cell queues nothing", () => {
     const session = create()
     const model = session.compute(120, 40).targets.find((target) => target.command === "model.list")!
