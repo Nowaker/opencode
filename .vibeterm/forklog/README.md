@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Plugin tool args are decoded through their Zod schema](./features/2026-12-19-plugin-tool-args-decode.md)
 - [A TUI plugin sets the composer's agent, model and variant](./features/2026-12-19-tui-set-profile.md)
 - [A delivered prompt runs on its own or the session's profile](./features/2026-12-19-delivered-prompt-profile.md)
 - [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)

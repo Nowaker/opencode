@@ -1,0 +1,70 @@
+# Plugin tool args were never Zod-decoded
+
+## Identity
+
+- Workday: 2026-12-19
+- Session: [`ses_d7046bb4effeSIdgY28SGOMxWs`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d7046bb4effeSIdgY28SGOMxWs)
+- Agent/platform: `Sisyphus` on `anthropic/claude-opus-5-5` / darwin (m4max)
+- Repository: `webapps/opencode`
+- Integration branch: `dev-nowaker`
+- Development branch(es): `plugin-args-decode` (fork), `plugin-args-decode-v1` pushed as `Nowaker:plugin-args-decode` (upstream candidate)
+- Upstream base: `006d837c50` (upstream `v1`, `v1.19.5`); upstream candidate on `f4e363c829` (`v1.19.6`)
+- Source result commit(s): `d4507d5a37`
+- Forklog commit: this file's introducing commit
+
+## User requests
+
+Fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv), quoting the Setup coordinator:
+
+> opencode v1 never Zod-decodes plugin tool args. registry.ts fromPlugin wraps the plugin's args, and session/tools.ts:303 passes the raw model JSON to execute(), so z.coerce, defaults and transforms in a plugin's args schema never apply.
+
+## Goals
+
+- Plugin tool args pass through the tool's own Zod schema before `execute()`; a parse failure is the same tool error built-ins return.
+- An upstream PR candidate if upstream `v1` has the same gap.
+
+## Constraints and non-goals
+
+- The JSON Schema shown to the model stays unchanged.
+- The PR is prepared, not filed.
+
+## Branch and upstream movement
+
+| Repository | Branch | Before | After | Action |
+|---|---|---|---|---|
+| `webapps/opencode` (origin, nowaker-github) | `dev-nowaker` | `07f983c2ec` | `d4507d5a37` | fast-forward with one fix commit |
+| `Nowaker/opencode` (GitHub) | `plugin-args-decode` | - | `73fc1c81f6` | new branch on `v1.19.6` |
+
+## Features touched
+
+| Feature | Outcome | Evidence |
+|---|---|---|
+| [Plugin tool args are decoded through their Zod schema](../features/2026-12-19-plugin-tool-args-decode.md) | new | `test/tool/registry.test.ts` |
+
+## Other delivered work
+
+- Root cause: `fromPlugin` (`packages/opencode/src/tool/registry.ts`) built a `parameters` guard that nothing decoded through, because plugin tools bypass `Tool.wrap`, and called `def.execute(args, ...)` with the raw input. Upstream `v1.19.6` has the identical code.
+- opencode-tools audit: no plugin tool args use `.default`, `.transform`, `coerce` or `preprocess`; no plugin tool reads undeclared keys; the only `tool.execute.before` and `tool.definition` hooks that add arguments target built-in `bash` (fleet `machine`) and MCP app tools, neither of which goes through `fromPlugin`. `answer_question` (`opencode-vibeterm-spawn-plugin/src/answer-question-tool.ts:106`) keeps its own `safeParse`; on this fork its schema failures now surface as the engine's invalid-arguments error, without its `answer_question.rejected` log line.
+- Upstream PR candidate: [pr-queue/18](../pr-queue/18-plugin-args-decode.md). A GitHub search on 2026-12-19 found no open Nowaker PRs on `anomalyco/opencode`, so [00-open-slots](../pr-queue/00-open-slots.md) is stale.
+- m4max's primary checkout had stale `node_modules` (`packages/ui` could not resolve `tailwindcss/theme.css`; `@opencode-ai/app` typecheck failed in the pre-push hook). `bun install --frozen-lockfile` there repaired it. build.sh's default install mode does not run `bun install`.
+
+## Verification
+
+- `bun run test test/tool/registry.test.ts test/tool/tool-define.test.ts` (packages/opencode, rebased on `07f983c2ec`) - 24 pass. The new case fails before the fix.
+- Upstream branch: `bun test test/tool/registry.test.ts` - 16 pass; the new case fails on unmodified `v1.19.6`. `bun typecheck` clean on both branches; pre-push `bun turbo typecheck` 30/30.
+- Installed binary on m4max: `opencode debug agent build --tool decode` on a throwaway project's `.opencode/tools/decode.ts` turned `{"count":"42","tags":"a,b","extra":true}` into `{"count":42,"mode":"slow","tags":["a","b"]}`, and `{"count":"many"}` returned "The decode tool was called with invalid arguments: count: Invalid input: expected number, received NaN."
+
+## Build and install
+
+- Build command: `.vibeterm/build.sh` on each host; mini also with `OPENCODE_INSTALL=/Volumes/projects/nowaker/opencode-build/bin/opencode`.
+- Installed artifact: `1.19.5-vt-892-006d837c50` on m4max, mini (both paths) and hania-arch.
+- Running services: none restarted; existing tabs keep their binary until their own restart.
+
+## Commit provenance
+
+- `d4507d5a37` - decode plugin tool args through their Zod schema
+- Required trailer: `AI-Session-ID: ses_d7046bb4effeSIdgY28SGOMxWs`
+
+## Unknowns and blocked verification
+
+- None.
