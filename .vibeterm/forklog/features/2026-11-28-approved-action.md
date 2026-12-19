@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `approved-action`
 - First local commit: `bf7972f186`
-- Current local commit(s): `bf7972f186`, `277a4d522f`, `6fe0454241`, `0015c71709`, `02d2f53615`, `a1440af18d`, `37a2fd960a`; merge `d62ac3875f`
+- Current local commit(s): `bf7972f186`, `277a4d522f`, `6fe0454241`, `0015c71709`, `02d2f53615`, `a1440af18d`, `37a2fd960a`, `181a682ffa`; merge `d62ac3875f`
 - Upstream base when introduced: `006d837c50` (v1.19.5)
 - Last checked against upstream: `006d837c50`
 
@@ -37,8 +37,13 @@ TBD - Damian asked ses_ddeca7ebdffebtG0ntJtlfcDLv (opencode-tools) to run alread
 | `02d2f53615` | 2026-11-28 | TUI row ahead of queued prompts | `tui/src/routes/session/approved-action.ts` |
 | `a1440af18d` | 2026-11-28 | CLI enablement and real PTY test | `cli/cmd/tui.ts` |
 | `37a2fd960a` | 2026-11-28 | Receipt refusal through a real history cut | `test/session/approved-action.test.ts` |
+| `181a682ffa` | 2026-12-19 | a receipt counts as machine input, so it is answered with the person's prompt waiting beside it, otherwise on the session row | `isMachineInput` in `packages/opencode/src/session/prompt.ts` (`ApprovedActionReceiptPart.ownsPart`); test "holds a receipt through a route-specific park until plain unpause" |
 
 ## Verification
 
 - hania-arch, MemoryMax 6G: owner refusal red 0/7 -> green; 98 tests (19 owner/receipt, 56 history/pause/session, 22 renderer/prompt delivery, 1 real PTY with 17 assertions); plugin/engine/TUI typechecks 0; Linux compile smoke. Reviewed by ses_ef8235798ffejGr4sa22eXmVNv.
 - Combined real owner plus Vibeterm guard QA: TBD with ses_ddeca7ebdffebtG0ntJtlfcDLv.
+
+## Timeline
+
+- 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - receipt joins the waiting prompt's turn instead of a separate one on another profile (`181a682ffa`); vt-890.

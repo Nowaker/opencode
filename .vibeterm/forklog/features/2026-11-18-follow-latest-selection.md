@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `adopt-latest-model`, `follow-model-bump`
 - First local commit: `3f66b2094a`
-- Current local commit(s): `3f66b2094a`, `031bf5bc24`, `85601844ca`
+- Current local commit(s): `3f66b2094a`, `031bf5bc24`, `85601844ca`, `8891b92495`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -47,6 +47,7 @@
 | `3f66b2094a` | 2026-11-18 | follow the newest user message's identity from any client, dialog hold, person's-own-pick-wins | `packages/tui/src/component/prompt/index.tsx` follow effect after `pauseAction`; upstream comment "Initialize agent/model/variant from last user message when session changes" |
 | `031bf5bc24` | 2026-11-18 | also follow the session row's `agent`/`model` from `session.updated`; the row wins on open | same effect, `sessionPick` / `messagePick` |
 | `85601844ca` | 2026-11-18 | change the stored next-turn model through a model-only PATCH without touching session activity time; publish the normal `session.updated` | `packages/opencode/src/session/session.ts` `setModel` and the v1 `SessionHttpApi.update` handler |
+| `8891b92495` | 2026-12-19 | PATCH also takes `agent` together with `model`, resolved by the explicit-choice route rules, written without activity time; success adds `x-vibeterm-session-agent: 1`; an agent without a model or one the registry lacks is a 400 `InvalidRequestError` (field `agent`) before any write | `UpdatePayload.agent` in `httpapi/groups/session.ts`; `explicitAgent` in `httpapi/handlers/session.ts`; optional `time` on `Session.setAgentModel`; tests in `test/server/httpapi-session.test.ts`; `packages/sdk/openapi.json`, v2 `types.gen.ts` |
 
 ## Verification
 
@@ -61,6 +62,7 @@
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - reader-only notices do not move the TUI pick, even when their message event arrives before their parts.
 - 2026-11-18 [`ses_e125a808bffe4hXOhbX6YgWjvL`](../sessions/2026-11-18-follow-latest-selection.md) - initial build.
 - 2026-11-18 [`ses_e121d0821ffePgkVtkTFCzTEv6`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e121d0821ffePgkVtkTFCzTEv6) - preserve activity time when setting the next-turn model; restore two confirmed historical timestamp changes from adjacent events.
+- 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - set the agent with the model through PATCH, for returning a worker moved Hephaestus to Sisyphus (`8891b92495`, requested by `ses_d714bce06ffeug3tRGIgzq0BC9`); vt-905.
 
 ## Current maintenance notes
 

@@ -7,10 +7,10 @@
 - Agent/platform: `Sisyphus - ultraworker` on `anthropic/claude-opus-5-5` / darwin (mini), heavy steps on hania-arch
 - Repository: `webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `delivered-route` (mini), `reverse-swap-variant` (hania-arch)
+- Development branch(es): `delivered-route` (mini), `reverse-swap-variant`, `red-session-tests`, `owner-admission`, `session-update-agent` (hania-arch)
 - Upstream base: `006d837c50` (upstream `v1`, `v1.19.5`)
-- Source result commit(s): `76fe8179d4`, `aff13c832e`, `0f755efb2f`
-- Forklog commit: this file's introducing commit
+- Source result commit(s): `76fe8179d4`, `aff13c832e`, `0f755efb2f`; later the same workday `181a682ffa`, `60490bd46c`, `07f983c2ec`, `3d96a94cf1`, `8891b92495`, `2da61ad02c`, `c700047152`
+- Forklog commit: `482805e2b4` (introducing), plus the later commit that adds the "Later the same workday" section; the first was already pushed, so the two cannot be one commit
 
 ## User requests
 
@@ -53,6 +53,10 @@ Follow-up from the same coordinator:
 |---|---|---|
 | [A delivered prompt runs on its own or the session's profile](../features/2026-12-19-delivered-prompt-profile.md) | new | `prompt.test.ts`, hania-arch real check |
 | [GPT turns requested as Sisyphus run as Hephaestus](../features/gpt-primary-agent.md) | extended: Claude counterpart, reverse-swap source variant | `gpt-primary.test.ts`, `gpt-primary-http.test.ts`, `auto-switch-authorize.test.ts` |
+| [Approved queued action](../features/2026-11-28-approved-action.md) | fixed: receipt answered with the waiting prompt (`181a682ffa`) | `approved-action.test.ts` 10/10 alone |
+| [Tool call time limit](../features/2026-10-11-tool-call-time-limit.md) | fixed: owner admission released when the limit ends a call (`07f983c2ec`) | `prompt.test.ts` new assertion red before the fix |
+| [Per-session cybersec preservation](../features/2026-11-28-session-cybersec-preservation.md) | changed: own preservation allowlist (`3d96a94cf1`) | `meridian-dispatch.test.ts`, `meridian-preservation-wire.test.ts`, `auto-switch-v1-matrix.test.ts` |
+| [Follow the latest selection / model-only PATCH](../features/2026-11-18-follow-latest-selection.md) | extended: `agent` with `model` through PATCH (`8891b92495`) | `httpapi-session.test.ts` 4 new, red before |
 
 ## Other delivered work
 
@@ -85,3 +89,45 @@ Follow-up from the same coordinator:
 
 - An empty tab spawned by `vibeterm_spawn_session` whose session is created by its first typed prompt is not recognized as holding that session: `vibeterm_close_tab` reports "no tab holds" it, and a delivery to it (`dlv_000000000001M1bK45wpWMubpC`, hania-arch) stayed `accepted` with no attempt until the session was archived. Reported to the fork coordinator; not fixed here.
 - The ten red session tests on unchanged `dev-nowaker` were left for their owners.
+
+## Later the same workday
+
+Requests from the fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv), verbatim where they decided the work:
+
+> 1. Leaked owner admission: go with (a). The tool limit already treats the call as ended, so OwnerQuiescence must release its admission when the awaiting fiber is interrupted, not when the tool's promise settles.
+
+> 3. prompt.test.ts timeouts: yes, seed node_modules + package-lock in test/preload.ts as gpt-primary-http.test.ts does. Run the config test files first to prove none relies on the install, then land. The remaining 16-21 s under load is CPU, not a race; leave the budget alone.
+
+> P2 fork request from ses_d714bce06ffeug3tRGIgzq0BC9@m1pro (Meridian worker), verbatim ask: "let UpdatePayload accept `agent` (it must be given together with `model`), applied through sessions.setAgentModel with the same model-only semantics: no activity-time change, an `x-vibeterm-session-model: 1`-style receipt (or a new header) so a caller can tell an engine that applied it, and a refusal for an agent the registry doesn't have."
+
+> P3: the order-dependent prompt.test.ts case ("a prompt sent before an abort is not sent by the aborted turn, and the next run reads it", 68e4a9e291): make it set up its own state so it passes alone
+
+From the Meridian coordinator [`ses_fe8a27c6effe6KEx3TRNvOLgUo`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_fe8a27c6effe6KEx3TRNvOLgUo):
+
+> Take (i), separate allowlists. The attribution headers fall under a privacy setting; the preservation header is a routing-safety preference and must not depend on it.
+
+| Commit | Change |
+|---|---|
+| `181a682ffa` | an approved action's receipt is machine input in `isMachineInput`, answered with the prompt it waits beside |
+| `60490bd46c` | `auto-switch-inheritance.test.ts` expects the documented execution-home 409 body for a fenced parent (stale since `f14672180c`) |
+| `07f983c2ec` | `OwnerQuiescence.toolCall` releases a tool call's admission when its limit ends the call; `OwnerQuiescence.promise` unchanged, because the fixture scenario "interruption cannot hide still-executing asynchronous preparation" (`bd2840ad04`) needs preparation to keep holding |
+| `3d96a94cf1` | cybersec preservation on its own allowlist `VIBETERM_MERIDIAN_PRESERVATION_ENDPOINTS`, with opencode-tools `47c865c`; absent env keeps every earlier answer, so a mixed-version fleet never newly blocks |
+| `8891b92495` | PATCH /session/{id} takes `agent` with `model`; receipt `x-vibeterm-session-agent: 1`; SDK and `packages/sdk/openapi.json` regenerated (a second generator run is a no-op) |
+| `2da61ad02c` | three `prompt.test.ts` tests pass alone: the abort case pins only what the aborted turn sent and that the prompt is read once; "loop sets status to busy then idle" waits for busy; it and "finalizes assistant when cancelled before processor creation completes" get 30 s |
+| `c700047152` | `test/preload.ts` seeds `node_modules` and a `package-lock.json` naming `@opencode-ai/plugin` in the global config directory |
+
+Verification (packages/opencode, hania-arch unless noted):
+
+- prompt + approved-action 145/145 after `07f983c2ec`; pause + tools 99/99; owner-quiescence + prompt-title 7/7.
+- Meridian: meridian-dispatch (strict 5 cases, fallback 2), meridian-preservation-wire (the `claude-wrong-path` row unchanged), auto-switch-v1-matrix managed-route cases in a child process, meridian-routing, meridian-attribution, meridian-purpose, processor-meridian, cybersec-preservation, httpapi-cybersec-preservation, llm, llm-native(+recorded): all pass, rerun after rebasing.
+- httpapi-session 68/68 and gpt-primary(+http) 21/21 after `8891b92495`.
+- prompt.test.ts 135/135 twice after `2da61ad02c`, and once more with the seed; each fixed test passes alone.
+- Seed: config 121/121 and tui 36/36 with and without it (they use `NpmTest.noop`); without it a prompt test leaves the global config directory with no `node_modules` (the background install started and never finished), with it the install is skipped; "loop sets status to busy then idle" 17 s plain vs 9 s seeded, one run each.
+- `bun typecheck` clean after each commit; the pre-push `bun turbo typecheck` passed on every push.
+- Installed `1.19.5-vt-895-006d837c50` (through `3d96a94cf1`) on hania-arch and m4max, then `1.19.5-vt-905-006d837c50` (through `8891b92495`) on mini (both paths), hania-arch and m4max. m4max built only after `HIDIdleTime` showed 1020 s without input. No service was restarted. `2da61ad02c` and `c700047152` are test-only and not installed separately.
+
+Unknowns and follow-ups:
+
+- `approved-action.test.ts` fails 2-5 of 10 on hania-arch at load average 40-70, with and without the seed, always on its 2 s `pollWithTimeout` waits; reported to the fork coordinator, not changed.
+- Author FYIs were retried once and still could not be delivered: [`ses_dde7563d0ffe7pjO6soUkm9FzD`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_dde7563d0ffe7pjO6soUkm9FzD) and [`ses_e0f55aee0ffezAhA3jDsdP7ppH`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_e0f55aee0ffezAhA3jDsdP7ppH) ("could not verify home"); [`ses_d9d37d7e5ffeYw0M6HO3TeS2SY`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d9d37d7e5ffeYw0M6HO3TeS2SY) and the opencode-tools author [`ses_d779d02c0ffe78oLOP7uf9D8Xr`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d779d02c0ffe78oLOP7uf9D8Xr) ("session not found"; m4max and hania-arch discovery timed out). Skipped as the coordinator ruled.
+

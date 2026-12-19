@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `tool-timeout` (fork), `tool-call-limit` (upstream PR)
 - First local commit: `d107564059`
-- Current local commit(s): `d107564059`, `fd28603b98`
+- Current local commit(s): `d107564059`, `fd28603b98`, `07f983c2ec`
 - Upstream base when introduced: `dfb56f76c7` (upstream `v1`, `v1.19.0`)
 - Last checked against upstream: `dfb56f76c7`
 - Upstream PR: [anomalyco/opencode#54503](https://github.com/anomalyco/opencode/pull/54503)
@@ -65,6 +65,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 | `d107564059` | 2026-10-11 | bash per-call raise | `Tool.Def.callTimeout`, `ShellTool` |
 | `fd28603b98` | 2026-10-15 | 10-minute built-in default for the file tools, ripgrep aborted with the call | `FILE_TOOL_MS`/`FILE_TOOLS` in `tool/timeout.ts`; `signal: ctx.abort` in `tool/grep.ts`, `tool/glob.ts` |
 | `d107564059` | 2026-10-11 | Docs and SDK | `config.mdx#tool-time-limits`, `custom-tools.mdx#time-limit`, `mcp-servers.mdx`, `plugins.mdx`, `tools.mdx`, v2 `types.gen.ts` |
+| `07f983c2ec` | 2026-12-19 | a call its limit ends releases its owner admission even if the tool's promise never settles, and logs "owner admission released for a tool call still running after it was ended" | `OwnerQuiescence.toolCall` in `packages/opencode/src/owner/quiescence.ts`, used by `fromPlugin` in `tool/registry.ts` and the MCP path in `session/tools.ts`; `OwnerQuiescence.promise` deliberately unchanged (preparation keeps holding); test "a plugin tool that never finishes ..." in `test/session/prompt.test.ts` |
 
 ## Verification
 
@@ -80,6 +81,7 @@ The full design (resolution levels, built-in exemptions, bash interaction, a
 - 2026-10-15 [`ses_ebbf8304effeyn1vwapV0HP1Bm`](../sessions/2026-10-15-file-tool-limit.md) -
   10-minute default for read/write/edit/grep/glob, added to PR #54503,
   installs on desktop and m4max.
+- 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - a hung plugin or MCP tool no longer keeps the owner busy after its limit ends the call (`07f983c2ec`); vt-895.
 
 ## Current maintenance notes
 
