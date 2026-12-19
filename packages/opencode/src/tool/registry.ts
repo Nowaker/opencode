@@ -142,6 +142,14 @@ const layer = Layer.effect(
             description: def.description,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
+                // Built-in tools decode through their Schema in Tool.wrap; plugin tools must get the same
+                // treatment from their own Zod args, so coercion, defaults and transforms reach execute().
+                const parsed = zodParams ? yield* Effect.promise(() => zodParams.safeParseAsync(args)) : undefined
+                if (parsed && !parsed.success)
+                  return yield* Effect.die(
+                    new Tool.InvalidArgumentsError({ tool: id, detail: formatZodIssues(parsed.error.issues) }),
+                  )
+                const input = parsed ? parsed.data : args
                 // Bridge the host's Effect-based `ask` into a Promise-returning
                 // function for the plugin to make sure context persists
                 const bridge = yield* EffectBridge.make()
@@ -151,7 +159,7 @@ const layer = Layer.effect(
                   directory: ctx.directory,
                   worktree: ctx.worktree,
                 }
-                const result = yield* Effect.promise(() => def.execute(args as any, pluginCtx))
+                const result = yield* Effect.promise(() => def.execute(input as any, pluginCtx))
                 const output = typeof result === "string" ? result : result.output
                 const metadata = typeof result === "string" ? {} : (result.metadata ?? {})
                 const attachments = typeof result === "string" ? undefined : result.attachments
@@ -350,6 +358,12 @@ const layer = Layer.effect(
 
 function isZodType(value: unknown): value is z.ZodType {
   return typeof value === "object" && value !== null && "_zod" in value
+}
+
+function formatZodIssues(issues: readonly z.core.$ZodIssue[]) {
+  return issues
+    .map((issue) => (issue.path.length ? `${issue.path.map(String).join(".")}: ${issue.message}` : issue.message))
+    .join("; ")
 }
 
 function isPluginTool(value: unknown): value is ToolDefinition {
