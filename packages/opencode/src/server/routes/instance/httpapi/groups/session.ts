@@ -5,6 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
 import { AutoSwitchSchema } from "@/session/auto-switch-schema"
 import { CybersecPreservation } from "@/session/cybersec-preservation"
+import { NextTurn } from "@/session/next-turn"
 import { ExactOwnerFence } from "@/session/exact-owner-fence"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
@@ -29,6 +30,8 @@ import {
   AutoSwitchConflict,
   AutoSwitchUnavailable,
   ConflictError,
+  NextTurnConflict,
+  NextTurnUnsupported,
   ExecutionHomeElsewhereError,
   PermissionNotFoundError,
   ProtectedMessageHistoryError,
@@ -142,6 +145,7 @@ export const SessionPaths = {
   get: `${root}/:sessionID`,
   autoSwitch: `${root}/:sessionID/auto-switch`,
   cybersecPreservation: `${root}/:sessionID/cybersec-preservation`,
+  nextTurn: `${root}/:sessionID/next-turn`,
   children: `${root}/:sessionID/children`,
   todo: `${root}/:sessionID/todo`,
   diff: `${root}/:sessionID/diff`,
@@ -231,6 +235,35 @@ export const SessionApi = HttpApi.make("session")
           OpenApi.annotations({
             identifier: "session.autoSwitch.update",
             summary: "Update session auto-switch",
+          }),
+        ),
+        HttpApiEndpoint.get("nextTurnStatus", SessionPaths.nextTurn, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: NextTurn.State,
+          error: [ApiNotFoundError, NextTurnUnsupported],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.nextTurn.status",
+            summary: "Get the session's next-turn override",
+            description:
+              "The agent, model and variant the session's owner holds for the next turn a person or a delivery starts. " +
+              "A write must name the `ownerEpoch` and `revision` it replaces.",
+          }),
+        ),
+        HttpApiEndpoint.put("nextTurnUpdate", SessionPaths.nextTurn, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: NextTurn.Update,
+          success: NextTurn.State,
+          error: [HttpApiError.BadRequest, ApiNotFoundError, NextTurnConflict, NextTurnUnsupported],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.nextTurn.update",
+            summary: "Set or clear the session's next-turn override",
+            description:
+              "Sets (`value`: a profile) or clears (`value`: null) the override when `ifOwnerEpoch` and `ifRevision` " +
+              "still match. 409 returns the owner's current state; 503 means this engine does not own the session.",
           }),
         ),
         HttpApiEndpoint.get("cybersecPreservationStatus", SessionPaths.cybersecPreservation, {

@@ -73,6 +73,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
         sessionUnpauseSelection: true,
         autoSwitch: 1,
         cybersecPreservation: 1,
+        nextTurnProfile: 1,
         "inbox.admission.unpaused-guard.v1": true,
         "session.unpause.archived-guard.v2": true,
       } as const

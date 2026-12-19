@@ -84,12 +84,15 @@ const NullableComponents = new Set([
   "AutoSwitchConflict",
   "AutoSwitchUnavailable",
   "AutoSwitchRoute",
+  "NextTurnState",
+  "NextTurnUpdate",
   "ExecutionHomeElsewhereError",
 ])
 
 const RequiredLegacyRequestBodies = new Set([
   "/session/{sessionID}/auto-switch",
   "/session/{sessionID}/cybersec-preservation",
+  "/session/{sessionID}/next-turn",
 ])
 
 function matchLegacyOpenApi(input: Record<string, unknown>) {

@@ -39,6 +39,7 @@ import { hasApprovedCallbackClaim, mergeMetadata } from "@opencode-ai/schema/mac
 import { ApprovedCallbackClaim } from "./approved-callback-claim"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { CybersecPreservation } from "./cybersec-preservation"
+import { NextTurn } from "./next-turn"
 import { LiveEvents } from "./live-events"
 import type { InstanceContext } from "../project/instance-context"
 import { InstanceState } from "@/effect/instance-state"
@@ -204,10 +205,10 @@ export function withoutRoutingJournals(metadata: Info["metadata"]) {
   const incoming: unknown = metadata?.vibeterm
   if (!isRecord(incoming)) return metadata
   if (!("autoSwitch" in incoming || "autoSwitchEpisode" in incoming || "cybersecPreservation" in incoming ||
-    hasApprovedCallbackClaim(metadata))) {
+    "nextTurn" in incoming || hasApprovedCallbackClaim(metadata))) {
     return metadata
   }
-  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, approvedCallbackClaim, ...vibeterm } = incoming
+  const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, approvedCallbackClaim, ...vibeterm } = incoming
   return { ...metadata, vibeterm }
 }
 
@@ -556,6 +557,13 @@ export interface Interface {
     readonly preference: typeof AutoSwitchSchema.Preference.Type
     readonly returnPreference?: typeof AutoSwitchSchema.Preference.Type
     readonly episode: AutoSwitchSchema.Episode | undefined
+  }) => Effect.Effect<boolean>
+  /** Replaces the next-turn override when its stored revision is still `revision`; false when it moved on. */
+  readonly updateNextTurn: (input: {
+    readonly sessionID: SessionID
+    readonly revision: number
+    readonly pending: NextTurn.Pending | null
+    readonly current: (session: Info) => Effect.Effect<boolean>
   }) => Effect.Effect<boolean>
   readonly setModel: (input: { sessionID: SessionID; model: NonNullable<Info["model"]> }) => Effect.Effect<void>
   readonly setAgentModel: (input: {
@@ -1092,11 +1100,12 @@ const layer: Layer.Layer<
           const current = yield* get(input.sessionID)
           const { messageHistory: ignoredHistory, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
-          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
+          const { autoSwitch, autoSwitchEpisode, cybersecPreservation, nextTurn, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
           const {
             autoSwitch: ignoredPreference,
             autoSwitchEpisode: ignoredEpisode,
             cybersecPreservation: ignoredPreservation,
+            nextTurn: ignoredNextTurn,
             lastExecution: ignoredExecution,
             transferHome: ignoredHome,
             transferPending: ignoredPending,
@@ -1115,6 +1124,7 @@ const layer: Layer.Layer<
                 autoSwitch,
                 autoSwitchEpisode,
                 ...(cybersecPreservation !== undefined && { cybersecPreservation }),
+                ...(nextTurn !== undefined && { nextTurn }),
                 ...(lastExecution !== undefined && { lastExecution }),
                 ...(transferHome !== undefined && { transferHome }),
                 ...(transferPending !== undefined && { transferPending }),
@@ -1175,6 +1185,23 @@ const layer: Layer.Layer<
               },
               autoSwitchEpisode: input.episode,
             },
+          }
+          yield* storeMetadata(input.sessionID, metadata)
+          yield* publishPatch(input.sessionID, { metadata })
+          return true
+        }),
+      )
+
+    const updateNextTurn: Interface["updateNextTurn"] = (input) =>
+      writeSession(
+        input.sessionID,
+        Effect.gen(function* () {
+          const current = yield* get(input.sessionID)
+          const revision = NextTurn.stored(current).revision
+          if (revision !== input.revision || !(yield* input.current(current))) return false
+          const metadata = {
+            ...current.metadata,
+            vibeterm: { ...current.metadata?.vibeterm, nextTurn: NextTurn.record(current, revision + 1, input.pending) },
           }
           yield* storeMetadata(input.sessionID, metadata)
           yield* publishPatch(input.sessionID, { metadata })
@@ -1358,6 +1385,7 @@ const layer: Layer.Layer<
       setMetadata,
       setCybersecPreservation,
       updateAutoSwitch,
+      updateNextTurn,
       setModel,
       setAgentModel,
       setPermission,

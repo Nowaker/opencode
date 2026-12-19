@@ -127,6 +127,7 @@ import type {
   McpStatusResponses,
   ModelRef,
   MoveSessionDestination,
+  NextTurnUpdate,
   OutputFormat,
   OwnerQuiescenceCapability,
   Part as Part2,
@@ -238,6 +239,10 @@ import type {
   SessionMessageResponses,
   SessionMessagesErrors,
   SessionMessagesResponses,
+  SessionNextTurnStatusErrors,
+  SessionNextTurnStatusResponses,
+  SessionNextTurnUpdateErrors,
+  SessionNextTurnUpdateResponses,
   SessionPauseErrors,
   SessionPauseResponses,
   SessionPauseSource,
@@ -3737,6 +3742,87 @@ export class AutoSwitch extends HeyApiClient {
   }
 }
 
+export class NextTurn extends HeyApiClient {
+  /**
+   * Get the session's next-turn override
+   *
+   * The agent, model and variant the session's owner holds for the next turn a person or a delivery starts. A write must name the `ownerEpoch` and `revision` it replaces.
+   */
+  public status<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      SessionNextTurnStatusResponses,
+      SessionNextTurnStatusErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/next-turn",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Set or clear the session's next-turn override
+   *
+   * Sets (`value`: a profile) or clears (`value`: null) the override when `ifOwnerEpoch` and `ifRevision` still match. 409 returns the owner's current state; 503 means this engine does not own the session.
+   */
+  public update<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+      nextTurnUpdate: NextTurnUpdate
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { key: "nextTurnUpdate", map: "body" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).put<
+      SessionNextTurnUpdateResponses,
+      SessionNextTurnUpdateErrors,
+      ThrowOnError
+    >({
+      url: "/session/{sessionID}/next-turn",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+}
+
 export class CybersecPreservation extends HeyApiClient {
   /**
    * Get session cybersec preservation preference
@@ -5147,6 +5233,11 @@ export class Session2 extends HeyApiClient {
   private _autoSwitch?: AutoSwitch
   get autoSwitch(): AutoSwitch {
     return (this._autoSwitch ??= new AutoSwitch({ client: this.client }))
+  }
+
+  private _nextTurn?: NextTurn
+  get nextTurn(): NextTurn {
+    return (this._nextTurn ??= new NextTurn({ client: this.client }))
   }
 
   private _cybersecPreservation?: CybersecPreservation
