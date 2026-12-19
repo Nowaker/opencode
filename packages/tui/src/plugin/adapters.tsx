@@ -195,10 +195,10 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     input.composerSeal,
     input.promptSend,
   )
-  const profile = createPromptProfile(input.local, () => ({
-    ready: input.sync.ready,
-    sessionID: input.route.data.type === "session" ? input.route.data.sessionID : null,
-  }))
+  const profile = createPromptProfile(input.local, () => {
+    const sessionID = input.route.data.type === "session" ? input.route.data.sessionID : null
+    return { ready: input.sync.ready, sessionID, nextTurn: sessionID ? input.sdk.nextTurn.get(sessionID)?.pending : undefined }
+  })
   return {
     app: appApi(input.version),
     attention: input.attention,

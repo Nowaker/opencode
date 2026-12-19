@@ -1,5 +1,6 @@
 import type {
   TuiComposerApi,
+  TuiComposerNextTurn,
   TuiComposerProfile,
   TuiComposerProfileRefusal,
   TuiComposerProfileRequest,
@@ -13,14 +14,16 @@ import type { useLocal } from "../context/local"
  */
 export function createPromptProfile(
   local: ReturnType<typeof useLocal>,
-  state: () => { ready: boolean; sessionID: string | null },
+  state: () => { ready: boolean; sessionID: string | null; nextTurn?: TuiComposerNextTurn },
 ): Required<Pick<TuiComposerApi, "profile" | "setProfile" | "setsProfile">> {
   function profile(): TuiComposerProfile {
     const model = local.model.current()
+    const nextTurn = state().nextTurn
     return {
       agent: local.agent.current()?.name ?? null,
       model: model ? { providerID: model.providerID, modelID: model.modelID } : null,
       variant: local.model.variant.current() ?? null,
+      ...(nextTurn ? { nextTurn } : {}),
     }
   }
 

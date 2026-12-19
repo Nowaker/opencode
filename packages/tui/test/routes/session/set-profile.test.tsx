@@ -1,6 +1,7 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
 import { ENTER, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import type { NextTurnSource } from "../../../src/component/prompt/next-turn"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -61,5 +62,30 @@ test("a profile naming some fields leaves the others as they were", async () => 
     expect(set({ agent: "build" })).toEqual({ status: "applied", profile: { agent: "build", model: other, variant: "high" } })
     expect(set({ variant: null })).toEqual({ status: "applied", profile: { agent: "build", model: other, variant: null } })
     expect(await typed(rig, "on the default variant")).toEqual({ agent: "build", model: other, variant: undefined })
+  })
+})
+
+test("a pending next-turn override is reported beside the profile, and setting a profile leaves it pending", async () => {
+  const pending = { agent: "plan", model: other, variant: "max" }
+  const writes: unknown[] = []
+  const nextTurn: NextTurnSource = {
+    read: async () => ({ sessionID, ownerEpoch: "epoch-1", revision: "1", pending }),
+    write: async (request) => {
+      writes.push(request)
+      throw new Error("unused")
+    },
+    subscribe: () => () => {},
+    applied: () => undefined,
+  }
+  await withApp({ width: 100, turns: true, choices: true, nextTurn }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the owner's override to load", () => rig.api.prompt.profile?.().nextTurn !== undefined)
+    expect(rig.api.prompt.profile?.()).toEqual({ ...initial, nextTurn: pending })
+
+    expect(rig.api.prompt.setProfile?.({ sessionID, model: other })).toEqual({
+      status: "applied",
+      profile: { ...initial, model: other, nextTurn: pending },
+    })
+    expect(writes).toEqual([])
   })
 })

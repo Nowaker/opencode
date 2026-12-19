@@ -241,12 +241,24 @@ export type TuiComposerDeliverResult =
   | { status: "submitted"; messageID: string; partID: string }
   | { status: "not-ready"; reason: TuiComposerDeliverRefusal }
 
-/** The agent, model and variant the composer's next prompt runs on, as its footer shows them. */
+/** The agent, model and variant the composer's prompts run on, as its footer shows them. */
 export type TuiComposerProfile = {
   agent: string | null
   model: { providerID: string; modelID: string } | null
   /** Null: the model's default variant. */
   variant: string | null
+  /**
+   * The session's pending next-turn override, when its owner holds one: the next prompt runs on it instead (each
+   * field it names wins), and the override is then used up and later prompts run on the fields above.
+   */
+  nextTurn?: TuiComposerNextTurn
+}
+
+/** A next-turn override's agent, model and variant; an omitted field is the composer's own. */
+export type TuiComposerNextTurn = {
+  agent?: string
+  model?: { providerID: string; modelID: string }
+  variant?: string
 }
 
 /**
@@ -344,7 +356,8 @@ export type TuiComposerApi = {
   /**
    * Sets the composer's agent, model and variant, any subset, with the same effect as choosing them in the TUI's
    * pickers: the next prompt runs on them, and a chosen model and variant are remembered as the pickers remember them.
-   * It does not touch the draft. Present when `setsProfile` is `true`.
+   * A pending next-turn override is left alone and still wins for the next prompt; the result's `profile.nextTurn`
+   * names it. It does not touch the draft. Present when `setsProfile` is `true`.
    */
   setProfile?(request: TuiComposerProfileRequest): TuiComposerProfileResult
   /** `true` when `profile()` and `setProfile()` are available. */

@@ -42,6 +42,7 @@ export type {
   TuiComposerDraft,
   TuiComposerExecutionHomeRefusal,
   TuiComposerGuard,
+  TuiComposerNextTurn,
   TuiComposerProfile,
   TuiComposerProfileRefusal,
   TuiComposerProfileRequest,
