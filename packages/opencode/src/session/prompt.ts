@@ -310,6 +310,10 @@ function withTurnSelection(msg: SessionV1.WithParts, binding: SessionTurnRoute.B
 function boundHistory(history: SessionV1.WithParts[], binding: SessionTurnRoute.Binding, inFlight = false) {
   const anchor = history.find((msg) => msg.info.id === binding.messageID)
   if (!anchor || anchor.info.role !== "user" || MessageV2.isNotice(anchor) || isLoopTask(anchor)) return
+  if (binding.checkpointID) {
+    const marker = history.find((msg) => msg.info.id === binding.checkpointID)
+    if (!marker || SessionTurnRoute.compaction(marker.parts)?.anchorID !== binding.messageID) return
+  }
   const latest = MessageV2.latest(history).assistant
   const compaction = boundCompaction(history, binding, latest)
   if (latest && latest.parentID !== binding.messageID && compareMessageTime(latest, anchor.info) > 0 && !compaction) return
@@ -330,7 +334,8 @@ function boundCompaction(
   latest = MessageV2.latest(history).assistant,
 ) {
   if (latest?.summary && latest.finish && !latest.error) {
-    const marker = history.find((msg) => msg.info.id === latest.parentID)
+    if (binding.checkpointID !== latest.parentID || latest.time.completed === undefined) return
+    const marker = history.find((msg) => msg.info.id === binding.checkpointID)
     const checkpoint = marker && SessionTurnRoute.compaction(marker.parts)
     if (checkpoint?.anchorID === binding.messageID && checkpoint.state !== "stop")
       return { part: marker?.parts.find((part) => part.type === "compaction"), checkpoint }
@@ -1127,7 +1132,7 @@ const layer = Layer.effect(
         .where(partIDs.length ? or(message, inArray(PartTable.id, partIDs)) : message)
         .all()
         .pipe(Effect.orDie)
-      if (rows.some((row) => ApprovedActionReceiptPart.ownsPart(row.data))) {
+      if (rows.some((row) => ApprovedActionReceiptPart.ownsPart(row.data) || SessionTurnRoute.ownsPart(row.data))) {
         return yield* Effect.die(new AdmissionRejected({ message: "Prompt conflicts with an approved action receipt" }))
       }
     })
@@ -1523,7 +1528,7 @@ const layer = Layer.effect(
               ),
             )
           : Effect.succeed(part),
-      ).pipe(Effect.map((parts) => parts.map(ApprovedActionReceiptPart.stripWireStamp)))
+      ).pipe(Effect.map((parts) => parts.map((part) => SessionTurnRoute.stripPart(ApprovedActionReceiptPart.stripWireStamp(part)))))
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin

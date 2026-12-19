@@ -291,6 +291,7 @@ const layer = Layer.effect(
         if (input.state === "prepared") {
           if (parts.length) return false
         } else {
+          if (input.binding.checkpointID !== input.part.messageID) return false
           const stored = SessionTurnRoute.compaction(marker.value.parts)
           if (parts.length !== 1 || !stored || stored.state !== "prepared" || stored.part.id !== input.part.id ||
               stored.anchorID !== input.anchorID || stored.tailID !== input.tailID) return false
@@ -472,7 +473,7 @@ const layer = Layer.effect(
       const markerParts = parent.parts.filter((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)
       if (markerParts.length) {
         const plan = SessionTurnRoute.compaction(parent.parts)
-        if (!binding || !boundUser || !compactionPart || markerParts.length !== 1 || !plan ||
+        if (!binding || binding.checkpointID !== parentID || !boundUser || !compactionPart || markerParts.length !== 1 || !plan ||
             plan.anchorID !== binding.messageID) return "stop"
         if (plan.state !== "prepared") return plan.state
         const summaries = input.messages.filter((msg) => msg.info.role === "assistant" && msg.info.parentID === parentID)

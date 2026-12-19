@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 
 export type Binding = {
@@ -35,6 +36,17 @@ const decodeCompaction = Schema.decodeUnknownOption(Schema.Struct({
   tailID: Schema.optionalKey(MessageID),
   state: Schema.Literals(["prepared", "continue", "stop"]),
 }))
+
+export function ownsPart(part: unknown) {
+  return isRecord(part) && isRecord(part.metadata) &&
+    (Object.hasOwn(part.metadata, "turnRouteCompaction") || Object.hasOwn(part.metadata, "turnRouteRetired"))
+}
+
+export function stripPart<T extends SessionV1.Part>(part: T): T {
+  if (part.type !== "text" || !part.metadata || !ownsPart(part)) return part
+  const { turnRouteCompaction, turnRouteRetired, ...metadata } = part.metadata
+  return { ...part, metadata }
+}
 
 export function compaction(parts: readonly SessionV1.Part[]) {
   if (!parts.some((part) => part.type === "compaction")) return undefined

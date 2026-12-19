@@ -80,12 +80,20 @@ const providerFixture = Effect.fnUntraced(function* () {
   return { directory, llm }
 })
 
-const start = Effect.fnUntraced(function* (afterSummary: Effect.Effect<void> = Effect.void) {
+const start = Effect.fnUntraced(function* (
+  afterSummary: Effect.Effect<void> = Effect.void,
+  options?: { readonly earlier?: true; readonly queued?: true },
+) {
   const { directory, llm } = yield* providerFixture()
   const sessions = yield* Session.Service
   const prompt = yield* SessionPrompt.Service
   const compaction = yield* SessionCompaction.Service
-  const { id: sessionID } = yield* sessions.create({ permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned compaction fixture", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const earlier = options?.earlier ? 1 : 0
+  if (earlier) {
+    yield* llm.text("Earlier completed answer about the blue notebook")
+    yield* prompt.prompt(input(sessionID, "Remember the blue notebook context"))
+  }
   const marker = path.join(directory, "tool-runs.txt")
   const { pause } = yield* prompt.pause({ sessionID })
   const work = input(sessionID, "Run the tool, then finish the task")
@@ -97,11 +105,12 @@ const start = Effect.fnUntraced(function* (afterSummary: Effect.Effect<void> = E
   yield* llm.push(reply().text("Persisted regression summary").wait(Effect.runPromise(Deferred.await(summaryGate))))
   yield* prompt.unpause({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source, selection: { agent: "build", model } })
     .pipe(Effect.provideService(AfterSummary, afterSummary))
-  yield* awaitWithTimeout(llm.wait(1), "selected turn never reached the provider", "10 seconds")
+  yield* awaitWithTimeout(llm.wait(earlier + 1), "selected turn never reached the provider", "10 seconds")
+  const queued = options?.queued ? yield* prompt.prompt({ ...input(sessionID, "Queued B was not summarized"), noReply: true }) : undefined
   yield* compaction.create({ sessionID, agent: "build", model, auto: false })
   yield* Deferred.succeed(toolGate, undefined)
-  yield* awaitWithTimeout(llm.wait(2), "summary never reached the provider", "10 seconds")
-  return { directory, llm, sessions, prompt, sessionID, marker, summaryGate, anchor: work.messageID }
+  yield* awaitWithTimeout(llm.wait(earlier + 2), "summary never reached the provider", "10 seconds")
+  return { directory, llm, sessions, prompt, sessionID, marker, summaryGate, anchor: work.messageID, queued }
 })
 
 it.instance("reload recovers a persisted bound summary without another summary or tool execution", () => Effect.gen(function* () {
@@ -180,7 +189,8 @@ it.instance("bound compaction preserves a multi-page queue without a queue-sized
   expect(after).toEqual(before)
 }), { git: true }, 30_000)
 
-it.instance("exact abort after a persisted summary leaves no route to resume on the next prompt", () => Effect.gen(function* () {
+for (const action of ["exact abort", "archive"] as const) {
+it.instance(`${action} after a persisted summary preserves unrelated context after reload`, () => Effect.gen(function* () {
   const previous = process.env.VIBETERM_MACHINE_ID
   yield* Effect.addFinalizer(() => Effect.sync(() => {
     if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
@@ -189,30 +199,84 @@ it.instance("exact abort after a persisted summary leaves no route to resume on 
   const machineId = "unpause-exact-abort-fixture"
   process.env.VIBETERM_MACHINE_ID = machineId
   const reached = yield* Deferred.make<void>()
-  const ctx = yield* start(Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)))
+  const ctx = yield* start(Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)), { earlier: true })
   const runners = yield* SessionRunState.Service
   yield* Deferred.succeed(ctx.summaryGate, undefined)
   yield* awaitWithTimeout(Deferred.await(reached), "summary was not persisted before exact abort", "10 seconds")
-  const target = yield* runners.exactTarget(ctx.sessionID)
-  if (!target) throw new Error("the summarizing runner lost its exact target")
-  expect(yield* runners.exactAbort(ctx.sessionID, target, {
-    machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Date.now() + 5000,
-  })).toEqual({ kind: "accepted" })
+  if (action === "archive") {
+    yield* ctx.sessions.setArchived({ sessionID: ctx.sessionID, time: Date.now() })
+  } else {
+    const target = yield* runners.exactTarget(ctx.sessionID)
+    if (!target) throw new Error("the summarizing runner lost its exact target")
+    expect(yield* runners.exactAbort(ctx.sessionID, target, {
+      machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Date.now() + 5000,
+    })).toEqual({ kind: "accepted" })
+  }
   yield* pollWithTimeout(ctx.sessions.get(ctx.sessionID).pipe(Effect.map((session) =>
     session.metadata?.turnRoute === null ? true : undefined)), "exact abort failed to retire the selected route")
   const retired = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
   expect(retired.flatMap((msg) => SessionTurnRoute.compaction(msg.parts)?.state ?? [])).toEqual(["stop"])
   const store = yield* InstanceStore.Service
   yield* store.reload({ directory: ctx.directory })
+  if (action === "archive") yield* ctx.sessions.setArchived({ sessionID: ctx.sessionID })
   yield* ctx.llm.text("Fresh input answered")
   const fresh = input(ctx.sessionID, "Fresh input only")
   yield* awaitWithTimeout(ctx.prompt.prompt(fresh), "fresh input did not finish after exact abort", "10 seconds")
   const history = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
   expect(history.findLast(({ info }) => info.role === "assistant")?.info).toMatchObject({ parentID: fresh.messageID })
-  expect(yield* ctx.llm.calls).toBe(3)
-  const wire = JSON.stringify((yield* ctx.llm.inputs)[2]?.messages)
+  expect(yield* ctx.llm.calls).toBe(4)
+  const wire = JSON.stringify((yield* ctx.llm.inputs)[3]?.messages)
   expect(wire).toContain("Fresh input only")
+  expect(wire).toContain("Remember the blue notebook context")
+  expect(wire).toContain("Earlier completed answer about the blue notebook")
   expect(wire).not.toContain("Run the tool, then finish the task")
+  expect(wire).not.toContain("Persisted regression summary")
+  expect(yield* Effect.promise(() => Bun.file(ctx.marker).text())).toBe("x")
+}), { git: true }, 30_000)
+}
+
+it.instance("native fork keeps queued B behind a completed summary without copying resume authority", () => Effect.gen(function* () {
+  const reached = yield* Deferred.make<void>()
+  const ctx = yield* start(Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)), { queued: true })
+  yield* Deferred.succeed(ctx.summaryGate, undefined)
+  yield* awaitWithTimeout(Deferred.await(reached), "source summary was not persisted", "10 seconds")
+  const child = yield* ctx.sessions.fork({ sessionID: ctx.sessionID, history: "context" })
+  expect((yield* ctx.sessions.get(child.id)).metadata?.turnRoute).toBeUndefined()
+  const history = yield* ctx.sessions.messages({ sessionID: child.id })
+  expect(history.flatMap((msg) => SessionTurnRoute.compaction(msg.parts)?.state ?? [])).not.toContain("prepared")
+  const queued = history.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Queued B was not summarized"))
+  expect(queued?.info.id).toBeDefined()
+  yield* ctx.llm.text("answered only B")
+  const result = yield* ctx.prompt.loop({ sessionID: child.id })
+  expect(result.info).toMatchObject({ role: "assistant", parentID: queued?.info.id })
+  const requests = yield* ctx.llm.inputs
+  expect(requests).toHaveLength(3)
+  const wire = JSON.stringify(requests[2]?.messages)
+  expect(wire).toContain("Persisted regression summary")
+  expect(wire).toContain("Queued B was not summarized")
+  expect(wire).not.toContain("Run the tool, then finish the task")
+  expect(yield* Effect.promise(() => Bun.file(ctx.marker).text())).toBe("x")
+  yield* ctx.prompt.cancel(ctx.sessionID)
+}), { git: true }, 30_000)
+
+it.instance("recovery refuses another checkpoint even when it names the same input", () => Effect.gen(function* () {
+  const reached = yield* Deferred.make<void>()
+  const ctx = yield* start(Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)))
+  yield* Deferred.succeed(ctx.summaryGate, undefined)
+  yield* awaitWithTimeout(Deferred.await(reached), "source summary was not persisted", "10 seconds")
+  yield* ctx.prompt.pause({ sessionID: ctx.sessionID })
+  const store = yield* InstanceStore.Service
+  yield* store.reload({ directory: ctx.directory })
+  const binding = SessionTurnRoute.read(yield* ctx.sessions.get(ctx.sessionID))
+  if (!binding?.checkpointID) throw new Error("expected a persisted binding with an exact checkpoint")
+  expect(yield* ctx.sessions.setTurnRoute(ctx.sessionID, binding, { ...binding, checkpointID: MessageID.ascending() })).toBe(true)
+  const pauses = yield* SessionPause.Service
+  const pause = yield* pauses.get(ctx.sessionID)
+  yield* ctx.llm.text("wrong checkpoint must not resume")
+  const result = yield* ctx.prompt.unpause({ sessionID: ctx.sessionID }).pipe(Effect.result)
+  expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+  expect(yield* pauses.get(ctx.sessionID)).toEqual(pause)
+  expect(yield* ctx.llm.calls).toBe(2)
   expect(yield* Effect.promise(() => Bun.file(ctx.marker).text())).toBe("x")
 }), { git: true }, 30_000)
 
