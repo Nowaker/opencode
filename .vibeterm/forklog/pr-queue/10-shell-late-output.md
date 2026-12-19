@@ -1,6 +1,6 @@
 # 10 - Keep a fast command's output on v1
 
-Status: READY TO FILE, NOT FILED - queued at the coordinator's instruction for the daily PR drain, which files it when an author PR slot frees. No PR, issue or comment has been posted.
+Status: FILED 2026-12-19T20:41:33Z as [anomalyco/opencode#73622](https://github.com/anomalyco/opencode/pull/73622), base `v1`, head `7f1c045d29`. Nobody had backported #46463 to `v1` (search 2026-12-19). Before filing, the head merged onto `v1` `c618499abc` passed its documented tests on hania-arch (spawner 26 pass, shell 24 pass, both typechecks). Slot history: [00-open-slots](00-open-slots.md).
 
 - Repository and base: `anomalyco/opencode`, `v1` at `6a5339d06611645937833c6eb32e57251b15ca3b` (`feat(desktop): offer the OpenCode 2 upgrade (#64153)`), fetched 2026-11-16.
 - Head: `Nowaker:keep-late-output`, `7f1c045d29fafddf593605f697cbda8443a001bd`; one commit above `v1`. `git ls-remote` showed this head on both `origin` and `nowaker-github` on 2026-11-16.
@@ -49,7 +49,7 @@ The tests pin the race deterministically by awaiting the exit before the first r
 - `packages/core/test/effect/cross-spawn-spawner.test.ts`, "output read after the process exits": 20 runs each read stdout, stderr and `all` only after `exitCode` resolved; a second case checks that unread stderr does not hold up the exit. Before the change the reads return `""`.
 - `packages/opencode/test/tool/shell.test.ts`, "keeps a fast command's output when the child exits before the reader attaches": runs `echo` 20 times through `ShellTool` with the real spawner, wrapped so `spawn()` returns only after the child exited, and asserts the result output, `metadata.output` and a streamed metadata update. Without either half of the change it returns `(no output)`.
 
-From `packages/core`: `bun test test/effect/cross-spawn-spawner.test.ts` 26 pass, 0 fail. From `packages/opencode`: `bun test test/tool/shell.test.ts` 24 pass, 0 fail. `bun typecheck` passes in both packages, and Prettier is clean.
+On this head merged onto current `v1` (`v1.19.6`), from `packages/core`: `bun test test/effect/cross-spawn-spawner.test.ts` 26 pass, 0 fail. From `packages/opencode`: `bun test test/tool/shell.test.ts` 24 pass, 0 fail. `bun typecheck` passes in both packages, and Prettier is clean.
 
 ### Screenshots / recordings
 
@@ -63,7 +63,7 @@ Not a UI change.
 This PR is AI generated, but under direct supervision and on request of @Nowaker.
 <!-- END PR BODY -->
 
-## Filing command - prepared, do not execute while blocked
+## Filing command - used 2026-12-19, do not run again
 
 Requires Bash and `gh` on the filing host. The credential comes from the existing private env file and is never written into this artifact.
 
@@ -77,4 +77,4 @@ Requires Bash and `gh` on the filing host. The credential comes from the existin
 )
 ```
 
-Before filing, check that `v1` has not moved under the head (`git merge-tree --write-tree github/v1 keep-late-output`), that nobody else has backported #46463 to `v1` meanwhile, and that a slot is free.
+Checked on 2026-12-19 before filing: the head merges cleanly onto `v1` `c618499abc`, nobody else had backported #46463 to `v1`, and no Nowaker PR was open.

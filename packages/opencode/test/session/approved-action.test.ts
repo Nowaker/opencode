@@ -15,7 +15,7 @@ import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { awaitWithTimeout } from "../lib/effect"
 import { reply } from "../lib/llm-server"
-import { admitHuman, FinalReadGate, human, it, observedOrder, ownerIdle, transferFence, withSession } from "./approved-action-fixture"
+import { admitHuman, FinalReadGate, human, it, observedOrder, ownerIdle, signalTimeout, transferFence, withSession } from "./approved-action-fixture"
 
 const stdout = "fixture-receipt-stdout"
 const receipt = (sessionID: SessionID) => ({
@@ -42,12 +42,13 @@ it.live("commits one exact receipt for concurrent retries before the provider ca
       const results = yield* awaitWithTimeout(
         Effect.all([retry, retry, retry], { concurrency: "unbounded" }),
         "receipt settlement waited on the provider reply",
+        signalTimeout,
       )
       const [stored] = results
       strict.equal(stored?.kind, "stored", JSON.stringify(stored))
       expect(stored.messageID).toBe(input.messageID)
       expect(results).toEqual([stored, stored, stored])
-      yield* awaitWithTimeout(llm.wait(1), "receipt did not wake an idle session")
+      yield* awaitWithTimeout(llm.wait(1), "receipt did not wake an idle session", signalTimeout)
 
       const differentOutput = { ...input, outcome: { ...input.outcome, output: "different-stdout" } }
       const differentExit = { ...input, outcome: { ...input.outcome, exitCode: 0 } }
@@ -228,7 +229,7 @@ it.live("holds a receipt through a route-specific park until plain unpause", () 
 
       yield* llm.text("receipt answer after unpause")
       expect(yield* prompt.unpause({ sessionID })).toEqual({ sessionID, changed: true, deferred: 0 })
-      yield* awaitWithTimeout(llm.wait(1), "unpause did not send the held receipt")
+      yield* awaitWithTimeout(llm.wait(1), "unpause did not send the held receipt", signalTimeout)
       yield* ownerIdle
       expect((yield* llm.inputs).map((body) => observedOrder(body, [stdout]))).toEqual([[stdout]])
       expect(yield* pauses.get(sessionID)).toBeUndefined()
@@ -250,7 +251,7 @@ for (const mode of ["next_step", "turn_end"] as const) {
 
         const first = human(sessionID, "first question")
         const turn = yield* prompt.prompt(first).pipe(Effect.forkChild)
-        yield* awaitWithTimeout(llm.wait(1), "first model step did not reach its gate")
+        yield* awaitWithTimeout(llm.wait(1), "first model step did not reach its gate", signalTimeout)
         const before = human(sessionID, "older human input")
         const queued = yield* admitHuman(before)
         const next = human(sessionID, "second human input")
@@ -259,6 +260,7 @@ for (const mode of ["next_step", "turn_end"] as const) {
         const stored = yield* awaitWithTimeout(
           prompt.settleApprovedAction(input),
           "outcome did not commit during the tool step",
+          signalTimeout,
         )
         expect(stored).toMatchObject({ kind: "stored", messageID: input.messageID })
         step.resolve()
@@ -300,9 +302,9 @@ it.live("does not replay a receipt when a newer human input owns its batch reply
       yield* llm.text("batch answer")
 
       const first = yield* prompt.prompt(human(sessionID, "original question")).pipe(Effect.forkChild)
-      yield* awaitWithTimeout(llm.wait(1), "first model step did not reach its gate")
+      yield* awaitWithTimeout(llm.wait(1), "first model step did not reach its gate", signalTimeout)
       const input = receipt(sessionID)
-      const stored = yield* awaitWithTimeout(prompt.settleApprovedAction(input), "outcome did not commit")
+      const stored = yield* awaitWithTimeout(prompt.settleApprovedAction(input), "outcome did not commit", signalTimeout)
       strict.equal(stored.kind, "stored", JSON.stringify(stored))
       const withdrawn = yield* prompt.unqueue(input).pipe(Effect.flip)
       expect(withdrawn).toBeInstanceOf(SessionPrompt.NotQueuedError)
@@ -359,16 +361,16 @@ it.live("commits a late receipt after the final read and wakes it without anothe
         Effect.provideService(FinalReadGate, { sessionID, reached, release }),
         Effect.forkChild,
       )
-      yield* awaitWithTimeout(Deferred.await(reached), "the first turn did not reach its closing settle")
+      yield* awaitWithTimeout(Deferred.await(reached), "the first turn did not reach its closing settle", signalTimeout)
       expect(turn.pollUnsafe()).toBeUndefined()
       expect(yield* llm.calls).toBe(1)
       const input = receipt(sessionID)
-      const stored = yield* awaitWithTimeout(prompt.settleApprovedAction(input), "late outcome did not commit")
+      const stored = yield* awaitWithTimeout(prompt.settleApprovedAction(input), "late outcome did not commit", signalTimeout)
       expect(stored).toMatchObject({ kind: "stored", messageID: input.messageID })
       expect(yield* prompt.receiptApprovedAction(input)).toEqual(stored)
 
       yield* Deferred.succeed(release, undefined)
-      yield* awaitWithTimeout(llm.wait(2), "late outcome did not wake the finishing runner")
+      yield* awaitWithTimeout(llm.wait(2), "late outcome did not wake the finishing runner", signalTimeout)
       yield* Fiber.join(turn)
       yield* ownerIdle
       const history = yield* sessions.messages({ sessionID })

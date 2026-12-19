@@ -2,6 +2,8 @@
 
 Status: READY TO FILE, NOT FILED - held by the explicit instruction to prepare the queue entry without opening an upstream PR. Before filing, confirm a free author PR slot and re-check `v1` against the prepared head.
 
+2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but its issue section has no `#N`, which upstream's `triage-pr-standards` requires for a `fix` PR. An issue is needed first. See [00-open-slots](00-open-slots.md).
+
 - Repository/base: `anomalyco/opencode`, `v1` at `acc8c26da40f918e1ce222cb03c3342242c3ed6a`.
 - Head: `Nowaker:stored-diff-upstream`, `abbf523742eb6846495265e9d1076ac831fab6bf`, one source commit above the base; published to `origin` and `nowaker-github`.
 - Fork twin: `d1fa02fa49401fcc5eea013be221b47dc05dd653` on `dev-nowaker`. The write-output assertion differs only because the fork already reports bytes and upstream does not.

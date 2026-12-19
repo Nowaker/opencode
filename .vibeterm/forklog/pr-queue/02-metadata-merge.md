@@ -2,6 +2,8 @@
 
 Status: REVIEWED ARTIFACT AND PUSHED HEAD; FILING BLOCKED. Filing requires explicit authorization, a free slot and upstream feature-design acceptance. No upstream acceptance of atomic metadata merging has been verified.
 
+2026-12-19: head `421b573fcd` conflicts with upstream `dev` `a1616e79c4` (`packages/core/src/bus.ts`, `session/session.ts`, `packages/protocol/src/groups/session.ts`); rebase before filing.
+
 - Repository and base: `anomalyco/opencode`, `dev` at `7bac5bad02f68b95fc5c2c022252c0635ea61abe`.
 - Head: `Nowaker:v2-metadata-merge`, `421b573fcdb34d225e0ad6b57c73e132e60cd852`.
 - Mirror evidence: ordinary pushes succeeded; `git ls-remote` at `2026-11-11T12:26:07Z` independently returned this exact head for both `origin` and `nowaker-github`. No PR command was executed.

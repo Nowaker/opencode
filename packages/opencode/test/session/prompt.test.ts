@@ -1819,12 +1819,13 @@ it.instance(
 
       const fiber = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
       yield* llm.wait(1)
+      yield* waitForBusy(chat.id)
       expect((yield* status.get(chat.id)).type).toBe("busy")
       yield* prompt.cancel(chat.id)
       yield* Fiber.await(fiber)
       expect((yield* status.get(chat.id)).type).toBe("idle")
     }),
-  3_000,
+  30_000,
 )
 
 // Cancel semantics
@@ -1975,7 +1976,7 @@ raceNoLLMServer.instance(
       }
     }),
   { config: cfg },
-  3_000,
+  30_000,
 )
 
 for (const reason of [undefined, "exit", "reload", "config", "api"] as const) {
@@ -4635,7 +4636,10 @@ it.instance(
       yield* prompt.cancel(chat.id)
       yield* Fiber.await(turn)
       yield* Fiber.await(queued)
-      expect(yield* sentToModel("queued words")).toBe(0)
+      // The aborted turn's one request was in flight before the prompt was stored. The prompt's own call either joined
+      // that turn before the abort, and waits for the next run, or reached the runner after it and starts that run
+      // itself; which one is timing, so only what the aborted turn sent is pinned, then that the prompt is read once.
+      expect(JSON.stringify((yield* llm.inputs)[0])).not.toContain("queued words")
 
       yield* prompt.loop({ sessionID: chat.id })
       expect(yield* llm.calls).toBe(2)

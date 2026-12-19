@@ -1,6 +1,6 @@
 # 03 - Wait for the snapshot index lock
 
-Status: CORRECTED HEAD VERIFIED AND PUSHED; FILING BLOCKED - [#60452](https://github.com/anomalyco/opencode/pull/60452) is already open against `v1` for the same snapshot contention and stdin-closure problem. The main coordinator must reconcile that overlap before proposing another PR. All three author PR slots are occupied. Opening a PR or issue requires separate authorization.
+Status: FILED 2026-12-19T20:41:15Z as [anomalyco/opencode#73621](https://github.com/anomalyco/opencode/pull/73621), base `v1`, head `c2b9c9553c`. The competing [#60452](https://github.com/anomalyco/opencode/pull/60452) was closed unmerged by the automated PR cleanup on 2026-11-30, and [#60447](https://github.com/anomalyco/opencode/issues/60447) was closed `not_planned` by `opencodejr[bot]` on 2026-10-31, so no overlap remains. Before filing, the head merged onto `v1` `c618499abc` passed its documented tests on hania-arch (snapshot 57 pass / 1 skip; spawner and stdin 28 pass; both typechecks). Slot history: [00-open-slots](00-open-slots.md).
 
 - Repository and base: `anomalyco/opencode`, `v1` at `006d837c5022ea5278162307c04c78412cfae9f3`.
 - Head: `Nowaker:snapshot-lock-upstream`, `c2b9c9553c876ebbb3913cef3cf449a577b81864`.
@@ -24,7 +24,7 @@ Status: CORRECTED HEAD VERIFIED AND PUSHED; FILING BLOCKED - [#60452](https://gi
 <!-- BEGIN PR BODY -->
 ### Issue for this PR
 
-Fixes #60447. Related open PR: #60452. This candidate is held until the overlap with that PR is reconciled; the closed issue is not evidence that the fix has merged.
+Fixes #60447. #60452 proposed a fix for the same contention and was closed unmerged by the automated PR cleanup.
 
 ### Type of change
 
@@ -43,7 +43,7 @@ The regression also exposed an uncaught EPIPE when a child exits before consumin
 
 ### How did you verify your code works?
 
-On this exact head, from the package directories in isolated HOME, XDG, temporary and tool-data roots:
+On this head merged onto current `v1` (`v1.19.6`), from the package directories in isolated HOME, XDG, temporary and tool-data roots:
 
 - `packages/opencode`: `bun run test test/snapshot/snapshot.test.ts` - 57 pass, 1 skip, 0 fail. The regressions hold a lock until release and run two independent snapshot services concurrently, inspecting returned trees directly. A deliberate stale-tree mutation makes both regressions fail.
 - `packages/core`: `bun test test/effect/cross-spawn-spawner.test.ts test/effect/cross-spawn-stdin.test.ts` - 28 pass, 0 fail. Active EIO reproduces the uncaught error on the old candidate; the corrected implementation preserves typed error handling. Coverage also checks active EPIPE and both late-error cases.
@@ -61,7 +61,7 @@ Not a UI change.
 This PR is AI generated, but under direct supervision and on request of @Nowaker.
 <!-- END PR BODY -->
 
-## Filing command - prepared, do not execute while blocked
+## Filing command - used 2026-12-19, do not run again
 
 Requires Bash and `gh` on the filing host. The credential comes from the existing private env file and is never written into this artifact. Extracting the body uses this same canonical file; it requires no new prose.
 
@@ -75,4 +75,4 @@ Requires Bash and `gh` on the filing host. The credential comes from the existin
 )
 ```
 
-The main coordinator must reconcile the competing PR, approve filing and confirm a free slot before this command is used. The current known open author PRs are [#54578](https://github.com/anomalyco/opencode/pull/54578), [#63062](https://github.com/anomalyco/opencode/pull/63062), and [#63063](https://github.com/anomalyco/opencode/pull/63063).
+Run on 2026-12-19 from m4max's `dev-nowaker` checkout (the body path relative to it), after the fork coordinator ordered the queue filed and a search found no open Nowaker PRs.

@@ -2,6 +2,8 @@
 
 Status: PREPARED, NOT FILED. The three-slot cap is full (see [00-open-slots](00-open-slots.md)). This entry follows 15.
 
+2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but the body lacks the upstream PR template sections and an issue reference, both required by `triage-pr-standards`. See [00-open-slots](00-open-slots.md).
+
 - Target: `anomalyco/opencode:v1`, upstream base `c618499abc` (`v1.19.6`). Head: `Nowaker:guard-generated-title`, [`76c1f2055f`](https://github.com/Nowaker/opencode/commit/76c1f2055f).
 - Fork counterpart: [`52dc7bbc5e2`](https://gitlab.com/vibeterm/opencode/-/commit/52dc7bbc5e2), which uses the fork's existing immediate patch transaction. The Vibeterm startup title transport is not part of the upstream change.
 - Evidence: [fork session record](../sessions/2026-11-26-predefined-spawn-titles.md).

@@ -2,6 +2,8 @@
 
 Status: PREPARED, NOT FILED. The three-slot cap is full (see [00-open-slots](00-open-slots.md)). This entry follows 16.
 
+2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but the body lacks the upstream PR template sections and an issue reference, both required by `triage-pr-standards`. See [00-open-slots](00-open-slots.md).
+
 - Target: `anomalyco/opencode:v1`, upstream base `c618499abc` (`v1.19.6`). Head: `Nowaker:snapshot-diff-deadline`, [`7b6c5da05f`](https://github.com/Nowaker/opencode/commit/7b6c5da05f).
 - Fork counterpart: [`ee5d3e7f44`](https://gitlab.com/vibeterm/opencode/-/commit/ee5d3e7f44). The fork's tool preflight and snapshot log changes are not part of the upstream candidate.
 - Evidence: [fork session record](../sessions/2026-11-27-snapshot-preflight.md).

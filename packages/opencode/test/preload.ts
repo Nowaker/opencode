@@ -73,6 +73,15 @@ const cacheDir = path.join(dir, "cache", "opencode")
 await fs.mkdir(cacheDir, { recursive: true })
 await fs.writeFile(path.join(cacheDir, "version"), "14")
 
+// Config loading installs @opencode-ai/plugin into the global config directory in the background unless
+// node_modules exists and package-lock.json already lists it; without this every test instance runs that npm install.
+const globalConfigDir = path.join(dir, "config", "opencode")
+await fs.mkdir(path.join(globalConfigDir, "node_modules"), { recursive: true })
+await fs.writeFile(
+  path.join(globalConfigDir, "package-lock.json"),
+  JSON.stringify({ packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } }),
+)
+
 // Clear provider and server auth env vars to ensure clean test state
 delete process.env["ANTHROPIC_API_KEY"]
 delete process.env["OPENAI_API_KEY"]
