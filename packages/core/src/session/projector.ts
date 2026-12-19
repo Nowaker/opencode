@@ -214,6 +214,20 @@ function insertMessage(db: DatabaseService, event: SessionEvent.Event, message: 
     .pipe(Effect.orDie)
 }
 
+function projectV1Metadata(
+  sessionID: string,
+  incoming: Record<string, unknown> | undefined,
+  current?: Record<string, unknown>,
+) {
+  // Replicated events never own the destination's turn route.
+  const { turnRoute: ignored, ...metadata } = incoming ?? {}
+  const merged = MachineProvenance.mergeMetadata(sessionID, incoming && metadata, current)
+  if (current && Object.hasOwn(current, "turnRoute")) {
+    return { ...merged, turnRoute: current.turnRoute }
+  }
+  return merged
+}
+
 const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const events = yield* EventV2.Service
@@ -224,7 +238,7 @@ const layer = Layer.effectDiscard(
           .insert(SessionTable)
           .values(sessionRow({
             ...event.data.info,
-            metadata: MachineProvenance.mergeMetadata(event.data.sessionID, event.data.info.metadata),
+            metadata: projectV1Metadata(event.data.sessionID, event.data.info.metadata),
           }))
           .onConflictDoNothing()
           .returning({ sessionID: SessionTable.id })
@@ -253,7 +267,7 @@ const layer = Layer.effectDiscard(
           .update(SessionTable)
           .set(sessionRow({
             ...event.data.info,
-            metadata: MachineProvenance.mergeMetadata(
+            metadata: projectV1Metadata(
               event.data.sessionID,
               event.data.info.metadata,
               current?.metadata ?? undefined,

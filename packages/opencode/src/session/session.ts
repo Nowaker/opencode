@@ -1021,6 +1021,7 @@ const layer: Layer.Layer<
             if (p.continuation_message_id) p.continuation_message_id = idMap.get(p.continuation_message_id)
           }
           if (p.type === "text" && checkpoint?.part.id === part.id) {
+            if (checkpoint.state === "prepared") continue
             const anchorID = idMap.get(checkpoint.anchorID)
             if (!anchorID) continue
             const tailID = checkpoint.tailID && idMap.get(checkpoint.tailID)
@@ -1093,12 +1094,9 @@ const layer: Layer.Layer<
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* writeSession(input.sessionID, Effect.gen(function* () {
         const current = yield* get(input.sessionID)
-        yield* publishPatch(input.sessionID, {
-          time: { archived: input.time },
-          ...(input.time !== undefined && current.metadata?.turnRoute != null && {
-            metadata: { ...current.metadata, turnRoute: null },
-          }),
-        })
+        if (input.time !== undefined && current.metadata?.turnRoute != null)
+          yield* storeMetadata(input.sessionID, { ...current.metadata, turnRoute: null })
+        yield* publishPatch(input.sessionID, { time: { archived: input.time } })
       })).pipe(Effect.orDie)
     })
 
@@ -1166,23 +1164,23 @@ const layer: Layer.Layer<
           const validated = next === undefined ? undefined : SessionTurnRoute.read({ id: sessionID, metadata: { turnRoute: next } })
           if (validated === null) return false
           if (SessionTurnRoute.same(route, validated) && !options?.select && !options?.recordExecution) return true
-          const metadata = current.metadata ?? {}
           const selection = options?.select ? validated?.selection : undefined
           const stamp = options?.recordExecution ? MachineProvenance.execution(sessionID) : undefined
+          const metadata = {
+            ...current.metadata,
+            turnRoute: validated ?? null,
+            ...(stamp && { vibeterm: { ...current.metadata?.vibeterm, lastExecution: stamp } }),
+          }
+          yield* storeMetadata(sessionID, metadata).pipe(Effect.orDie)
+          if (!options?.select && !options?.recordExecution) return true
           yield* events.publish(SessionV1.Event.Updated, { sessionID, info: {
             ...current,
             ...(selection && {
               agent: selection.agent,
               model: { id: selection.model.modelID, providerID: selection.model.providerID, variant: selection.model.variant ?? "default" },
             }),
-            metadata: {
-              ...metadata,
-              turnRoute: validated ?? null,
-              ...(stamp && { vibeterm: { ...metadata.vibeterm, lastExecution: stamp } }),
-            },
-            time: options?.select || options?.recordExecution
-              ? { ...current.time, updated: stamp?.at ?? Date.now() }
-              : current.time,
+            metadata,
+            time: { ...current.time, updated: stamp?.at ?? Date.now() },
           } })
           return true
         })),

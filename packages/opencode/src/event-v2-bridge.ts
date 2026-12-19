@@ -21,11 +21,12 @@ const layer = Layer.effect(
 
     const publish: EventV2.Interface["publish"] = (definition, data, options) => {
       const work = Effect.gen(function* () {
-        if (options?.location) return yield* events.publish(definition, data, options)
+        const payload = withoutLocalRoute(definition.type, data)
+        if (options?.location) return yield* events.publish(definition, payload, options)
         const ctx = yield* InstanceRef
-        if (!ctx) return yield* events.publish(definition, data, options)
+        if (!ctx) return yield* events.publish(definition, payload, options)
         const workspaceID = yield* WorkspaceRef
-        return yield* events.publish(definition, data, {
+        return yield* events.publish(definition, payload, {
           ...options,
           location: new Location.Info({
             directory: AbsolutePath.make(ctx.directory),
@@ -71,6 +72,15 @@ const layer = Layer.effect(
     return Service.of({ ...events, publish })
   }),
 )
+
+function withoutLocalRoute<A>(type: string, data: A): A {
+  if (type !== "session.updated" && type !== "session.created") return data
+  if (!isRecord(data) || !isRecord(data.info) || !isRecord(data.info.metadata) || !Object.hasOwn(data.info.metadata, "turnRoute"))
+    return data
+  const wire = structuredClone(data)
+  if (isRecord(wire.info) && isRecord(wire.info.metadata)) delete wire.info.metadata.turnRoute
+  return wire
+}
 
 export const node = LayerNode.make({ service: Service, layer: layer, deps: [EventV2.node, LiveEvents.node] })
 

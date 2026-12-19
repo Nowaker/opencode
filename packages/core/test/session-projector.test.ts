@@ -46,6 +46,49 @@ const assistantRow = (
 }
 
 describe("SessionProjector", () => {
+  it.effect("keeps v1 turn routes local during durable replay", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const events = yield* EventV2.Service
+      yield* db.insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
+      const info = {
+        id: sessionID,
+        projectID: Project.ID.global,
+        slug: "route-replica",
+        directory: "/project",
+        title: "route replica",
+        version: "test",
+        time: { created: 0, updated: 0 },
+      }
+      const foreign = { sessionId: sessionID, machineId: "source" }
+      const local = { sessionId: sessionID, machineId: "destination", extra: { raw: true } }
+      const row = eq(SessionTable.id, sessionID)
+      const stored = db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(row)
+      yield* events.publish(SessionV1.Event.Created, { sessionID, info: { ...info, metadata: { turnRoute: foreign, created: true } } })
+      expect(yield* stored.get()).toEqual({ metadata: { created: true } })
+
+      for (const [index, destination] of [{}, { turnRoute: null }, { turnRoute: local }, { turnRoute: local }].entries()) {
+        yield* db.update(SessionTable).set({ metadata: { ...destination, previous: true, vibeterm: { local: true } } }).where(row).run()
+        const incoming = { turnRoute: index === 3 ? null : foreign, updated: true, vibeterm: { remote: true } }
+        const update = {
+          id: EventV2.ID.create(),
+          aggregateID: sessionID,
+          seq: index + 1,
+          type: EventV2.versionedType(SessionV1.Event.Updated.type, 1),
+          data: { sessionID, info: { ...info, metadata: incoming } },
+        }
+        yield* events.replay(update)
+        expect(yield* stored.get()).toEqual({ metadata: { ...destination, updated: true, vibeterm: { local: true, remote: true } } })
+        expect(yield* db.select({ data: EventTable.data }).from(EventTable).where(eq(EventTable.id, update.id)).get())
+          .toEqual({ data: update.data })
+      }
+      yield* db.update(SessionTable).set({ metadata: { turnRoute: null } }).where(row).run()
+      yield* events.publish(SessionV1.Event.Updated, { sessionID, info })
+      expect(yield* stored.get()).toEqual({ metadata: { turnRoute: null } })
+    }),
+  )
+
   for (const hold of ["transferPending", "approvedCallbackClaim"] as const) {
     it.effect(`legacy delete replay does not consume the event while ${hold} is present`, () =>
       Effect.gen(function* () {
