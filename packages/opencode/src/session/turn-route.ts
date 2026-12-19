@@ -6,6 +6,7 @@ export type Binding = {
   readonly sessionID: SessionID
   readonly messageID: MessageID
   readonly machineID?: string
+  readonly checkpointID?: MessageID
   readonly selection: {
     readonly agent: string
     readonly model: Readonly<SessionV1.User["model"]>
@@ -18,6 +19,7 @@ const Stored = Schema.Struct({
   sessionID: SessionID,
   messageID: MessageID,
   machineID: Schema.optionalKey(Schema.String),
+  checkpointID: Schema.optionalKey(MessageID),
   selection: Schema.Struct({
     agent: SessionV1.User.fields.agent,
     model: SessionV1.User.fields.model,
@@ -51,7 +53,7 @@ export function read(session: {
   if (value === undefined || value === null) return undefined
   const parsed = decode(value)
   if (parsed._tag === "None") return null
-  if (parsed.value.sessionID !== session.id) return undefined
+  if (parsed.value.sessionID !== session.id) return null
   return parsed.value.machineID === (process.env.VIBETERM_MACHINE_ID || undefined) ? parsed.value : null
 }
 
@@ -61,6 +63,7 @@ export function same(left: Binding | null | undefined, right: Binding | null | u
     left.sessionID === right.sessionID &&
     left.messageID === right.messageID &&
     left.machineID === right.machineID &&
+    left.checkpointID === right.checkpointID &&
     left.kind === right.kind &&
     left.pending === right.pending &&
     left.selection.agent === right.selection.agent &&

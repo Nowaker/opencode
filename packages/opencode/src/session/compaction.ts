@@ -295,7 +295,9 @@ const layer = Layer.effect(
           if (parts.length !== 1 || !stored || stored.state !== "prepared" || stored.part.id !== input.part.id ||
               stored.anchorID !== input.anchorID || stored.tailID !== input.tailID) return false
         }
-        if (!(yield* session.setTurnRoute(sessionID, input.binding, input.state === "stop" ? undefined : input.binding))) return false
+        const next = input.state === "prepared" ? { ...input.binding, checkpointID: input.part.messageID }
+          : input.state === "stop" ? undefined : input.binding
+        if (!(yield* session.setTurnRoute(sessionID, input.binding, next))) return false
         yield* session.updatePart({
           ...input.part,
            metadata: { turnRouteCompaction: {
@@ -703,7 +705,8 @@ const layer = Layer.effect(
         )
         if (Option.isNone(persisted) || persisted.value.info.role !== "assistant" ||
             !persisted.value.info.finish || persisted.value.info.error || !summaryText(persisted.value)) return "stop"
-        return yield* finalizeBound({ binding, user: boundUser, part: planPart, tailID: selected.tail_start_id, overflow: overflow === true })
+        return yield* finalizeBound({ binding: { ...binding, checkpointID: parentID }, user: boundUser, part: planPart,
+          tailID: selected.tail_start_id, overflow: overflow === true })
       }
       yield* updateTail
 
