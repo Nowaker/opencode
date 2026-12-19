@@ -123,7 +123,7 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
-index e5e5874f758a2e8c622ca8e9301f20c60c245546..46f3d621ddbde322e6c4e019e3fa0e3e96eb69cc 100644
+index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b53fab7b19 100644
 --- a/chunk-bun-tkm837n2.js
 +++ b/chunk-bun-tkm837n2.js
 @@ -1258,7 +1258,7 @@ class Renderable extends BaseRenderable {
@@ -346,6 +346,15 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..46f3d621ddbde322e6c4e019e3fa0e3e
          });
          maybeRenderable.processMouseEvent(event2);
        }
+@@ -9014,7 +9103,7 @@ Captured external output:
+     }
+     let event;
+     if (maybeRenderable) {
+-      if (mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */) {
++      if (mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */ && !this.pendingSelection) {
+         this.setCapturedRenderable(maybeRenderable);
+       } else {
+         this.setCapturedRenderable(undefined);
 @@ -9027,6 +9116,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
@@ -455,7 +464,7 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..46f3d621ddbde322e6c4e019e3fa0e3e
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-51kpf0mz.js b/chunk-node-51kpf0mz.js
-index 4a2cb78c73179cc55c06dad549345a3145680120..34731ae5d47a936bc7027f27f89a92c70db271ba 100644
+index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be4c81740e 100644
 --- a/chunk-node-51kpf0mz.js
 +++ b/chunk-node-51kpf0mz.js
 @@ -1257,7 +1257,7 @@ class Renderable extends BaseRenderable {
@@ -678,6 +687,15 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..34731ae5d47a936bc7027f27f89a92c7
          });
          maybeRenderable.processMouseEvent(event2);
        }
+@@ -9013,7 +9102,7 @@ Captured external output:
+     }
+     let event;
+     if (maybeRenderable) {
+-      if (mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */) {
++      if (mouseEvent.type === "drag" && mouseEvent.button === 0 /* LEFT */ && !this.pendingSelection) {
+         this.setCapturedRenderable(maybeRenderable);
+       } else {
+         this.setCapturedRenderable(undefined);
 @@ -9026,6 +9115,9 @@ Captured external output:
      if (!event?.defaultPrevented && mouseEvent.type === "down" && this.currentSelection) {
        this.clearSelection();
