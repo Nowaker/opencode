@@ -1,11 +1,21 @@
 import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, type Accessor } from "solid-js"
+import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { Locale } from "../util/locale"
-import { advancedRows, PriorityChoices, turnChoices, type AdvancedRow, type DefaultPromptPriority } from "./prompt/prompt-options"
+import { DialogNextTurn } from "./dialog-next-turn"
+import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
+import {
+  advancedRows,
+  PriorityChoices,
+  turnChoices,
+  type AdvancedRow,
+  type DefaultPromptPriority,
+  type NextTurnRow,
+} from "./prompt/prompt-options"
 
 type Choice = { [K in keyof TuiPromptOptions]-?: { key: K; value: TuiPromptOptions[K] } }[keyof TuiPromptOptions]
 
@@ -17,22 +27,36 @@ type Props = {
   catalog: Accessor<TuiSessionOptions | undefined>
   onChoose: (choice: Choice) => void
   onSession: (row: TuiSessionOptionRow, value: string) => void
+  /** The session's next-turn override; absent when its owner offers none, which leaves the row out. */
+  nextTurn?: {
+    state: Accessor<NextTurnState | undefined>
+    row: Accessor<NextTurnRow | undefined>
+    write: (profile: NextTurnProfile | null) => Promise<unknown>
+  }
   /** The row the cursor starts on, when the modal reopens after a choice. */
   cursor?: string
 }
 
-const rowKey = (row: AdvancedRow) => (row.kind === "prompt" ? `prompt.${row.key}` : row.row.key)
+const rowKey = (row: AdvancedRow) =>
+  row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
 
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
 // option's choices and comes back here; a read-only row shows what it is made of.
 export function DialogAdvancedOptions(props: Props) {
   const dialog = useDialog()
   const { theme } = useTheme()
+  const local = useLocal()
   const dimensions = useTerminalDimensions()
   // Values such as `inherit · Sisyphus - ultraworker · anthropic/claude-opus-5-5 high` need the wide dialog.
   dialog.setSize("large")
   const rows = createMemo(() =>
-    advancedRows({ options: props.options(), defaultPriority: props.defaultPriority(), session: props.session, catalog: props.catalog() }),
+    advancedRows({
+      options: props.options(),
+      defaultPriority: props.defaultPriority(),
+      session: props.session,
+      catalog: props.catalog(),
+      nextTurn: props.nextTurn?.row(),
+    }),
   )
   // A value never pushes its label off the row: it gets what the longest label leaves of the dialog, less the
   // dialog's and the row's padding.
@@ -46,6 +70,12 @@ export function DialogAdvancedOptions(props: Props) {
   // choices from the host, or as one more branch.
   function open(row: AdvancedRow) {
     const back = () => reopen(rowKey(row))
+    if (row.kind === "nextTurn") {
+      const nextTurn = props.nextTurn
+      if (!nextTurn) return
+      dialog.replace(() => <DialogNextTurn state={nextTurn.state} write={nextTurn.write} onBack={back} />)
+      return
+    }
     if (row.kind === "prompt") {
       const choices = promptChoices(row.key, props.session)
       const current = choices.find((choice) => choice.value === props.options()[row.key])?.label
@@ -89,6 +119,20 @@ export function DialogAdvancedOptions(props: Props) {
     ))
   }
 
+  // A changed value shows in the warning color; the next-turn override leads with its agent, in that agent's color.
+  function footer(row: AdvancedRow) {
+    const text = Locale.truncate(row.footer, valueRoom())
+    if (row.kind === "nextTurn" && row.agent && text.startsWith(row.agent.title)) {
+      return (
+        <span style={{ fg: theme.warning }}>
+          <span style={{ fg: local.agent.color(row.agent.name) }}>{row.agent.title}</span>
+          {text.slice(row.agent.title.length)}
+        </span>
+      )
+    }
+    return row.changed ? <span style={{ fg: theme.warning }}>{text}</span> : text
+  }
+
   return (
     <DialogSelect<string>
       title="Advanced options"
@@ -97,11 +141,7 @@ export function DialogAdvancedOptions(props: Props) {
         title: row.title,
         value: rowKey(row),
         category: row.kind === "prompt" ? "This prompt" : props.session ? "This session" : "New session",
-        footer: row.changed ? (
-          <span style={{ fg: theme.warning }}>{Locale.truncate(row.footer, valueRoom())}</span>
-        ) : (
-          Locale.truncate(row.footer, valueRoom())
-        ),
+        footer: footer(row),
       }))}
       onSelect={(option) => {
         const row = rows().find((item) => rowKey(item) === option.value)

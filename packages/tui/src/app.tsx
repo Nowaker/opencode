@@ -37,6 +37,7 @@ import { useEvent } from "./context/event"
 import { SDKProvider, useSDK, type BindSessionOwner, type EventSource } from "./context/sdk"
 import type { BashBackgroundOwner } from "./routes/session/bash-background-action"
 import type { ApprovedActivitySource } from "./routes/session/approved-action"
+import type { NextTurnSource } from "./component/prompt/next-turn"
 import { StartupLoading } from "./component/startup-loading"
 import { mountInstantScreen } from "./component/instant-screen"
 import { InstantPrompt } from "./instant"
@@ -164,6 +165,8 @@ export type TuiInput = {
   bashBackground?: BashBackgroundOwner
   bindSessionOwner?: BindSessionOwner
   approvedAction?: ApprovedActivitySource
+  /** The owner's next-turn override; without it the TUI offers none. */
+  nextTurn?: NextTurnSource
   pluginHost: TuiPluginHost
   updater?: UpdateSource
   // The clipboard copies go to; the system clipboard when omitted.
@@ -335,6 +338,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                             bashBackground={input.bashBackground}
                                             bindSessionOwner={input.bindSessionOwner}
                                             approvedAction={input.approvedAction}
+                                            nextTurn={input.nextTurn}
                                             url={input.url}
                                             directory={input.directory}
                                             fetch={input.fetch}

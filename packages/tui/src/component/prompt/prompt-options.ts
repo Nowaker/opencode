@@ -123,13 +123,19 @@ export function withEngineSessionRows(
   return { sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
 }
 
+export type NextTurnAgent = { name: string; title: string }
+export type NextTurnRow = { footer: string; changed: boolean; agent?: NextTurnAgent }
+
 export type AdvancedRow =
   | { kind: "prompt"; key: keyof TuiPromptOptions; title: string; footer: string; changed: boolean }
   | { kind: "session"; row: TuiSessionOptionRow; title: string; footer: string; changed: boolean }
+  /** The session's next-turn override, when its owner offers one; `agent` is the override's agent, for its color. */
+  | { kind: "nextTurn"; title: string; footer: string; changed: boolean; agent?: NextTurnAgent }
 
 /**
- * The advanced options modal's rows: this prompt's priority, auto-switch and auto-return, then the session's rows
- * from the host's options source, which a stock opencode does not have. On a home prompt the host lists only rows
+ * The advanced options modal's rows: this prompt's priority, auto-switch and auto-return, then the session's
+ * next-turn override when its owner offers one, then the session's rows from the host's options source, which a
+ * stock opencode does not have. On a home prompt the host lists only rows
  * that apply to the session it will start, such as the models its subtasks and spawns run on.
  */
 export function advancedRows(input: {
@@ -137,6 +143,7 @@ export function advancedRows(input: {
   defaultPriority: DefaultPromptPriority
   session: boolean
   catalog?: TuiSessionOptions
+  nextTurn?: NextTurnRow
 }): AdvancedRow[] {
   const resolved = (key: string) => input.catalog?.rows.find((row) => row.key === key)
   const priority = input.options.priority ?? input.defaultPriority
@@ -163,6 +170,9 @@ export function advancedRows(input: {
     },
     switchRow("autoSwitch", "Auto-switch"),
     switchRow("autoReturn", "Auto-return"),
+    ...(input.session && input.nextTurn
+      ? [{ kind: "nextTurn" as const, title: "Next turn", ...input.nextTurn }]
+      : []),
     ...(input.catalog?.rows ?? [])
       .filter((row) => row.scope === "session")
       .map((row): AdvancedRow => ({ kind: "session", row, title: row.label, footer: row.summary, changed: row.changed })),

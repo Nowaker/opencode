@@ -102,6 +102,7 @@ import {
   showsOptionsSummary,
   withEngineSessionRows,
 } from "./prompt-options"
+import { changedNextTurn, hasProfile, nextTurnFooter, type NextTurnProfile } from "./next-turn"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
@@ -448,8 +449,22 @@ export function Prompt(props: PromptProps) {
       returnPreference: autoSwitch.state.status?.returnPreference,
     })
   })
+  // The session's next-turn override, as its owner reports it; an engine without one leaves all of this empty.
+  createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn?.refresh(sessionID)))
+  const nextTurnState = createMemo(() => (props.sessionID ? sdk.nextTurn?.get(props.sessionID) : undefined))
+  const nextTurnRow = createMemo(() => {
+    const state = nextTurnState()
+    if (!state) return
+    const agent = state.pending?.agent
+    return {
+      footer: nextTurnFooter(state, Locale.titlecase),
+      changed: hasProfile(state.pending),
+      ...(agent ? { agent: { name: agent, title: Locale.titlecase(agent) } } : {}),
+    }
+  })
   const changedOptions = createMemo(() => [
     ...changedPromptOptions(promptOptions(), defaultPriority()),
+    ...changedNextTurn(nextTurnState(), Locale.titlecase),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
   const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
@@ -473,6 +488,9 @@ export function Prompt(props: PromptProps) {
   }
   function openAdvancedOptions() {
     readSessionOptions()
+    const sessionID = props.sessionID
+    const nextTurn = sdk.nextTurn
+    if (sessionID) nextTurn?.refresh(sessionID)
     dialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
@@ -481,6 +499,15 @@ export function Prompt(props: PromptProps) {
         catalog={modalOptions}
         onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
         onSession={chooseSessionOption}
+        nextTurn={
+          sessionID && nextTurn
+            ? {
+                state: nextTurnState,
+                row: nextTurnRow,
+                write: (profile: NextTurnProfile | null) => nextTurn.write(sessionID, profile),
+              }
+            : undefined
+        }
       />
     ))
   }

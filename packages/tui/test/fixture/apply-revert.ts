@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import type { ApprovedActivitySource } from "../../src/routes/session/approved-action"
+import type { NextTurnSource } from "../../src/component/prompt/next-turn"
 import { tmpdir } from "./fixture"
 import { pluginMeta, withSlots } from "./sidebar"
 import { createTuiResolvedConfig } from "./tui-runtime"
@@ -85,6 +86,8 @@ export async function withApp(
     cybersecPreservation?: () => Response
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
+    /** The owner's next-turn override; without it the TUI offers none. */
+    nextTurn?: NextTurnSource
     /** Built-in plugins to load, such as sidebar sections; the rig loads none by default. */
     plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
@@ -202,6 +205,7 @@ export async function withApp(
         fetch,
         events: events.source,
         approvedAction: options.approvedAction,
+        nextTurn: options.nextTurn,
         clipboard,
         args: { continue: true },
         pluginHost: {
@@ -249,6 +253,8 @@ export async function withApp(
     mock.restore()
   }
 }
+
+export const rgb = (color: { r: number; g: number; b: number }) => [color.r, color.g, color.b].map((value) => Math.round(value * 255))
 
 /** The revert card's text with its border and wrapping removed. */
 export function cardText(frame: string) {
@@ -388,6 +394,15 @@ function createRig(input: {
       )
     },
     messageIDs: () => input.api.state.session.messages(sessionID).map((item) => item.id),
+    /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
+    fg(text: string, row = text) {
+      const line = input.setup
+        .captureSpans()
+        .lines.find((item) => item.spans.map((span) => span.text).join("").includes(row) && item.spans.some((span) => span.text.includes(text)))
+      const span = line?.spans.find((item) => item.text.includes(text))
+      return span && rgb(span.fg)
+    },
+    theme: () => input.api.theme.current,
     async evidence(name: string) {
       if (!evidenceDir) return
       const span = input.setup
