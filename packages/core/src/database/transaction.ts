@@ -11,6 +11,30 @@ const PostCommit = Context.Reference<Array<Effect.Effect<void>> | undefined>("op
   defaultValue: () => undefined,
 })
 
+// Set while a transaction below retries a busy BEGIN in Effect. bun:sqlite and node:sqlite wait out busy_timeout on the
+// calling thread, so a BEGIN that waited for another process's write lock held the event loop for up to 5 s per try
+// (m4max: `begin immediate` blocks of 4-26 s mid-step). Such a BEGIN fails at once instead, and the retry sleeps.
+const RetriesBusyBegin = Context.Reference<boolean>("opencode/DatabaseTransaction.RetriesBusyBegin", {
+  defaultValue: () => false,
+})
+
+/** Runs a driver's `statement` so that a retried transaction's BEGIN never waits on busy_timeout. */
+export function withoutBusyWait<T>(
+  context: Context.Context<never>,
+  query: string,
+  connection: { readonly busyTimeout: () => number; readonly exec: (sql: string) => unknown },
+  statement: () => T,
+): T {
+  if (!Context.get(context, RetriesBusyBegin) || !/^\s*begin\s+(immediate|exclusive)\b/i.test(query)) return statement()
+  const timeout = connection.busyTimeout()
+  connection.exec("PRAGMA busy_timeout = 0")
+  try {
+    return statement()
+  } finally {
+    connection.exec(`PRAGMA busy_timeout = ${timeout}`)
+  }
+}
+
 export const afterCommit = (work: Effect.Effect<void>) =>
   Effect.gen(function* () {
     const pending = yield* PostCommit
@@ -73,7 +97,8 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
             }
           })
         }
-        function acquire(last?: SqlError, delay = 50): Effect.Effect<A, E | SqlError, R> {
+        // A BEGIN that fails at once is retried about as often as SQLite's own busy handler polls (up to every 100 ms).
+        function acquire(last?: SqlError, delay = 10): Effect.Effect<A, E | SqlError, R> {
           return Effect.gen(function* () {
             yield* restore(Effect.void)
             if (last && (yield* Clock.currentTimeMillis) - started >= 60_000) return yield* Effect.fail(last)
@@ -106,6 +131,7 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
                   preventYield
                     ? Effect.provideService(transaction, EffectDrizzleSqlite.PreventTransactionYield, true)
                     : transaction,
+                Effect.provideService(RetriesBusyBegin, !nested),
                 Effect.catch((error) => {
                   if (entered || nested || !isSqlError(error) || !SqliteFailure.parse(error)?.retryAcquisition)
                     return Effect.fail(error)
@@ -113,7 +139,7 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
                     const remaining = 60_000 - ((yield* Clock.currentTimeMillis) - started)
                     if (remaining <= 0) return yield* Effect.fail(error)
                     yield* restore(Effect.sleep(Math.min(delay, remaining)))
-                    return yield* acquire(error, Math.min(delay * 2, 1000))
+                    return yield* acquire(error, Math.min(delay * 2, 100))
                   })
                 }),
               )

@@ -18,6 +18,7 @@ import { Sqlite } from "./sqlite"
 import { SessionMaintenanceWrite } from "./session-maintenance-write"
 import { WriteHold } from "./write-hold"
 import { SlowStatement } from "./slow-statement"
+import { DatabaseTransaction } from "./transaction"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -58,6 +59,10 @@ const make = (options: Config) =>
       : undefined
 
     const hold = WriteHold.make(() => native.inTransaction)
+    const busy = {
+      busyTimeout: () => (native.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout,
+      exec: (sql: string) => native.run(sql),
+    }
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
@@ -67,10 +72,10 @@ const make = (options: Config) =>
         try {
           return Effect.succeed(
             SlowStatement.time(fiber, query, () => hold(fiber, query, () =>
-              SessionMaintenanceWrite.run(
+              DatabaseTransaction.withoutBusyWait(fiber.context, query, busy, () => SessionMaintenanceWrite.run(
                 native,
                 () => (statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>,
-              ),
+              )),
             )),
           )
         } catch (cause) {
@@ -90,7 +95,9 @@ const make = (options: Config) =>
         try {
           return Effect.succeed(
             SlowStatement.time(fiber, query, () => hold(fiber, query, () =>
-              SessionMaintenanceWrite.run(native, () => (statement.values(...(params as any)) ?? []) as Array<unknown[]>),
+              DatabaseTransaction.withoutBusyWait(fiber.context, query, busy, () =>
+                SessionMaintenanceWrite.run(native, () => (statement.values(...(params as any)) ?? []) as Array<unknown[]>),
+              ),
             )),
           )
         } catch (cause) {
