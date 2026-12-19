@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)
 - [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
 - [Guarded unpause refuses an archived session](./features/2026-12-17-unpause-refuses-archived.md)
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
