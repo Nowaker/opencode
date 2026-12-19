@@ -1045,26 +1045,29 @@ function compactionCut() {
   const completed = new Set<MessageID>()
   let retain: Set<MessageID> | undefined
   return (msg: WithParts) => {
-    if (retain) {
-      retain.delete(msg.info.id)
-      return retain.size === 0
-    }
-    if (msg.info.role === "user" && completed.has(msg.info.id)) {
-      const part = ownedCompactionPart(msg.parts) ?? msg.parts.find((item) => item.type === "compaction")
-      if (!part) return false
-      const bound = SessionTurnRoute.compaction(msg.parts)
-      const ids = [part.tail_start_id, bound?.anchorID, bound?.tailID].flatMap((id) => id && id !== msg.info.id ? [id] : [])
-      retain = new Set(ids)
-      return retain.size === 0
-    }
     if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error)
       completed.add(msg.info.parentID)
-    return false
+    if (msg.info.role === "user" && completed.has(msg.info.id)) {
+      const part = ownedCompactionPart(msg.parts) ?? msg.parts.find((item) => item.type === "compaction")
+      const bound = SessionTurnRoute.compaction(msg.parts)
+      if (part && !retain) retain = new Set(part.tail_start_id ? [part.tail_start_id] : [])
+      if (bound && retain) {
+        // A queued row can precede the tool results of the turn it waited behind. Read its older anchor as
+        // a projection boundary, not as content for the later retained tail.
+        retain.add(bound.anchorID)
+        if (bound.tailID) retain.add(bound.tailID)
+      }
+    }
+    retain?.delete(msg.info.id)
+    return retain?.size === 0
   }
 }
 
 function orderCompacted(result: WithParts[]) {
   result.reverse()
+  const retired = new Set(result.flatMap(({ info, parts }) => info.role === "assistant" &&
+    AbortedError.isInstance(info.error) && parts.some((part) => part.type === "text" && part.ignored && part.synthetic &&
+      part.metadata?.turnRouteRetired === true) ? [info.parentID] : []))
   const summaries = result.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)
   let projected = result
   for (const summary of summaries) {
@@ -1076,7 +1079,7 @@ function orderCompacted(result: WithParts[]) {
     const summaryIndex = projected.findIndex((msg) => msg.info.id === summary.info.id)
     if (summaryIndex < 0) continue
     projected = orderBoundCompaction(projected, summaryIndex, marker, control)
-    if (summary === summaries.at(-1)) return projected
+    if (summary === summaries.at(-1)) return hideRetiredTurns(projected, retired)
   }
   const compactionIndex = projected.findLastIndex(
     (msg) => msg.info.role === "user" && compactionTail(msg.parts) !== undefined,
@@ -1094,13 +1097,27 @@ function orderCompacted(result: WithParts[]) {
     : -1
   const tailIndex = tail ? projected.findIndex((msg) => msg.info.id === tail) : -1
   if (tailIndex >= 0 && tailIndex < compactionIndex && retainedSummaryIndex > compactionIndex) {
-    return [
+    return hideRetiredTurns([
       ...projected.slice(compactionIndex, retainedSummaryIndex + 1),
       ...projected.slice(tailIndex, compactionIndex),
       ...projected.slice(retainedSummaryIndex + 1),
-    ]
+    ], retired)
   }
-  return projected
+  return hideRetiredTurns(projected, retired)
+}
+
+function hideRetiredTurns(history: WithParts[], retired: ReadonlySet<MessageID>) {
+  if (retired.size === 0) return history
+  const markers = new Set(history.flatMap((msg) => {
+    const checkpoint = SessionTurnRoute.compaction(msg.parts)
+    return checkpoint && retired.has(checkpoint.anchorID) ? [msg.info.id] : []
+  }))
+  return history.flatMap((msg): WithParts[] => {
+    const { info } = msg
+    if (markers.has(info.id) || (info.role === "assistant" && markers.has(info.parentID))) return []
+    if (retired.has(info.id) || (info.role === "assistant" && retired.has(info.parentID))) return [{ ...msg, parts: [] }]
+    return [msg]
+  })
 }
 
 function orderBoundCompaction(

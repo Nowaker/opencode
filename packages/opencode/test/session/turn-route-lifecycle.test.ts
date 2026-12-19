@@ -177,7 +177,32 @@ it.instance("native fork strips the parent's active binding without retiring it 
   }),
 )
 
-it.instance("native fork remaps the finalized compaction checkpoint and its message links", () =>
+it.instance("archive and unarchive do not retry the retired bound input when a fresh prompt uses its route", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const pauses = yield* SessionPause.Service
+    const { pause } = yield* ctx.prompt.pause({ sessionID: ctx.sessionID })
+    yield* pauses.write(ctx.sessionID, { ...pause, error: {
+      code: "no_routable_account", message: "No routable account", model: alternate,
+      api_error: { name: "APIError", statusCode: 429 }, retryMessageID: ctx.binding.messageID,
+    } })
+    yield* ctx.sessions.setArchived({ sessionID: ctx.sessionID, time: Date.now() })
+    yield* ctx.sessions.setArchived({ sessionID: ctx.sessionID })
+    yield* ctx.llm.text("fresh after archive")
+    const fresh = MessageID.ascending()
+    yield* ctx.prompt.prompt({ sessionID: ctx.sessionID, messageID: fresh, agent: "build", model: alternate,
+      unpause: true, parts: [{ type: "text", text: "new work after archive" }],
+    })
+    const requests = yield* ctx.llm.inputs
+    expect(requests.map((request) => request.model)).toEqual([alternate.modelID])
+    expect(JSON.stringify(requests[0]?.messages)).toContain("new work after archive")
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("unfinished local input")
+    expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).at(-1)?.info).toMatchObject({ parentID: fresh })
+  }),
+)
+
+for (const state of ["continue", "stop", "prepared", "unfinished summary"] as const) {
+it.instance(`native fork copies only finalized historical compaction checkpoints (${state})`, () =>
   Effect.gen(function* () {
     const { sessions, sessionID, binding } = yield* setup()
     const { directory } = yield* TestInstance
@@ -196,13 +221,13 @@ it.instance("native fork remaps the finalized compaction checkpoint and its mess
     yield* sessions.updatePart({
       id: PartID.ascending(), messageID: markerID, sessionID, type: "text", text: "checkpoint",
       ignored: true, synthetic: true,
-      metadata: { turnRouteCompaction: { sessionID, anchorID, tailID, state: "continue" } },
+      metadata: { turnRouteCompaction: { sessionID, anchorID, tailID, state: state === "unfinished summary" ? "continue" : state } },
     })
     yield* sessions.updateMessage({
       id: summaryID, sessionID, role: "assistant", parentID: markerID, agent: "compaction", mode: "compaction",
       ...model, path: { cwd: directory, root: directory }, cost: 0,
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { ...time, completed: time.created }, summary: true, finish: "end_turn",
+      time: state === "unfinished summary" ? time : { ...time, completed: time.created }, summary: true, finish: "end_turn",
     })
     yield* sessions.updatePart({ id: PartID.ascending(), messageID: summaryID, sessionID, type: "text", text: "summary" })
 
@@ -214,24 +239,28 @@ it.instance("native fork remaps the finalized compaction checkpoint and its mess
     expect(rows.every((row) => row.info.sessionID === child.id)).toBe(true)
     expect(rows.some((row) => [anchorID, tailID, markerID, summaryID].includes(row.info.id))).toBe(false)
     expect((yield* sessions.get(child.id)).metadata?.turnRoute).toBeUndefined()
-    expect(SessionTurnRoute.compaction(rows[2].parts)).toMatchObject({
-      sessionID: child.id, anchorID: anchor, tailID: tail, state: "continue", part: { messageID: marker },
-    })
+    if (state === "prepared" || state === "unfinished summary") {
+      expect(rows[2].parts.some((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)).toBe(false)
+    } else {
+      expect(SessionTurnRoute.compaction(rows[2].parts)).toMatchObject({
+        sessionID: child.id, anchorID: anchor, tailID: tail, state, part: { messageID: marker },
+      })
+    }
     expect(rows[2].parts.find((part) => part.type === "compaction")).toMatchObject({
       tail_start_id: tail, continuation_message_id: anchor,
     })
     expect(rows[3].info).toMatchObject({ role: "assistant", summary: true, parentID: marker })
   }),
 )
+}
 
-for (const copy of ["local control", "foreign session ID"] as const) {
+for (const copy of ["local control", "native fork"] as const) {
   it.instance(`engine runs the intended model after a journal copy (${copy})`, () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
-      const sessionID = copy === "foreign session ID"
+      const sessionID = copy === "native fork"
         ? (yield* ctx.sessions.fork({ sessionID: ctx.sessionID })).id
         : ctx.sessionID
-      if (copy === "foreign session ID") yield* importBinding(sessionID, ctx.binding)
       yield* ctx.llm.text("finished locally")
 
       const result = yield* ctx.prompt.loop({ sessionID })
@@ -244,6 +273,19 @@ for (const copy of ["local control", "foreign session ID"] as const) {
     }),
   )
 }
+
+it.instance("an imported route bound to a different session cannot start ordinary provider work", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const child = yield* ctx.sessions.fork({ sessionID: ctx.sessionID })
+    yield* importBinding(child.id, ctx.binding)
+    yield* ctx.llm.text("must not be sent")
+    yield* ctx.prompt.loop({ sessionID: child.id })
+    const pauses = yield* SessionPause.Service
+    expect(yield* pauses.get(child.id)).toBeDefined()
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
 
 it.instance("a same-ID route imported from another machine parks without calling any provider", () =>
   Effect.gen(function* () {

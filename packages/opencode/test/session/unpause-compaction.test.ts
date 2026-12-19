@@ -65,7 +65,7 @@ const input = (sessionID: SessionID, text: string) => ({
   parts: [{ type: "text" as const, id: PartID.ascending(), text }],
 })
 
-const start = Effect.fnUntraced(function* (afterSummary: Effect.Effect<void> = Effect.void) {
+const providerFixture = Effect.fnUntraced(function* () {
   const { directory } = yield* TestInstance
   const llm = yield* TestLLMServer
   const fs = yield* FSUtil.Service
@@ -77,6 +77,11 @@ const start = Effect.fnUntraced(function* (afterSummary: Effect.Effect<void> = E
       models: { "test-model": { name: "Test", tool_call: true, limit: { context: 100000, output: 10000 } } },
     } },
   }))
+  return { directory, llm }
+})
+
+const start = Effect.fnUntraced(function* (afterSummary: Effect.Effect<void> = Effect.void) {
+  const { directory, llm } = yield* providerFixture()
   const sessions = yield* Session.Service
   const prompt = yield* SessionPrompt.Service
   const compaction = yield* SessionCompaction.Service
@@ -195,18 +200,26 @@ it.instance("exact abort after a persisted summary leaves no route to resume on 
   })).toEqual({ kind: "accepted" })
   yield* pollWithTimeout(ctx.sessions.get(ctx.sessionID).pipe(Effect.map((session) =>
     session.metadata?.turnRoute === null ? true : undefined)), "exact abort failed to retire the selected route")
+  const retired = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+  expect(retired.flatMap((msg) => SessionTurnRoute.compaction(msg.parts)?.state ?? [])).toEqual(["stop"])
+  const store = yield* InstanceStore.Service
+  yield* store.reload({ directory: ctx.directory })
   yield* ctx.llm.text("Fresh input answered")
   const fresh = input(ctx.sessionID, "Fresh input only")
   yield* awaitWithTimeout(ctx.prompt.prompt(fresh), "fresh input did not finish after exact abort", "10 seconds")
   const history = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
   expect(history.findLast(({ info }) => info.role === "assistant")?.info).toMatchObject({ parentID: fresh.messageID })
   expect(yield* ctx.llm.calls).toBe(3)
-  expect(JSON.stringify((yield* ctx.llm.inputs)[2]?.messages)).toContain("Fresh input only")
+  const wire = JSON.stringify((yield* ctx.llm.inputs)[2]?.messages)
+  expect(wire).toContain("Fresh input only")
+  expect(wire).not.toContain("Run the tool, then finish the task")
   expect(yield* Effect.promise(() => Bun.file(ctx.marker).text())).toBe("x")
 }), { git: true }, 30_000)
 
 it.instance("a retained tail cannot restore raw text already summarized by an earlier bound checkpoint", () => Effect.gen(function* () {
+  const { llm } = yield* providerFixture()
   const sessions = yield* Session.Service
+  const prompt = yield* SessionPrompt.Service
   const { id: sessionID } = yield* sessions.create({ title: "Repeated compaction" })
   const user = (text: string, created: number) => Effect.gen(function* () {
     const id = MessageID.ascending()
@@ -214,13 +227,13 @@ it.instance("a retained tail cannot restore raw text already summarized by an ea
     yield* sessions.updatePart({ id: PartID.ascending(), sessionID, messageID: id, type: "text", text })
     return id
   })
-  const summarize = (anchorID: MessageID, created: number, tailID?: MessageID) => Effect.gen(function* () {
+  const summarize = (anchorID: MessageID, created: number, tailID?: MessageID, state: "continue" | "stop" = "continue") => Effect.gen(function* () {
     const marker = MessageID.ascending()
     yield* sessions.createMessage({ role: "user", sessionID, id: marker, time: { created }, agent: "build", model })
     yield* sessions.updatePart({ type: "compaction", sessionID, id: PartID.ascending(), messageID: marker, auto: true })
     yield* sessions.updatePart({ type: "text", text: "", ignored: true, synthetic: true, sessionID,
       id: PartID.ascending(), messageID: marker,
-      metadata: { turnRouteCompaction: { sessionID, anchorID, ...(tailID && { tailID }), state: "continue" } },
+      metadata: { turnRouteCompaction: { sessionID, anchorID, ...(tailID && { tailID }), state } },
     })
     const summary = MessageID.ascending()
     yield* sessions.createMessage({ role: "assistant", sessionID, id: summary, parentID: marker, summary: true,
@@ -231,15 +244,41 @@ it.instance("a retained tail cannot restore raw text already summarized by an ea
     yield* sessions.updatePart({ type: "text", id: PartID.ascending(), sessionID, messageID: summary, text: `summary-${created}` })
   })
   const first = yield* user("raw first anchor must stay compacted", 1)
-  yield* summarize(first, 2)
-  const second = yield* user("raw second anchor must stay compacted", 6)
-  const queued = yield* user("queued after the second anchor", 7)
-  yield* summarize(second, 8, first)
+  const waiting = yield* user("queued B before A's tool result", 2)
+  const tool = MessageID.ascending()
+  yield* sessions.createMessage({ role: "assistant", sessionID, id: tool, parentID: first,
+    time: { created: 3, completed: 4 }, agent: "build", mode: "build", ...model,
+    path: { cwd: "/", root: "/" }, finish: "tool-calls", cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  })
+  yield* sessions.updatePart({ type: "tool", id: PartID.ascending(), sessionID, messageID: tool,
+    callID: "summarized-call", tool: "bash", state: {
+      status: "completed", input: { command: "fixture" }, output: "raw tool result already summarized",
+      title: "fixture", metadata: {}, time: { start: 3, end: 4 },
+    },
+  })
+  yield* summarize(first, 5, undefined, "stop")
+  const second = yield* user("raw second anchor must stay compacted", 8)
+  const queued = yield* user("queued after the second anchor", 9)
+  yield* summarize(second, 10, waiting)
 
   const messages = yield* MessageV2.filterCompactedEffect(sessionID)
   const text = messages.flatMap(({ parts }) => parts.flatMap((part) => part.type === "text" && !part.ignored ? [part.text] : []))
-  expect(text).toContain("summary-8")
+  expect(text).toContain("summary-10")
+  expect(messages.flatMap(({ parts }) => parts)).not.toContainEqual(expect.objectContaining({ callID: "summarized-call" }))
   expect(text).not.toContain("raw first anchor must stay compacted")
   expect(text).not.toContain("raw second anchor must stay compacted")
+  expect(text).toContain("queued B before A's tool result")
   expect(messages.find(({ info }) => info.id === queued)?.parts).toContainEqual(expect.objectContaining({ text: "queued after the second anchor" }))
+
+  yield* llm.text("final reply after two compactions")
+  const fresh = input(sessionID, "fresh request after both compactions")
+  const result = yield* prompt.prompt(fresh)
+  expect(result.info).toMatchObject({ role: "assistant", parentID: fresh.messageID })
+  const requests = yield* llm.inputs
+  expect(requests.map((request) => request.model)).toEqual([model.modelID])
+  const wire = JSON.stringify(requests[0]?.messages)
+  expect(wire).toContain("fresh request after both compactions")
+  expect(wire).not.toContain("raw tool result already summarized")
+  expect(wire).not.toContain("raw first anchor must stay compacted")
 }), { git: true })

@@ -277,7 +277,7 @@ const heldTouch = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(Session.node.implementation as Layer.Layer<Session.Service>)),
-  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node],
+  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node, SessionStatus.node],
 })
 
 const root = LayerNode.group([
@@ -2418,6 +2418,41 @@ it.instance(
         { parentID: input.messageID, agent: "plan", modelID: other.modelID },
       ])
     }),
+  { git: true },
+)
+
+it.instance(
+  "a provider refusal that arrives after archive cannot re-park the retired selected input",
+  () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const gate = yield* Deferred.make<void>()
+    const { pause } = yield* ctx.prompt.pause({ sessionID })
+    const retired = text(sessionID, "cancelled input before archive", { model: other })
+    yield* ctx.prompt.prompt(retired)
+    yield* ctx.llm.push(raw({
+      head: [streamChunk({ role: "assistant" })],
+      wait: Effect.runPromise(Deferred.await(gate)),
+      tail: [{ error: { type: "rate_limit_error", message: refusalMessage } }],
+    }))
+
+    yield* ctx.prompt.unpause({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+      selection: { agent: "build", model: other } })
+    yield* ctx.llm.wait(1)
+    yield* ctx.sessions.setArchived({ sessionID, time: Date.now() })
+    yield* Deferred.succeed(gate, undefined)
+    yield* idle(sessionID)
+    expect((yield* ctx.pauses.get(sessionID))?.error?.retryMessageID).toBeUndefined()
+
+    yield* ctx.sessions.setArchived({ sessionID })
+    yield* ctx.llm.text("fresh only")
+    const fresh = text(sessionID, "fresh input after unarchive", { model: other, unpause: true })
+    const result = yield* ctx.prompt.prompt(fresh)
+    expect(result.info).toMatchObject({ role: "assistant", parentID: fresh.messageID })
+    const requests = stepInputs(yield* ctx.llm.inputs)
+    expect(requests.map((request) => request.model)).toEqual([other.modelID, other.modelID])
+    expect(JSON.stringify(requests[1]?.messages)).not.toContain("cancelled input before archive")
+  }),
   { git: true },
 )
 

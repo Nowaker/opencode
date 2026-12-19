@@ -625,34 +625,6 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
-    const retireCancelledTurn = Effect.fnUntraced(function* (binding: SessionTurnRoute.Binding, options?: SessionAbort.CancelOptions) {
-      const { sessionID } = binding
-      yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
-        if (!(yield* sessions.setTurnRoute(sessionID, binding, undefined))) return
-        const pause = yield* pauses.get(sessionID)
-        if (pause?.error?.retryMessageID === binding.messageID) {
-          const { error: _, stoppedAt: __, ...held } = pause
-          yield* pauses.write(sessionID, { ...held, reason: "The selected turn was cancelled; later inputs are still held." })
-        }
-        const target = yield* db.select({ id: MessageTable.id }).from(MessageTable)
-          .where(and(eq(MessageTable.session_id, sessionID), eq(MessageTable.id, binding.messageID)))
-          .get().pipe(Effect.orDie)
-        if (!target) return
-        const ctx = yield* InstanceState.context
-        const now = Date.now()
-        yield* sessions.createMessage({
-          id: MessageID.ascending(), sessionID, role: "assistant", parentID: binding.messageID,
-          mode: binding.selection.agent, agent: binding.selection.agent,
-          providerID: binding.selection.model.providerID, modelID: binding.selection.model.modelID,
-          variant: binding.selection.model.variant,
-          path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
-          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-          time: { created: now, completed: now }, finish: "error",
-          error: new SessionV1.AbortedError({ message: "The selected turn was cancelled", cause: "cancel", ...options }).toObject(),
-        })
-      }))).pipe(Effect.catchTag("SqlError", Effect.die), Effect.ignore)
-    })
-
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
@@ -661,7 +633,7 @@ const layer = Layer.effect(
       const before = yield* sessions.get(sessionID).pipe(Effect.option)
       const binding = Option.isSome(before) ? SessionTurnRoute.read(before.value) : undefined
       yield* state.cancel(sessionID, options)
-      if (binding) yield* retireCancelledTurn(binding, options)
+      if (binding) yield* sessions.retireTurnRoute(binding, options).pipe(Effect.ignore)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1901,7 +1873,9 @@ const layer = Layer.effect(
       return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
-    const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
+    const pause = Effect.fn("SessionPrompt.pause")(function* (
+      input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean, binding?: SessionTurnRoute.Binding,
+    ) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
       const existing = yield* pauses.get(input.sessionID)
@@ -1916,7 +1890,18 @@ const layer = Layer.effect(
         ...(input.reason !== undefined && { reason: input.reason }),
         ...(error && { error }),
       }
-      yield* pauses.write(input.sessionID, next)
+      if (binding) {
+        const written = yield* live.guard(input.sessionID, pauses.mutate({ sessionID: input.sessionID }, (current) =>
+          Effect.gen(function* () {
+            if (current) return { sessionID: input.sessionID, pause: current, changed: false }
+            const owner = yield* sessions.requireExecutionHome(input.sessionID)
+            if (owner.time.archived !== undefined || !SessionTurnRoute.same(SessionTurnRoute.read(owner), binding))
+              return { sessionID: input.sessionID, pause: next, changed: false, retired: true }
+            yield* pauses.write(input.sessionID, next)
+          }),
+        )).pipe(Effect.orDie)
+        if (written) return written
+      } else yield* pauses.write(input.sessionID, next)
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
@@ -2164,6 +2149,7 @@ const layer = Layer.effect(
         sessionID,
         messageID: user.id,
         ...(process.env.VIBETERM_MACHINE_ID && { machineID: process.env.VIBETERM_MACHINE_ID }),
+        ...(binding?.checkpointID && { checkpointID: binding.checkpointID }),
         selection,
         kind: "manual",
         ...(selection && activeInput === user.id && { pending: true }),
@@ -2321,6 +2307,7 @@ const layer = Layer.effect(
       route: Route
       preserveAttempt?: boolean
       blockedReason?: AutoSwitchTranscript.BlockReason
+      binding?: SessionTurnRoute.Binding
     }) {
       const sessionID = input.session.id
       yield* processor.settle(sessionID)
@@ -2342,8 +2329,9 @@ const layer = Layer.effect(
           retryMessageID: input.parentID,
         },
         input.preserveAttempt,
+        input.binding,
       )
-      if (input.session.parentID) yield* waitForUnpause(sessionID, result.pause)
+      if (input.session.parentID && !("retired" in result)) yield* waitForUnpause(sessionID, result.pause)
     })
 
     /*
@@ -2781,6 +2769,7 @@ const layer = Layer.effect(
           const chosen = chosenProfile(current)
           const binding = SessionTurnRoute.read(current)
           const paused = SessionPause.read(current.metadata)
+          if (current.time.archived !== undefined && current.metadata?.turnRoute === null) break
           if (released !== releasedInput.get(sessionID)) continue
           const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const bound = binding && boundHistory(history, binding)
@@ -3724,6 +3713,7 @@ const layer = Layer.effect(
               route: { providerID: model.providerID, modelID: model.id },
               preserveAttempt: (!!binding || !!switchState?.policy?.enabled) && handle.hasEffects,
               blockedReason: alternateProjectionReason,
+              binding: binding ?? resume ?? undefined,
             })
             if (session.parentID) nextInput = lastUser.id
           }
@@ -3790,7 +3780,7 @@ const layer = Layer.effect(
             if (Option.isNone(current)) return
             const binding = SessionTurnRoute.read(current.value)
             if (binding && (!run.activeInput || binding.messageID === run.activeInput))
-              yield* retireCancelledTurn(binding, why)
+              yield* sessions.retireTurnRoute(binding, why).pipe(Effect.ignore)
           })),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),

@@ -20,6 +20,9 @@ import { NotFoundError } from "@/storage/storage"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionTurnRoute } from "@/session/turn-route"
+import type { SessionAbort } from "./abort"
+import { SessionStatus } from "./status"
+import { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 import { eq } from "drizzle-orm"
 import { getColumns } from "drizzle-orm"
 import { and } from "drizzle-orm"
@@ -544,6 +547,8 @@ export interface Interface {
     readonly onlyIfDefault?: true
   }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
+  readonly retireTurnRoute: (binding: SessionTurnRoute.Binding, options?: SessionAbort.CancelOptions) =>
+    Effect.Effect<void, MachineProvenance.ExecutionError>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
   readonly setTurnRoute: (
     sessionID: SessionID,
@@ -634,7 +639,7 @@ export type Patch = Omit<Partial<Info>, "time" | "share" | "summary" | "revert" 
 const layer: Layer.Layer<
   Service,
   never,
-  BackgroundJob.Service | RuntimeFlags.Service | Database.Service | EventV2Bridge.Service | LiveEvents.Service
+  BackgroundJob.Service | RuntimeFlags.Service | Database.Service | EventV2Bridge.Service | LiveEvents.Service | SessionStatus.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -643,6 +648,7 @@ const layer: Layer.Layer<
     const background = yield* BackgroundJob.Service
     const events = yield* EventV2Bridge.Service
     const live = yield* LiveEvents.Service
+    const status = yield* SessionStatus.Service
     const flags = yield* RuntimeFlags.Service
 
     const createNext = Effect.fn("Session.createNext")(function* (input: {
@@ -984,6 +990,9 @@ const layer: Layer.Layer<
       const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
       const settledAt = Date.now()
       const copied = msgs.slice(0, target < 0 ? msgs.length : target)
+      const complete = new Set(copied.flatMap(({ info }) =>
+        info.role === "assistant" && info.summary && info.finish && info.time.completed !== undefined && !info.error ? [info.parentID] : [],
+      ))
       const context =
         input.history === "context" ? new Set(MessageV2.filterCompacted([...copied].reverse()).map((msg) => msg.info.id)) : undefined
 
@@ -1020,8 +1029,8 @@ const layer: Layer.Layer<
             if (p.tail_start_id) p.tail_start_id = idMap.get(p.tail_start_id)
             if (p.continuation_message_id) p.continuation_message_id = idMap.get(p.continuation_message_id)
           }
-          if (p.type === "text" && checkpoint?.part.id === part.id) {
-            if (checkpoint.state === "prepared") continue
+          if (p.type === "text" && p.metadata?.turnRouteCompaction !== undefined) {
+            if (checkpoint?.part.id !== part.id || checkpoint.state === "prepared" || !complete.has(msg.info.id)) continue
             const anchorID = idMap.get(checkpoint.anchorID)
             if (!anchorID) continue
             const tailID = checkpoint.tailID && idMap.get(checkpoint.tailID)
@@ -1094,8 +1103,8 @@ const layer: Layer.Layer<
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* writeSession(input.sessionID, Effect.gen(function* () {
         const current = yield* get(input.sessionID)
-        if (input.time !== undefined && current.metadata?.turnRoute != null)
-          yield* storeMetadata(input.sessionID, { ...current.metadata, turnRoute: null })
+        const binding = SessionTurnRoute.read(current)
+        if (input.time !== undefined && binding) yield* retireTurnRoute(binding, undefined, true)
         yield* publishPatch(input.sessionID, { time: { archived: input.time } })
       })).pipe(Effect.orDie)
     })
@@ -1105,6 +1114,62 @@ const layer: Layer.Layer<
         .set({ metadata: ApprovedCallbackClaim.preserveInReplacement(metadata) })
         .where(eq(SessionTable.id, sessionID))
         .run()
+
+    const retireTurnRoute = Effect.fnUntraced(function* (
+      binding: SessionTurnRoute.Binding,
+      options?: SessionAbort.CancelOptions,
+      archive: boolean = false,
+    ) {
+      const { sessionID, messageID } = binding
+      yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+        const current = yield* requireExecutionHome(sessionID)
+        if (!SessionTurnRoute.same(SessionTurnRoute.read(current), binding)) return
+        const reason = archive ? "The selected turn ended when the session was archived." : "The selected turn was cancelled."
+        if (binding.checkpointID) {
+          const marker = yield* MessageV2.get({ sessionID, messageID: binding.checkpointID }).pipe(
+            Effect.provideService(Database.Service, database), Effect.option,
+          )
+          const checkpoint = Option.isSome(marker) ? SessionTurnRoute.compaction(marker.value.parts) : undefined
+          if (checkpoint && checkpoint.anchorID === messageID) {
+            const { part, ...record } = checkpoint
+            yield* updatePart({ ...part, metadata: { ...part.metadata, turnRouteCompaction: { ...record, state: "stop" } } })
+          }
+        }
+        const pause: unknown = current.metadata?.pause
+        const nextPause = (() => {
+          if (!isRecord(pause) || !isRecord(pause.error) || pause.error.retryMessageID !== messageID) return
+          const { error: _, stoppedAt: __, ...held } = pause
+          return { ...held, reason }
+        })()
+        const metadata = { ...current.metadata, turnRoute: null, ...(nextPause && { pause: nextPause }) }
+        yield* storeMetadata(sessionID, metadata).pipe(Effect.orDie)
+        if (nextPause) {
+          yield* publishPatch(sessionID, { metadata })
+          const visible = Option.getOrUndefined(Schema.decodeUnknownOption(SessionPauseEvent.Info)(nextPause))
+          if (visible) {
+            yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, visible))
+            yield* events.publish(SessionPauseEvent.Updated, { sessionID, pause: visible })
+          }
+        }
+        const target = yield* db.select({ id: MessageTable.id }).from(MessageTable)
+          .where(and(eq(MessageTable.session_id, sessionID), eq(MessageTable.id, messageID))).get().pipe(Effect.orDie)
+        if (!target) return
+        const ctx = yield* InstanceState.context
+        const now = Date.now()
+        const id = MessageID.ascending()
+        yield* createMessage({
+          id, sessionID, role: "assistant", parentID: messageID, mode: binding.selection.agent, agent: binding.selection.agent,
+          providerID: binding.selection.model.providerID, modelID: binding.selection.model.modelID, variant: binding.selection.model.variant,
+          path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: now, completed: now }, finish: "error",
+          error: new SessionV1.AbortedError({ message: reason, ...(!archive && { cause: "cancel", ...options }) }).toObject(),
+        })
+        yield* updatePart({ type: "text", id: PartID.ascending(), sessionID, messageID: id,
+          text: "", ignored: true, synthetic: true, metadata: { turnRouteRetired: true },
+        })
+      }))).pipe(Effect.catchTag("SqlError", Effect.die), Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
+    })
 
     const setMetadata = Effect.fn("Session.setMetadata")(function* (input: typeof SetMetadataInput.Type) {
       yield* writeSession(
@@ -1414,6 +1479,7 @@ const layer: Layer.Layer<
       get,
       setTitle,
       setArchived,
+      retireTurnRoute,
       setMetadata,
       setTurnRoute,
       setCybersecPreservation,
@@ -1520,7 +1586,7 @@ function listByProject(
 export const node = LayerNode.make({
   service: Service,
   layer: layer,
-  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node],
+  deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node, SessionStatus.node],
 })
 
 export * as Session from "./session"
