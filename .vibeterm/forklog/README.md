@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A TUI plugin sets the composer's agent, model and variant](./features/2026-12-19-tui-set-profile.md)
 - [A delivered prompt runs on its own or the session's profile](./features/2026-12-19-delivered-prompt-profile.md)
 - [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)
 - [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
