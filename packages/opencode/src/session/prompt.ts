@@ -314,10 +314,11 @@ const INTERNAL_INITIATOR = /<!--\s*OMO_INTERNAL_INITIATOR\s*-->/
 /*
  * Input a machine queued for the session, stamped with the profile its sender saw when it queued it. A Vibeterm
  * delivery (finish and bash notices, schedules, other sessions' prompts) binds Vibeterm provenance to its text and
- * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker.
+ * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker; an approved action's
+ * outcome carries its receipt marker.
  */
 function isMachineInput(msg: SessionV1.WithParts) {
-  return msg.parts.some((part) =>
+  return msg.parts.some((part) => ApprovedActionReceiptPart.ownsPart(part) ||
     part.type === "text" && (
       part.metadata?.vibetermInboxReceipt !== undefined ||
       (isRecord(part.metadata?.vibeterm) && part.metadata.vibeterm.provenance !== undefined) ||
