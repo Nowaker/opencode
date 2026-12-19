@@ -150,11 +150,20 @@ function identity(name: string) {
   return name.toLowerCase().split(/ \(| - /)[0]
 }
 
-export function gptCounterpart(agent: string, route: { readonly providerID: string; readonly modelID: string }) {
-  const gpt = route.providerID === "openai" ||
+function gpt(route: { readonly providerID: string; readonly modelID: string }) {
+  return route.providerID === "openai" ||
     (MeridianRouting.routeProvider(route.providerID) === "chatgpt" && /(^|\/)gpt-/.test(route.modelID))
-  if (!gpt) return
+}
+
+export function gptCounterpart(agent: string, route: { readonly providerID: string; readonly modelID: string }) {
+  if (!gpt(route)) return
   if (agent.toLowerCase() === "sisyphus" || agent === "Sisyphus - ultraworker") return "Hephaestus - Deep Agent"
+}
+
+// Hephaestus runs only on GPT, so a prompt naming another model for a Hephaestus session runs as Sisyphus.
+export function claudeCounterpart(agent: string, route: { readonly providerID: string; readonly modelID: string }) {
+  if (gpt(route) || /gpt/i.test(route.modelID.split("/").at(-1) ?? "")) return
+  if (identity(agent) === "hephaestus") return "Sisyphus - ultraworker"
 }
 
 export function sameCandidate(candidate: AutoSwitchSchema.Route, resolved: AutoSwitchSchema.Route) {

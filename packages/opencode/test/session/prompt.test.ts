@@ -797,8 +797,8 @@ it.instance("machine input queued after a person's answered prompt keeps that pr
     yield* queue("plan", [{ type: "text", text: "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }])
     yield* queue("plan", [{
       type: "text",
-      text: "bash notice",
-      metadata: { vibeterm: { schema: 1, provenance: { modelText: "bash notice" } } },
+      text: "bash notice\n<!-- OMO_INTERNAL_INITIATOR -->",
+      metadata: { vibeterm: { schema: 1, provenance: { modelText: "bash notice\n<!-- OMO_INTERNAL_INITIATOR -->" } } },
     }])
     yield* llm.tool("first", { value: "first" })
     yield* llm.text("second answer")
@@ -842,6 +842,134 @@ it.instance("with no person input visible, machine input follows the session's c
     for (const text of ["first omo notice", "second omo notice"]) expect(body).toContain(text)
     expect(result.info.role === "assistant" && result.info.agent).toBe("build")
     expect((yield* sessions.get(chat.id)).agent).toBe("build")
+  }),
+)
+
+const other = { providerID: ref.providerID, modelID: ModelV2.ID.make("other-model") }
+
+function twoModelCfg(url: string) {
+  const config = providerCfg(url)
+  const model = config.provider.test.models["test-model"]
+  return {
+    ...config,
+    provider: {
+      test: { ...config.provider.test, models: { ...config.provider.test.models, "other-model": { ...model, id: "other-model" } } },
+    },
+  }
+}
+
+for (const [typed, delivered] of [
+  [{ agent: "build", model: ref }, { agent: "plan", model: other }],
+  [{ agent: "plan", model: other }, { agent: "build", model: ref }],
+] as const) {
+  it.instance(`a delivered prompt runs on its own ${delivered.model.modelID} though the person last typed ${typed.model.modelID}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* prompt.prompt({ sessionID: chat.id, ...typed, noReply: true, parts: [{ type: "text", text: "typed prompt" }] })
+      yield* llm.text("typed answer")
+      yield* prompt.loop({ sessionID: chat.id })
+      const text = "delivered prompt"
+      yield* prompt.prompt({
+        sessionID: chat.id,
+        ...delivered,
+        noReply: true,
+        parts: [{ type: "text", text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+      })
+      yield* llm.text("delivered answer")
+
+      const result = yield* prompt.loop({ sessionID: chat.id })
+
+      expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual([
+        delivered.agent,
+        delivered.model.modelID,
+      ])
+      expect((yield* llm.hits).map((hit) => (hit.body as { model?: string }).model)).toEqual([
+        typed.model.modelID,
+        delivered.model.modelID,
+      ])
+    }),
+  )
+}
+
+for (const [typed, chosen] of [
+  [{ agent: "build", model: ref }, { agent: "plan", model: other }],
+  [{ agent: "plan", model: other }, { agent: "build", model: ref }],
+] as const) {
+  it.instance(`a plain delivery follows the session's chosen ${chosen.model.modelID}, not its ${typed.model.modelID} stamp`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const delivery = (text: string) => [
+        { type: "text" as const, text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } },
+      ]
+      yield* prompt.prompt({ sessionID: chat.id, ...typed, noReply: true, parts: [{ type: "text", text: "typed prompt" }] })
+      yield* llm.text("typed answer")
+      yield* prompt.loop({ sessionID: chat.id })
+      yield* prompt.prompt({ sessionID: chat.id, ...typed, noReply: true, parts: delivery("plain delivery") })
+      yield* prompt.prompt({ sessionID: chat.id, ...chosen, noReply: true, parts: delivery("explicit delivery") })
+      yield* llm.text("both answered")
+
+      const result = yield* prompt.loop({ sessionID: chat.id })
+
+      expect((yield* llm.hits).map((hit) => (hit.body as { model?: string }).model)).toEqual([
+        typed.model.modelID,
+        chosen.model.modelID,
+      ])
+      const body = JSON.stringify((yield* llm.hits)[1]?.body)
+      for (const text of ["plain delivery", "explicit delivery"]) expect(body).toContain(text)
+      expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual([
+        chosen.agent,
+        chosen.model.modelID,
+      ])
+    }),
+  )
+}
+
+it.instance("a pending automatic compaction runs and continues on the session's chosen profile, not its stamp", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({
+      title: "Pinned",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    yield* prompt.prompt({ sessionID: chat.id, agent: "plan", model: ref, noReply: true, parts: [{ type: "text", text: "work" }] })
+    yield* llm.text("worked")
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* compaction.create({ sessionID: chat.id, agent: "plan", model: ref, auto: true })
+    yield* sessions.setAgentModel({
+      sessionID: chat.id,
+      agent: "build",
+      model: { id: other.modelID, providerID: other.providerID, variant: "default" },
+      time: Date.now(),
+    })
+    yield* llm.text("summary")
+    yield* llm.text("continued")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect((yield* llm.hits).map((hit) => (hit.body as { model?: string }).model)).toEqual([
+      "test-model",
+      "other-model",
+      "other-model",
+    ])
+    const stored = yield* sessions.messages({ sessionID: chat.id })
+    const summary = stored.find(({ info }) => info.role === "assistant" && info.summary)?.info
+    expect(summary?.role === "assistant" && summary.modelID).toBe(other.modelID)
+    expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual(["build", "other-model"])
   }),
 )
 

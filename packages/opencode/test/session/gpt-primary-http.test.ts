@@ -100,6 +100,7 @@ test("v1 GPT prompts use Hephaestus without changing model or effort; Claude kee
       { wire: "anthropic", modelID: claude, submitted: sisyphus, agent: sisyphus, variant: "high", marker: sisyphusMarker },
       { wire: "openai", modelID: gpt, submitted: sisyphus, agent: hephaestus, variant: "high", marker: hephaestusMarker },
       { wire: "openai", modelID: gpt, submitted: "sisyphus", agent: hephaestus, variant: "high", marker: hephaestusMarker },
+      { wire: "anthropic", modelID: claude, submitted: hephaestus, agent: sisyphus, variant: "high", marker: sisyphusMarker },
     ] as const
 
     for (const row of cases) {
