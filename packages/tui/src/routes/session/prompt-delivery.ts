@@ -81,8 +81,10 @@ export function promptDeliveries(
 
 // opencode-tools `vibeterm-api/prompt-accepted.ts`: what a person queued for the next turn through vibeterm-api
 // (the composer's queue shortcut) is stored as wake=never under one block of exactly these fields, `vibeterm:` only
-// from newer producers, then the `---` rule and the person's text exactly as written.
-const QUEUED_PROMPT_FIELDS = /^call: vibeterm_api_queue_prompt\ndelivery_id: \S+(?:\nvibeterm: .+)?$/
+// from newer producers, then the `---` rule and the person's text exactly as written. A typed delivery may lead with
+// one session-profile ticket (opencode-tools `_lib/vibeterm-orchestration/profile-override.ts`, withSessionProfile).
+const QUEUED_PROMPT_FIELDS =
+  /^(?:profile_override: [a-f0-9-]{36}\n)?call: vibeterm_api_queue_prompt\ndelivery_id: \S+(?:\nvibeterm: .+)?$/
 const QUEUED_PROMPT_SEPARATOR = "\n\n---\n\n"
 
 // The person's text of a prompt queued through vibeterm-api, byte for byte, or undefined when the text does not

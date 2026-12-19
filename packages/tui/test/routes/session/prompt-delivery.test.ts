@@ -161,6 +161,17 @@ describe("inboxWake", () => {
     }
   })
 
+  // msg_290893998001MGelnRZ06HpkOT: opencode-tools' withSessionProfile puts its ticket first in the leading block.
+  const ticket = "profile_override: e00aa110-ef06-49d3-bbdd-15e16bd8fc70"
+
+  test("a queued prompt carrying the session-profile ticket is still a queued prompt", () => {
+    const body = "Demo queued note: please list three colors when you next run."
+    const stamped = queued([ticket, ...envelope, "vibeterm: m2pro"], body)
+    expect(queuedPromptBody(stamped)).toBe(body)
+    expect(inboxWake([text(stamped)])).toBe("never")
+    expect(inboxWake([text(queued([ticket, ...envelope]))])).toBe("never")
+  })
+
   test("only the exact leading queue envelope counts as one", () => {
     const exact = queued([...envelope, "vibeterm: m4max"])
     const notQueued = [
@@ -174,6 +185,9 @@ describe("inboxWake", () => {
       exact.replace("\n\n---\n\n", "\n\n"),
       `[vibeterm_metadata]\nprofile_override: p\n[/vibeterm_metadata]\n\n${exact}`,
       `${queued(["call: vibeterm_prompt_session"])}\n\n${exact}`,
+      queued(["profile_override: p", ...envelope]),
+      queued([ticket, ticket, ...envelope]),
+      queued([...envelope, ticket]),
     ]
     for (const body of notQueued) {
       expect(queuedPromptBody(body)).toBeUndefined()
