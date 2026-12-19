@@ -1173,13 +1173,6 @@ export function Prompt(props: PromptProps) {
     bindings: tuiConfig.keybinds.gather("prompt.lists", ["prompt.indent", "prompt.outdent"]),
   }))
 
-  // Only while the prompt has focus: the model dialog binds the same key to cybersec preservation.
-  useBindings(() => ({
-    target: inputTarget,
-    enabled: inputTarget() !== undefined && !disabled(),
-    bindings: tuiConfig.keybinds.gather("prompt.options", ["prompt.options"]),
-  }))
-
   // Only while the session runs, so a key shared with the input (ctrl+k deletes to line end) keeps working when idle.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
@@ -1833,28 +1826,14 @@ export function Prompt(props: PromptProps) {
     commands: stashCommands(),
   }))
 
+  // Every layer that targets the textarea adds a "destroyed" listener to it, and past 10 Node prints
+  // MaxListenersExceededWarning over the composer. Bindings that share a condition therefore share a layer.
   useBindings(() => {
     return {
       target: inputTarget,
       enabled: inputTarget() !== undefined && !disabled(),
-      bindings: tuiConfig.keybinds.get("prompt.paste"),
-    }
-  })
-
-  useBindings(() => {
-    return {
-      target: inputTarget,
-      enabled: inputTarget() !== undefined && !disabled(),
-      bindings: tuiConfig.keybinds.get("prompt.paste.raw"),
-    }
-  })
-
-  // Replaces the textarea's own undo and redo, which know nothing of the prompt's attachments and
-  // pasted text, and lose everything on submit.
-  useBindings(() => {
-    return {
-      target: inputTarget,
-      enabled: inputTarget() !== undefined && !disabled(),
+      // Replaces the textarea's own undo and redo, which know nothing of the prompt's attachments and
+      // pasted text, and lose everything on submit.
       commands: [
         {
           name: "input.delete.to.line.start",
@@ -1874,6 +1853,12 @@ export function Prompt(props: PromptProps) {
           },
         },
         { name: "input.redo", title: "Redo in prompt", category: "Prompt", run: () => stepUndo("redo") },
+      ],
+      bindings: [
+        ...tuiConfig.keybinds.get("prompt.paste"),
+        ...tuiConfig.keybinds.get("prompt.paste.raw"),
+        // Only while the prompt has focus: the model dialog binds the same key to cybersec preservation.
+        ...tuiConfig.keybinds.gather("prompt.options", ["prompt.options"]),
       ],
     }
   })
@@ -1960,19 +1945,6 @@ export function Prompt(props: PromptProps) {
             input.cursorOffset = 0
           },
         },
-      ],
-      bindings: tuiConfig.keybinds.get("prompt.history.previous"),
-    }
-  })
-
-  useBindings(() => {
-    return {
-      target: inputTarget,
-      enabled: (() => {
-        cursorVersion()
-        return inputTarget() !== undefined && !disabled() && !auto()?.visible && input !== undefined
-      })(),
-      commands: [
         {
           name: "prompt.history.next",
           title: "Next prompt history",
@@ -1998,7 +1970,10 @@ export function Prompt(props: PromptProps) {
           },
         },
       ],
-      bindings: tuiConfig.keybinds.get("prompt.history.next"),
+      bindings: [
+        ...tuiConfig.keybinds.get("prompt.history.previous"),
+        ...tuiConfig.keybinds.get("prompt.history.next"),
+      ],
     }
   })
 
