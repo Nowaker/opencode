@@ -437,6 +437,10 @@
                       "type": "number",
                       "enum": [1]
                     },
+                    "nextTurnProfile": {
+                      "type": "number",
+                      "enum": [1]
+                    },
                     "inbox.admission.unpaused-guard.v1": {
                       "type": "boolean",
                       "enum": [true]
@@ -7200,6 +7204,197 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.autoSwitch.update({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/session/{sessionID}/next-turn": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "session.nextTurn.status",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NextTurnState",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextTurnState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "NextTurnUnsupported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextTurnUnsupported"
+                }
+              }
+            }
+          }
+        },
+        "description": "The agent, model and variant the session's owner holds for the next turn a person or a delivery starts. A write must name the `ownerEpoch` and `revision` it replaces.",
+        "summary": "Get the session's next-turn override",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.nextTurn.status({\n  ...\n})"
+          }
+        ]
+      },
+      "put": {
+        "tags": ["session"],
+        "operationId": "session.nextTurn.update",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^ses"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NextTurnState",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextTurnState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadRequest | InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/InvalidRequestError"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "NotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "NextTurnConflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextTurnConflict"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "NextTurnUnsupported",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextTurnUnsupported"
+                }
+              }
+            }
+          }
+        },
+        "description": "Sets (`value`: a profile) or clears (`value`: null) the override when `ifOwnerEpoch` and `ifRevision` still match. 409 returns the owner's current state; 503 means this engine does not own the session.",
+        "summary": "Set or clear the session's next-turn override",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NextTurnUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.session.nextTurn.update({\n  ...\n})"
           }
         ]
       }
@@ -18972,6 +19167,25 @@
           "autoReturn": {
             "type": "string",
             "enum": ["inherit", "on", "off"]
+          },
+          "agent": {
+            "type": "string"
+          },
+          "model": {
+            "type": "object",
+            "properties": {
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              }
+            },
+            "required": ["providerID", "modelID"],
+            "additionalProperties": false
+          },
+          "variant": {
+            "type": "string"
           }
         },
         "additionalProperties": false
@@ -27428,6 +27642,139 @@
           "effective",
           "returnPending"
         ],
+        "additionalProperties": false
+      },
+      "NextTurnProfile": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "model": {
+            "type": "object",
+            "properties": {
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              }
+            },
+            "required": ["providerID", "modelID"],
+            "additionalProperties": false
+          },
+          "variant": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "NextTurnPending": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/NextTurnProfile"
+          }
+        },
+        "required": ["id", "profile"],
+        "additionalProperties": false
+      },
+      "NextTurnState": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["ready"]
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "ownerEpoch": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NextTurnPending"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": ["version", "kind", "sessionID", "ownerEpoch", "revision", "pending"],
+        "additionalProperties": false
+      },
+      "NextTurnUnsupported": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "number",
+            "enum": [1]
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["unsupported"]
+          },
+          "sessionID": {
+            "type": "string",
+            "pattern": "^ses"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["owner-unavailable"]
+          }
+        },
+        "required": ["version", "kind", "sessionID", "reason"],
+        "additionalProperties": false
+      },
+      "NextTurnUpdate": {
+        "type": "object",
+        "properties": {
+          "ifOwnerEpoch": {
+            "type": "string"
+          },
+          "ifRevision": {
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NextTurnProfile"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": ["ifOwnerEpoch", "ifRevision", "value"],
+        "additionalProperties": false
+      },
+      "NextTurnConflict": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["stale_revision", "owner_changed"]
+          },
+          "state": {
+            "$ref": "#/components/schemas/NextTurnState"
+          }
+        },
+        "required": ["error", "state"],
         "additionalProperties": false
       },
       "CybersecPreservationStatus": {
