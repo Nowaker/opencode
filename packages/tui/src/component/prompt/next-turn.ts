@@ -1,4 +1,5 @@
-import type { Part } from "@opencode-ai/sdk/v2"
+import type { GlobalEvent, OpencodeClient, Part } from "@opencode-ai/sdk/v2"
+import { Option, Schema } from "effect"
 import { createSignal, onCleanup } from "solid-js"
 
 // The session's next-turn override: an agent, model and variant the session's owner holds for the next turn it
@@ -16,7 +17,8 @@ export type NextTurnProfile = {
 export type NextTurnState = {
   readonly sessionID: string
   readonly ownerEpoch: string
-  readonly revision: number
+  /** Opaque: compared only for equality. */
+  readonly revision: string
   /** Set and not used yet. */
   readonly pending?: NextTurnProfile
 }
@@ -28,10 +30,11 @@ export type NextTurnSource = {
   readonly write: (input: {
     readonly sessionID: string
     readonly ownerEpoch: string
-    readonly revision: number
+    readonly revision: string
     readonly profile: NextTurnProfile | null
   }) => Promise<NextTurnState>
-  readonly subscribe: (handler: (state: NextTurnState) => void) => () => void
+  /** The owner's state for this session may have changed; the handler asks the owner again. */
+  readonly subscribe: (handler: (sessionID: string) => void) => () => void
   /**
    * The profile a turn used, when this message is the owner's own authenticated record of using it for this
    * session. The source verifies that against its canonical receipt; a text marker or any ignored message is not one.
@@ -60,8 +63,8 @@ export function createNextTurn(source: NextTurnSource) {
       })
       .catch(() => {})
   }
-  // An event can only advance the owner the TUI already holds; anything else is settled by asking the owner.
-  onCleanup(source.subscribe((state) => apply(state, "event") === "ask" && refresh(state.sessionID)))
+  // A change is settled by asking the owner, never by a pushed state the TUI cannot order against its own.
+  onCleanup(source.subscribe(refresh))
   return {
     get: (sessionID: string) => states().get(sessionID),
     // The subscription is open before this runs, so an event and the snapshot can only race, never leave a gap.
@@ -70,6 +73,8 @@ export function createNextTurn(source: NextTurnSource) {
       const current = states().get(sessionID)
       if (!current) throw new Error("The next-turn override is not available for this session yet.")
       const replaces = { sessionID, ownerEpoch: current.ownerEpoch, revision: current.revision }
+      // A read sent before this write could answer after it with the state it replaced.
+      reads.set(sessionID, ++sequence)
       const state = await source.write({ ...replaces, profile }).catch((error: unknown) => {
         // A refused write changed nothing on the owner; show what it holds now.
         refresh(sessionID)
@@ -85,12 +90,12 @@ export function createNextTurn(source: NextTurnSource) {
 export type NextTurn = ReturnType<typeof createNextTurn>
 
 /**
- * Where a state came from. An owner epoch is an opaque token, so a different one proves nothing about which owner
- * is current: only a read (the newest one sent) or the answer to our own write against the state we held may
- * replace the epoch. A pushed event only advances the revision within the epoch already held.
+ * Where a state came from. An owner epoch and a revision are opaque tokens, so neither orders two states: the newest
+ * read sent is the owner's word, and the answer to our own write may replace only the state it was written against
+ * (or one of the same epoch); anything else asks the owner again.
  */
-export type NextTurnFrom = "read" | "event" | { readonly write: Pick<NextTurnState, "sessionID" | "ownerEpoch" | "revision"> }
-/** `taken`: the state is now shown; `kept`: it was older than what is shown; `ask`: only a read can settle it. */
+export type NextTurnFrom = "read" | { readonly write: Pick<NextTurnState, "sessionID" | "ownerEpoch" | "revision"> }
+/** `taken`: the state is now shown; `kept`: it is what is shown already; `ask`: only a read can settle it. */
 export type NextTurnMerge = "taken" | "kept" | "ask"
 
 export function mergeNextTurn(
@@ -100,19 +105,81 @@ export function mergeNextTurn(
 ): { states: ReadonlyMap<string, NextTurnState>; verdict: NextTurnMerge } {
   const current = states.get(state.sessionID)
   const take = () => ({ states: new Map(states).set(state.sessionID, state), verdict: "taken" as const })
-  if (from === "read") {
-    if (current && current.ownerEpoch === state.ownerEpoch && current.revision > state.revision) return { states, verdict: "kept" }
-    return take()
-  }
-  if (from !== "event") {
-    // The owner answered the write we made against `from.write`; it may move the epoch only from that state.
-    const held = current && current.ownerEpoch === from.write.ownerEpoch && current.revision === from.write.revision
-    if (current && current.ownerEpoch === state.ownerEpoch && current.revision >= state.revision) return { states, verdict: "kept" }
-    return held || (current?.ownerEpoch === state.ownerEpoch) ? take() : { states, verdict: "ask" }
-  }
-  if (!current || current.ownerEpoch !== state.ownerEpoch) return { states, verdict: "ask" }
-  return current.revision >= state.revision ? { states, verdict: "kept" } : take()
+  if (from === "read") return take()
+  if (current && current.ownerEpoch === state.ownerEpoch && current.revision === state.revision) return { states, verdict: "kept" }
+  const held = current && current.ownerEpoch === from.write.ownerEpoch && current.revision === from.write.revision
+  return held || current?.ownerEpoch === state.ownerEpoch ? take() : { states, verdict: "ask" }
 }
+
+/**
+ * The engine's own override, `GET`/`PUT /session/{id}/next-turn`. The engine answers only for a session it owns
+ * (503 otherwise) and an older one has no route, so the TUI then shows no row. A change reaches the TUI as the
+ * session's update; a used override as the receipt part on the engine's notice, which only the engine can write.
+ */
+export function engineNextTurn(input: {
+  readonly client: () => OpencodeClient
+  readonly on: (handler: (event: GlobalEvent) => void) => () => void
+}): NextTurnSource {
+  return {
+    read: async (sessionID) => {
+      const client = input.client()
+      // Without the capability the route is never sent: an older engine can pass it to a catch-all proxy.
+      const health = await client.global.health()
+      if (health.data?.nextTurnProfile !== 1) return undefined
+      const result = await client.session.nextTurn.status({ sessionID })
+      return result.data && fromEngine(result.data)
+    },
+    write: async (request) => {
+      const result = await input.client().session.nextTurn.update({
+        sessionID: request.sessionID,
+        nextTurnUpdate: { ifOwnerEpoch: request.ownerEpoch, ifRevision: request.revision, value: request.profile },
+      })
+      if (result.data) return fromEngine(result.data)
+      const status = result.response?.status
+      if (status === 409) throw new Error("The override changed elsewhere; showing the new one.")
+      if (status === 400) throw new Error("This session can't run that agent, model or variant.")
+      throw new Error("The next-turn override is not available for this session.")
+    },
+    subscribe: (handler) =>
+      input.on((event) => {
+        if (event.payload.type === "session.updated") handler(event.payload.properties.info.id)
+      }),
+    applied: (message) =>
+      message.parts.flatMap((part) => {
+        const receipt = part.type === "text" && part.ignored
+          ? Option.getOrUndefined(decodeReceipt(part.metadata?.vibetermNextTurn))
+          : undefined
+        return receipt && receipt.sessionID === message.sessionID && part.messageID === message.messageID ? [receipt.profile] : []
+      })[0],
+  }
+}
+
+type EngineState = {
+  readonly sessionID: string
+  readonly ownerEpoch: string
+  readonly revision: string
+  readonly pending: { readonly profile: NextTurnProfile } | null
+}
+
+function fromEngine(state: EngineState): NextTurnState {
+  return {
+    sessionID: state.sessionID,
+    ownerEpoch: state.ownerEpoch,
+    revision: state.revision,
+    ...(state.pending ? { pending: state.pending.profile } : {}),
+  }
+}
+
+const EngineReceipt = Schema.Struct({
+  version: Schema.Literal(1),
+  sessionID: Schema.String,
+  profile: Schema.Struct({
+    agent: Schema.optionalKey(Schema.String),
+    model: Schema.optionalKey(Schema.Struct({ providerID: Schema.String, modelID: Schema.String })),
+    variant: Schema.optionalKey(Schema.String),
+  }),
+})
+const decodeReceipt = Schema.decodeUnknownOption(EngineReceipt)
 
 export function hasProfile(profile: NextTurnProfile | undefined): profile is NextTurnProfile {
   return !!profile && (profile.agent !== undefined || profile.model !== undefined || profile.variant !== undefined)

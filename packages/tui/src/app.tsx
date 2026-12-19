@@ -165,7 +165,7 @@ export type TuiInput = {
   bashBackground?: BashBackgroundOwner
   bindSessionOwner?: BindSessionOwner
   approvedAction?: ApprovedActivitySource
-  /** The owner's next-turn override; without it the TUI offers none. */
+  /** Replaces the engine's own next-turn override source (`engineNextTurn`). */
   nextTurn?: NextTurnSource
   pluginHost: TuiPluginHost
   updater?: UpdateSource

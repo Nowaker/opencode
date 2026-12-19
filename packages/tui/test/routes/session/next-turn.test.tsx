@@ -14,21 +14,23 @@ const created = 1_700_000_000_000
 // revision it names, and keeps its own receipt of each turn that used it. The real owner and its record
 // are the engine's; this only gives the TUI something to show.
 function owner(initial?: NextTurnProfile) {
-  const listeners = new Set<(state: NextTurnState) => void>()
+  const listeners = new Set<(sessionID: string) => void>()
   const writes: (NextTurnProfile | null)[] = []
   const receipts = new Map<string, NextTurnProfile>()
-  let state: NextTurnState = { sessionID, ownerEpoch: "epoch-1", revision: 1, ...(initial ? { pending: initial } : {}) }
-  const publish = (next: NextTurnState) => {
-    state = next
-    listeners.forEach((listener) => listener(next))
+  let revision = 1
+  let state: NextTurnState = { sessionID, ownerEpoch: "epoch-1", revision: "1", ...(initial ? { pending: initial } : {}) }
+  const next = () => ({ sessionID, ownerEpoch: state.ownerEpoch, revision: String(++revision) })
+  const publish = (changed: NextTurnState) => {
+    state = changed
+    listeners.forEach((listener) => listener(sessionID))
   }
   const source: NextTurnSource = {
     read: async () => state,
     write: async (input) => {
       if (input.revision !== state.revision) throw new Error("The override changed elsewhere; showing the new one.")
       writes.push(input.profile)
-      const next = { sessionID, ownerEpoch: state.ownerEpoch, revision: state.revision + 1 }
-      return (state = input.profile ? { ...next, pending: input.profile } : next)
+      const written = next()
+      return (state = input.profile ? { ...written, pending: input.profile } : written)
     },
     subscribe: (listener) => {
       listeners.add(listener)
@@ -44,7 +46,7 @@ function owner(initial?: NextTurnProfile) {
     use(rig: Rig, messageID: string) {
       const used = state.pending
       if (used) receipts.set(`${sessionID}/${messageID}`, used)
-      publish({ sessionID, ownerEpoch: state.ownerEpoch, revision: state.revision + 1 })
+      publish(next())
       rig.emit({
         id: `evt_${messageID}`,
         type: "message.updated",

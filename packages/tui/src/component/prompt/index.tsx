@@ -450,8 +450,8 @@ export function Prompt(props: PromptProps) {
     })
   })
   // The session's next-turn override, as its owner reports it; an engine without one leaves all of this empty.
-  createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn?.refresh(sessionID)))
-  const nextTurnState = createMemo(() => (props.sessionID ? sdk.nextTurn?.get(props.sessionID) : undefined))
+  createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn.refresh(sessionID)))
+  const nextTurnState = createMemo(() => (props.sessionID ? sdk.nextTurn.get(props.sessionID) : undefined))
   const nextTurnRow = createMemo(() => {
     const state = nextTurnState()
     if (!state) return
@@ -489,8 +489,7 @@ export function Prompt(props: PromptProps) {
   function openAdvancedOptions() {
     readSessionOptions()
     const sessionID = props.sessionID
-    const nextTurn = sdk.nextTurn
-    if (sessionID) nextTurn?.refresh(sessionID)
+    if (sessionID) sdk.nextTurn.refresh(sessionID)
     dialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
@@ -500,11 +499,11 @@ export function Prompt(props: PromptProps) {
         onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
         onSession={chooseSessionOption}
         nextTurn={
-          sessionID && nextTurn
+          sessionID
             ? {
                 state: nextTurnState,
                 row: nextTurnRow,
-                write: (profile: NextTurnProfile | null) => nextTurn.write(sessionID, profile),
+                write: (profile: NextTurnProfile | null) => sdk.nextTurn.write(sessionID, profile),
               }
             : undefined
         }
