@@ -757,7 +757,6 @@ export const Prompt = Schema.Struct({
       "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
       "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
       "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
-      "Vibeterm sets 'always'",
     ].join(" "),
   }),
 }).annotate({ description: "Prompt settings" })

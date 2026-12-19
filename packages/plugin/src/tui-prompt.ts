@@ -54,7 +54,7 @@ export type TuiComposerCaret = {
  * session rules and defaults, absent follows the session's saved choice. `priority` is carried for Vibeterm; opencode
  * does not act on it.
  */
-export type TuiPromptOptions = PromptOptions
+export type TuiPromptOptions = Pick<PromptOptions, "priority" | "autoSwitch" | "autoReturn">
 
 /** What the composer holds, for a plugin that keeps or restores drafts. */
 export type TuiComposerDraft = Pick<TuiComposerSnapshot, "generation" | "revision" | "ready" | "reason" | "sessionID" | "mode"> & {
