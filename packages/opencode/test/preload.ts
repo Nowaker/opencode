@@ -7,6 +7,15 @@ import { existsSync } from "fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll, mock } from "bun:test"
 
+// On a Vibeterm host, a whole suite on the user's own machine (an aiAccess hint with idleSeconds, such as a
+// laptop) waits while they are active, as Vibeterm's own test runs do; one or two named files go ahead. Exit 75
+// means they stayed active: the message names the machines to run it on instead.
+const userMachineWait = Bun.which("vibeterm-user-machine-wait")
+if (userMachineWait) {
+  const waited = Bun.spawnSync([userMachineWait, "--for-test-run"], { stdio: ["ignore", "inherit", "inherit"] })
+  if (waited.exitCode === 75) process.exit(75)
+}
+
 // A TMPDIR inside a repository (Vibeterm gives agent shells <project>/.vibeterm/tmp) puts every test instance
 // in that project, whose config and instructions then load into the tests.
 const insideRepository = (start: string) => {
