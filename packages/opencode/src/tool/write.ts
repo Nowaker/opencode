@@ -75,7 +75,6 @@ export const WriteTool = Tool.define(
                 yield* Bom.syncFile(fs, filepath, desiredBom)
               }
             }),
-            { unsafeOnInterrupt: true },
           )
           yield* events.publish(FileSystem.Event.Edited, { file: filepath })
           yield* events.publish(Watcher.Event.Updated, {

@@ -1,57 +1,29 @@
-import { Effect, Exit } from "effect"
+import { Effect } from "effect"
 import type { InstanceContext } from "@/project/instance-context"
 
-type WriterState = { generation: number; active: number; unsafe?: true }
-
-// Keep the last generation even after the last writer exits: a capture that
-// overlapped a complete write must still see a different generation.
-const states = new Map<string, WriterState>()
+// Bumped when a writer starts and never reset: a shared capture that a writer started during is taken again.
+const generations = new Map<string, number>()
 
 export function snapshotWorktree(instance: InstanceContext | undefined) {
   return instance?.project.vcs === "git" ? instance.worktree : undefined
 }
 
 function enter(worktree: string) {
-  const state: WriterState = states.get(worktree) ?? { generation: 0, active: 0 }
-  states.set(worktree, state)
-  state.generation++
-  state.active++
-  return state
+  generations.set(worktree, (generations.get(worktree) ?? 0) + 1)
 }
 
 export const snapshotWriters = {
-  current(worktree: string): Readonly<WriterState> {
-    const state = states.get(worktree)
-    return state ? { ...state } : { generation: 0, active: 0 }
+  current(worktree: string) {
+    return { generation: generations.get(worktree) ?? 0 }
   },
 
-  hold<A, E, R>(
-    worktree: string | undefined,
-    work: Effect.Effect<A, E, R>,
-    options?: { readonly unsafeOnInterrupt: boolean },
-  ) {
+  hold<A, E, R>(worktree: string | undefined, work: Effect.Effect<A, E, R>) {
     if (worktree === undefined) return work
-    return Effect.acquireUseRelease(
-      Effect.sync(() => enter(worktree)),
-      () => work,
-      (state, exit) =>
-        Effect.sync(() => {
-          // Interrupted native file calls can still be settling. Do not treat
-          // the now-idle count as evidence that captures may be shared again.
-          if (options?.unsafeOnInterrupt && Exit.hasInterrupts(exit)) state.unsafe = true
-          state.active--
-        }),
-    )
+    return Effect.andThen(Effect.sync(() => enter(worktree)), work)
   },
 
-  // An interrupted Effect waiter does not cancel an arbitrary JS callback.
-  // Release on settlement of the actual Promise, not on exit of that waiter.
   async runPromise<A>(worktree: string, work: () => PromiseLike<A>) {
-    const state = enter(worktree)
-    try {
-      return await work()
-    } finally {
-      state.active--
-    }
+    enter(worktree)
+    return await work()
   },
 }

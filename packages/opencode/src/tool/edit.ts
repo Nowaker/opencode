@@ -92,7 +92,6 @@ export const EditTool = Tool.define(
                 if (yield* format.file(filePath)) return yield* Bom.syncFile(afs, filePath, bom)
                 return content
               }),
-              { unsafeOnInterrupt: true },
             )
 
           let diff = ""

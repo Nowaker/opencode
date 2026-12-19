@@ -81,7 +81,6 @@ describe.skipIf(process.platform === "win32")("shell snapshot writer", () => {
           .pipe(Effect.forkScoped({ startImmediately: true }))
         const id = yield* awaitWithTimeout(Deferred.await(ready), "Bash did not reach the write gate", "8 seconds")
         const foreground = snapshotWriters.current(instance.worktree)
-        expect(foreground.active).toBe(1)
         expect(foreground.generation).toBeGreaterThan(before.generation)
         expect(yield* Effect.promise(() => Bun.file(path.join(instance.directory, "before.txt")).text())).toBe("before")
 
@@ -101,7 +100,7 @@ describe.skipIf(process.platform === "win32")("shell snapshot writer", () => {
         const finished = yield* jobs.wait({ id, timeout: 5_000 })
         expect(finished.info?.status).toBe("completed")
         expect(yield* Effect.promise(() => Bun.file(path.join(instance.directory, "after.txt")).text())).toBe("after")
-        expect(snapshotWriters.current(instance.worktree)).toEqual({ generation: foreground.generation, active: 0 })
+        expect(snapshotWriters.current(instance.worktree)).toEqual(foreground)
       }),
     { git: true, config: { shell: "/bin/bash" } },
     30_000,

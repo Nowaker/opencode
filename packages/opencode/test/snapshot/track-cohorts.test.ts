@@ -239,6 +239,60 @@ it.live("a known write during a shared capture forces both tracks to recapture b
   ),
 )
 
+// Another session's long tool run (a bash command, a plugin tool) holds the worktree's writer for its whole run.
+const holdWriter = (directory: string) =>
+  Effect.gen(function* () {
+    const done = yield* Deferred.make<void>()
+    const entered = yield* Deferred.make<void>()
+    yield* snapshotWriters
+      .hold(directory, Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(done))))
+      .pipe(Effect.forkScoped)
+    yield* Deferred.await(entered)
+    return Deferred.succeed(done, undefined).pipe(Effect.asVoid)
+  })
+
+it.live("tracks queued while another session's writer runs share one capture that has each session's earlier edits", () =>
+  withStoreHeld((store) =>
+    Effect.gen(function* () {
+      const finishWriter = yield* holdWriter(store.directory)
+      const ownEdit = "the requesting session's edit from its previous step\n"
+      yield* store.writeWitness(ownEdit)
+      const own = yield* forkQueued(store.snapshot.track("ses_own"))
+      const peer = yield* forkQueued(store.snapshot.track("ses_peer"))
+      yield* store.release
+
+      const tree = yield* Fiber.join(own)
+      expect(yield* Fiber.join(peer)).toBe(tree)
+      expect(yield* store.readTree(tree)).toBe(ownEdit)
+      expect(yield* store.captures).toBe(1)
+      yield* finishWriter
+    }),
+  ),
+)
+
+it.live("a track requested while another session's writer runs never takes a capture already in flight", () =>
+  withStoreHeld(
+    (store) =>
+      Effect.gen(function* () {
+        const finishWriter = yield* holdWriter(store.directory)
+        const first = yield* forkQueued(store.snapshot.track("ses_in_flight"))
+        yield* store.release
+        yield* awaitWithTimeout(store.writeTreeStarted, "first track did not finish staging", "5 seconds")
+
+        const lateContents = "edit made after the first capture staged\n"
+        yield* store.writeWitness(lateContents)
+        const late = yield* forkQueued(store.snapshot.track("ses_late"))
+        yield* store.releaseWriteTree
+
+        expect(yield* store.readTree(yield* Fiber.join(first))).toBe(changed)
+        expect(yield* store.readTree(yield* Fiber.join(late))).toBe(lateContents)
+        expect(yield* store.captures).toBe(2)
+        yield* finishWriter
+      }),
+    { holdWriteTree: true },
+  ),
+)
+
 it.live("interrupting the first queued track leaves its sibling's capture intact", () =>
   withStoreHeld((store) =>
     Effect.gen(function* () {

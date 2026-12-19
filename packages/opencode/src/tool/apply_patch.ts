@@ -264,7 +264,6 @@ export const ApplyPatchTool = Tool.define(
           }
           return updates
         }),
-        { unsafeOnInterrupt: true },
       )
 
       // Publish file change events

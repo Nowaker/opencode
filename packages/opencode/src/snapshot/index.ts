@@ -225,10 +225,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         const read = (file: string) => fs.readFileString(file).pipe(Effect.catch(() => Effect.succeed("")))
         const remove = (file: string) => fs.remove(file).pipe(Effect.catch(() => Effect.void))
         const locked = queue.locked
-        const writeLocked = <A, E, R>(
-          work: Effect.Effect<A, E, R>,
-          options?: { readonly unsafeOnInterrupt: boolean },
-        ) => locked(snapshotWriters.hold(state.worktree, work, options))
+        const writeLocked = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+          locked(snapshotWriters.hold(state.worktree, work))
 
         // A nested repository needs a readable HEAD to be staged as a gitlink. Otherwise git add can fail
         // the entire batch, even for paths outside that repository.
@@ -927,7 +925,6 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               }
               return kept
             }),
-            { unsafeOnInterrupt: true },
           )
         })
 

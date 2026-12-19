@@ -6,8 +6,20 @@ export type CohortStats = {
   readonly join_count: number
 }
 
+/*
+ * Who shares a capture. A track joins only a cohort whose capture has not started, so the tree it gets was scanned
+ * after its request: the session's own edits from its previous step are always in it. A writer that was already
+ * running (another session's bash command or plugin tool, or a write an interrupt left settling) does not stop
+ * sharing; a writer that started during the capture still makes every member capture again on its own.
+ *
+ * Revert is unchanged by this. It restores each file of the reverted steps from that step's starting tree, and that
+ * tree was always scanned after the request and before the step's own tools ran. A file another session was rewriting
+ * during the scan can be caught mid-write, exactly as when each track scanned alone, since that scan ran beside the
+ * same writers; now several sessions may share that one tree. In a process running dozens of sessions in one worktree
+ * some writer was nearly always active, so no capture was shared and tracks queued for each other's scans (m4max,
+ * 2026-12-19: 111,382 s in 40 h for one process).
+ */
 type WriterState = ReturnType<typeof snapshotWriters.current>
-const clean = (state: WriterState) => state.active === 0 && !state.unsafe
 const single: CohortStats = { cohort_size: 1, join_count: 0 }
 
 type Ticket = {
@@ -38,7 +50,6 @@ type Track = {
 type Cohort = {
   readonly directory: string
   readonly worktree: string
-  readonly generation: number
   readonly waiters: Set<Ticket>
   readonly done: Deferred.Deferred<Exit.Exit<string | undefined>>
   joinCount: number
@@ -98,7 +109,6 @@ export function makeSnapshotStore() {
     return Effect.gen(function* () {
       const { size, before } = yield* Deferred.await(admitted)
       if (cohort.waiters.size === 0) return yield* Effect.interrupt
-      if (size > 1 && !clean(before)) return
       const value = yield* input.capture({ cohort_size: size, join_count: cohort.joinCount })
       return { value, before, size }
     }).pipe(
@@ -112,7 +122,7 @@ export function makeSnapshotStore() {
             const result = exit.value
             const now = snapshotWriters.current(input.worktree)
             const value =
-              result && (result.size === 1 || (clean(now) && now.generation === result.before.generation))
+              result && (result.size === 1 || now.generation === result.before.generation)
                 ? result.value
                 : undefined
             // Expand the current slot, not the tail: a later restore must
@@ -131,24 +141,14 @@ export function makeSnapshotStore() {
   const track = (input: Track) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const writer = snapshotWriters.current(input.worktree)
-        if (!clean(writer)) {
-          const ticket = barrier()
-          return yield* restore(within(ticket, input.capture(single))).pipe(
-            Effect.ensuring(Effect.sync(() => release(ticket))),
-          )
-        }
-
         const member = permit()
         const tail = pending
-        const joined =
-          tail?.directory === input.directory && tail.worktree === input.worktree && tail.generation === writer.generation
+        const joined = tail?.directory === input.directory && tail.worktree === input.worktree
         const cohort: Cohort = joined
           ? tail
           : {
               directory: input.directory,
               worktree: input.worktree,
-              generation: writer.generation,
               waiters: new Set(),
               done: Deferred.makeUnsafe(),
               joinCount: 0,
