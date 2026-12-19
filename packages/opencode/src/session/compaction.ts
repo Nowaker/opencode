@@ -8,7 +8,7 @@ import { Session } from "./session"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
-import { MachineProvenance } from "./machine-provenance"
+import type { MachineProvenance } from "./machine-provenance"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
 import { SessionRunState } from "./run-state"
@@ -27,6 +27,11 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
+import { isQueuedInput, settleContinuation } from "./compaction-continuation"
+import { compareMessageTime, isMachineInput } from "./prompt-profile"
+import { LiveEvents } from "./live-events"
+import { SessionPause } from "./pause"
+import { SessionAbort } from "./abort"
 
 export const Event = SessionCompactionEvent
 
@@ -157,18 +162,13 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
  */
 function queuedPrompts(messages: SessionV1.WithParts[], parentID: MessageID) {
   const replied = new Set(messages.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info.parentID] : [])))
-  const newestAssistant = Math.max(
-    0,
-    ...messages.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info.time.created] : [])),
-  )
+  const newestAssistant = MessageV2.latest(messages).assistant
   return messages.filter(
     (msg) =>
-      msg.info.role === "user" &&
+      isQueuedInput(msg) &&
       msg.info.id !== parentID &&
-      msg.info.time.created > newestAssistant &&
-      !replied.has(msg.info.id) &&
-      !msg.parts.some((part) => part.type === "compaction") &&
-      msg.parts.some((part) => (part.type === "text" && !part.synthetic) || part.type === "file"),
+      (!newestAssistant || compareMessageTime(msg.info, newestAssistant) > 0) &&
+      !replied.has(msg.info.id),
   )
 }
 
@@ -243,6 +243,8 @@ type ProcessInput = {
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
+  readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
+  readonly onContinuation?: (part: SessionV1.TextPart) => void
   /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
   /** The session's chosen profile now. An automatic compaction runs and continues on it, not on its request's stamp. */
@@ -305,6 +307,8 @@ const layer = Layer.effect(
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
     const state = yield* SessionRunState.Service
+    const live = yield* LiveEvents.Service
+    const pauses = yield* SessionPause.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
@@ -512,11 +516,19 @@ const layer = Layer.effect(
       })
       // A manual compaction carries the TUI's model without its variant, so a turn it interrupted continues as
       // that turn's own prompt did.
+      const continuationID = compactionPart?.continuation_message_id ??
+        (!auto && input.resume ? MessageV2.latest(history).assistant?.parentID : undefined)
+      const continuationUser = continuationID
+        ? input.messages.find((msg) => msg.info.id === continuationID && !MessageV2.isNotice(msg))
+        : undefined
       const continueAs = auto
         ? userMessage
-        : (history
+        : continuationUser?.info.role === "user" && !isMachineInput(continuationUser)
+          ? continuationUser.info
+          : (history
             .flatMap((msg) =>
-              msg.info.role === "user" && !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction")
+              msg.info.role === "user" && !MessageV2.isNotice(msg) && !isMachineInput(msg) &&
+                !msg.parts.some((part) => part.type === "compaction")
                 ? [msg.info]
                 : [],
             )
@@ -524,12 +536,7 @@ const layer = Layer.effect(
               (newest, info) => (!newest || info.time.created >= newest.time.created ? info : newest),
               undefined,
             ) ?? userMessage)
-      const continuationID = compactionPart?.continuation_message_id ??
-        (!auto && input.resume ? MessageV2.latest(history).assistant?.parentID : undefined)
-      const continuationUser = continuationID
-        ? input.messages.find((msg) => msg.info.id === continuationID && !MessageV2.isNotice(msg))?.info
-        : undefined
-      const continuationOrigin = continuationUser?.role === "user" ? MessageV2.storedPromptOrigin(continuationUser) : undefined
+      const continuationOrigin = continuationUser?.info.role === "user" ? MessageV2.storedPromptOrigin(continuationUser.info) : undefined
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)
         .pipe(Effect.catch(() => Effect.succeed(undefined)))
@@ -630,14 +637,9 @@ const layer = Layer.effect(
         return "stop"
       }
 
-      if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
-        yield* session.updatePart({
-          ...compactionPart,
-          tail_start_id: selected.tail_start_id,
-        })
-      }
+      if (processor.message.error || result !== "continue") return "stop"
 
-      if (result === "continue" && cut && !processor.message.error) {
+      if (cut) {
         yield* session.updatePart({
           id: PartID.ascending(),
           messageID: parentID,
@@ -656,127 +658,36 @@ const layer = Layer.effect(
         })
       }
 
-      if (result === "continue" && (auto || input.resume)) {
-        if (replay) {
-          const original = replay.info
-          const replayID = MessageID.ascending()
-          const replayMsg = yield* session.updateMessage({
-            id: replayID,
-            vibeterm: MachineProvenance.copy(original, replayID),
-            role: "user",
-            sessionID: input.sessionID,
-            time: { created: Date.now() },
-            agent: original.agent,
-            model: original.model,
-            format: original.format,
-            tools: original.tools,
-            system: original.system,
-            promptOrigin: MessageV2.storedPromptOrigin(original),
-            ...(original.promptOptions === undefined ? {} : { promptOptions: original.promptOptions }),
-          })
-          for (const part of replay.parts) {
-            if (part.type === "compaction") continue
-            const replayPart =
-              part.type === "file" && MessageV2.isMedia(part.mime)
-                ? { type: "text" as const, text: `[Attached ${part.mime}: ${part.filename ?? "file"}]` }
-                : part
-            yield* session.updatePart({
-              ...replayPart,
-              id: PartID.ascending(),
-              messageID: replayMsg.id,
-              sessionID: input.sessionID,
-            })
-          }
-        }
-
-        if (!replay && queued.every((msg) => input.profileDeferred?.has(msg.info.id))) {
-          const info = yield* provider.getProvider(continueAs.model.providerID)
-          if (
-            (yield* plugin.trigger(
-              "experimental.compaction.autocontinue",
-              {
-                sessionID: input.sessionID,
-                agent: continueAs.agent,
-                model: yield* provider
-                  .getModel(continueAs.model.providerID, continueAs.model.modelID)
-                  .pipe(Effect.orDie),
-                provider: {
-                  source: info.source,
-                  info,
-                  options: info.options,
-                },
-                message: continueAs,
-                overflow: overflow === true,
-              },
-              { enabled: true },
-            )).enabled
-          ) {
-            const continueMsg = yield* session.createMessage({
-              id: MessageID.ascending(),
-              role: "user",
-              sessionID: input.sessionID,
-              time: { created: Date.now() },
-              agent: continueAs.agent,
-              model: continueAs.model,
-              promptOrigin: continuationOrigin,
-              ...(continuationUser?.role === "user" && continuationUser.promptOptions !== undefined
-                ? { promptOptions: continuationUser.promptOptions }
-                : {}),
-            })
-            const text =
-              (overflow
-                ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
-                : "") +
-              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
-            yield* session.updatePart({
-              id: PartID.ascending(),
-              messageID: continueMsg.id,
-              sessionID: input.sessionID,
-              type: "text",
-              // Internal marker for auto-compaction followups so provider plugins
-              // can distinguish them from manual post-compaction user prompts.
-              // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true },
-              synthetic: true,
-              text,
-              time: {
-                start: Date.now(),
-                end: Date.now(),
-              },
-            })
-          }
-        }
-      }
-
-      // Messages are ordered by ID, so a queued prompt moves behind the summary by being stored again under a
-      // new one; the loop then answers it as the next turn.
-      if (result === "continue" && !processor.message.error) {
-        for (const msg of queued) {
-          const exact = yield* MessageV2.get({ sessionID: input.sessionID, messageID: msg.info.id }).pipe(
-            Effect.provideService(Database.Service, database),
-            Effect.option,
-          )
-          if (Option.isNone(exact) || exact.value.info.role !== "user") continue
-          const user = exact.value.info
-          const movedID = MessageID.ascending()
-          const moved = yield* session.updateMessage({
-            ...user,
-            promptOrigin: MessageV2.storedPromptOrigin(user),
-            id: movedID,
-            vibeterm: MachineProvenance.copy(user, movedID),
-            time: { ...user.time, created: Date.now() },
-          })
-          for (const part of msg.parts) {
-            yield* session.updatePart({ ...part, id: PartID.ascending(), messageID: moved.id })
-          }
-          yield* session.removeMessage({ sessionID: input.sessionID, messageID: msg.info.id })
-        }
-      }
-
-      if (processor.message.error) return "stop"
-      if (result === "continue") {
+      const resume = auto || input.resume === true
+      const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
+        ? { part: compactionPart, id: selected.tail_start_id } : undefined
+      let committed = false
+      const writeBoundary = (waitForExplicit = false) =>
+        settleContinuation({
+          sessionID: input.sessionID, parent: userMessage, source: continueAs, origin: continuationOrigin,
+          promptOptions: continuationUser?.info.role === "user" ? continuationUser.info.promptOptions : undefined,
+          claim: input.claimQueued,
+          onContinuation: input.onContinuation,
+          onCommit: () => { committed = true },
+          boundary: {
+            kind: "summarized", after: msg.id, queued, profileDeferred: input.profileDeferred, resume, replay,
+            overflow, waitForExplicit, tailStart,
+          },
+        }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.provideService(Session.Service, session),
+          Effect.provideService(LiveEvents.Service, live),
+          Effect.provideService(SessionPause.Service, pauses),
+          Effect.provideService(Plugin.Service, plugin),
+          Effect.provideService(Provider.Service, provider),
+        )
+      yield* Effect.gen(function* () {
+        yield* writeBoundary().pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
-      }
+      }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
+        const abort = yield* SessionAbort.metadata
+        if (!committed && abort?.cause === "cancel") yield* writeBoundary(true).pipe(Effect.orDie)
+      })))
       return result
     })
 
@@ -864,7 +775,18 @@ const layer = Layer.effect(
       isOverflow,
       prune: (input) => OwnerQuiescence.activity(prune(input)),
       process: (input) =>
-        OwnerQuiescence.activity(processCompaction(input).pipe(Busy.track("compaction.run", { session: input.sessionID }))),
+        OwnerQuiescence.activity(processCompaction(input).pipe(
+          Effect.onInterrupt(() => Effect.gen(function* () {
+            const abort = yield* SessionAbort.metadata
+            if (!input.part || abort?.cause !== "cancel") return
+            yield* session.updatePart({
+              id: PartID.ascending(), messageID: input.part.messageID, sessionID: input.sessionID,
+              type: "text", text: "", ignored: true, synthetic: true,
+              metadata: { compaction_canceled: input.resume ? "resume" : "stop" },
+            })
+          })),
+          Busy.track("compaction.run", { session: input.sessionID }),
+        )),
       create: (input) => OwnerQuiescence.activity(create(input)),
       cut: (input) => OwnerQuiescence.activity(cut(input)),
       checkCut,
@@ -886,6 +808,8 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     SessionRunState.node,
+    LiveEvents.node,
+    SessionPause.node,
   ],
 })
 
