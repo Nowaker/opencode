@@ -208,7 +208,8 @@ api.instance("public create and fork-as-child report a fenced parent as a confli
       })
       expect(response.status, route).toBe(409)
       expect(yield* response.json).toMatchObject({
-        _tag: "ConflictError", resource: parent.id, message: expect.stringContaining("foreign-fixture"),
+        code: "execution-home-elsewhere", sessionId: parent.id, machineId: "foreign-fixture", machine: "foreign-fixture",
+        message: expect.stringContaining("foreign-fixture"),
       })
     }
     expect(yield* sessions.children(parent.id)).toEqual([])
