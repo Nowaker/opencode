@@ -192,6 +192,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-18 repeated drag-copy above Todo](./sessions/2026-12-18-sidebar-repeat-copy.md) - a small sideways move from the blank sidebar row no longer steals the next drag. The m2pro PTY reproduced alternating copies on vt-878 and verified four consecutive copies from candidate source.
 - [2026-12-18 instance boots and BEGIN waits blocked m4max's event loop on the write lock](./sessions/2026-12-18-write-on-read.md) - every instance boot's `Project.fromDirectory` adopted global sessions with an UPDATE that read the directory's 13k rows under the write lock (13-17 s holds); `3378564fb9` lists them by index first. `e3dd449ef6` stops a retried BEGIN waiting out busy_timeout on the thread (blocks of 4-26 s). `9c6fe1d903` narrows a block's blame window; vt-875 on the mini.
 - [2026-12-18 per-plugin SDK clients made Vibeterm refuse every question answer](./sessions/2026-12-18-shared-plugin-client.md) - `b3eddebf90` gave each plugin its own `createOpencodeClient`, so OMO's continuation-consumer registration (keyed by client) was never found by Vibeterm's question admission and every answer to a session tab failed; `bed8cd9b85` restores one client per instance and drops the caller tag; vt-870 on the-destroyer-sawyer.
 - [2026-12-18 GPT primary-agent enforcement](./sessions/2026-12-18-gpt-primary-agent.md)
