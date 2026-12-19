@@ -178,8 +178,9 @@ const layer = Layer.effect(
                   }
                 }
                 const worktree = snapshotWorktree(ctx)
-                const result = yield* OwnerQuiescence.promise(
+                const result = yield* OwnerQuiescence.toolCall(
                   worktree === undefined ? execute : () => snapshotWriters.runPromise(worktree, execute),
+                  `tool ${id} call ${toolCtx.callID ?? "unknown"}`,
                 )
                 const output = typeof result === "string" ? result : result.output
                 const metadata = typeof result === "string" ? {} : (result.metadata ?? {})

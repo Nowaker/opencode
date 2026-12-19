@@ -344,6 +344,41 @@ export function promise<A>(work: () => PromiseLike<A>): Effect.Effect<A> {
   )
 }
 
+/*
+ * A tool call's work. Unlike `promise`, its admission also ends when the fiber awaiting it is interrupted: a tool
+ * limit or abort ends the call without waiting for the tool to notice, so a tool that ignores its abort signal and
+ * never settles must not keep the owner busy for the rest of the process. `label` names the call in the warning
+ * logged when its work is still running at that point.
+ */
+export function toolCall<A>(work: () => PromiseLike<A>, label: string): Effect.Effect<A> {
+  return afterExclusive(() =>
+    Effect.gen(function* () {
+      const admission = enter(false, yield* Subject)
+      const state = { released: false, settled: false }
+      const release = () => {
+        if (state.released) return
+        state.released = true
+        admission[Symbol.dispose]()
+      }
+      const running = new Promise<A>((resolve) => resolve(work())).finally(() => {
+        state.settled = true
+        release()
+      })
+      return yield* Effect.promise(() => running).pipe(
+        Effect.onInterrupt(() =>
+          Effect.suspend(() => {
+            if (state.settled) return Effect.void
+            release()
+            return Effect.logWarning("owner admission released for a tool call still running after it was ended", {
+              call: label,
+            })
+          }),
+        ),
+      )
+    }),
+  )
+}
+
 export function whenReleased<A>(work: () => PromiseLike<A>): Promise<A> {
   if (probingOmoIdle) throw new Sealed({ generation })
   if (committed) return new Promise<A>(() => {})

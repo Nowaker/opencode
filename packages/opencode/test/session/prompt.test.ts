@@ -4140,6 +4140,11 @@ it.instance(
       expect(yield* llm.calls).toBe(2)
       expect(JSON.stringify((yield* llm.inputs)[1])).toContain("tool call exceeded its 300ms limit (tool default)")
       expect(result.parts.some((item) => item.type === "text" && item.text === "after the tool")).toBe(true)
+      // The limit ended the call, so the owner must not stay busy on the promise the tool never settles.
+      yield* pollWithTimeout(
+        Effect.sync(() => (OwnerQuiescence.status().active === 0 ? true : undefined)),
+        "the hung tool kept its owner admission after its limit ended the call",
+      )
     }),
   30_000,
 )

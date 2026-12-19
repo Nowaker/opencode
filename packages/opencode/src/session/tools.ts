@@ -649,7 +649,10 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           )
           const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
             yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
-            return yield* OwnerQuiescence.promise(() => execute(args, { ...opts, abortSignal: call.signal }))
+            return yield* OwnerQuiescence.toolCall(
+              () => execute(args, { ...opts, abortSignal: call.signal }),
+              `tool ${key} call ${opts.toolCallId}`,
+            )
           }).pipe(
             Effect.withSpan("Tool.execute", {
               attributes: {
