@@ -1,9 +1,9 @@
-import type { TuiPromptOptions } from "@opencode-ai/plugin/tui"
+import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 
-// One prompt's own priority, auto-switch and auto-return, behind the prompt's collapsed
-// "Priority and auto-switch" row. The vocabulary is Vibeterm's per-prompt options
-// (opencode-tools `_lib/prompt-options/wire.ts`), sent as the prompt's `promptOptions`: the engine
-// applies `autoSwitch` and `autoReturn` to that turn only, and stores `priority` without acting on it.
+// One prompt's own priority, auto-switch and auto-return, in the prompt's advanced options modal. The
+// vocabulary is Vibeterm's per-prompt options (opencode-tools `_lib/prompt-options/wire.ts`), sent as
+// the prompt's `promptOptions`: the engine applies `autoSwitch` and `autoReturn` to that turn only, and
+// stores `priority` without acting on it.
 
 export type PromptPriority = NonNullable<TuiPromptOptions["priority"]>
 export type DefaultPromptPriority = Exclude<PromptPriority, "now">
@@ -30,7 +30,7 @@ export function turnChoices(session: boolean): readonly { value: TurnChoice | un
   ]
 }
 
-/** Each choice that differs from its default, as the collapsed row names it: `P0 · auto-switch off`. */
+/** Each choice that differs from its default, as the summary line names it: `P0 · auto-switch off`. */
 export function changedPromptOptions(options: TuiPromptOptions, defaultPriority: DefaultPromptPriority) {
   return [
     ...(options.priority === undefined || options.priority === defaultPriority ? [] : [options.priority]),
@@ -55,4 +55,126 @@ export function readPromptOptions(value: TuiPromptOptions | undefined): TuiPromp
     ...(autoSwitch && { autoSwitch }),
     ...(autoReturn && { autoReturn }),
   }
+}
+
+export type OptionsSummaryMode = "always" | "changed" | "never"
+
+/** Whether the prompt shows its one-line summary of the advanced options (tui.json `prompt.options_summary`). */
+export function showsOptionsSummary(mode: OptionsSummaryMode | undefined, changed: readonly string[]) {
+  if (mode === "always") return true
+  if (mode === "never") return false
+  return changed.length > 0
+}
+
+/** The summary line's parts: `▸ Advanced options (ctrl+o)`, or `▸ Advanced: P0 · auto-switch off (ctrl+o)`. */
+export function optionsSummary(changed: readonly string[], key: string | undefined) {
+  return {
+    lead: changed.length > 0 ? "▸ Advanced: " : "▸ Advanced options",
+    changed: changed.join(" · "),
+    hint: key ? ` (${key})` : "",
+  }
+}
+
+/** The session's own changed options, as the summary names them after the prompt's: `session priority low`. */
+export function changedSessionOptions(options: TuiSessionOptions | undefined) {
+  return (options?.rows ?? [])
+    .filter((row) => row.scope === "session" && row.changed)
+    .map((row) => `session ${row.label.toLowerCase().replace(/^session /, "")} ${row.value ?? row.resolved.toLowerCase()}`)
+}
+
+type EngineToggle = { text: string; detail?: string }
+
+/**
+ * The session's auto-switch and auto-return rows as this TUI's engine reports them, for a host whose options
+ * source does not supply them (a stock opencode has none). A host's row of the same key wins: it can name the
+ * rule or default behind the value.
+ */
+export function withEngineSessionRows(
+  catalog: TuiSessionOptions | undefined,
+  engine: { sessionID: string; autoSwitch: EngineToggle; autoReturn?: EngineToggle; preference?: TurnChoice; returnPreference?: TurnChoice },
+): TuiSessionOptions {
+  const row = (key: string, label: string, toggle: EngineToggle, preference: TurnChoice | undefined): TuiSessionOptionRow => {
+    const resolved = toggle.text.replace(/^Auto-(switch|return): /, "")
+    return {
+      key,
+      scope: "session",
+      label,
+      value: preference ?? null,
+      resolved,
+      source: { kind: "engine", label: toggle.detail ?? "" },
+      summary: toggle.detail ? `${resolved} · ${toggle.detail}` : resolved,
+      changed: preference !== undefined && preference !== "inherit",
+      editable: true,
+      choices: [
+        { value: "inherit", label: "Inherit" },
+        { value: "on", label: "On" },
+        { value: "off", label: "Off" },
+      ],
+    }
+  }
+  const own = [
+    row("session.autoSwitch", "Auto-switch", engine.autoSwitch, engine.preference),
+    ...(engine.autoReturn ? [row("session.autoReturn", "Auto-return", engine.autoReturn, engine.returnPreference)] : []),
+  ]
+  const rows = catalog?.rows ?? []
+  const missing = own.filter((item) => !rows.some((known) => known.key === item.key))
+  const firstSession = rows.findIndex((item) => item.scope === "session")
+  const at = firstSession === -1 ? rows.length : firstSession
+  return { sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
+}
+
+export type NextTurnAgent = { name: string; title: string }
+export type NextTurnRow = { footer: string; changed: boolean; agent?: NextTurnAgent }
+
+export type AdvancedRow =
+  | { kind: "prompt"; key: keyof TuiPromptOptions; title: string; footer: string; changed: boolean }
+  | { kind: "session"; row: TuiSessionOptionRow; title: string; footer: string; changed: boolean }
+  /** The session's next-turn override, when its owner offers one; `agent` is the override's agent, for its color. */
+  | { kind: "nextTurn"; title: string; footer: string; changed: boolean; agent?: NextTurnAgent }
+
+/**
+ * The advanced options modal's rows: this prompt's priority, auto-switch and auto-return, then the session's
+ * next-turn override when its owner offers one, then the session's rows from the host's options source, which a
+ * stock opencode does not have. On a home prompt the host lists only rows
+ * that apply to the session it will start, such as the models its subtasks and spawns run on.
+ */
+export function advancedRows(input: {
+  options: TuiPromptOptions
+  defaultPriority: DefaultPromptPriority
+  session: boolean
+  catalog?: TuiSessionOptions
+  nextTurn?: NextTurnRow
+}): AdvancedRow[] {
+  const resolved = (key: string) => input.catalog?.rows.find((row) => row.key === key)
+  const priority = input.options.priority ?? input.defaultPriority
+  const priorityLabel = PriorityChoices.find((choice) => choice.value === priority)?.label ?? priority
+  const switchRow = (key: "autoSwitch" | "autoReturn", title: string): AdvancedRow => {
+    const value = input.options[key]
+    const chosen = turnChoices(input.session).find((choice) => choice.value === value)?.label ?? value ?? ""
+    const following = resolved(`prompt.${key}`)?.resolved
+    return {
+      kind: "prompt",
+      key,
+      title,
+      footer: value === undefined && following ? `${chosen} · ${following}` : chosen,
+      changed: value !== undefined,
+    }
+  }
+  return [
+    {
+      kind: "prompt",
+      key: "priority",
+      title: "Priority",
+      footer: input.options.priority === undefined ? (resolved("prompt.priority")?.summary ?? `${priorityLabel} · default`) : priorityLabel,
+      changed: priority !== input.defaultPriority,
+    },
+    switchRow("autoSwitch", "Auto-switch"),
+    switchRow("autoReturn", "Auto-return"),
+    ...(input.session && input.nextTurn
+      ? [{ kind: "nextTurn" as const, title: "Next turn", ...input.nextTurn }]
+      : []),
+    ...(input.catalog?.rows ?? [])
+      .filter((row) => row.scope === "session")
+      .map((row): AdvancedRow => ({ kind: "session", row, title: row.label, footer: row.summary, changed: row.changed })),
+  ]
 }

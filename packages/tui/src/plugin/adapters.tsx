@@ -47,6 +47,7 @@ type Input = {
   Slot: TuiPluginApi["ui"]["Slot"]
   click: TuiPluginApi["click"]
   blocks: TuiPluginApi["blocks"]
+  sessionOptions: TuiPluginApi["sessionOptions"]
 }
 
 function routeNavigate(route: ReturnType<typeof useRoute>, name: string, params?: Record<string, unknown>) {
@@ -216,6 +217,7 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     command: createCommandShim(input.keymap, input.dialog, input.tuiConfig.keybinds),
     click: input.click,
     blocks: input.blocks,
+    sessionOptions: input.sessionOptions,
     keys: {
       formatSequence(parts) {
         return Keymap.formatKeySequence(parts, input.tuiConfig)

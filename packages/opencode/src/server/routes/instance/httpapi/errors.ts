@@ -1,6 +1,7 @@
 import { Schema } from "effect"
 import { Details } from "@opencode-ai/schema/session-archive"
 import { AutoSwitchSchema } from "@/session/auto-switch-schema"
+import { NextTurn } from "@/session/next-turn"
 
 export class AutoSwitchConflict extends Schema.ErrorClass<AutoSwitchConflict>("AutoSwitchConflict")(
   AutoSwitchSchema.Status.fields,
@@ -9,6 +10,15 @@ export class AutoSwitchConflict extends Schema.ErrorClass<AutoSwitchConflict>("A
 
 export class AutoSwitchUnavailable extends Schema.ErrorClass<AutoSwitchUnavailable>("AutoSwitchUnavailable")(
   AutoSwitchSchema.Status.fields,
+  { httpApiStatus: 503 },
+) {}
+
+export class NextTurnConflict extends Schema.ErrorClass<NextTurnConflict>("NextTurnConflict")(NextTurn.Conflict, {
+  httpApiStatus: 409,
+}) {}
+
+export class NextTurnUnsupported extends Schema.ErrorClass<NextTurnUnsupported>("NextTurnUnsupported")(
+  NextTurn.Unsupported,
   { httpApiStatus: 503 },
 ) {}
 

@@ -19,8 +19,9 @@ function measure(frame: string) {
     rows,
     logo: logo === -1 ? undefined : logo - 1,
     prompt: bars[0],
-    // The bar runs down the padding, the text, the padding, the agent/model row and the prompt-options row.
-    textRows: bars.length - 4,
+    // The bar runs down the padding, the text, the padding, the agent/model row and, when shown, the
+    // advanced options summary.
+    textRows: bars.length - 3 - (rows.some((row) => row.includes("▸ Advanced")) ? 1 : 0),
     // The frame's bottom edge spans the prompt's width.
     width: (() => {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
@@ -68,6 +69,7 @@ function instantInput(options: Options): InstantFrame.Input {
     homeLogo: config.home?.logo,
     homeTips: config.home?.tips,
     homePromptPosition: config.home?.prompt_position,
+    optionsSummary: config.prompt?.options_summary,
   }
   return {
     width: options.width,
@@ -95,7 +97,7 @@ describe("home screen layout", () => {
     const screen = await home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999 } } })
     expect(screen.logo).toBe(1)
     expect(screen.status).toBe(screen.footer - 2)
-    expect(screen.textRows).toBe(15)
+    expect(screen.textRows).toBe(16)
   }, 30_000)
 
   test("a small terminal keeps the prompt on screen at its default height", async () => {
@@ -108,8 +110,8 @@ describe("home screen layout", () => {
   test("on a terminal too short for the logo and a row to type in, the logo gives way", async () => {
     const screen = await home({ width: 60, height: 12, lines: 3, config: { home: { tips: false } } })
     expect(screen.logo).toBeUndefined()
-    // 9 rows above the footer less the padding and 6 rows around the text.
-    expect(screen.textRows).toBe(2)
+    // 9 rows above the footer less the padding and 5 rows around the text.
+    expect(screen.textRows).toBe(3)
     expect(screen.status).toBe(screen.footer - 2)
   }, 30_000)
 
@@ -204,23 +206,32 @@ describe("home screen layout", () => {
   test("min_height starts the prompt taller, and percentages size it from the room it has", async () => {
     const start = await home({ width: 100, height: 30, config: { prompt: { min_height: 5 } } })
     expect(start.textRows).toBe(5)
-    // 27 rows above the footer: the logo and the row above it, the padding and 6 rows around the text leave 15.
+    // 27 rows above the footer: the logo and the row above it, the padding and 5 rows around the text leave 16.
     const percent = await home({
       width: 100,
       height: 30,
       lines: 40,
       config: { prompt: { min_height: "25%", max_height: "50%", max_width: "50%" } },
     })
-    expect(percent.textRows).toBe(7)
+    expect(percent.textRows).toBe(8)
     expect(percent.width).toBe(48)
     const empty = await home({ width: 100, height: 30, config: { prompt: { min_height: "25%" } } })
-    expect(empty.textRows).toBe(3)
+    expect(empty.textRows).toBe(4)
   }, 60_000)
+
+  test("prompt.options_summary always gives the summary a row of its own, the TUI and the instant screen alike", async () => {
+    const tall = (summary: "always" | "changed") =>
+      home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999, options_summary: summary } } })
+    const shown = await tall("always")
+    expect(shown.rows.some((row) => row.includes("▸ Advanced options (ctrl+o)"))).toBe(true)
+    expect(shown.textRows).toBe((await tall("changed")).textRows - 1)
+  }, 30_000)
 
   const cases: Options[] = [
     { width: 100, height: 30, config: { home: { tips: false } } },
     { width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999 }, home: { tips: false } } },
     { width: 60, height: 16, lines: 20, config: { home: { tips: false } } },
+    { width: 100, height: 30, lines: 40, config: { prompt: { options_summary: "always" }, home: { tips: false } } },
     {
       width: 120,
       height: 50,

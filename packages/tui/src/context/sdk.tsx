@@ -5,6 +5,7 @@ import { createSimpleContext } from "./helper"
 import { batch, onCleanup, onMount } from "solid-js"
 import type { BashBackgroundOwner } from "../routes/session/bash-background-action"
 import { createApprovedActivity, type ApprovedActivitySource } from "../routes/session/approved-action"
+import { createNextTurn, engineNextTurn, type NextTurnSource } from "../component/prompt/next-turn"
 
 export type EventSource = {
   subscribe: (handler: (event: GlobalEvent) => void) => Promise<() => void>
@@ -107,6 +108,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     bashBackground?: BashBackgroundOwner
     bindSessionOwner?: BindSessionOwner
     approvedAction?: ApprovedActivitySource
+    nextTurn?: NextTurnSource
   }) => {
     const abort = new AbortController()
     const approvedAction = props.approvedAction && createApprovedActivity(props.approvedAction)
@@ -138,6 +140,10 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
         }
       },
     }
+
+    const nextTurn = createNextTurn(
+      props.nextTurn ?? engineNextTurn({ client: () => sdk, on: (handler) => emitter.on("event", handler) }),
+    )
 
     const retryDelay = 1000
     const maxRetryDelay = 30000
@@ -212,6 +218,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
 
     return {
       approvedAction,
+      nextTurn,
       bashBackground: props.bashBackground,
       bindSessionOwner: props.bindSessionOwner,
       get client() {

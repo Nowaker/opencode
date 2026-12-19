@@ -260,6 +260,12 @@ export type PromptOptions = {
   priority?: "now" | "P0" | "P1" | "P2" | "P3"
   autoSwitch?: "inherit" | "on" | "off"
   autoReturn?: "inherit" | "on" | "off"
+  agent?: string
+  model?: {
+    providerID: string
+    modelID: string
+  }
+  variant?: string
 }
 
 export type OutputFormatText = {
@@ -2974,6 +2980,47 @@ export type AutoSwitchUnavailable = {
   returnEnabled?: boolean
   returnState?: "preferred" | "alternate" | "returning" | "return-off"
   next?: AutoSwitchRoute | null
+}
+
+export type NextTurnProfile = {
+  agent?: string
+  model?: {
+    providerID: string
+    modelID: string
+  }
+  variant?: string
+}
+
+export type NextTurnPending = {
+  id: string
+  profile: NextTurnProfile
+}
+
+export type NextTurnState = {
+  version: 1
+  kind: "ready"
+  sessionID: string
+  ownerEpoch: string
+  revision: string
+  pending: NextTurnPending | null
+}
+
+export type NextTurnUnsupported = {
+  version: 1
+  kind: "unsupported"
+  sessionID: string
+  reason: "owner-unavailable"
+}
+
+export type NextTurnUpdate = {
+  ifOwnerEpoch: string
+  ifRevision: string
+  value: NextTurnProfile | null
+}
+
+export type NextTurnConflict = {
+  error: "stale_revision" | "owner_changed"
+  state: NextTurnState
 }
 
 export type CybersecPreservationStatus = {
@@ -8095,6 +8142,7 @@ export type GlobalHealthResponses = {
     sessionUnpauseSelection: true
     autoSwitch?: 1
     cybersecPreservation?: 1
+    nextTurnProfile?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
   }
@@ -10823,6 +10871,86 @@ export type SessionAutoSwitchUpdateResponses = {
 }
 
 export type SessionAutoSwitchUpdateResponse = SessionAutoSwitchUpdateResponses[keyof SessionAutoSwitchUpdateResponses]
+
+export type SessionNextTurnStatusData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/next-turn"
+}
+
+export type SessionNextTurnStatusErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * NextTurnUnsupported
+   */
+  503: NextTurnUnsupported
+}
+
+export type SessionNextTurnStatusError = SessionNextTurnStatusErrors[keyof SessionNextTurnStatusErrors]
+
+export type SessionNextTurnStatusResponses = {
+  /**
+   * NextTurnState
+   */
+  200: NextTurnState
+}
+
+export type SessionNextTurnStatusResponse = SessionNextTurnStatusResponses[keyof SessionNextTurnStatusResponses]
+
+export type SessionNextTurnUpdateData = {
+  body: NextTurnUpdate
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/next-turn"
+}
+
+export type SessionNextTurnUpdateErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * NextTurnConflict
+   */
+  409: NextTurnConflict
+  /**
+   * NextTurnUnsupported
+   */
+  503: NextTurnUnsupported
+}
+
+export type SessionNextTurnUpdateError = SessionNextTurnUpdateErrors[keyof SessionNextTurnUpdateErrors]
+
+export type SessionNextTurnUpdateResponses = {
+  /**
+   * NextTurnState
+   */
+  200: NextTurnState
+}
+
+export type SessionNextTurnUpdateResponse = SessionNextTurnUpdateResponses[keyof SessionNextTurnUpdateResponses]
 
 export type SessionCybersecPreservationStatusData = {
   body?: never

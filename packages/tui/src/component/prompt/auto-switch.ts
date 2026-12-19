@@ -335,6 +335,7 @@ export function createAutoSwitch(input: {
     useDefault: () => setPreference("switch", "inherit"),
     toggleAutoReturn: () => setPreference("auto-return", state.status?.returnEnabled ? "off" : "on"),
     useAutoReturnDefault: () => setPreference("auto-return", "inherit"),
+    set: setPreference,
     returnToPreferred: () => mutate({ kind: "return" }, (owner) => ({ action: "return-to-preferred", ...owner })),
   }
 }

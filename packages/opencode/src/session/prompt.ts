@@ -15,6 +15,7 @@ import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { AutoSwitch } from "./auto-switch"
+import { NextTurn } from "./next-turn"
 import { AutoSwitchAdmission } from "./auto-switch-admission"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { AutoSwitchTranscript } from "./auto-switch-transcript"
@@ -277,8 +278,8 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
     steer ??
     (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
       ? active
-        ? newestUser(msgs, (msg) => !isDerivedInput(msg.parts) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
-        : chosen ?? newestUser(msgs, (msg) => !isDerivedInput(msg.parts))
+        ? newestUser(msgs, (msg) => wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
+        : chosen ?? newestUser(msgs, wroteRow)
       : undefined)
   const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
   // Inputs that chose another profile wait for a turn of their own.
@@ -336,15 +337,22 @@ function isDerivedInput(parts: readonly SessionV1.Part[]) {
   return parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))
 }
 
+// Input whose stamp the session row took when it was admitted: neither a derived notice nor a one-turn profile.
+function wroteRow(msg: SessionV1.WithParts) {
+  return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info)
+}
+
 /*
  * Machine input whose sender named its profile. A delivery always arrives stamped: the inbox fills a plain one from the
  * session row, so only a stamp that differs from the row it was admitted over, which is the newest input that wrote
- * that row, was an explicit agent, model or variant. With that input out of view the row decides.
+ * that row, was an explicit agent, model or variant. With that input out of view the row decides. A one-turn profile
+ * (MessageV2.isOneTurn) is always explicit and never wrote the row.
  */
 function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts) {
   if (msg.info.role !== "user" || isDerivedInput(msg.parts)) return false
+  if (MessageV2.isOneTurn(msg.info)) return true
   const info = msg.info
-  const previous = newestUser(msgs, (other) => !isDerivedInput(other.parts) && compareMessageTime(other.info, info) < 0)
+  const previous = newestUser(msgs, (other) => wroteRow(other) && compareMessageTime(other.info, info) < 0)
   return !!previous && !sameProfile(previous, info)
 }
 
@@ -1080,7 +1088,7 @@ const layer = Layer.effect(
         }
       }
       const match = yield* sessions
-        .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
+        .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model && !MessageV2.isOneTurn(m.info))
         .pipe(Effect.orDie)
       if (Option.isSome(match) && match.value.info.role === "user") return match.value.info.model
       return yield* provider.defaultModel().pipe(Effect.orDie)
@@ -1107,17 +1115,59 @@ const layer = Layer.effect(
       throw new NamedError.Unknown({ message: `Agent not found: "${counterpart}". GPT turns from Sisyphus require Hephaestus.` })
     })
 
+    /*
+     * The next-turn override an input runs on: the session's pending one for a person's prompt or a delivery that
+     * names no profile of its own, while this engine owns the session and nothing holds it. Derived notices (OMO,
+     * bash exits), notices and inputs without text or files never take it. An exact retry of an input that already
+     * took one runs on that one again from its receipt.
+     */
+    const takeNextTurn = Effect.fnUntraced(function* (input: PromptInput) {
+      if (MessageV2.isOneTurn({ role: "user", promptOptions: input.promptOptions })) return undefined
+      const typed = input.parts.some((part) => (part.type === "text" && !part.ignored && !part.synthetic) || part.type === "file")
+      if (!typed || input.parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))) return undefined
+      const stored = input.messageID
+        ? yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
+          .pipe(Effect.orDie)
+        : undefined
+      const applied = stored
+        ? yield* NextTurn.receiptFor(input.sessionID, stored.id).pipe(Effect.provideService(Database.Service, database))
+        : undefined
+      if (applied) return { profile: applied.profile }
+      // A plain metadata read: Session.get also asserts session maintenance, which every admission must not pay for.
+      const row = yield* db
+        .select({ metadata: SessionTable.metadata })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, input.sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      const pending = row && NextTurn.stored({ id: input.sessionID, metadata: row.metadata ?? undefined }).pending
+      if (!pending) return undefined
+      const session = yield* sessions.get(input.sessionID).pipe(Effect.option)
+      if (Option.isNone(session) || !(yield* AutoSwitch.inScope(sessions, session.value)) || (yield* pauses.get(input.sessionID))) {
+        return undefined
+      }
+      return { profile: pending.profile, pending }
+    })
+
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
+      const nextTurn = yield* takeNextTurn(input)
+      // promptOptions.agent/model/variant run this turn only and win over the prompt's own fields, which stay the
+      // session's choice; the stored promptOptions marks the message so selection readers skip it (MessageV2.isOneTurn).
+      // The session's next-turn override becomes that profile for an input that names none.
+      const once = nextTurn ? { ...input.promptOptions, ...nextTurn.profile } : input.promptOptions
+      const requestedAgent = once?.agent ?? input.agent
+      const ownAgent = once?.agent === undefined || once.agent === input.agent
+      const counterpartModel = once?.model ?? input.model
       // A model-only delivery to a Hephaestus session inherits Hephaestus, which OMO refuses for a non-GPT model.
-      const counterpart = input.agent && input.model && AutoSwitch.claudeCounterpart(input.agent, input.model)
-      const agentName = counterpart && (yield* agents.get(counterpart)) ? counterpart : input.agent
+      const counterpart = requestedAgent && counterpartModel && AutoSwitch.claudeCounterpart(requestedAgent, counterpartModel)
+      const agentName = counterpart && (yield* agents.get(counterpart)) ? counterpart : requestedAgent
       const ag = agentName
         ? (yield* agents.get(agentName)) ??
-          (input.model && AutoSwitch.gptCounterpart(agentName, input.model)
+          (counterpartModel && AutoSwitch.gptCounterpart(agentName, counterpartModel)
             ? yield* agents.get("Sisyphus - ultraworker")
             : undefined)
         : yield* agents.defaultInfo()
@@ -1129,15 +1179,27 @@ const layer = Layer.effect(
         throw error
       }
 
-      const model = input.model ?? ag.model ?? (yield* currentModel(input.sessionID))
+      const model =
+        once?.model ?? (ownAgent ? (input.model ?? ag.model) : (ag.model ?? input.model)) ?? (yield* currentModel(input.sessionID))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
+      const keepsInputModel = input.model
+        ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
+        : once?.model === undefined && ownAgent
+      const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
+      if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
+        yield* Effect.logInfo("applying one-turn prompt profile", {
+          "session.id": input.sessionID,
+          agent: ag.name,
+          model: `${model.providerID}/${model.modelID}`,
+        })
+      }
       const full =
-        !input.variant && ag.variant && same
+        !requestedVariant && ag.variant && same
           ? yield* provider
               .getModel(model.providerID, model.modelID)
               .pipe(Effect.catchIf(Provider.ModelNotFoundError.isInstance, () => Effect.succeed(undefined)))
           : undefined
-      const variant = input.variant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
+      const variant = requestedVariant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
 
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
@@ -1153,7 +1215,7 @@ const layer = Layer.effect(
         },
         system: input.system,
         format: input.format,
-        ...(input.promptOptions === undefined ? {} : { promptOptions: input.promptOptions }),
+        ...(once === undefined ? {} : { promptOptions: once }),
       }
 
       yield* Effect.addFinalizer(() => instruction.clear(info.id))
@@ -1474,9 +1536,9 @@ const layer = Layer.effect(
         {
           sessionID: input.sessionID,
           agent: agentName,
-          model: input.model,
+          model: counterpartModel,
           messageID: input.messageID,
-          variant: input.variant,
+          variant: once?.variant ?? input.variant,
         },
         { message: info, parts: resolvedParts },
       )
@@ -1493,7 +1555,7 @@ const layer = Layer.effect(
               ),
             )
           : Effect.succeed(part),
-      ).pipe(Effect.map((parts) => parts.map(ApprovedActionReceiptPart.stripWireStamp)))
+      ).pipe(Effect.map((parts) => parts.map((part) => NextTurn.stripWireStamp(ApprovedActionReceiptPart.stripWireStamp(part)))))
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
@@ -1551,6 +1613,14 @@ const layer = Layer.effect(
               message: paused ? "Session paused before admission" : "Vibeterm inbox route park changed before admission",
             })
           }
+          // The override this input took must still be the owner's, on a session nothing holds; the admission
+          // refuses rather than run a profile it can no longer clear.
+          const nextTurnRevision = NextTurn.stored(current).revision
+          if (nextTurn?.pending && (
+            NextTurn.stored(current).pending?.id !== nextTurn.pending.id || (yield* pauses.get(input.sessionID)) !== undefined
+          )) {
+            return yield* new AdmissionRejected({ message: "The session's next-turn override changed before admission" })
+          }
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
@@ -1566,6 +1636,8 @@ const layer = Layer.effect(
           if (
             !pauseNotice &&
             !isDerivedInput(parts) &&
+            // A one-turn profile (promptOptions) runs this turn only; the session keeps its own agent and model.
+            !MessageV2.isOneTurn(info) &&
             (current.agent !== info.agent ||
               current.model?.providerID !== info.model.providerID ||
               current.model?.id !== info.model.modelID ||
@@ -1584,6 +1656,17 @@ const layer = Layer.effect(
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
+          if (nextTurn?.pending) {
+            yield* sessions.updateNextTurn({
+              sessionID: input.sessionID,
+              revision: nextTurnRevision,
+              pending: null,
+              current: () => Effect.succeed(true),
+            })
+            const receipt = NextTurn.receipt({ info: admittedInfo, pending: nextTurn.pending })
+            yield* sessions.createMessage(receipt.info)
+            yield* sessions.updatePart(receipt.part)
+          }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
           return { message, held, cleared }
         }).pipe((write) =>
@@ -1731,7 +1814,7 @@ const layer = Layer.effect(
     ) {
       // Keep the notice visually associated with the last prompt without changing the session's selection.
       const latest = yield* sessions
-        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg))
+        .findMessage(sessionID, (msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !MessageV2.isOneTurn(msg.info))
         .pipe(Effect.orDie)
       const info = Option.isSome(latest) && latest.value.info.role === "user" ? latest.value.info : undefined
       yield* prompt(
@@ -1896,7 +1979,7 @@ const layer = Layer.effect(
         user.model.variant !== selection.model.variant
       )
         yield* sessions.updateMessage({ ...user, ...selection, promptOrigin: MessageV2.storedPromptOrigin(user) })
-      if (!updateSession) return
+      if (!updateSession || MessageV2.isOneTurn(user)) return
       const session = yield* sessions.get(user.sessionID).pipe(Effect.orDie)
       const model = {
         id: selection.model.modelID,
@@ -2884,10 +2967,14 @@ const layer = Layer.effect(
             switchState.policy.alternates.some((route) => AutoSwitch.sameCandidate(route, settledAlternate.target))
               ? settledAlternate
               : undefined
+          // A one-turn profile on another route than the session's runs on its own: the standing alternate is the
+          // session's, so that turn neither takes it nor ends it.
+          const detached = MessageV2.isOneTurn(lastUser) && !AutoSwitch.same(switchState?.source ?? null, preferredRoute)
           if (
             switchState &&
             settledAlternate &&
             !sticky &&
+            !detached &&
             !(yield* AutoSwitch.save(sessions, switchState, {
               episode: { ...settledAlternate, state: "returned", returnPending: false },
             }))

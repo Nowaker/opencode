@@ -711,6 +711,43 @@ export type TuiMessageBlocks = {
   register: (block: TuiMessageBlock) => () => void
 }
 
+/**
+ * One row of the prompt's advanced options modal, as a host such as Vibeterm resolves it: what the option is set to,
+ * what that comes to, and why (`Off · rule: [coordinator] title`).
+ */
+export type TuiSessionOptionRow = {
+  key: string
+  /** `prompt` rows go with the next prompt only; `session` rows are standing choices of the session. */
+  scope: "prompt" | "session"
+  label: string
+  /** The stored choice, or null when nothing is stored. */
+  value: string | null
+  resolved: string
+  source: { kind: string; label: string }
+  /** `resolved · source`, for a narrow row. */
+  summary: string
+  /** Differs from what the session gets without anyone choosing. */
+  changed: boolean
+  editable: boolean
+  choices?: { value: string; label: string }[]
+  details?: { label: string; value: string }[]
+}
+
+export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOptionRow[] }
+
+/** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
+export type TuiSessionOptionsSource = {
+  /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
+  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string }) => Promise<TuiSessionOptions | undefined>
+  /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
+  write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
+}
+
+export type TuiSessionOptionsApi = {
+  /** The newest registration wins; disposing it restores the one before. */
+  register: (source: TuiSessionOptionsSource) => () => void
+}
+
 export type TuiPluginApi = {
   /**
    * Active host-registered composer, independent of slot providers. Always
@@ -729,6 +766,7 @@ export type TuiPluginApi = {
   command?: TuiCommandApi
   click: TuiClick
   blocks: TuiMessageBlocks
+  sessionOptions: TuiSessionOptionsApi
   keys: TuiKeys
   keymap: TuiKeymap
   mode: TuiModeApi

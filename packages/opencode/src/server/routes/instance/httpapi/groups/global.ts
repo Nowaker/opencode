@@ -18,6 +18,7 @@ const GlobalHealth = Schema.Struct({
   sessionUnpauseSelection: Schema.Literal(true),
   autoSwitch: Schema.optionalKey(Schema.Literal(1)),
   cybersecPreservation: Schema.optionalKey(Schema.Literal(1)),
+  nextTurnProfile: Schema.optionalKey(Schema.Literal(1)),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
 })

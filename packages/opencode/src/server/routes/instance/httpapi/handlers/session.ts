@@ -9,6 +9,7 @@ import { SessionShare } from "@/share/session"
 import { Session } from "@/session/session"
 import { AutoSwitch } from "@/session/auto-switch"
 import { CybersecPreservation } from "@/session/cybersec-preservation"
+import { NextTurn } from "@/session/next-turn"
 import { CybersecPreservationEvent } from "@opencode-ai/schema/cybersec-preservation-event"
 import { Provider } from "@/provider/provider"
 import { SessionCompaction } from "@/session/compaction"
@@ -53,6 +54,8 @@ import {
 import {
   AutoSwitchConflict,
   AutoSwitchUnavailable,
+  NextTurnConflict,
+  NextTurnUnsupported,
   notFound,
   PermissionNotFoundError,
   PromptAdmissionError,
@@ -125,6 +128,24 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const requireSession = Effect.fn("SessionHttpApi.requireSession")(function* (sessionID: SessionID) {
       return yield* SessionError.mapStorageNotFound(session.get(sessionID))
+    })
+
+    const nextTurnUnsupported = (sessionID: SessionID) =>
+      new NextTurnUnsupported({ version: 1, kind: "unsupported", sessionID, reason: "owner-unavailable" })
+
+    // The host's pickers offer the choices; the engine checks what it would run: a primary agent, a model it serves
+    // and that model's variant.
+    const runnableProfile = Effect.fn("SessionHttpApi.runnableProfile")(function* (profile: NextTurn.Profile) {
+      if (!NextTurn.chosen(profile)) return false
+      if (profile.agent !== undefined) {
+        const agent = yield* agentSvc.get(profile.agent)
+        if (!agent || agent.mode === "subagent") return false
+      }
+      if (!profile.model) return true
+      const provider = yield* Provider.Service
+      const model = yield* provider.getModel(profile.model.providerID, profile.model.modelID).pipe(Effect.option)
+      if (Option.isNone(model)) return false
+      return profile.variant === undefined || !!model.value.variants?.[profile.variant]
     })
 
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
@@ -405,7 +426,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       const defaultAgent = yield* agentSvc.defaultAgent()
-      const currentAgent = messages.findLast((message) => message.info.role === "user")?.info.agent ?? defaultAgent
+      const currentAgent =
+        messages.findLast((message) => message.info.role === "user" && !MessageV2.isOneTurn(message.info))?.info.agent ??
+        defaultAgent
 
       yield* compactSvc.create({
         sessionID: ctx.params.sessionID,
@@ -671,6 +694,21 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
           if (result.statusCode === 409) return yield* new AutoSwitchConflict(result.status)
           if (result.statusCode === 503) return yield* new AutoSwitchUnavailable(result.status)
           return result.status
+        }),
+      )
+      .handle("nextTurnStatus", (ctx) =>
+        Effect.gen(function* () {
+          const state = yield* NextTurn.read(session, yield* requireSession(ctx.params.sessionID))
+          return state ?? (yield* nextTurnUnsupported(ctx.params.sessionID))
+        }),
+      )
+      .handle("nextTurnUpdate", (ctx) =>
+        Effect.gen(function* () {
+          if (ctx.payload.value && !(yield* runnableProfile(ctx.payload.value))) return yield* new HttpApiError.BadRequest({})
+          const result = yield* SessionError.mapStorageNotFound(NextTurn.mutate(session, ctx.params.sessionID, ctx.payload))
+          if (result.kind === "unsupported") return yield* nextTurnUnsupported(ctx.params.sessionID)
+          if (result.kind === "conflict") return yield* new NextTurnConflict({ error: result.error, state: result.state })
+          return result.state
         }),
       )
       .handle("cybersecPreservationStatus", (ctx) =>

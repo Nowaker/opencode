@@ -9,7 +9,16 @@ const promptPath = `/session/${sessionID}/message`
 const created = 1_700_000_000_000
 
 /** A user message another client wrote, as this TUI's server publishes it. */
-function arrive(rig: Rig, id: string, at: number, agent: string, modelID: string, variant?: string, withPart = true) {
+function arrive(
+  rig: Rig,
+  id: string,
+  at: number,
+  agent: string,
+  modelID: string,
+  variant?: string,
+  withPart = true,
+  promptOptions?: Record<string, unknown>,
+) {
   rig.emit({
     id: `evt_${id}_${agent}_${modelID}`,
     type: "message.updated",
@@ -22,6 +31,7 @@ function arrive(rig: Rig, id: string, at: number, agent: string, modelID: string
         agent,
         model: { providerID: "test", modelID, ...(variant ? { variant } : {}) },
         time: { created: created + at },
+        ...(promptOptions ? { promptOptions } : {}),
       },
     },
   })
@@ -71,6 +81,20 @@ test("a user message from another client moves the pick, and the next delivery a
     await rig.until("the typed prompt to reach the server", () => rig.posts(promptPath) === 3)
     sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
     expect(rig.bodies(promptPath).at(-1)).toMatchObject(adopted)
+  })
+})
+
+test("a one-turn prompt from another client leaves the pick on the session's own choice", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const once = { agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "high" }
+    arrive(rig, "msg_0010", 10, "plan", "other", "high", true, once)
+    await rig.until("the one-turn prompt to render", () => rig.messageIDs().includes("msg_0010") && rig.frame().includes("Incoming text"))
+    expect(await picked(rig, 1)).toEqual(initial)
+
+    arrive(rig, "msg_0011", 11, "plan", "other", "high")
+    await rig.until("the footer to show the adopted model", () => rig.frame().includes("Other"))
+    expect(await picked(rig, 2)).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "high" })
   })
 })
 

@@ -219,6 +219,32 @@ for (const choice of ["on", "inherit"] as const) {
   }))
 }
 
+it.instance("runs one turn on the prompt's one-turn model, then the next prompt goes back to the session's", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", "Claude first", "Claude again")
+  ctx.fixture.enqueue("openai", "GPT once")
+  const first = submission(ctx.sessionID, claude, "First prompt")
+  expectAnswer(yield* ctx.submit(first), claude, first.messageID, "Claude first")
+
+  const promptOptions = {
+    priority: "P1", model: { providerID: gpt.providerID, modelID: gpt.modelID }, variant: gpt.variant,
+  } as const
+  const once = { ...submission(ctx.sessionID, claude, "Once on GPT"), promptOptions }
+  expectAnswer(yield* ctx.submit(once), gpt, once.messageID, "GPT once")
+  expect((yield* ctx.sessions.get(ctx.sessionID)).model).toMatchObject({ providerID: claude.providerID, id: claude.modelID, variant: claude.variant })
+
+  const nextID = MessageID.ascending()
+  const next = yield* ctx.submit({ sessionID: ctx.sessionID, messageID: nextID, parts: [{ type: "text", text: "Back to the session's" }] })
+  expect(next.info).toMatchObject({ role: "assistant", parentID: nextID, providerID: claude.providerID, modelID: claude.modelID })
+  expect(next.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["Claude again"])
+
+  const messages = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+  expect(messages.find(({ info }) => info.id === once.messageID)?.info).toMatchObject({
+    role: "user", agent: claude.agent, model: { providerID: gpt.providerID, modelID: gpt.modelID, variant: gpt.variant }, promptOptions,
+  })
+  expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages"])
+}))
+
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {
   expect(result.info).toMatchObject({ role: "assistant", parentID, ...model })
   if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
@@ -335,6 +361,28 @@ it.instance("returns to Claude on the next idle prompt with the completed Claude
     expect(JSON.stringify(returning?.body)).not.toMatch(/matrix-(?:gpt-private-reasoning|gpt-encrypted-blob|claude-private-thinking|claude-signature)|toolu_matrix_native_claude/)
   }),
 )
+
+it.instance("keeps a standing sticky alternate separate from a different one-turn profile", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("openai", refusal, "Temporary GPT answer")
+  ctx.fixture.enqueue("anthropic", "Standing alternate answer", "Standing alternate again")
+  const first = submission(ctx.sessionID, gptMax, "Establish the standing alternate.")
+  expectAnswer(yield* ctx.submit(first), claude, first.messageID, "Standing alternate answer")
+  const before = yield* ctx.sessions.get(ctx.sessionID)
+  const episode = AutoSwitch.stored(before).episode
+  expect(episode).toMatchObject({ state: "active", source: gptMax, target: claude })
+
+  const once = submission(ctx.sessionID, gptMax, "Use GPT with a different effort this time.")
+  expectAnswer(yield* ctx.submit({ ...once, promptOptions: { variant: gpt.variant } }), gpt, once.messageID, "Temporary GPT answer")
+
+  const after = yield* ctx.sessions.get(ctx.sessionID)
+  expect(AutoSwitch.preferred(after)).toEqual(gptMax)
+  expect(AutoSwitch.stored(after).episode).toEqual(episode)
+
+  const next = submission(ctx.sessionID, gptMax, "Back to the session's route.")
+  expectAnswer(yield* ctx.submit({ ...next, promptOptions: { autoReturn: "off" } }), claude, next.messageID, "Standing alternate again")
+  expectPosts(ctx.fixture, ["/v1/responses", "/v1/messages", "/v1/responses", "/v1/messages"])
+}))
 
 it.instance("returns to the exact preferred GPT Sol max wire after a Claude alternate and a fresh idle prompt", () =>
   Effect.gen(function* () {
