@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A whole test suite waits on the user's own machine while they use it](./features/2026-12-19-test-preload-user-machine-wait.md)
 - [Plugin tool args are decoded through their Zod schema](./features/2026-12-19-plugin-tool-args-decode.md)
 - [A TUI plugin sets the composer's agent, model and variant](./features/2026-12-19-tui-set-profile.md)
 - [A delivered prompt runs on its own or the session's profile](./features/2026-12-19-delivered-prompt-profile.md)
