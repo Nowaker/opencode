@@ -936,7 +936,7 @@ for (const [typed, chosen] of [
   )
 }
 
-it.instance("a one-turn delivery runs on its own profile, then a notice's whole tool chain stays on the session's", () =>
+it.instance("a one-turn delivery runs on its own profile, then a notice's tool chain and a plain delivery run on the session's", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(twoModelCfg)
     const prompt = yield* SessionPrompt.Service
@@ -984,6 +984,22 @@ it.instance("a one-turn delivery runs on its own profile, then a notice's whole 
     ])
     expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual(["build", ref.modelID])
     expect(yield* sessions.get(chat.id)).toMatchObject({ agent: "build", model: { id: ref.modelID } })
+
+    // The inbox stamps a plain delivery from the session row.
+    const plain = "plain delivery"
+    yield* prompt.prompt({
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: plain, metadata: { vibeterm: { schema: 1, provenance: { modelText: plain } } } }],
+    })
+    yield* llm.text("plain answered")
+
+    const delivered = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(delivered.info.role === "assistant" && [delivered.info.agent, delivered.info.modelID]).toEqual(["build", ref.modelID])
+    expect((yield* llm.hits).at(-1)?.body).toMatchObject({ model: ref.modelID })
   }),
 )
 
