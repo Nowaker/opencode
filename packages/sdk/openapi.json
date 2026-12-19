@@ -1195,6 +1195,43 @@
         ]
       }
     },
+    "/global/busy": {
+      "get": {
+        "tags": ["global"],
+        "operationId": "global.busy",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "What this process is busy with",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalBusy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Returns every piece of work this process has open (turn steps, snapshots, plugin hooks, model requests, tool calls, HTTP requests), the stage of each session with open work, and the most recently finished work with its outcome.",
+        "summary": "Get busy work",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.global.busy({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/event": {
       "get": {
         "tags": ["event"],
@@ -7896,6 +7933,9 @@
                   "format": {
                     "$ref": "#/components/schemas/OutputFormat"
                   },
+                  "promptOptions": {
+                    "$ref": "#/components/schemas/PromptOptions"
+                  },
                   "promptOrigin": {
                     "$ref": "#/components/schemas/PromptOrigin"
                   },
@@ -9181,6 +9221,9 @@
                   },
                   "format": {
                     "$ref": "#/components/schemas/OutputFormat"
+                  },
+                  "promptOptions": {
+                    "$ref": "#/components/schemas/PromptOptions"
                   },
                   "promptOrigin": {
                     "$ref": "#/components/schemas/PromptOrigin"
@@ -18909,6 +18952,24 @@
         "required": ["client", "version", "purpose"],
         "additionalProperties": false
       },
+      "PromptOptions": {
+        "type": "object",
+        "properties": {
+          "priority": {
+            "type": "string",
+            "enum": ["now", "P0", "P1", "P2", "P3"]
+          },
+          "autoSwitch": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          },
+          "autoReturn": {
+            "type": "string",
+            "enum": ["inherit", "on", "off"]
+          }
+        },
+        "additionalProperties": false
+      },
       "OutputFormatText": {
         "type": "object",
         "properties": {
@@ -18977,6 +19038,9 @@
           },
           "promptOrigin": {
             "$ref": "#/components/schemas/PromptOrigin"
+          },
+          "promptOptions": {
+            "$ref": "#/components/schemas/PromptOptions"
           },
           "time": {
             "type": "object",
@@ -20440,6 +20504,63 @@
         "required": ["at", "mode", "state", "source"],
         "additionalProperties": false
       },
+      "SessionStageNode": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "since": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": ["name", "since"],
+        "additionalProperties": false
+      },
+      "SessionStageBlock": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "by": {
+            "type": "string"
+          }
+        },
+        "required": ["at", "ms", "by"],
+        "additionalProperties": false
+      },
+      "SessionStage": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionStageNode"
+            }
+          },
+          "also": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionStageNode"
+            }
+          },
+          "blocked": {
+            "$ref": "#/components/schemas/SessionStageBlock"
+          }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      },
       "SessionStatus": {
         "anyOf": [
           {
@@ -20501,6 +20622,9 @@
               },
               "paused": {
                 "$ref": "#/components/schemas/SessionPause"
+              },
+              "stage": {
+                "$ref": "#/components/schemas/SessionStage"
               }
             },
             "required": ["type", "attempt", "message", "next"],
@@ -20515,6 +20639,9 @@
               },
               "paused": {
                 "$ref": "#/components/schemas/SessionPause"
+              },
+              "stage": {
+                "$ref": "#/components/schemas/SessionStage"
               }
             },
             "required": ["type"],
@@ -25165,6 +25292,119 @@
             "additionalProperties": false
           }
         },
+        "additionalProperties": false
+      },
+      "BusySpan": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "number"
+          },
+          "since": {
+            "type": "number"
+          },
+          "background": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "name", "since"],
+        "additionalProperties": false
+      },
+      "BusyFinished": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "number"
+          },
+          "start": {
+            "type": "number"
+          },
+          "end": {
+            "type": "number"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["ok", "error", "interrupt"]
+          },
+          "background": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "name", "start", "end", "outcome"],
+        "additionalProperties": false
+      },
+      "GlobalBusy": {
+        "type": "object",
+        "properties": {
+          "pid": {
+            "type": "number"
+          },
+          "open": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BusySpan"
+            }
+          },
+          "stages": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SessionStage"
+            }
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BusyFinished"
+            }
+          },
+          "blocks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionStageBlock"
+            }
+          },
+          "stateFile": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "log": {
+                "type": "string"
+              },
+              "failure": {
+                "type": "string"
+              }
+            },
+            "required": ["path", "log"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["pid", "open", "stages", "recent", "blocks", "stateFile"],
         "additionalProperties": false
       },
       "Model": {
