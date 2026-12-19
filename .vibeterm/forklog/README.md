@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
 - [Guarded unpause refuses an archived session](./features/2026-12-17-unpause-refuses-archived.md)
 - [GPT turns requested as Sisyphus run as Hephaestus](./features/gpt-primary-agent.md)
 - [A history read fetches message and part JSON only for rows the caches lack](./features/2026-12-17-history-read-cost.md)
@@ -190,6 +191,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-18 instance boots and BEGIN waits blocked m4max's event loop on the write lock](./sessions/2026-12-18-write-on-read.md) - every instance boot's `Project.fromDirectory` adopted global sessions with an UPDATE that read the directory's 13k rows under the write lock (13-17 s holds); `3378564fb9` lists them by index first. `e3dd449ef6` stops a retried BEGIN waiting out busy_timeout on the thread (blocks of 4-26 s). `9c6fe1d903` narrows a block's blame window; vt-875 on the mini.
 - [2026-12-18 per-plugin SDK clients made Vibeterm refuse every question answer](./sessions/2026-12-18-shared-plugin-client.md) - `b3eddebf90` gave each plugin its own `createOpencodeClient`, so OMO's continuation-consumer registration (keyed by client) was never found by Vibeterm's question admission and every answer to a session tab failed; `bed8cd9b85` restores one client per instance and drops the caller tag; vt-870 on the-destroyer-sawyer.
 - [2026-12-18 GPT primary-agent enforcement](./sessions/2026-12-18-gpt-primary-agent.md)
 - [2026-12-17 session.status plugin events and SessionPause.list blocked m4max's event loop](./sessions/2026-12-17-status-block.md) - `GET /session/status` (66k calls in 7 h) read every paused row's metadata per call; `3db07e471e` answers from a `data_version`/`total_changes()` probe and re-reads only `$.pause` through `vt_session_paused_idx` (m4max read p50 58 ms / 464 KB -> 4.4 ms / 88 KB). The `plugin.event session.status` blocks were waiters blamed for someone else's block; `645b30883a` names the holder from 10 ms JSC stack samples and `js.sync`; vt-862 on the mini.

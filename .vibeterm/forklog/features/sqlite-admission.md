@@ -31,6 +31,7 @@ contention without replaying tools, model calls, or non-idempotent callbacks.
 |---|---|
 | `core/database/sqlite-error.ts`, `SqliteFailure.parse` | Bounded reason/code vocabulary, contradictory/unknown codes fail closed |
 | `core/database/transaction.ts`, `DatabaseTransaction.immediate` | Retry only typed BUSY/RECOVERY/TIMEOUT before callback entry, outside nested transactions |
+| `core/database/transaction.ts`, `DatabaseTransaction.withoutBusyWait`, `RetriesBusyBegin`; its call in `run`/`runValues` of `sqlite.bun.ts`/`sqlite.node.ts` | A non-nested immediate transaction's BEGIN runs with `busy_timeout = 0` and a refused one is retried in Effect (10 ms doubling to 100 ms, same 60 s budget), so the event loop never waits out busy_timeout in BEGIN (`e3dd449ef6`); every other statement keeps 5 s |
 | `core/event.ts`, durable commit/remove/claim | IMMEDIATE admission recovery; durable wake remains protected and post-commit |
 | `opencode/session/sql-error.ts`, `SqlErrorMessage.message` | Known SQL/Drizzle cause becomes fixed safe diagnosis, never query/params/native free text |
 | `MessageV2.fromError` | Preserve `UnknownError` wire shape and provider classification |
@@ -147,3 +148,4 @@ contention without replaying tools, model calls, or non-idempotent callbacks.
   Evidence: patch-identical in `git range-diff`; that session's gates.
 - 2026-11-29 [`ses_dd86b9228ffesvXuWbx8UJqZJ7`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_dd86b9228ffesvXuWbx8UJqZJ7): extend the existing acquisition-only recovery to v1 todo replacement, pause mutations, and project initialization and write bookkeeping. Terminal SQLite `BUSY` errors in the v1 turn and HTTP paths identify the lock and give manual recovery guidance; SQL failures never enter provider retry. See [session record](../sessions/2026-11-29-sqlite-write-acquisition.md). Landed as merge `2ff8874a82` on `dev-nowaker`.
 - No new retry policy, no change to the 5-second native busy timeout or the ~60-second acquisition budget, and no replay of a transaction callback, COMMIT, observers, a provider stream, or a tool. The instrumentation in `WriteHold` still reports long holds from the writer side. A slow autocommit statement's duration includes any waiting it did before acquiring the lock.
+- 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md) - BEGIN of a retried transaction no longer waits out busy_timeout on the thread (m4max `begin immediate` blocks of 4-26 s mid-step); retry backoff 10-100 ms instead of 50-1000 ms.
