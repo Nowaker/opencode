@@ -3,6 +3,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import type { Session } from "./session"
+import { SessionTurnRoute } from "./turn-route"
 import type { SessionID } from "./schema"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { CybersecPreservation } from "./cybersec-preservation"
@@ -121,6 +122,11 @@ export const inScope = Effect.fnUntraced(function* (sessions: Session.Interface,
 })
 
 export function preferred(session: Session.Info): AutoSwitchSchema.Route | null {
+  const binding = SessionTurnRoute.read(session)
+  if (binding && !binding.pending) {
+    const { model, agent } = binding.selection
+    return { providerID: model.providerID, modelID: model.modelID, agent, variant: model.variant === "default" ? null : model.variant ?? null }
+  }
   if (!session.model || !session.agent) return null
   return {
     providerID: session.model.providerID,
@@ -282,7 +288,9 @@ export function returnEnabled(current: Pick<Inspection, "policy" | "returnPrefer
 function status(sessionID: SessionID, current: Inspection | undefined, returnReady = false): AutoSwitchSchema.Status {
   const episode = current?.episode
   const source = current?.source ?? null
+  const binding = current && SessionTurnRoute.read(current.session)
   const active =
+    !(binding?.kind === "manual" && !binding.pending) &&
     !!episode &&
     (["active", "failed"].includes(episode.state) || serving.get(sessionID)?.at === episode.at) &&
     same(episode.source, source)
@@ -319,8 +327,9 @@ function status(sessionID: SessionID, current: Inspection | undefined, returnRea
 
 export const read = Effect.fnUntraced(function* (sessions: Session.Interface, sessionID: SessionID) {
   const current = yield* inspect(sessions, sessionID)
+  const binding = current && SessionTurnRoute.read(current.session)
   const idle = idleSince.get(sessionID)
-  if (idle === undefined || !current?.policy?.enabled || !returnEnabled(current) || !current.source ||
+  if (binding?.kind === "manual" || idle === undefined || !current?.policy?.enabled || !returnEnabled(current) || !current.source ||
     current.episode?.state !== "active" || current.episode.returnPending || current.episode.returnCooldown ||
     !same(current.episode.source, current.source)) {
     return status(sessionID, current)

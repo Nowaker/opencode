@@ -1,14 +1,17 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Busy } from "@/busy"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { Session } from "./session"
+import { LiveEvents } from "./live-events"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Provider } from "@/provider/provider"
 import { MessageV2 } from "./message-v2"
 import { MachineProvenance } from "./machine-provenance"
+import { SessionTurnRoute } from "./turn-route"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
 import { Agent } from "@/agent/agent"
@@ -35,6 +38,19 @@ const TOOL_OUTPUT_MAX_CHARS = 2_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
 const MAX_PRESERVE_RECENT_TOKENS = 15_000
+const rejectedRebind = Symbol("compaction turn route no longer matches")
+const compareChronology = (left: SessionV1.WithParts["info"], right: SessionV1.WithParts["info"]) =>
+  left.time.created - right.time.created || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+
+function queueCandidates(messages: SessionV1.WithParts[], parentID: MessageID) {
+  const replied = new Set(messages.flatMap((msg) =>
+    msg.info.role === "assistant" && !msg.info.summary ? [msg.info.parentID] : [],
+  ))
+  return messages.filter((msg) =>
+    msg.info.role === "user" && msg.info.id !== parentID && !replied.has(msg.info.id) &&
+    !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction"),
+  )
+}
 type Turn = {
   start: number
   end: number
@@ -204,6 +220,7 @@ type ProcessInput = {
   /** The loop was already running a turn: prompts queued behind it are answered after the summary. */
   readonly deferQueued?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
+  readonly turnRoute?: SessionTurnRoute.Binding
   /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
 } & (
@@ -244,6 +261,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const live = yield* LiveEvents.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
@@ -366,11 +384,31 @@ const layer = Layer.effect(
       const { auto, overflow } = input.part ?? input
       const parent = input.messages.findLast((m) => m.info.id === parentID)
       if (!parent || parent.info.role !== "user") {
+        if (input.turnRoute) return "stop"
         throw new Error(`Compaction parent must be a user message: ${parentID}`)
       }
       const userMessage = parent.info
       const compactionPart = input.part ?? MessageV2.ownedCompactionPart(parent.parts) ??
         parent.parts.find((part) => part.type === "compaction")
+      const binding = input.turnRoute
+      const anchorIndex = binding ? input.messages.findIndex((msg) => msg.info.id === binding.messageID) : -1
+      const anchor = input.messages[anchorIndex]
+      if (binding && (
+        binding.sessionID !== input.sessionID ||
+        anchor?.info.role !== "user" ||
+        anchor.info.sessionID !== input.sessionID ||
+        compareChronology(anchor.info, userMessage) >= 0 ||
+        input.messages.findLastIndex((msg) => msg.info.id === binding.messageID) !== anchorIndex ||
+        MessageV2.isNotice(anchor) ||
+        anchor.parts.some((part) => part.type === "compaction") ||
+        (compactionPart?.continuation_message_id && compactionPart.continuation_message_id !== anchor.info.id)
+      )) return "stop"
+      if (binding) {
+        const current = yield* session.get(input.sessionID).pipe(Effect.option)
+        if (Option.isNone(current) || !SessionTurnRoute.same(SessionTurnRoute.read(current.value), binding)) {
+          return "stop"
+        }
+      }
 
       let messages = input.messages
       let replay:
@@ -379,7 +417,19 @@ const layer = Layer.effect(
             parts: SessionV1.Part[]
           }
         | undefined
-      if (overflow) {
+      // With persisted tool results, resume from the summary instead of issuing the original request again.
+      const toolProgress = binding && input.messages.some((msg) =>
+        msg.info.role === "assistant" && msg.info.parentID === binding.messageID &&
+        msg.parts.some((part) => part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")),
+      )
+      if (overflow && binding && anchor?.info.role === "user" && !toolProgress) {
+        const earlier = input.messages.slice(0, anchorIndex)
+        if (earlier.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction"))) {
+          replay = { info: anchor.info, parts: anchor.parts }
+          messages = earlier
+        }
+      }
+      if (overflow && !binding) {
         const idx = input.messages.findIndex((m) => m.info.id === parentID)
         for (let i = idx - 1; i >= 0; i--) {
           const msg = input.messages[i]
@@ -398,13 +448,22 @@ const layer = Layer.effect(
       }
 
       const agent = yield* agents.get("compaction")
+      const fallbackModel = binding?.selection.model ?? userMessage.model
       const model = agent.model
         ? yield* provider.getModel(agent.model.providerID, agent.model.modelID).pipe(Effect.orDie)
-        : yield* provider.getModel(userMessage.model.providerID, userMessage.model.modelID).pipe(Effect.orDie)
+        : yield* provider.getModel(fallbackModel.providerID, fallbackModel.modelID).pipe(Effect.orDie)
       const cfg = yield* config.get()
       const deferred = new Set(input.deferQueued ? queuedPrompts(messages, parentID).map((msg) => msg.info.id) : [])
       for (const id of input.profileDeferred ?? []) deferred.add(id)
-      const queued = input.messages.filter((msg) => deferred.has(msg.info.id))
+      if (binding && anchor) {
+        for (const msg of queueCandidates(input.messages, parentID)) {
+          if (compareChronology(msg.info, anchor.info) > 0) deferred.add(msg.info.id)
+        }
+        deferred.delete(binding.messageID)
+        deferred.delete(parentID)
+      }
+      const queued = input.messages.filter((msg) => deferred.has(msg.info.id) && (!binding || msg.info.role === "user"))
+      if (binding) queued.sort((left, right) => compareChronology(left.info, right.info))
       const history = messages.filter(
         (msg) => !deferred.has(msg.info.id) && !(compactionPart && msg.info.id === parentID),
       )
@@ -425,7 +484,7 @@ const layer = Layer.effect(
        */
       const retained = [
         ...(compactionPart && selected.tail_start_id ? visible.slice(selected.head.length) : []),
-        ...(replay && (auto || input.resume) ? [replay] : []),
+        ...(replay && (binding || auto || input.resume) ? [replay] : []),
         ...queued,
       ].flatMap((msg) => {
         const text = serialize(msg)
@@ -442,7 +501,9 @@ const layer = Layer.effect(
       })
       // A manual compaction carries the TUI's model without its variant, so a turn it interrupted continues as
       // that turn's own prompt did.
-      const continueAs = auto
+      const continueAs = binding && anchor?.info.role === "user"
+        ? { ...anchor.info, ...binding.selection }
+        : auto
         ? userMessage
         : (history
             .flatMap((msg) =>
@@ -454,7 +515,7 @@ const layer = Layer.effect(
               (newest, info) => (!newest || info.time.created >= newest.time.created ? info : newest),
               undefined,
             ) ?? userMessage)
-      const continuationID = compactionPart?.continuation_message_id ??
+      const continuationID = binding?.messageID ?? compactionPart?.continuation_message_id ??
         (!auto && input.resume ? MessageV2.latest(history).assistant?.parentID : undefined)
       const continuationUser = continuationID
         ? input.messages.find((msg) => msg.info.id === continuationID && !MessageV2.isNotice(msg))?.info
@@ -497,7 +558,7 @@ const layer = Layer.effect(
         sessionID: input.sessionID,
         mode: "compaction",
         agent: "compaction",
-        variant: userMessage.model.variant,
+        variant: binding && !agent.model ? fallbackModel.variant : userMessage.model.variant,
         summary: true,
         path: {
           cwd: ctx.directory,
@@ -524,7 +585,7 @@ const layer = Layer.effect(
         stopSequences: compacting.stopSequences,
       })
       const result = yield* processor.process({
-        user: userMessage,
+        user: binding && !agent.model ? { ...userMessage, model: fallbackModel } : userMessage,
         agent,
         sessionID: input.sessionID,
         meridianPurpose: "compaction",
@@ -560,14 +621,32 @@ const layer = Layer.effect(
         return "stop"
       }
 
-      if (compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id) {
-        yield* session.updatePart({
-          ...compactionPart,
-          tail_start_id: selected.tail_start_id,
-        })
-      }
+      const updateTail = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
+        ? session.updatePart({ ...compactionPart, tail_start_id: selected.tail_start_id })
+        : Effect.void
+      if (!binding) yield* updateTail
+      if (binding && (result !== "continue" || processor.message.error)) return "stop"
 
-      if (result === "continue" && (auto || input.resume)) {
+      const continueEnabled = yield* Effect.gen(function* () {
+        if (result !== "continue" || !(binding || auto || input.resume) || replay) return false
+        if (!binding && !queued.every((msg) => input.profileDeferred?.has(msg.info.id))) return false
+        const info = yield* provider.getProvider(continueAs.model.providerID)
+        return (yield* plugin.trigger(
+          "experimental.compaction.autocontinue",
+          {
+            sessionID: input.sessionID,
+            agent: continueAs.agent,
+            model: yield* provider.getModel(continueAs.model.providerID, continueAs.model.modelID).pipe(Effect.orDie),
+            provider: { source: info.source, info, options: info.options },
+            message: continueAs,
+            overflow: overflow === true,
+          },
+          { enabled: true },
+        )).enabled
+      })
+
+      const persistContinuation = Effect.gen(function* () {
+        if (result !== "continue" || !(binding || auto || input.resume)) return
         if (replay) {
           const original = replay.info
           const replayID = MessageID.ascending()
@@ -577,8 +656,8 @@ const layer = Layer.effect(
             role: "user",
             sessionID: input.sessionID,
             time: { created: Date.now() },
-            agent: original.agent,
-            model: original.model,
+            agent: binding?.selection.agent ?? original.agent,
+            model: binding?.selection.model ?? original.model,
             format: original.format,
             tools: original.tools,
             system: original.system,
@@ -597,67 +676,49 @@ const layer = Layer.effect(
               sessionID: input.sessionID,
             })
           }
+          return replayID
         }
 
-        if (!replay && queued.every((msg) => input.profileDeferred?.has(msg.info.id))) {
-          const info = yield* provider.getProvider(continueAs.model.providerID)
-          if (
-            (yield* plugin.trigger(
-              "experimental.compaction.autocontinue",
-              {
-                sessionID: input.sessionID,
-                agent: continueAs.agent,
-                model: yield* provider
-                  .getModel(continueAs.model.providerID, continueAs.model.modelID)
-                  .pipe(Effect.orDie),
-                provider: {
-                  source: info.source,
-                  info,
-                  options: info.options,
-                },
-                message: continueAs,
-                overflow: overflow === true,
-              },
-              { enabled: true },
-            )).enabled
-          ) {
-            const continueMsg = yield* session.createMessage({
-              id: MessageID.ascending(),
-              role: "user",
-              sessionID: input.sessionID,
-              time: { created: Date.now() },
-              agent: continueAs.agent,
-              model: continueAs.model,
-              promptOrigin: continuationOrigin,
-            })
-            const text =
-              (overflow
-                ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
-                : "") +
-              "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
-            yield* session.updatePart({
-              id: PartID.ascending(),
-              messageID: continueMsg.id,
-              sessionID: input.sessionID,
-              type: "text",
-              // Internal marker for auto-compaction followups so provider plugins
-              // can distinguish them from manual post-compaction user prompts.
-              // This is not a stable plugin contract and may change or disappear.
-              metadata: { compaction_continue: true },
-              synthetic: true,
-              text,
-              time: {
-                start: Date.now(),
-                end: Date.now(),
-              },
-            })
-          }
+        if (continueEnabled) {
+          const continueMsg = yield* session.createMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID: input.sessionID,
+            time: { created: Date.now() },
+            agent: continueAs.agent,
+            model: continueAs.model,
+            promptOrigin: continuationOrigin,
+            ...(binding && { format: continueAs.format, tools: continueAs.tools, system: continueAs.system }),
+          })
+          const text =
+            (overflow && !toolProgress
+              ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
+              : "") +
+            "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: continueMsg.id,
+            sessionID: input.sessionID,
+            type: "text",
+            // Internal marker for auto-compaction followups so provider plugins
+            // can distinguish them from manual post-compaction user prompts.
+            // This is not a stable plugin contract and may change or disappear.
+            metadata: { compaction_continue: true },
+            synthetic: true,
+            text,
+            time: {
+              start: Date.now(),
+              end: Date.now(),
+            },
+          })
+          return continueMsg.id
         }
-      }
+      })
 
       // Messages are ordered by ID, so a queued prompt moves behind the summary by being stored again under a
       // new one; the loop then answers it as the next turn.
-      if (result === "continue" && !processor.message.error) {
+      const moveQueue = Effect.gen(function* () {
+        if (result !== "continue" || processor.message.error) return
         for (const msg of queued) {
           const exact = yield* MessageV2.get({ sessionID: input.sessionID, messageID: msg.info.id }).pipe(
             Effect.provideService(Database.Service, database),
@@ -678,6 +739,58 @@ const layer = Layer.effect(
           }
           yield* session.removeMessage({ sessionID: input.sessionID, messageID: msg.info.id })
         }
+      })
+
+      if (binding) {
+        const rebound = yield* live.guard(
+          input.sessionID,
+          DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+            const current = yield* session.get(input.sessionID).pipe(Effect.option)
+            if (Option.isNone(current) || !SessionTurnRoute.same(SessionTurnRoute.read(current.value), binding)) {
+              return yield* Effect.fail<typeof rejectedRebind>(rejectedRebind)
+            }
+            const pending: SessionV1.WithParts[] = []
+            let after: string | undefined = binding.messageID
+            while (after !== undefined) {
+              const page: Effect.Success<ReturnType<typeof MessageV2.page>> = yield* MessageV2.page({ sessionID: input.sessionID, after, limit: 64, includeDiffBodies: true }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.catchIf(NotFoundError.isInstance, () => Effect.fail<typeof rejectedRebind>(rejectedRebind)),
+              )
+              pending.push(...page.items)
+              after = page.cursor
+            }
+            const currentQueue = queueCandidates(pending, parentID)
+            yield* updateTail
+            const messageID = yield* persistContinuation
+            if (!(yield* session.setTurnRoute(input.sessionID, binding, messageID ? { ...binding, messageID } : undefined))) {
+              return yield* Effect.fail<typeof rejectedRebind>(rejectedRebind)
+            }
+            let previousID = messageID ?? processor.message.id
+            let created = Date.now()
+            for (const msg of currentQueue) {
+              if (msg.info.role !== "user") continue
+              const user = msg.info
+              created = Math.max(created + Number(user.id <= previousID), Date.now())
+              // The projector keeps creation time on update; reinsert without changing the ID an unqueue may hold.
+              yield* session.removeMessage({ sessionID: input.sessionID, messageID: user.id })
+              yield* session.updateMessage({
+                ...user,
+                promptOrigin: MessageV2.storedPromptOrigin(user),
+                time: { ...user.time, created },
+              })
+              for (const part of msg.parts) yield* session.updatePart(part)
+              previousID = user.id
+            }
+            return true
+          })),
+        ).pipe(
+          Effect.catchTag("SqlError", Effect.die),
+          Effect.catchIf((error): error is typeof rejectedRebind => error === rejectedRebind, () => Effect.succeed(false)),
+        )
+        if (!rebound) return "stop"
+      } else {
+        yield* persistContinuation
+        yield* moveQueue
       }
 
       if (processor.message.error) return "stop"
@@ -729,6 +842,7 @@ export const node = LayerNode.make({
   layer: layer,
   deps: [
     Database.node,
+    LiveEvents.node,
     Config.node,
     Session.node,
     Agent.node,

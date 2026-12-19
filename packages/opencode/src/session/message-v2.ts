@@ -121,6 +121,12 @@ export function storedPromptOrigin(user: User): SessionV1.PromptOrigin | undefin
   return promptOrigins.get(user)
 }
 
+export function inheritPromptOrigin(source: User, target: User) {
+  const origin = promptOrigins.get(source)
+  if (origin) promptOrigins.set(target, origin)
+  return target
+}
+
 // time_updated has millisecond resolution, so a second write within the millisecond of a cached read would be
 // served stale. Every write from this process drops its row from the cache.
 export function forgetPart(id: PartID) {

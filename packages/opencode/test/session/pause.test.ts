@@ -1121,6 +1121,180 @@ it.instance(
   { git: true },
 )
 
+it.instance("guarded unpause with an unknown model leaves the exact pause and does not replay a held prompt", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.llm.text("initial answer")
+    yield* ctx.prompt.prompt(text(sessionID, "human input"))
+    yield* ctx.prompt.pause({ sessionID })
+    const held = yield* ctx.prompt.prompt(text(sessionID, "held input"))
+    const pause = yield* ctx.pauses.get(sessionID)
+    if (!pause) throw new Error("expected the held input's pause")
+    expect(pause.held?.map((input) => input.messageID)).toEqual([held.info.id])
+
+    const marker = path.join(ctx.directory, "unexpected-replay.txt")
+    yield* ctx.llm.tool("bash", { command: `printf x >> ${JSON.stringify(marker)}`, description: "Record replay" })
+    const result = yield* ctx.prompt.unpause({
+      sessionID,
+      expectedPauseAt: pause.at,
+      expectedPauseSource: pause.source,
+      selection: { agent: "build", model: { ...ref, modelID: ModelV2.ID.make("unknown-model") } },
+    }).pipe(Effect.result)
+
+    expect(result._tag).toBe("Failure")
+    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+    expect(yield* ctx.llm.calls).toBe(1)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID }))).toEqual([])
+    expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+  }),
+)
+
+for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as const) {
+  it.instance(`unpause keeps the selected GPT route after a machine input runs a tool (${scenario})`, () =>
+    Effect.gen(function* () {
+      const claude = { providerID: ProviderV2.ID.make("fixture-claude"), modelID: ModelV2.ID.make("claude-test") }
+      const gpt = { providerID: ProviderV2.ID.make("fixture-gpt"), modelID: ModelV2.ID.make("gpt-test") }
+      const llm = yield* TestLLMServer
+      const ctx = yield* setup({
+        enabled_providers: [claude.providerID, gpt.providerID],
+        provider: Object.fromEntries([claude, gpt].map(({ providerID, modelID }) => [providerID, {
+          name: providerID,
+          env: [],
+          npm: "@ai-sdk/openai-compatible",
+          options: { apiKey: "test-key", baseURL: llm.url },
+          models: { [modelID]: { name: modelID, tool_call: true, limit: { context: 100000, output: 10000 } } },
+        }])),
+      })
+      const sessionID = ctx.chat.id
+      const marker = path.join(ctx.directory, "tool-runs.txt")
+      const fs = yield* FSUtil.Service
+      yield* fs.writeWithDirs(marker, "")
+      yield* llm.text("Claude answered the human")
+      yield* ctx.prompt.prompt(text(sessionID, "human input", { model: claude }))
+      yield* idle(sessionID)
+      if (scenario === "off") {
+        expect(yield* ctx.sessions.updateAutoSwitch({
+          sessionID, revision: 0, preference: "off", episode: undefined, current: () => Effect.succeed(true),
+        })).toBe(true)
+      }
+      const policy = (input: { preference: string }) => ({
+        enabled: input.preference !== "off",
+        reason: input.preference === "off" ? "session-off" : "default-on",
+        alternates: [],
+        policyRevision: "fixture",
+      })
+      const routing = yield* AutoSwitch.inspect(ctx.sessions, sessionID).pipe(
+        Effect.provideService(AutoSwitch.Owner, () => sessionID),
+        Effect.provideService(AutoSwitch.Policy, policy),
+      )
+      expect(routing?.policy?.enabled).toBe(scenario !== "off")
+      const { pause } = yield* ctx.prompt.pause({ sessionID })
+      const machine = text(sessionID, "Machine input\n<!-- OMO_INTERNAL_INITIATOR -->", { model: gpt })
+      yield* ctx.prompt.prompt(machine)
+      expect((yield* llm.inputs).map((input) => input.model)).toEqual([claude.modelID])
+      const gate = yield* Deferred.make<void>()
+      const summaryGate = yield* Deferred.make<void>()
+      const step = reply().tool("bash", { command: `printf x >> ${JSON.stringify(marker)}`, description: "Record one tool run" })
+      const coldQueue = scenario === "cold queue"
+      const gated = scenario === "compact" || scenario === "reload" || coldQueue
+      yield* llm.push(gated ? step.wait(Effect.runPromise(Deferred.await(gate))) : step)
+      if (scenario === "compact") yield* llm.push(reply().text("summary of the active work").wait(Effect.runPromise(Deferred.await(summaryGate))))
+      yield* llm.text("finished after the tool")
+      if (scenario === "compact" || coldQueue) yield* llm.text("answered the later question")
+
+      yield* ctx.prompt.unpause({
+        sessionID,
+        expectedPauseAt: pause.at,
+        expectedPauseSource: pause.source,
+        selection: { agent: "build", model: gpt },
+      }).pipe(Effect.provideService(AutoSwitch.Owner, () => sessionID), Effect.provideService(AutoSwitch.Policy, policy))
+      const lateText = "late queued question"
+      const later = text(sessionID, lateText, { model: coldQueue ? gpt : claude })
+      if (gated) {
+        yield* awaitWithTimeout(llm.wait(2), "the resumed GPT step never started", "10 seconds")
+        const boundary = scenario !== "compact" ? yield* ctx.prompt.pause({ sessionID }) : undefined
+        if (scenario === "compact") {
+          yield* Effect.gen(function* () {
+            const compaction = yield* SessionCompaction.Service
+            yield* compaction.create({ sessionID, agent: "build", model: gpt, auto: false })
+            yield* Deferred.succeed(gate, undefined)
+            yield* awaitWithTimeout(llm.wait(3), "the summary request never reached the provider", "10 seconds")
+            const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+            yield* ctx.prompt.prompt(later, admitted).pipe(Effect.forkChild)
+            yield* awaitWithTimeout(Deferred.await(admitted), "the later prompt was not admitted", "10 seconds")
+            const liveRoute = yield* awaitWithTimeout(AutoSwitch.read(ctx.sessions, sessionID).pipe(
+              Effect.provideService(AutoSwitch.Owner, () => sessionID),
+              Effect.provideService(AutoSwitch.Policy, policy),
+            ), "the live route could not be read during the summary", "10 seconds")
+            expect(liveRoute).toMatchObject({ effective: { ...gpt, agent: "build" } })
+            expect(AutoSwitch.preferred(yield* ctx.sessions.get(sessionID))).toMatchObject({ ...gpt, agent: "build" })
+          }).pipe(Effect.ensuring(Effect.gen(function* () {
+            yield* Deferred.succeed(gate, undefined)
+            yield* Deferred.succeed(summaryGate, undefined)
+          })))
+        }
+        yield* Deferred.succeed(gate, undefined)
+        if (boundary) {
+          yield* stoppedAtBoundary(ctx.pauses, sessionID)
+          yield* idle(sessionID)
+          if (coldQueue) yield* ctx.prompt.prompt(later)
+          expect(yield* llm.calls).toBe(2)
+          const store = yield* InstanceStore.Service
+          yield* store.reload({ directory: ctx.directory })
+          expect((yield* ctx.pauses.get(sessionID))?.state).toBe("paused")
+          const parked = yield* ctx.pauses.get(sessionID)
+          expect((yield* ctx.prompt.unpause({
+            sessionID,
+            ...(coldQueue && parked && {
+              expectedPauseAt: parked.at,
+              expectedPauseSource: parked.source,
+              selection: { agent: "build", model: claude },
+            }),
+          })).deferred).toBe(1)
+        }
+      }
+      yield* settledWithin(ctx, sessionID, llm.wait(scenario === "compact" ? 5 : coldQueue ? 4 : 3), "unpause did not finish the expected provider requests")
+      yield* idle(sessionID)
+
+      const history = yield* ctx.sessions.messages({ sessionID })
+      const requests = (yield* llm.inputs).slice(1)
+      if (scenario === "compact") {
+        expect(requests.map((input) => ({ model: input.model, later: JSON.stringify(input.messages).includes(lateText) }))).toEqual([
+          { model: gpt.modelID, later: false },
+          { model: gpt.modelID, later: false },
+          { model: gpt.modelID, later: false },
+          { model: claude.modelID, later: true },
+        ])
+        expect(history.filter(({ info }) => info.role === "assistant" && info.summary)).toHaveLength(1)
+        const final = history.at(-1)?.info
+        expect(final).toMatchObject({ role: "assistant", providerID: claude.providerID })
+        const answered = final?.role === "assistant" && history.find(({ info }) => info.id === final.parentID)
+        expect(answered && answered.parts.some((part) => part.type === "text" && part.text === lateText)).toBe(true)
+      }
+      if (coldQueue) {
+        expect(requests.map((input) => JSON.stringify(input.messages).includes(lateText))).toEqual([false, false, true])
+        expect(history.at(-1)?.info).toMatchObject({ role: "assistant", parentID: later.messageID, providerID: gpt.providerID })
+      }
+      expect({
+        requests: requests.map((input) => input.model),
+        toolRuns: (yield* Effect.promise(() => Bun.file(marker).text())).length,
+        toolResults: toolParts(history).map((part) => part.state.status),
+        assistants: history.flatMap(({ info }) => info.role === "assistant" && info.parentID === machine.messageID
+          ? [info.providerID] : []),
+        pause: yield* ctx.pauses.get(sessionID),
+      }).toEqual({
+        requests: scenario === "compact" ? [gpt.modelID, gpt.modelID, gpt.modelID, claude.modelID]
+          : coldQueue ? [gpt.modelID, claude.modelID, gpt.modelID] : [gpt.modelID, gpt.modelID],
+        toolRuns: 1,
+        toolResults: ["completed"],
+        assistants: scenario === "compact" ? [gpt.providerID] : [gpt.providerID, coldQueue ? claude.providerID : gpt.providerID],
+        pause: undefined,
+      })
+    }),
+  )
+}
+
 const waitForOpeningSnapshot = (sessions: Session.Interface, sessionID: SessionID) =>
   pollWithTimeout(
     sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
