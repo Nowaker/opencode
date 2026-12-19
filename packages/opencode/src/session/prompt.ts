@@ -257,25 +257,34 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
     }
     return oldest
   }
-  // Queued machine input never picks a turn's profile while the session has other input to follow: the oldest waiting
-  // one, else the newest already answered. Its sender stamped whatever profile it saw when it queued it
+  // A person's waiting prompt goes first, and machine input waiting with it is answered on its profile
   // (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-17: after an abort, notices stamped with an earlier GPT agent ran ahead of
-  // three Opus prompts the person had typed since, and later ones reopened GPT turns after those were answered).
-  // A turn that machine input opened keeps that profile for every later step of its tool chain; the opening input's
-  // own stamp would switch it back mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0, then GPT).
-  // When no such input is visible, as after a compaction, the session's chosen profile governs instead.
+  // three Opus prompts the person had typed since).
+  // Otherwise the oldest waiting input runs on its own stamp when its sender chose it: a typed prompt, or a Vibeterm
+  // delivery whose explicit agent, model or variant changed the session's chosen profile. Other machine input runs on
+  // the session's chosen profile: a plain delivery or a derived notice (OMO, bash) only copies a stamp it saw. Taking
+  // the newest typed prompt's profile instead ran every delivery on whatever the person last typed, in both
+  // directions (2026-12-19: Claude deliveries ran on GPT in ses_d887e9c9affe and ses_db3847fb5ffe, a GPT wake ran on
+  // Claude in ses_ef8235798ffe).
+  // A turn that such input opened keeps the profile chosen when it started for every later step of its tool chain;
+  // a choice admitted since would switch it mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0,
+  // then GPT).
   const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
-  const governing: Profile | undefined = pinned
-    ? undefined
-    : active
-      ? parentMsg && isMachineInput(parentMsg)
-        ? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0) ?? chosen
-        : undefined
-      : steer ?? newestUser(msgs, (msg) => !isMachineInput(msg)) ?? chosen
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
+  const firstMsg = !pinned && !steer && first?.role === "user" ? msgs.find((msg) => msg.info.id === first.id) : undefined
+  const turnStart = active ? msgs.find((msg) => msg.info.role === "assistant" && msg.info.parentID === parent?.id)?.info : undefined
+  const governing: Profile | undefined =
+    steer ??
+    (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
+      ? active
+        ? newestUser(msgs, (msg) => !isDerivedInput(msg.parts) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
+        : chosen ?? newestUser(msgs, (msg) => !isDerivedInput(msg.parts))
+      : undefined)
   const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
+  // Inputs that chose another profile wait for a turn of their own.
   const cutoff = !pinned && first?.role === "user" && profile
-    ? oldestAfter(first, (user, msg) => (!governing || !isMachineInput(msg)) && !sameProfile(user, profile))
+    ? oldestAfter(first, (user, msg) =>
+        !sameProfile(user, profile) && (!isMachineInput(msg) || (!steer && choseProfile(msgs, msg))))
     : undefined
   const kept = pinned || cutoff
     ? msgs.filter((msg) => {
@@ -284,8 +293,8 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
         return !cutoff || compareMessageTime(msg.info, cutoff) < 0
       })
     : msgs
-  const answered = governing
-    ? adoptProfile(kept, governing, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
+  const answered = profile && !pinned
+    ? adoptProfile(kept, profile, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
     : kept
   return !active && last ? answerAfterTurn(answered) : answered
 }
@@ -324,6 +333,18 @@ function isMachineInput(msg: SessionV1.WithParts) {
  */
 function isDerivedInput(parts: readonly SessionV1.Part[]) {
   return parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))
+}
+
+/*
+ * Machine input whose sender named its profile. A delivery always arrives stamped: the inbox fills a plain one from the
+ * session row, so only a stamp that differs from the row it was admitted over, which is the newest input that wrote
+ * that row, was an explicit agent, model or variant. With that input out of view the row decides.
+ */
+function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts) {
+  if (msg.info.role !== "user" || isDerivedInput(msg.parts)) return false
+  const info = msg.info
+  const previous = newestUser(msgs, (other) => !isDerivedInput(other.parts) && compareMessageTime(other.info, info) < 0)
+  return !!previous && !sameProfile(previous, info)
 }
 
 type Profile = Pick<SessionV1.User, "agent" | "model">
@@ -2984,6 +3005,7 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume,
+              route: chosen,
             })
             yield* compactionDebug({
               event: "compaction_task_end",

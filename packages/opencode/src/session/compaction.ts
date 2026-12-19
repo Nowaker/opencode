@@ -206,6 +206,8 @@ type ProcessInput = {
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
+  /** The session's chosen profile now. An automatic compaction runs and continues on it, not on its request's stamp. */
+  readonly route?: Pick<SessionV1.User, "agent" | "model">
 } & (
   | { readonly part: SessionV1.CompactionPart }
   | { readonly part?: never; readonly parentID: MessageID; readonly auto: boolean; readonly overflow?: boolean }
@@ -368,7 +370,11 @@ const layer = Layer.effect(
       if (!parent || parent.info.role !== "user") {
         throw new Error(`Compaction parent must be a user message: ${parentID}`)
       }
-      const userMessage = parent.info
+      // An automatic compaction left pending keeps its request's stamp forever otherwise: msg_28dacada3001 (2026-12-19)
+      // retried a spent GPT route three times after ses_db3847fb5ffe had moved to Claude.
+      const userMessage = auto && input.route
+        ? { ...parent.info, agent: input.route.agent, model: input.route.model }
+        : parent.info
       const compactionPart = input.part ?? MessageV2.ownedCompactionPart(parent.parts) ??
         parent.parts.find((part) => part.type === "compaction")
 
