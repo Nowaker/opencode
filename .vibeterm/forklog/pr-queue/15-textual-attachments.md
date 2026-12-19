@@ -1,6 +1,6 @@
 # 15 - Textual attachments go to the model as text, never as provider files (v1)
 
-Status: PREPARED, NOT FILED. The three-slot cap is full (see [00-open-slots](00-open-slots.md)). Queue order: after entries 10, 11, 12, 13 and 14. No PR, issue or comment was posted.
+Status: FILED 2026-12-19T20:41:36Z as [anomalyco/opencode#73623](https://github.com/anomalyco/opencode/pull/73623), base `v1`, head `199a44640e` (already on `v1` `c618499abc`, so not retested). Slot history: [00-open-slots](00-open-slots.md).
 
 - Target: `anomalyco/opencode:v1`. Branch [`Nowaker:textual-attachments-upstream`](https://github.com/Nowaker/opencode/tree/textual-attachments-upstream), [`199a44640e`](https://github.com/Nowaker/opencode/commit/199a44640e813d6c6ca0e00a6e3a161d624236b1), on both fork mirrors, one commit, 5 files +115/-7. Not merged anywhere.
 - Base: upstream `v1` `c618499abc` (v1.19.6), checked with `git ls-remote github` 2026-11-25.

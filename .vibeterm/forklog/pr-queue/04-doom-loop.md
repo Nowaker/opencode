@@ -2,6 +2,8 @@
 
 Status: HEAD VERIFIED AND PUSHED; FILING BLOCKED - no linked upstream issue has been verified. All three upstream PR slots are occupied. Opening a PR or issue requires separate authorization.
 
+2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but upstream's `triage-pr-standards` requires `#N` in a `fix` PR's issue section; this entry still has no issue. See [00-open-slots](00-open-slots.md).
+
 - Repository and base: `anomalyco/opencode`, `v1` at `006d837c5022ea5278162307c04c78412cfae9f3`.
 - Head: `Nowaker:doom-loop-upstream`, `a9e993aeee1dcfb25fae344419ae4b1e308549a1`.
 - Cut point and merge base: `006d837c5022ea5278162307c04c78412cfae9f3`; one upstream-scoped commit.

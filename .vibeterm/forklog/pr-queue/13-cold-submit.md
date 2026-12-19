@@ -2,6 +2,8 @@
 
 Status: READY TO FILE, NOT FILED. Damian approved queuing it on [2026-11-26 CST](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1f17844ba001uVrVonrX41LQ9i). The daily PR drain files it after entries 10, 11 and 12 when one of the [three author slots](00-open-slots.md) frees. Recheck upstream `dev` and rerun the regression if the base has moved.
 
+2026-12-19: head `34c8882550` conflicts with upstream `dev` `a1616e79c4` (`CHANGELOG.md`, `bun.lock`, `package.json`); rebase onto the live `dev` before filing.
+
 - Target: `anomalyco/opencode:dev`. Branch cut from tag `v2.2.7` (`fedc6f208a`): [`Nowaker:cold-submit-upstream`](https://github.com/Nowaker/opencode/tree/cold-submit-upstream), `34c8882550`, on both fork mirrors. Not merged into `v2-nowaker`.
 - Live target check 2026-11-19: `dev` at `88ca792e02` changed `packages/tui/src/component/prompt/index.tsx` since the tag (#63605, #63265, #63262, #63275); the commit applies onto it without conflicts (`git merge-tree --merge-base fedc6f208a github/dev 34c8882550`, clean). Tests have not been rerun on that base.
 - Fork source: `24042aa0df` on `v2-nowaker` (cold-submit retention), which builds on fork-only composer pieces; this branch re-derives the fix on the tag's own submit path in two files.

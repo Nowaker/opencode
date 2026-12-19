@@ -2,6 +2,8 @@
 
 Status: READY ARTIFACT AND PUSHED HEAD; FILING HELD. The issue link, source, docs, verification and review are prepared. Filing requires explicit authorization and an available slot; the three-slot cap is currently full.
 
+2026-12-19: head `92688cd116` conflicts with upstream `dev` `a1616e79c4` (`packages/core/src/session/inbox.ts`, `message-updater.ts`, `projector.ts`); rebase before filing.
+
 - Repository and base: `anomalyco/opencode`, `dev` at `7bac5bad02f68b95fc5c2c022252c0635ea61abe`.
 - Head: `Nowaker:v2-ignored-notes`, `92688cd11664dc80ea76d0fb6ed285a540a04932` (seven commits above the cut point).
 - Mirror evidence: ordinary pushes succeeded; `git ls-remote` at `2026-11-11T12:26:07Z` independently returned this exact head for both `origin` and `nowaker-github`. No PR command was executed.

@@ -2,6 +2,8 @@
 
 Status: READY TO FILE, NOT FILED. Damian approved queuing it on [2026-11-26 CST](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1f2061dd90014fpE7b6897eTcc). The daily PR drain files it after entries 10, 11, 12 and 13 when one of the [three author slots](00-open-slots.md) frees. Recheck upstream `v1` and rerun the regression if the base has moved.
 
+2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but no upstream issue exists, which `triage-pr-standards` requires for a `fix` PR. See [00-open-slots](00-open-slots.md).
+
 - Target: `anomalyco/opencode:v1`. Branch [`Nowaker:selection-boundary-v1`](https://github.com/Nowaker/opencode/tree/selection-boundary-v1), [`7c9c67ee2a`](https://github.com/Nowaker/opencode/commit/7c9c67ee2a39ff3bdd4fc13bc83426c0a03b0ab6), on both fork mirrors, one commit, 3 files +187/-1. Not merged anywhere.
 - Base: v1.19.6 (tree of `c618499abc`). Upstream `v1` was `c618499abc` and tag `v1.19.6` (`f4e363c829`) has the same tree `53420ce9`, checked with `git ls-remote github` 2026-11-19 around 04:20Z, so no rebase is needed as of that check.
 - Upstream issue: none found. Public search API 2026-11-19 for shift+left / keyboard / prompt selection found related but different issues only, e.g. [#61992](https://github.com/anomalyco/opencode/issues/61992) (copying a keyboard selection).

@@ -48,6 +48,8 @@ Fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini
 - Upstream PR candidate: [pr-queue/18](../pr-queue/18-plugin-args-decode.md). A GitHub search on 2026-12-19 found no open Nowaker PRs on `anomalyco/opencode`, so [00-open-slots](../pr-queue/00-open-slots.md) is stale.
 - m4max's primary checkout had stale `node_modules` (`packages/ui` could not resolve `tailwindcss/theme.css`; `@opencode-ai/app` typecheck failed in the pre-push hook). `bun install --frozen-lockfile` there repaired it. build.sh's default install mode does not run `bun install`.
 
+- Upstream PR queue, at the fork coordinator's request: every entry 01-18 reconciled against GitHub and upstream `v1` `c618499abc` / `dev` `a1616e79c4`. No Nowaker PR was open; #63062, #63063 (2026-12-10) and #63897 (2026-12-14) had been closed unmerged by upstream's automated cleanup (older than a month, fewer than 2 positive reactions). Filed in queue order the first entries that apply and pass upstream's linked-issue and template checks: [#73621](https://github.com/anomalyco/opencode/pull/73621) (entry 03), [#73622](https://github.com/anomalyco/opencode/pull/73622) (10), [#73623](https://github.com/anomalyco/opencode/pull/73623) (15), all 3/3 green. 03 and 10 were retested merged onto `v1` on hania-arch first. Full state: [00-open-slots](../pr-queue/00-open-slots.md).
+
 ## Verification
 
 - `bun run test test/tool/registry.test.ts test/tool/tool-define.test.ts` (packages/opencode, rebased on `07f983c2ec`) - 24 pass. The new case fails before the fix.

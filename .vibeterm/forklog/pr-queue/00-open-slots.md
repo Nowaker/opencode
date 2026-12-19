@@ -2,13 +2,46 @@
 
 The daily PR drain keeps this file current. At most three Nowaker PRs are open on `anomalyco/opencode` at once; a new entry is filed only when one of them closes. Entry files keep their own filing records; this file holds the live slot list and every nudge.
 
-## Open slots (checked 2026-12-01T07:56:09Z)
+## Open slots (checked 2026-12-19T20:42Z)
 
-| PR | Head | Opened from | Checks | Last maintainer activity | Next nudge |
-|---|---|---|---|---|---|
-| [#63062](https://github.com/anomalyco/opencode/pull/63062) snapshot cleanup | `snapshot-gc-repair` `c67b4f3a07` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-08T07:01:44Z, only if still quiet and green |
-| [#63063](https://github.com/anomalyco/opencode/pull/63063) serverUrl | `serverurl-honest` `c333ffb3cc` | [ses_e3b6797a6ffe](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3b6797a6ffeu9CDAb8e4Q2vMV), 2026-11-10 | 3/3 green | none since 2026-11-10; no reviews | no earlier than 2026-12-08T07:01:46Z, only if still quiet and green |
-| [#63897](https://github.com/anomalyco/opencode/pull/63897) nested unborn repositories | `snapshot-unborn-upstream` `d8087e0352` (base `v1`) | [entry 06](06-snapshot-unborn.md), filed 2026-11-14T06:03:52Z | 3/3 green | none since filing; no reviews; only the two weekly nudges | no earlier than 2026-12-05T07:08:31Z, only if still quiet and green |
+| PR | Entry | Head (base `v1`) | Filed | Checks (2026-12-19T20:45Z) |
+|---|---|---|---|---|
+| [#73621](https://github.com/anomalyco/opencode/pull/73621) wait for another process's `index.lock` | [03](03-snapshot-lock.md) | `snapshot-lock-upstream` `c2b9c9553c` | 2026-12-19T20:41:15Z | 3/3 green |
+| [#73622](https://github.com/anomalyco/opencode/pull/73622) keep a fast command's output | [10](10-shell-late-output.md) | `keep-late-output` `7f1c045d29` | 2026-12-19T20:41:33Z | 3/3 green |
+| [#73623](https://github.com/anomalyco/opencode/pull/73623) textual attachments as text | [15](15-textual-attachments.md) | `textual-attachments-upstream` `199a44640e` | 2026-12-19T20:41:36Z | 3/3 green |
+
+Filed by [`ses_d7046bb4effeSIdgY28SGOMxWs`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d7046bb4effeSIdgY28SGOMxWs) for the fork coordinator, with `GITHUB_TOKEN_CLASSIC_PUBLIC_REPO`. 03 and 10 were cut from older `v1` bases; both were merged onto `v1` `c618499abc` (`v1.19.6`) on hania-arch and their documented tests and typechecks rerun there with the same counts as their entries. 15 was already on `c618499abc`.
+
+## Upstream rules that gate filing (read 2026-12-19 from upstream `dev`)
+
+- `triage-pr-standards`: a `fix`/`chore`/`test` PR needs `#N` in its "Issue for this PR" section, or gets `needs:issue`; `feat`/`docs`/`refactor` are exempt. Every PR needs the template's sections (Issue, Type of change with one box checked, What does this PR do, How did you verify, Checklist).
+- `triage-compliance-close`: a PR still labelled `needs:compliance` 72 hours after its compliance comment is closed.
+- `triage-close-prs`: daily at 22:00 UTC, a PR older than one month with fewer than 2 positive reactions (thumbs-up, heart, celebration, rocket) is closed. The bot invites a comment and says a maintainer may reopen.
+- `triage-slop`: a maintainer-applied `slop` label closes the PR and clears its title and body.
+
+## Queue state (2026-12-19, upstream `v1` `c618499abc`, `dev` `a1616e79c4`)
+
+| Entry | State on GitHub | Applies to its target | Disposition |
+|---|---|---|---|
+| [01](01-ignored-notes.md) v2 ignored notes | never filed | conflicts with `dev` (`session/inbox.ts`, `message-updater.ts`, `projector.ts`) | rebase first; still held for authorization |
+| [02](02-metadata-merge.md) v2 metadata merge | never filed | conflicts with `dev` (`bus.ts`, `session/session.ts`, `protocol/src/groups/session.ts`) | rebase first; still waits for upstream design acceptance |
+| [03](03-snapshot-lock.md) snapshot index lock | **filed #73621** | clean | open |
+| [04](04-doom-loop.md) doom-loop provider-executed | never filed | clean | needs an upstream issue (no `#N`) |
+| [05](05-file-metadata.md) file tool metadata | never filed | head `c22174c762` not on GitHub | blocked on [qst_1a57627a7001EnfvHzCtQOQwQ2](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1a57627a7001EnfvHzCtQOQwQ2) |
+| [06](06-snapshot-unborn.md) nested unborn repositories | #63897 closed unmerged 2026-12-14 by the automated cleanup | clean | Nowaker asked for a reopen 2026-12-16; not reopened |
+| [07](07-stored-diff-caps.md) stored diff caps | never filed | clean | needs an upstream issue (no `#N`) |
+| [08](08-send-now.md), [09](09-session-pause.md), [11](11-follow-latest-selection.md) | never filed | no upstream branch | port first |
+| [10](10-shell-late-output.md) shell late output | **filed #73622** | clean | open |
+| [12](12-atomic-prompt-admission.md) atomic prompt admission | never filed | clean | body needs the PR template and an issue |
+| [13](13-cold-submit.md) cold submit (v2) | never filed | conflicts with `dev` (`CHANGELOG.md`, `bun.lock`, `package.json`) | rebase onto `dev` first |
+| [14](14-prompt-keyboard-selection.md) prompt keyboard selection | never filed | clean | needs an upstream issue (no `#N`) |
+| [15](15-textual-attachments.md) textual attachments | **filed #73623** | clean | open |
+| [16](16-automatic-title-race.md), [17](17-snapshot-diff-deadline.md), [18](18-plugin-args-decode.md) | never filed | clean | body needs the PR template and an issue |
+| 90-99 | never filed | not checked | holding records, not admitted to the queue |
+
+None of the applying entries is already in upstream `v1`: each head still adds changes (`git cherry` and `git merge-tree` against `c618499abc`). The two earlier PRs without entries, #63062 (`snapshot-gc-repair` `c67b4f3a07`) and #63063 (`serverurl-honest` `c333ffb3cc`), were closed unmerged on 2026-12-10 by the same cleanup and still merge cleanly onto `v1`; nobody asked for a reopen.
+
+## History
 
 On 2026-12-01 the coordinator, authenticated as Nowaker, found #63062 and #63063 still quiet a week after their Nov 24 nudges (open, mergeable, 3/3 checks green, no reviews) and posted one weekly nudge on each (logged below); #63897 was not yet due. A public API read at 07:56:09Z confirmed both new comments by Nowaker, all three PRs open, non-draft and unmerged on `v1` base `acc8c26da4` with unchanged heads, comment counts of 3, 3 and 2, and no review comments. The coordinator reported both comment times as 07:01:42Z; the API's `created_at` values are 07:01:44Z and 07:01:46Z, which this file uses. The cap stays full, so nothing was filed or reopened.
 

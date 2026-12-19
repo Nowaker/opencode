@@ -1,6 +1,6 @@
 # 18 - Decode plugin tool args through their Zod schema (v1)
 
-Status: PREPARED, NOT FILED; filing is the fork coordinator's call. On 2026-12-19 a GitHub search found no open Nowaker PRs on `anomalyco/opencode` (#63062 closed 2026-12-10), so slots are free, though [00-open-slots](00-open-slots.md) still lists the 2026-12-01 state. This entry follows 17.
+Status: PREPARED, NOT FILED. The head merges cleanly onto `v1` `c618499abc`, but the body lacks the upstream PR template sections and an issue reference, both required by `triage-pr-standards` (see [00-open-slots](00-open-slots.md)). This entry follows 17.
 
 - Target: `anomalyco/opencode:v1`, upstream base `f4e363c829` (`v1.19.6`); merges cleanly onto `v1` tip `c618499abc`. Head: `Nowaker:plugin-args-decode`, [`73fc1c81f6`](https://github.com/Nowaker/opencode/commit/73fc1c81f6).
 - Fork counterpart: [`d4507d5a37`](https://gitlab.com/Nowaker/opencode/-/commit/d4507d5a37) on `dev-nowaker`.
