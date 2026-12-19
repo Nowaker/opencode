@@ -46,6 +46,10 @@
   contender_error="$(<"$ERROR_FILE")"
   contender_bytes=old
   if ! cmp -s "$live" "$shell"; then contender_bytes="$(dd if="$live" bs=1 count=128 status=none)"; fi
+  SRC_OVERRIDE="$other" INSTALL_OVERRIDE="$race/bin/independent" NATIVE_PAYLOAD=independent run
+  status 0
+  equal "$("$race/bin/independent" --version)" independent
+  equal "$(<"$copy_path")" '#!/usr/b'
   shopt -s nullglob
   in_flight_archives=("$live".prev*-*)
   printf 'release\n' >&8
@@ -100,7 +104,6 @@
   kill -TERM "$holder"
   interrupted=0
   wait "$holder" 2>/dev/null || interrupted=$?
-  wait_for_group_exit "$holder"
   holder=""
   equal "$interrupted" 143
   if kill -0 "$copy_pid" 2>/dev/null; then printf 'FAIL: interrupted copy is still running\n' >&2; exit 1; fi
@@ -114,6 +117,98 @@
   status 0
   equal "$("$live" --version)" after-interruption
   printf 'PASS: terminating the wrapper during copy preserves the live inode, cleans its stage and releases the lock for a retry\n'
+
+  native_regressions=0
+  stale="$race/bin/.opencode-native-00000000000000000000000000000000"
+  linked="$race/bin/.opencode-native-11111111111111111111111111111111"
+  regular="$race/bin/.opencode-native-22222222222222222222222222222222"
+  other_stage="$race/bin/.opencode-native-not-a-stage"
+  unrelated="$race/keep-stage-target"
+  mkdir -m 700 "$stale" "$unrelated" "$other_stage"
+  mkdir "$stale/diagnostics"
+  printf 'abandoned copy\n' > "$stale/opencode"
+  printf 'keep\n' > "$unrelated/opencode"
+  printf 'not a stage\n' > "$regular"
+  ln -s "$unrelated" "$linked"
+  ln -s "$unrelated" "$stale/diagnostics/link"
+  SRC_OVERRIDE="$SOURCE" INSTALL_OVERRIDE="$live" NATIVE_PAYLOAD=after-sweep run
+  status 0
+  equal "$("$live" --version)" after-sweep
+  [ -L "$linked" ]
+  [ -d "$other_stage" ]
+  equal "$(<"$regular")" 'not a stage'
+  equal "$(<"$unrelated/opencode")" keep
+  if [ -e "$stale" ]; then
+    printf 'FAIL: a successful native install left the abandoned stage\n' >&2
+    native_regressions=1
+  else
+    printf 'PASS: native install sweeps abandoned stages without following a stage symlink\n'
+  fi
+  rm "$linked" "$regular"
+  rmdir "$other_stage"
+
+  for mode in cleanup stubborn; do
+    gate="$race/$mode"
+    mkdir "$gate" "$gate/scratch"
+    mkfifo "$gate/ready" "$gate/exited"
+    exec 3<>"$gate/ready"
+    cat > "$gate/guard" <<'GUARD'
+#!/usr/bin/env bash
+set -euo pipefail
+exec python3 -I - "${0%/*}" <<'PY'
+import signal
+import sys
+from pathlib import Path
+
+gate = Path(sys.argv[1])
+
+def terminate(_signum, _frame):
+    (gate / 'term').touch()
+    if gate.name == 'cleanup':
+        (gate / 'scratch').rmdir()
+        sys.exit(0)
+
+def timed_out(_signum, _frame):
+    (gate / 'escaped').touch()
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, terminate)
+signal.signal(signal.SIGALRM, timed_out)
+with (gate / 'exited').open('w'), (gate / 'ready').open('w') as ready:
+    ready.write('gate\n')
+    ready.flush()
+    signal.alarm(20)
+    while True:
+        signal.pause()
+PY
+GUARD
+    chmod +x "$gate/guard"
+    before="$(inode "$live")"
+    GUARD_OVERRIDE="$gate/guard" SRC_OVERRIDE="$SOURCE" INSTALL_OVERRIDE="$live" NATIVE_PAYLOAD=interrupted \
+      ERROR_FILE="$gate/stderr" invoke > "$gate/stdout" &
+    holder=$!
+    exec 5<>"$gate/exited"
+    read -r -t 15 ready <&3 || { printf 'FAIL: gate did not start\n%s\n' "$(<"$gate/stderr")" >&2; exit 1; }
+    equal "$ready" gate
+    exec 6<"$gate/exited" 5>&-
+    kill -TERM "$holder"
+    interrupted=0
+    wait "$holder" 2>/dev/null || interrupted=$?
+    holder=""
+    wait_for_fixture_exit <&6
+    exec 6>&- 3>&-
+    equal "$interrupted" 143
+    equal "$(inode "$live")" "$before"
+    if [ ! -f "$gate/term" ] || [ -e "$gate/escaped" ] \
+        || { [ "$mode" = cleanup ] && [ -d "$gate/scratch" ]; }; then
+      printf 'FAIL: interrupted %s gate did not receive TERM and %s\n' "$mode" \
+        "$(if [ "$mode" = cleanup ]; then printf 'clean its scratch'; else printf 'die before its alarm'; fi)" >&2
+      native_regressions=1
+    else
+      printf 'PASS: interrupted %s gate received TERM and exited without publishing\n' "$mode"
+    fi
+  done
+  equal "$native_regressions" 0
 
   built="$SOURCE/packages/opencode/dist/opencode-native/bin/opencode"
   cat > "$race/change-build-guard" <<GUARD
@@ -166,6 +261,35 @@ GUARD
   equal "$(inode "$late")" "$late_inode"
   equal "$(<"$late")" 'arrived during copy'
   printf 'PASS: first native publication never replaces a file that arrived during staging\n'
+
+  python3 -I - "$HERE/build-native-install.py" "$race/bin/interrupted-after-publish" "$live" <<'PY'
+import os
+import select
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+helper, destination, source = sys.argv[1:]
+# Hold the installer after publication using backpressure on its version report.
+callback = ['bash', '-c', 'if [ "$0" = version ]; then dd if=/dev/zero bs=65536 count=64 status=none; fi']
+command = [sys.executable, '-I', helper, destination, source, '', *callback]
+with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as installer:
+    try:
+        assert installer.stdout is not None
+        assert select.select([installer.stdout], [], [], 15)[0], 'installer did not report publication'
+        assert installer.stdout.readline() == b'\n'
+        assert installer.stdout.readline() == b'=== installed ===\n'
+        assert Path(destination).read_bytes() == Path(source).read_bytes()
+        os.kill(installer.pid, signal.SIGTERM)
+        _, stderr = installer.communicate(timeout=15)
+        assert installer.returncode == 0, (installer.returncode, stderr)
+        assert b'then interrupted' in stderr, stderr
+    finally:
+        if installer.poll() is None:
+            installer.kill()
+PY
+  printf 'PASS: TERM after publication reports the interruption without failing the install\n'
 
   v2="$INSTALL_ROOT/opencode2"
   before="$(inode "$v2")"

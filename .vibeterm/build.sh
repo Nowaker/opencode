@@ -704,13 +704,21 @@ native_candidate_check() {
 NATIVE_HELPER="$(python3 -I -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "build-native-install.py"))' "${BASH_SOURCE[0]}")"
 NATIVE_CHECKS="$(declare -p V2 BUILD_ONLY V2_SCRATCH VERSION RETRY_CAP_MARKER GIT_COMMON
   declare -f native_candidate_check retry_cap_gate v2_guard_gate v2_probe_gate vibeterm_tool opencode_tools_dirs run_v2
-  printf '\nnative_candidate_check "$@"\n')"
+  # Keep the callback shell waiting on its foreground gate while the gate handles TERM.
+  printf '\ntrap : TERM\nnative_candidate_check "$@"\n')"
 PROTECTED_INSTALL=""
 if [ "$V2" = 1 ]; then PROTECTED_INSTALL="$BUILD_ROOT/bin/opencode"; fi
 
 native_interrupt() {
   NATIVE_SIGNAL="$1"
-  if [ -n "${NATIVE_INSTALL_PID-}" ]; then exit "$NATIVE_SIGNAL"; fi
+  if [ -z "${NATIVE_INSTALL_PID-}" ]; then return; fi
+  trap '' HUP INT TERM
+  kill -TERM "$NATIVE_INSTALL_PID" 2>/dev/null || true
+  local status=0
+  wait "$NATIVE_INSTALL_PID" || status=$?
+  NATIVE_INSTALL_PID=""
+  if [ "$status" = 143 ]; then exit "$NATIVE_SIGNAL"; fi
+  exit "$status"
 }
 NATIVE_SIGNAL=0
 trap finish_native EXIT
@@ -721,7 +729,7 @@ trap 'native_interrupt 143' TERM
 python3 -I "$NATIVE_HELPER" "$INSTALL" "$BUILT" "$PROTECTED_INSTALL" \
   "$BASH" -peuo pipefail -c "$NATIVE_CHECKS" build-native-install <&0 &
 NATIVE_INSTALL_PID=$!
-[ "$NATIVE_SIGNAL" = 0 ] || exit "$NATIVE_SIGNAL"
+[ "$NATIVE_SIGNAL" = 0 ] || native_interrupt "$NATIVE_SIGNAL"
 NATIVE_STATUS=0
 wait "$NATIVE_INSTALL_PID" || NATIVE_STATUS=$?
 NATIVE_INSTALL_PID=""

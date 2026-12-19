@@ -71,6 +71,7 @@ if [[ "$PWD" == */packages/opencode ]]; then
     if [ -f "$BUILD_TEST_HOLD_DIR/close-lease" ]; then
       for fd in {19..63}; do eval "exec $fd<&-"; done
     fi
+    if [ -p "$BUILD_TEST_HOLD_DIR/exited" ]; then exec 5>"$BUILD_TEST_HOLD_DIR/exited"; fi
     printf '%s\n' "$PWD" > "$BUILD_TEST_HOLD_DIR/ready"
     read -r -t 60 release < "$BUILD_TEST_HOLD_DIR/release"
   fi
@@ -541,22 +542,13 @@ run --build-only --target darwin-arm64 --output-dir "$ROOT/patch-changed"
 status 0
 [ -x "$ROOT/patch-changed/opencode" ]
 
-wait_for_group_exit() {
-  python3 -I - "$1" <<'PY'
-import os
-import sys
-import time
-
-group = int(sys.argv[1])
-deadline = time.monotonic() + 10
-while time.monotonic() < deadline:
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        sys.exit(0)
-    time.sleep(0.02)
-sys.exit(f"fixture group {group} is still present")
-PY
+wait_for_fixture_exit() {
+  local result=0 unexpected
+  read -r -t 10 unexpected || result=$?
+  if [ "$result" != 1 ]; then
+    printf 'FAIL: fixture exit FIFO did not close (read status %s)\n' "$result" >&2
+    exit 1
+  fi
 }
 
 interruptions=(group wrapper)
@@ -566,14 +558,15 @@ for interruption in "${interruptions[@]}"; do
   mkdir "$HOLD_DIR"
   if [ "$interruption" = wrapper ]; then touch "$HOLD_DIR/close-lease"; fi
   output="$ROOT/killed-$interruption"
-  mkfifo "$HOLD_DIR/ready" "$HOLD_DIR/release"
-  exec 7<>"$HOLD_DIR/ready" 8<>"$HOLD_DIR/release"
+  mkfifo "$HOLD_DIR/ready" "$HOLD_DIR/release" "$HOLD_DIR/exited"
+  exec 5<>"$HOLD_DIR/exited" 7<>"$HOLD_DIR/ready" 8<>"$HOLD_DIR/release"
   # Isolate only fixture processes in a shell job group, never a production build.
   set -m
-  invoke --build-only --target darwin-arm64 --output-dir "$output" > "$HOLD_DIR/stdout" &
+  invoke --build-only --target darwin-arm64 --output-dir "$output" > "$HOLD_DIR/stdout" 5>&- &
   holder=$!
   ready=""
   read -r -t 15 ready <&7 || true
+  exec 6<"$HOLD_DIR/exited" 5>&-
   scratch="${ready%/source/packages/opencode}"
   victim="-$holder"
   if [ "$interruption" = wrapper ] && [ -n "$ready" ]; then
@@ -607,7 +600,8 @@ PY
     printf 'release\n' >&8
   fi
   exec 7>&- 8>&-
-  wait_for_group_exit "$holder"
+  wait_for_fixture_exit <&6
+  exec 6>&-
   [[ "$ready" = */source/packages/opencode ]]
   equal "$killed" 0
   equal "$STATUS" 137

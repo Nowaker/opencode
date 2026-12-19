@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from types import FrameType
 from typing import Final, NamedTuple
 from uuid import uuid4
@@ -24,6 +24,8 @@ from uuid import uuid4
 DIRECTORY: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE: Final = os.O_NOFOLLOW | os.O_NONBLOCK
 CANDIDATE: Final = "opencode"
+STAGE_PREFIX: Final = ".opencode-native-"
+TERMINATION_GRACE: Final = 5
 
 
 class InstallError(Exception):
@@ -48,8 +50,13 @@ class Interruption:
             while True:
                 if self.received:
                     with suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-                    _ = child.communicate()
+                        os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        _ = child.communicate(timeout=TERMINATION_GRACE)
+                    except subprocess.TimeoutExpired:
+                        with suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGKILL)
+                        _ = child.communicate()
                     self.check()
                 try:
                     stdout, _ = child.communicate(timeout=0.25)
@@ -178,10 +185,60 @@ def snapshot(stage: int, fd: int) -> tuple[tuple[int, ...], bytes]:
     return before, digest.digest()
 
 
+def empty_stage(directory: int, owner: os.stat_result) -> None:
+    with os.scandir(directory) as children:
+        for child in children:
+            info = child.stat(follow_symlinks=False)
+            if info.st_uid != owner.st_uid or info.st_dev != owner.st_dev:
+                raise InstallError(f"foreign owner or filesystem in native stage: {child.name}")
+            if stat.S_ISDIR(info.st_mode):
+                with descriptor(child.name, DIRECTORY, at=directory) as nested:
+                    if not same_inode(os.fstat(nested), info):
+                        raise InstallError(f"native stage directory changed: {child.name}")
+                    empty_stage(nested, owner)
+                    if same_inode(entry(directory, child.name), info):
+                        os.rmdir(child.name, dir_fd=directory)
+            else:
+                os.unlink(child.name, dir_fd=directory)
+
+
+def sweep_stages(parent: int) -> None:
+    device = os.fstat(parent).st_dev
+    owner = os.geteuid()
+    with os.scandir(parent) as stages:
+        for stage in stages:
+            if not stage.name.startswith(STAGE_PREFIX):
+                continue
+            suffix = stage.name[len(STAGE_PREFIX):]
+            if len(suffix) != 32 or any(char not in "0123456789abcdef" for char in suffix):
+                continue
+            with suppress(FileNotFoundError, BlockingIOError):
+                info = stage.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_dev != device:
+                    continue
+                with descriptor(stage.name, DIRECTORY, at=parent) as directory:
+                    if not same_inode(os.fstat(directory), info):
+                        continue
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    empty_stage(directory, info)
+                    if same_inode(entry(parent, stage.name), info):
+                        os.rmdir(stage.name, dir_fd=parent)
+
+
 @contextmanager
-def stage_in(parent: int, name: str) -> Generator[int, None, None]:
-    os.mkdir(name, 0o700, dir_fd=parent)
-    with descriptor(name, DIRECTORY, at=parent) as stage:
+def stage_in(dest: Destination, name: str) -> Generator[int, None, None]:
+    parent = dest.parent
+    with ExitStack() as scope:
+        # Different destination locks can share this parent. Don't expose an unlocked stage to another sweep.
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        try:
+            dest.assert_current()
+            sweep_stages(parent)
+            os.mkdir(name, 0o700, dir_fd=parent)
+            stage = scope.enter_context(descriptor(name, DIRECTORY, at=parent))
+            fcntl.flock(stage, fcntl.LOCK_EX)
+        finally:
+            fcntl.flock(parent, fcntl.LOCK_UN)
         stage_id = os.fstat(stage)
         try:
             yield stage
@@ -242,9 +299,9 @@ def with_destination_lock(dest: Destination, request: Request, stop: Interruptio
     old = entry(dest.parent, leaf)
     regular(old, dest.path)
     assert_distinct_install(dest.path, request.protected, old)
-    stage_name = f".opencode-native-{uuid4().hex}"
+    stage_name = STAGE_PREFIX + uuid4().hex
     staged_path = os.path.join(canonical, stage_name, CANDIDATE)
-    with stage_in(dest.parent, stage_name) as stage:
+    with stage_in(dest, stage_name) as stage:
         built = os.path.join(os.getcwd(), request.built)
         with descriptor(".", DIRECTORY) as caller:
             os.fchdir(stage)
@@ -290,7 +347,8 @@ def main() -> None:
         install(Request(requested, built, protected, callback), stop)
     except (InstallError, OSError) as error:
         sys.exit(f"error: {error}")
-    stop.check()
+    if stop.received:
+        print(f"Installed {requested}, then interrupted.", file=sys.stderr)
 
 
 if __name__ == "__main__":
