@@ -2276,7 +2276,6 @@ it.instance("prompt submitted during an active run is included in the next LLM i
 
 const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: {
   queued?: string
-  queuedAgent?: string
   config?: Partial<ConfigV1.Info>
 }) {
   const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...input.config }))
@@ -2292,7 +2291,6 @@ const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: 
   yield* llm.push(reply().tool("first", { value: "first" }).wait(deferredAsPromise(gate)))
   yield* llm.text("summary of the work")
   yield* llm.text("after compaction")
-  if (input.queuedAgent) yield* llm.text("answer to the override")
 
   const turn = yield* prompt
     .prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: "do the work" }] })
@@ -2302,7 +2300,7 @@ const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: 
 
   const queued = input.queued
     ? yield* prompt
-        .prompt({ sessionID: chat.id, agent: input.queuedAgent ?? "build", model: ref, parts: [{ type: "text", text: input.queued }] })
+        .prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text: input.queued }] })
         .pipe(Effect.forkChild)
     : undefined
   if (input.queued) {
@@ -2393,17 +2391,282 @@ it.instance("with queued_prompts turn_end, /compact during a turn still answers 
   30_000,
 )
 
-it.instance("next_step compaction keeps a queued profile out of the summary and the resumed turn", () =>
-  Effect.gen(function* () {
-    const { hits, messages } = yield* compactDuringTurn({ queued: "queued override", queuedAgent: "plan" })
+const takeover = { providerID: ProviderV2.ID.make("takeover"), modelID: ModelV2.ID.make("gpt-5.1") }
+const takeoverOrigin = { client: "oh-my-openagent", version: "5.0.0+takeover", purpose: "helper" } as const
+const takeoverConfig = (url: string, queued_prompts: ConfigV1.Info["queued_prompts"]) => {
+  const base = providerCfg(url)
+  return {
+    ...base,
+    queued_prompts,
+    provider: {
+      ...base.provider,
+      takeover: {
+        npm: "@ai-sdk/openai",
+        options: { apiKey: "test-key", baseURL: url },
+        models: {
+          [takeover.modelID]: {
+            ...base.provider.test.models["test-model"],
+            id: takeover.modelID,
+            reasoning: true,
+            variants: { high: { reasoningEffort: "high" } },
+          },
+        },
+      },
+    },
+    agent: { plan: { prompt: "Selected agent instructions" } },
+  } satisfies Partial<ConfigV1.Info>
+}
 
-    expect(hits).toHaveLength(4)
-    expect(JSON.stringify(hits[1]?.body)).not.toContain("queued override")
-    expect(JSON.stringify(hits[2]?.body)).not.toContain("queued override")
-    expect(JSON.stringify(hits[3]?.body)).toContain("queued override")
-    expect(messages.flatMap(({ info }) => info.role === "assistant" && !info.summary ? [info.agent] : [])).toEqual([
-      "build", "build", "plan",
-    ])
+for (const timing of ["before summary", "before summary with turn_end", "during summary while paused"] as const) {
+  it.instance(`a profile chosen ${timing} receives the continuation and its prompt in the first post-summary request`, () =>
+    Effect.gen(function* () {
+      const paused = timing === "during summary while paused"
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, timing === "before summary" ? "next_step" : "turn_end"))
+      const sessions = yield* Session.Service
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+      const sessionID = chat.id
+      const step = yield* Deferred.make<void>()
+      const summary = yield* Deferred.make<void>()
+      yield* llm.push(reply().tool("first", { value: "first" }).wait(deferredAsPromise(step)))
+      yield* llm.hold("summary of the work", deferredAsPromise(summary))
+      yield* llm.text("answer to the chosen prompt")
+      yield* llm.text("answer to the later cohort")
+
+      const turn = yield* prompt.prompt({
+        sessionID, agent: "build", model: ref, promptOrigin: takeoverOrigin,
+        parts: [{ type: "text", text: "original work" }],
+      }).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      if (paused) {
+        yield* Deferred.succeed(step, undefined)
+        yield* llm.wait(2)
+        yield* prompt.pause({ sessionID })
+        yield* prompt.prompt({
+          sessionID, agent: "build", model: ref, noReply: true,
+          parts: [{ type: "text", text: "stale OMO route <!-- OMO_INTERNAL_INITIATOR -->" }],
+        })
+      }
+      const selected = yield* prompt.prompt({
+        sessionID, agent: "plan", model: takeover, variant: "high", noReply: !paused,
+        system: "Selected prompt instructions", promptOrigin: { ...takeoverOrigin, purpose: "review" },
+        parts: [{ type: "text", text: "selected queued prompt", metadata: { testAnnotation: "preserved" } }],
+      })
+      yield* prompt.prompt({
+        sessionID, agent: "build", model: ref, noReply: true,
+        parts: [{ type: "text", text: "later profile cohort" }],
+      })
+      if (!paused) yield* Deferred.succeed(step, undefined)
+      yield* llm.wait(2)
+      yield* Deferred.succeed(summary, undefined)
+      yield* Fiber.join(turn)
+      if (paused) {
+        expect(yield* llm.calls).toBe(2)
+        yield* prompt.unpause({ sessionID })
+        yield* prompt.loop({ sessionID })
+      }
+
+      const hits = yield* llm.hits
+      expect(hits.map((hit) => hit.body.model)).toEqual([ref.modelID, ref.modelID, takeover.modelID, ref.modelID])
+      expect(JSON.stringify(hits[1]?.body)).not.toContain("selected queued prompt")
+      const messages = yield* sessions.messages({ sessionID })
+      const continuation = messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))
+      const part = continuation?.parts[0]
+      if (!continuation || part?.type !== "text") throw new Error("Expected the persisted synthetic continuation")
+      expect(continuation.info).toMatchObject({ role: "user", agent: "plan", model: { ...takeover, variant: "high" }, promptOrigin: takeoverOrigin })
+      expect(part.synthetic).toBe(true)
+      const copied = messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "selected queued prompt"))
+      if (!copied) throw new Error("Expected the queued prompt after the continuation")
+      expect(copied.info).toMatchObject({ system: "Selected prompt instructions", promptOrigin: { ...takeoverOrigin, purpose: "review" } })
+      expect(copied.parts[0]).toMatchObject({ metadata: { testAnnotation: "preserved" } })
+      expect(messages.map((msg) => msg.info.id)).not.toContain(selected.info.id)
+      expect(messages[messages.indexOf(continuation) + 1]?.info.id).toBe(copied.info.id)
+      const first = hits[2]?.body
+      expect(first?.reasoning).toMatchObject({ effort: "high" })
+      const wire = JSON.stringify(first)
+      expect(wire).toContain("Selected agent instructions")
+      expect(wire).toContain("Selected prompt instructions")
+      if (paused) expect(wire).toContain("stale OMO route")
+      expect(wire).toContain(part.text)
+      expect(wire.indexOf(part.text)).toBeLessThan(wire.indexOf("selected queued prompt"))
+      expect(wire).not.toContain("later profile cohort")
+      expect(JSON.stringify(hits[3]?.body)).toContain("later profile cohort")
+    }),
+    30_000,
+  )
+}
+
+it.instance("a prompt on another profile takes over a pending automatic compaction, summary included", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    const original = yield* prompt.prompt({
+      sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "work on the old route" }],
+    })
+    yield* llm.text("worked")
+    yield* prompt.loop({ sessionID })
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true, continuationMessageID: original.info.id })
+    yield* llm.text("the summary")
+    yield* llm.text("answer on the chosen route")
+    yield* llm.text("unexpected extra response")
+
+    const result = yield* prompt.prompt({
+      sessionID, agent: "plan", model: takeover, variant: "high", parts: [{ type: "text", text: "go on with this instead" }],
+    })
+
+    const hits = yield* llm.hits
+    expect(hits.map((hit) => hit.body.model)).toEqual([ref.modelID, takeover.modelID, takeover.modelID])
+    const wire = JSON.stringify(hits[2]?.body)
+    const continued = "Continue if you have next steps"
+    expect(wire).toContain(continued)
+    expect(wire.indexOf(continued)).toBeLessThan(wire.indexOf("go on with this instead"))
+    expect(JSON.stringify(hits[1]?.body)).not.toContain("go on with this instead")
+    expect(result.info).toMatchObject({ role: "assistant", agent: "plan", modelID: takeover.modelID })
+  }),
+  30_000,
+)
+
+for (const phase of ["pending", "streaming"] as const) {
+  it.instance(`a ${phase} compaction canceled by the user waits for an explicit input before continuing`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+      const sessions = yield* Session.Service
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+      const gate = yield* Deferred.make<void>()
+      const summary = yield* Deferred.make<void>()
+      const original = MessageID.ascending()
+      yield* llm.hold("interrupted work", deferredAsPromise(gate))
+      const turn = yield* prompt.prompt({
+        sessionID, messageID: original, agent: "build", model: ref, promptOrigin: takeoverOrigin,
+        parts: [{ type: "text", text: "work before cancellation" }],
+      }).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true, continuationMessageID: original })
+      if (phase === "streaming") {
+        yield* llm.hold("interrupted summary", deferredAsPromise(summary))
+        yield* Deferred.succeed(gate, undefined)
+        yield* llm.wait(2)
+      }
+      yield* prompt.cancel(sessionID, { requester: "tui" })
+      yield* Fiber.join(turn)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Deferred.succeed(summary, undefined)
+      const before = phase === "streaming" ? 2 : 1
+      expect(yield* llm.calls).toBe(before)
+
+      // Seed enough replies to make an unintended retry or old-profile continuation visible instead of timing out.
+      yield* llm.text("served work")
+      yield* llm.text("unexpected extra response")
+      yield* llm.text("unexpected second extra response")
+      yield* prompt.prompt({
+        sessionID, agent: "build", model: ref,
+        parts: [{ type: "text", text: "Machine wake <!-- OMO_INTERNAL_INITIATOR -->" }],
+      })
+      expect(yield* llm.calls).toBe(before)
+      yield* prompt.cancel(sessionID, { requester: "tui" })
+
+      yield* prompt.prompt({
+        sessionID, agent: "plan", model: takeover, variant: "high",
+        parts: [{ type: "text", text: "explicit work after cancellation" }],
+      })
+      const hits = yield* llm.hits
+      expect(hits.slice(before).map((hit) => hit.body.model)).toEqual([takeover.modelID])
+      const messages = yield* sessions.messages({ sessionID })
+      const continuations = messages.flatMap((msg) => msg.parts.filter((part) => part.type === "text" && part.metadata?.compaction_continue))
+      expect(continuations).toHaveLength(1)
+      const part = continuations[0]
+      if (part?.type !== "text") throw new Error("Expected the persisted synthetic continuation")
+      const wire = JSON.stringify(hits.at(-1)?.body)
+      expect(wire).toContain(part.text)
+      expect(wire.indexOf(part.text)).toBeLessThan(wire.indexOf("explicit work after cancellation"))
+      expect(wire).not.toContain("interrupted summary")
+    }),
+    30_000,
+  )
+}
+
+it.instance("a machine-only queue does not change an ordinary compaction continuation's route", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "turn_end"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+    const step = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("first", { value: "first" }).wait(deferredAsPromise(step)))
+    yield* llm.text("summary")
+    yield* llm.text("continued")
+    const turn = yield* prompt.prompt({
+      sessionID, agent: "build", model: ref, parts: [{ type: "text", text: "work" }],
+    }).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.prompt({
+      sessionID, agent: "plan", model: takeover, variant: "high", noReply: true,
+      parts: [{ type: "text", text: "background completion", metadata: { vibeterm: { provenance: { call: "notify_on_finish" } } } }],
+    })
+    yield* Deferred.succeed(step, undefined)
+    yield* Fiber.join(turn)
+    const hits = yield* llm.hits
+    expect(hits.map((hit) => hit.body.model)).toEqual([ref.modelID, ref.modelID, ref.modelID])
+    expect(JSON.stringify(hits[2]?.body)).toContain("background completion")
+    const messages = yield* sessions.messages({ sessionID })
+    const continued = messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))
+    expect(continued?.info).toMatchObject({ role: "user", agent: "build", model: ref })
+  }),
+  30_000,
+)
+
+it.instance("canceling at summary publication preserves one continuation and waits for the next human prompt", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const sessions = yield* Session.Service
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+    const ready = yield* Deferred.make<void>()
+    const publication = yield* Deferred.make<void>()
+    const off = yield* events.listen((evt) => evt.type === SessionCompaction.Event.Compacted.type
+      ? Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(publication)))
+      : Effect.void)
+    yield* Effect.addFinalizer(() => off)
+    yield* prompt.prompt({ sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "original work" }] })
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* llm.text("completed summary")
+    const turn = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary")
+    const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
+    yield* Fiber.join(cancel)
+    yield* Deferred.succeed(publication, undefined)
+    yield* Fiber.join(turn)
+    const saved = (yield* sessions.messages({ sessionID })).find((msg) =>
+      msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))
+    if (!saved) throw new Error("Expected the completed compaction's continuation")
+
+    yield* llm.text("served human follow-up")
+    yield* llm.text("unexpected extra response")
+    yield* prompt.prompt({ sessionID, agent: "build", model: ref, parts: [{
+      type: "text", text: "wake <!-- OMO_INTERNAL_INITIATOR -->",
+    }] })
+    expect(yield* llm.calls).toBe(1)
+    yield* prompt.prompt({ sessionID, agent: "plan", model: takeover, variant: "high", parts: [{
+      type: "text", text: "follow-up after completed summary",
+    }] })
+    const hits = yield* llm.hits
+    expect(hits.map((hit) => hit.body.model)).toEqual([ref.modelID, takeover.modelID])
+    expect(JSON.stringify(hits[1]?.body)).toContain("completed summary")
+    const continued = (yield* sessions.messages({ sessionID })).filter((msg) =>
+      msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))
+    expect(continued.map(({ info }) => info.id)).toEqual([saved.info.id])
+    expect(continued[0]?.info).toMatchObject({ model: { ...takeover, variant: "high" } })
   }),
   30_000,
 )
