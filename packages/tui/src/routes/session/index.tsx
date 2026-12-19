@@ -2137,6 +2137,7 @@ function UserMessage(props: {
   const metadataVisible = createMemo(() => badge() || midTurn() || time() || messageID())
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
+  const continuation = createMemo(() => TranscriptFilter.compactionContinue(props.parts))
   const shown = createMemo(() => ctx.filter()[TranscriptFilter.userKind(props.parts)].shown)
   const head = createMemo(() => vibetermHead(props.parts))
   const body = createMemo(() => head()?.body ?? text())
@@ -2251,6 +2252,24 @@ function UserMessage(props: {
           titleAlignment="center"
           borderColor={theme.borderActive}
         />
+      </Show>
+      {/* Not a prompt anyone typed and never queued behind one: it starts the next turn on the profile it names. */}
+      <Show when={continuation()}>
+        {(part) => (
+          <box id={props.message.id} visible={ctx.filter().compaction.shown} marginTop={1} paddingLeft={3}>
+            <text fg={theme.textMuted}>
+              auto-continue after compaction · {Locale.titlecase(props.message.agent)} ·{" "}
+              {Model.label(
+                ctx.providers(),
+                props.message.model.providerID,
+                props.message.model.modelID,
+                ctx.tui.model_label,
+              )}
+              {props.message.model.variant ? ` · ${props.message.model.variant}` : ""}
+            </text>
+            <text fg={theme.textMuted}>{part().text}</text>
+          </box>
+        )}
       </Show>
     </>
   )

@@ -114,6 +114,14 @@ export function userKind(parts: readonly Part[]): "prompts" | "notices" {
   return texts.length > 0 && texts.every((part) => part.type === "text" && part.ignored) ? "notices" : "prompts"
 }
 
+// The prompt opencode writes after an automatic compaction to resume the turn it interrupted. It is synthetic, so
+// it reads as no prompt and no notice; the transcript shows it with the compaction it follows.
+export function compactionContinue(parts: readonly Part[]) {
+  return parts.flatMap((part) =>
+    part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true ? [part] : [],
+  )[0]
+}
+
 export function finalAnswer(message: Message) {
   return message.role === "assistant" && !!message.finish && !["tool-calls", "unknown"].includes(message.finish)
 }
@@ -129,7 +137,8 @@ export function anyShown(
     const parts = partsOf(message.id)
     if (message.role === "user") {
       if (parts.some((part) => part.type === "text" && !part.synthetic) && selection[userKind(parts)].shown) return true
-      if (parts.some((part) => part.type === "compaction") && selection.compaction.shown) return true
+      if ((parts.some((part) => part.type === "compaction") || compactionContinue(parts)) && selection.compaction.shown)
+        return true
       continue
     }
     if (!message.time.completed) return true
