@@ -82,6 +82,8 @@ ACP client info, the session `version` field, and the CLI daemon registry
 
 ## Timeline
 
+- 2026-12-18 [Atomic native installer publication](../sessions/2026-12-18-native-install-atomic.md): the v1 and v2 wrappers replace the old `mv` and direct `cp` with a locked private stage, exclusive rollback link and atomic publication. Install paths and version-stamp generation stay unchanged.
+
 - 2026-11-10 [session record](../sessions/2026-11-10-v2-foundation.md), [ses_e3832b1b0ffe6q98OeUzhgqhjQ](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3832b1b0ffe6q98OeUzhgqhjQ): `--v2` builds the pinned checkout, stamps from stable v2 tags and `github/dev`, and installs only `opencode2` under isolated runtime paths. Shell tests and the desktop build pass; m4max's later build is coordinator-owned while offline.
 
 - 2026-10-06 [`ses_eeda1d251ffel81U5Y42j4kb33`](../sessions/fork-audit.md) -

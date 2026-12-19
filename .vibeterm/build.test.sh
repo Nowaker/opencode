@@ -21,6 +21,7 @@ printf 'original retry test\n' > "$RETRY_TEST"
 printf 'original v1 lock\n' > "$SOURCE/bun.lock"
 touch "$SOURCE/packages/opencode/script/build.ts"
 cp "$SCRIPT" "$SOURCE/.vibeterm/build.sh"
+if [ -f "$HERE/build-native-install.py" ]; then cp "$HERE/build-native-install.py" "$SOURCE/.vibeterm/"; fi
 if [ -f "$HERE/build-stage-scratch.py" ]; then cp "$HERE/build-stage-scratch.py" "$SOURCE/.vibeterm/"; fi
 git init -q "$SOURCE"
 git -C "$SOURCE" add -- .vibeterm bun.lock packages
@@ -78,7 +79,7 @@ if [[ "$PWD" == */packages/opencode ]]; then
       rm -rf dist
       artifact=dist/opencode-native/bin/opencode
       mkdir -p "$(dirname "$artifact")"
-      printf '#!/usr/bin/env bash\nprintf "fixture-v1\\n"\n' > "$artifact"
+      printf '#!/usr/bin/env bash\nprintf "%s\\n"\n' "${BUILD_TEST_NATIVE_PAYLOAD:-fixture-v1}" > "$artifact"
       ;;
     --target=darwin-arm64 | --target=linux-x64)
       [ "$(<test/session/retry.test.ts)" = 'patched retry test' ]
@@ -166,6 +167,16 @@ if [[ "$1" = */.bun.lock.before-build.* && -n "${BUILD_TEST_FAIL_NATIVE_RESTORE-
   printf 'fixture cp: native lockfile restore failed\n' >&2
   exit 47
 fi
+if [[ "$1" = */dist/opencode-native/bin/opencode && -n "${BUILD_TEST_NATIVE_COPY-}" ]]; then
+  exec 5>"$2"
+  dd if="$1" bs=1 count=8 status=none >&5
+  printf '%s\n' "$$" > "$BUILD_TEST_NATIVE_COPY/copy-pid"
+  case "$2" in /*) printf '%s\n' "$2" ;; *) printf '%s/%s\n' "$PWD" "$2" ;; esac > "$BUILD_TEST_NATIVE_COPY/copy-path"
+  printf 'partial\n' > "$BUILD_TEST_NATIVE_COPY/ready"
+  read -r -t 60 release < "$BUILD_TEST_NATIVE_COPY/release"
+  dd if="$1" bs=1 skip=8 status=none >&5
+  exit 0
+fi
 exec /bin/cp "$@"
 CP
 chmod +x "$ROOT/bin/cp"
@@ -176,7 +187,8 @@ cat > "$ROOT/bin/probe" <<'PROBE'
 set -euo pipefail
 [ "$#" = 3 ]
 [ "$1" = --binary ]
-[ "$2" = "$BUILD_TEST_EXPECTED_BINARY" ]
+[ ! "$2" -ef "$BUILD_TEST_EXPECTED_BINARY" ]
+cmp -s "$2" "$BUILD_TEST_EXPECTED_BINARY"
 [ -x "$2" ]
 [ "$3" = --text ]
 [ ! -f "$BUILD_TEST_PROBE_FAILURE" ] || exit 17
@@ -214,6 +226,7 @@ invoke() {
     OPENCODE_SRC="$SRC_OVERRIDE" OPENCODE_INSTALL="$INSTALL_OVERRIDE" \
     OPENCODE_VERSION="$VERSION_OVERRIDE" OPENCODE_RELEASE="$RELEASE_OVERRIDE" VIBETERM_V2_GUARD="$GUARD_OVERRIDE" \
     BUILD_TEST_FAIL_COPY_DIR="$FAIL_COPY_DIR" BUILD_TEST_INTERRUPT_COPY="$INTERRUPT_COPY" \
+    BUILD_TEST_NATIVE_COPY="${NATIVE_COPY-}" BUILD_TEST_NATIVE_PAYLOAD="${NATIVE_PAYLOAD-}" \
     BUILD_TEST_FAIL_NATIVE_RESTORE="$FAIL_NATIVE_RESTORE" BUILD_TEST_HOLD_DIR="$HOLD_DIR" \
     BUILD_TEST_RACE_DEST="$RACE_DEST" BUILD_TEST_PATCH_REPLACEMENT="$PATCH_REPLACEMENT" \
     BUILD_TEST_FAIL_INSTALL="$FAIL_INSTALL" BUILD_TEST_WRONG_TARGET="$WRONG_TARGET" BUILD_TEST_DROP_MARKER="$DROP_MARKER" \
@@ -1028,4 +1041,5 @@ equal "$(<"$SOURCE/bun.lock")" 'original v1 lock'
 equal "$(inode "$INSTALL_ROOT/opencode")" "$PREVIOUS_INODE"
 equal "$(digest "$INSTALL_ROOT/opencode")" "$PREVIOUS_DIGEST"
 printf 'PASS: failed frozen dependency install prevents staging and leaves source and native install untouched\n'
+source "$HERE/build-native-install.test.sh"
 printf 'BUILD SCRIPT TESTS PASSED\n'
