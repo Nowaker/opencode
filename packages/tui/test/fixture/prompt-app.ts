@@ -32,6 +32,7 @@ export async function wait(fn: () => boolean, timeout = 10_000) {
 
 export type PromptRig = {
   api: TuiPluginApi
+  renderer: Awaited<ReturnType<typeof createTestRenderer>>["renderer"]
   press(bytes: string): Promise<void>
   click(x: number, y: number): Promise<void>
   frame(): string
@@ -152,6 +153,7 @@ export async function withPrompt(
     if (api.prompt.read().input) await press("\x03")
     await body({
       api,
+      renderer: setup.renderer,
       press,
       async click(x, y) {
         await setup.mockMouse.click(x, y)
