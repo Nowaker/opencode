@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A delivered prompt runs on its own or the session's profile](./features/2026-12-19-delivered-prompt-profile.md)
 - [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)
 - [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
 - [Guarded unpause refuses an archived session](./features/2026-12-17-unpause-refuses-archived.md)
@@ -192,6 +193,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-19 delivered prompts ran on the last typed profile](./sessions/2026-12-19-delivered-prompt-profile.md) - `projectTurnHistory` projected every Vibeterm delivery onto the newest typed prompt's profile; `76fe8179d4` runs a delivery on its explicit profile and plain deliveries, derived notices and pending automatic compactions on the session row. `aff13c832e` runs a non-GPT prompt to Hephaestus as Sisyphus; `0f755efb2f` lets Sol at medium and high take the reverse swap to Sisyphus. vt-885 on mini, hania-arch and m4max.
 - [2026-12-18 repeated drag-copy above Todo](./sessions/2026-12-18-sidebar-repeat-copy.md) - a small sideways move from the blank sidebar row no longer steals the next drag. The m2pro PTY reproduced alternating copies on vt-878 and verified four consecutive copies from candidate source.
 - [2026-12-18 instance boots and BEGIN waits blocked m4max's event loop on the write lock](./sessions/2026-12-18-write-on-read.md) - every instance boot's `Project.fromDirectory` adopted global sessions with an UPDATE that read the directory's 13k rows under the write lock (13-17 s holds); `3378564fb9` lists them by index first. `e3dd449ef6` stops a retried BEGIN waiting out busy_timeout on the thread (blocks of 4-26 s). `9c6fe1d903` narrows a block's blame window; vt-875 on the mini. Follow-up `7d9d696ef8`: on vt-876/878 the status poll's reads were small, but a statement was blamed for blocks it filled under a fifth of; it is now blamed only for a block it mostly filled; vt-881 on the mini.
 - [2026-12-18 per-plugin SDK clients made Vibeterm refuse every question answer](./sessions/2026-12-18-shared-plugin-client.md) - `b3eddebf90` gave each plugin its own `createOpencodeClient`, so OMO's continuation-consumer registration (keyed by client) was never found by Vibeterm's question admission and every answer to a session tab failed; `bed8cd9b85` restores one client per instance and drops the caller tag; vt-870 on the-destroyer-sawyer.
