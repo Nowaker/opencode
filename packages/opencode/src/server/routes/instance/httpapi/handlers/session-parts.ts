@@ -6,6 +6,7 @@ import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "@/session/message-v2"
 import type { MessageID, PartID, SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
+import { SessionTurnRoute } from "@/session/turn-route"
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
@@ -44,12 +45,13 @@ export const makePartHandlers = Effect.gen(function* () {
         yield* MessageHistoryState.assertWritable({ id: messageOwner.id, metadata: messageOwner.metadata ?? undefined })
       }
       const part = row ? yield* session.getPart(params) : undefined
-      if (AutoSwitchAdmission.ownsPart(part) || ApprovedActionReceiptPart.ownsPart(part)) {
+      if (AutoSwitchAdmission.ownsPart(part) || ApprovedActionReceiptPart.ownsPart(part) || SessionTurnRoute.ownsPart(part)) {
         return yield* new HttpApiError.BadRequest({})
       }
-      if (!row) {
+      if (!row || part?.type === "compaction") {
         const siblings = yield* MessageV2.parts(params.messageID).pipe(Effect.provideService(Database.Service, database))
-        if (siblings.some(ApprovedActionReceiptPart.ownsPart)) return yield* new HttpApiError.BadRequest({})
+        if (siblings.some((sibling) => ApprovedActionReceiptPart.ownsPart(sibling) || SessionTurnRoute.ownsPart(sibling)))
+          return yield* new HttpApiError.BadRequest({})
       }
       return yield* write(part)
     })).pipe(Effect.catchTag("SqlError", Effect.die))).pipe(
@@ -74,7 +76,7 @@ export const makePartHandlers = Effect.gen(function* () {
     return yield* edit<typeof SessionV1.Part.Type>(params, (part) => {
       if (payload.id !== params.partID || payload.messageID !== params.messageID ||
           payload.sessionID !== params.sessionID || AutoSwitchAdmission.ownsPart(payload) ||
-          ApprovedActionReceiptPart.ownsPart(payload)) {
+          ApprovedActionReceiptPart.ownsPart(payload) || SessionTurnRoute.ownsPart(payload)) {
         return Effect.fail(new HttpApiError.BadRequest({}))
       }
       const owner = part?.type === "compaction" ? part.continuation_message_id : undefined

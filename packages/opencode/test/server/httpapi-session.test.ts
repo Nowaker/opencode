@@ -1958,6 +1958,35 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
+    "rejects ordinary part creation, patch and deletion of turn-route markers",
+    () => Effect.gen(function* () {
+      const test = yield* TestInstance
+      const headers = { "x-opencode-directory": test.directory, "content-type": "application/json" }
+      const chat = yield* createSession({ title: "turn-route authority" })
+      const sessions = yield* Session.Service
+      for (const metadata of [
+        { turnRouteCompaction: { sessionID: chat.id, anchorID: MessageID.ascending(), state: "prepared" } },
+        { turnRouteRetired: true },
+      ]) {
+        const message = yield* createTextMessage(chat.id, "ordinary text")
+        const params = { sessionID: chat.id, messageID: message.info.id, partID: message.part.id }
+        const url = pathFor(SessionPaths.updatePart, params)
+        const forged = { ...message.part, ignored: true, synthetic: true, metadata }
+        const newPartID = PartID.ascending()
+        const forgedUrl = pathFor(SessionPaths.updatePart, { ...params, partID: newPartID })
+        const add = yield* request(forgedUrl, { method: "PATCH", headers, body: JSON.stringify({ ...forged, id: newPartID }) })
+        const replace = yield* request(url, { method: "PATCH", headers, body: JSON.stringify(forged) })
+        yield* sessions.updatePart(forged)
+        const overwrite = yield* request(url, { method: "PATCH", headers, body: JSON.stringify(message.part) })
+        const remove = yield* request(url, { method: "DELETE", headers })
+        expect([add.status, replace.status, overwrite.status, remove.status]).toEqual([400, 400, 400, 400])
+        expect(yield* sessions.getPart(params)).toMatchObject({ metadata })
+      }
+    }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
     "serves remaining non-LLM session mutation routes",
     () =>
       Effect.gen(function* () {
