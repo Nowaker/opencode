@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `write-on-read` (worktree off `dev-nowaker` at `54d32dca36`)
 - Upstream base: `006d837c50` (upstream `v1`, `v1.19.5`)
-- Source result commit(s): `3378564fb9`, `e3dd449ef6`, `9c6fe1d903`
+- Source result commit(s): `3378564fb9`, `e3dd449ef6`, `9c6fe1d903`, `7d9d696ef8`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -67,3 +67,17 @@ Coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`, following Damian's "let's make it 
 - Holders that keep the lock long remain: `SessionPrompt.run`/`prompt` transactions of 5-11 s, some stalled by opencode-tools plugin code running synchronously while they hold it. This fix stops the waiters from blocking their event loops; it does not shorten those holds.
 - Statements outside a retried transaction (autocommit writes, nested savepoints) still wait out busy_timeout on the thread.
 - `Worktree.remove` test timeout on the mini is pre-existing and not investigated.
+
+## Follow-up: statement blame share
+
+Coordinator `ses_d797831efffeXjbIxgnRvQ39Nn` asked to re-measure `GET /session/status` (`select session`, `select pragma_data_version`) and `update session < GET /session/:ses` on vt-876 and fix only what remained.
+
+- Measured on m4max, read-only: busy logs of the 103 opencode processes whose first span is after 2026-12-19T00:52Z (vt-876 and vt-878 by user agent), 271 minutes.
+- `update session` under `GET /session/:ses` or `GET /agent`: 0 blocks (the boot adoption fixed in `3378564fb9`).
+- Pause read under `GET /session/status`: 280 runs of 100 ms or more, 80 s in total, p50 142 ms (before `3db07e471e`: 4,523 runs, 1,360 s in 7 h). 9 blocks were blamed on it (13.2 s), but it ran for only 2.2 s of them.
+- `data_version` probe: 32 runs of 100 ms or more, 13.4 s in total, longest 2.5 s; 1 block (1.5 s). A live 60 s loop on m4max measured it at p99 13 ms, so a slow probe is a wait (read-transaction start or a starved thread under load 15-80), not work.
+- Boot global-session lookup under `GET /agent`: 7 runs of 100 ms or more, 8.5 s, longest 2.3 s, all on a process's first request.
+- The blame, not the work, was what remained: 271 of 310 statement-blamed blocks had the statement run for under a fifth of the block (749.8 s of blocks, 100.8 s of statement time). `7d9d696ef8` blames a statement only for a block it filled at least half of; otherwise the sampled stacks name the block and the statement follows as `· also <chain> for N ms`.
+- `test/busy/blocked.test.ts` `does not blame a short slow statement for a block that other code mostly held`: fails on the old blame with `sqlite.query with n · 1 rows 0.0 MB < http.request GET /session/status · omo`; passes 3 of 3 runs with the fix (busy suite 12/12). `bun typecheck` in `packages/opencode` clean.
+- Built from the `status-block` worktree at `7d9d696ef8`, installed on the mini as `1.19.5-vt-881-006d837c50`: guard gate passed, retry cap present, `smoke.sh` OK. Not installed on m4max.
+- Largest blockers in the same logs, not addressed here: a dynamic `importModule` in `load@chunk-*.js` (231 s, 42 blocks), a `bun:sqlite` `iterate` (85 s, 2 blocks), opencode-tools reads through its write-hold `observe@index.ts` (`read@listing-v1.ts` 54 s, `writeRetiredSessions@retired-write.ts` 51 s), and 1,566 slow `select part` statements under `plugin.hook tool.definition` (251 s of statement time).
