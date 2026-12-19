@@ -3,7 +3,7 @@ import { createEffect, onCleanup, untrack } from "solid-js"
 import type { FindLeaf } from "./find-corpus"
 import { findLeafID } from "./find-corpus"
 import { prepareFindBody, type FindPrepareOptions } from "./find-prepare"
-import { assistantBodySources, userBodySource, type FindBodySource } from "./find-projection"
+import { assistantBodySources, userBodySources, type FindBodySource } from "./find-projection"
 import { toolOutputRowID } from "./transcript-disclosure"
 import type { ToolBodySource } from "./find-tool-body"
 
@@ -58,8 +58,7 @@ export function chatBodySources(message: FindMessageBody, localizeUser: (message
       ? tool(part).map((body) => ({ ...body, ordinal: [index, body.ordinal], mode: "literal" })) : [])
     return [...bodies, ...tools].sort((a, b) => a.ordinal[0] - b.ordinal[0] || a.ordinal[1] - b.ordinal[1])
   }
-  const body = userBodySource(message.info, message.parts, localizeUser(message.info, message.parts))
-  return body ? [body] : []
+  return userBodySources(message.info, message.parts, localizeUser(message.info, message.parts))
 }
 
 type Options = {

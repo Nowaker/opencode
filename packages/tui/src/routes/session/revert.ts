@@ -6,6 +6,7 @@ import type { PromptInfo } from "../../component/prompt/history"
 import { stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
+import { AutomaticInput } from "./automatic-input"
 import { produce, unwrap } from "solid-js/store"
 
 type Sync = ReturnType<typeof useSync>
@@ -30,16 +31,15 @@ export function revertChoices(filesByDefault: boolean) {
   return filesByDefault ? [files, messages] : [messages, files]
 }
 
-/** What the user wrote in a message, as a prompt the composer can take back. */
-export function messagePrompt(parts: Part[]) {
-  return parts.reduce(
-    (agg, part) => {
-      if (part.type === "text" && !part.synthetic) agg.input += part.text
-      if (part.type === "file") agg.parts.push(stripPromptPartIDs(part))
-      return agg
-    },
-    { input: "", parts: [] as PromptInfo["parts"] },
-  )
+/**
+ * A message as a prompt the composer can take back: what the user wrote and the files, or, when nobody typed
+ * anything, the automatic input exactly as the model read it.
+ */
+export function messagePrompt(parts: readonly Part[]) {
+  return {
+    input: AutomaticInput.messageText(parts),
+    parts: parts.flatMap((part) => (part.type === "file" ? [stripPromptPartIDs(part)] : [])) as PromptInfo["parts"],
+  }
 }
 
 /**

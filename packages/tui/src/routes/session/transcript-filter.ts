@@ -5,6 +5,7 @@ import type { TuiConfig } from "../../config"
 import { bashFileAction } from "../../util/file-output"
 import { promptKind, proseKind, questionAnswers, toolOutput, userKind } from "./transcript-classifier"
 export { activeReasoning, importantTool, promptKind, proseKind, questionAnswers, toolOutput, userKind } from "./transcript-classifier"
+import { AutomaticInput } from "./automatic-input"
 
 // What the session transcript shows, one entry kind per row of the transcript filter dialog, most
 // important first. Ticked shows. Two kinds have a second level used while they are unticked:
@@ -111,12 +112,9 @@ function fileAction(part: ToolPart): FileAction | undefined {
   if (action === "search") return "searches"
 }
 
-// The prompt opencode writes after an automatic compaction to resume the turn it interrupted. It is synthetic, so
-// it reads as no prompt and no notice; the transcript shows it with the compaction it follows.
-export function compactionContinue(parts: readonly Part[]) {
-  return parts.flatMap((part) =>
-    part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true ? [part] : [],
-  )[0]
+// Whether a user message draws any text: something typed, or automatic input the model reads.
+function showsText(parts: readonly Part[]) {
+  return parts.some((part) => (part.type === "text" && !part.synthetic) || AutomaticInput.isAutomatic(part))
 }
 
 export function finalAnswer(message: Message) {
@@ -133,9 +131,8 @@ export function anyShown(
     const message = messages[index]
     const parts = partsOf(message.id)
     if (message.role === "user") {
-      if (parts.some((part) => part.type === "text" && !part.synthetic) && selection[userKind(parts)].shown) return true
-      if ((parts.some((part) => part.type === "compaction") || compactionContinue(parts)) && selection.compaction.shown)
-        return true
+      if (showsText(parts) && selection[userKind(parts)].shown) return true
+      if (parts.some((part) => part.type === "compaction") && selection.compaction.shown) return true
       continue
     }
     if (!message.time.completed) return true
@@ -166,7 +163,7 @@ export function count(messages: readonly Message[], partsOf: (messageID: string)
   for (const message of messages) {
     const parts = partsOf(message.id)
     if (message.role === "user") {
-      if (parts.some((part) => part.type === "text" && !part.synthetic)) {
+      if (showsText(parts)) {
         const kind = promptKind(parts, message)
         kinds[kind]++
         if (kind === "machine_prompts" && userKind(parts) === "notices") kinds.notices++

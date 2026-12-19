@@ -3,6 +3,7 @@ import type { AssistantMessage, Part, TextPart, UserMessage } from "@opencode-ai
 import { reasoningSummary } from "../../context/thinking"
 import { errorMessage } from "../../util/error"
 import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
+import { AutomaticInput } from "./automatic-input"
 import { queuedPromptBody } from "./prompt-delivery"
 import { userKind } from "./transcript-filter"
 
@@ -20,28 +21,32 @@ export type FindBodySource = BodySource & {
   readonly text: string
 }
 
-export function userBodySource(
+export function userBodyKey(messageID: string, index: number) {
+  return index === 0 ? `${messageID}:body` : `${messageID}:body.${index}`
+}
+
+/** What the user typed, one source per section the transcript draws; automatic input splits the typed text around it. */
+export function userBodySources(
   message: Pick<UserMessage, "id" | "time">,
   parts: readonly Part[],
   localize: boolean,
-): FindBodySource | undefined {
-  const texts = parts.filter((part): part is TextPart => part.type === "text" && !part.synthetic)
-  const first = texts[0]
-  if (!first) return
+): FindBodySource[] {
+  const first = parts.find((part): part is TextPart => part.type === "text" && !part.synthetic)
+  if (!first) return []
   const head = splitVibetermHead(first.text)
   const body = head ? (queuedPromptBody(first.text, head) ?? head.body) : first.text
   // An incomplete delivery envelope has no reliably separable body.
-  if (body.startsWith("[vibeterm_metadata]")) return
-  const text = [body, ...texts.slice(1).map((part) => part.text)].filter(Boolean).join("\n\n")
-  if (!text) return
-  return {
-    kind: userKind(parts) === "notices" ? "notice" : "prompt",
-    key: `${message.id}:body`,
-    ordinal: [0, 0],
-    mode: "literal",
-    text,
-    ...(localize ? { createdAt: message.time.created } : {}),
-  }
+  if (body.startsWith("[vibeterm_metadata]")) return []
+  return AutomaticInput.segments(parts, body)
+    .filter((segment) => !segment.automatic)
+    .map((segment, index) => ({
+      kind: userKind(parts) === "notices" ? "notice" : "prompt",
+      key: userBodyKey(message.id, index),
+      ordinal: [index, 0],
+      mode: "literal",
+      text: segment.text,
+      ...(localize ? { createdAt: message.time.created } : {}),
+    }))
 }
 
 export function assistantBodySources(

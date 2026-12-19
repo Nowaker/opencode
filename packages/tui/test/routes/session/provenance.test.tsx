@@ -83,6 +83,7 @@ test("vibetermHead splits the compact fields from the body and reads the stored 
   expect(vibetermHead([textPart("prt_a", compact, record())])).toEqual({
     id: "prt_a",
     head: "[vibeterm_metadata]\ncall: vibeterm_prompt_session\n[/vibeterm_metadata]",
+    lead: "body",
     fields: "call: vibeterm_prompt_session",
     body: "body",
     full: {
@@ -330,6 +331,7 @@ test("a prompt queued through vibeterm-api shows no fields until opened, bound t
       expect(head).toEqual({
         id: "prt_q",
         head: queueBlock(),
+        lead: body,
         fields: "",
         body,
         full: { head: queueBlock(), fields, count: 3, body: undefined },

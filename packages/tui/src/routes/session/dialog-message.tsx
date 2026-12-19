@@ -6,6 +6,7 @@ import { useLocal } from "../../context/local"
 import { useRoute } from "../../context/route"
 import { useClipboard } from "../../context/clipboard"
 import type { PromptInfo } from "../../component/prompt/history"
+import { AutomaticInput } from "./automatic-input"
 import { useToast } from "../../ui/toast"
 import { TuiConfig, useTuiConfig } from "../../config"
 import { errorMessage } from "../../util/error"
@@ -117,10 +118,7 @@ export function DialogMessage(props: {
     if (part.state.status === "completed") return part.state.output
     if (part.state.status === "error") return part.state.error
   }
-  const text = () =>
-    (sync.data.part[props.messageID] ?? []).flatMap((part) =>
-      part.type === "text" && !part.synthetic ? [part.text] : [],
-    ).join("")
+  const text = () => AutomaticInput.messageText(sync.data.part[props.messageID] ?? [])
 
   const unqueueOption = {
     title: "Unqueue",
@@ -208,6 +206,24 @@ export function DialogMessage(props: {
     ]
   }
 
+  // Opens or closes every long automatic text in the message, for those who reach it from the keyboard.
+  const automaticOptions = () => {
+    const ids = AutomaticInput.collapsible(parts())
+    if (ids.length === 0) return []
+    const open = ids.every(AutomaticInput.expanded)
+    return [
+      {
+        title: open ? "Collapse automatic input" : "Expand automatic input",
+        value: "message.automatic.toggle",
+        description: "text opencode wrote into this message",
+        onSelect: (dialog: DialogContext) => {
+          AutomaticInput.setExpanded(ids, !open)
+          dialog.clear()
+        },
+      },
+    ]
+  }
+
   return (
     <DialogSelect
       title="Message Actions"
@@ -227,7 +243,7 @@ export function DialogMessage(props: {
               },
             ]
           : []),
-        ...(message()?.role === "user" || text().trim()
+        ...(text().trim()
           ? [
               {
                 title: "Copy",
@@ -240,6 +256,7 @@ export function DialogMessage(props: {
               },
             ]
           : []),
+        ...automaticOptions(),
         ...provenanceOptions(),
         {
           title: "Fork",
@@ -250,19 +267,7 @@ export function DialogMessage(props: {
               sessionID: props.sessionID,
               messageID: props.messageID,
             })
-            const msg = message()
-            const prompt = msg?.role === "user"
-              ? sync.data.part[msg.id].reduce(
-                  (agg, part) => {
-                    if (part.type === "text") {
-                      if (!part.synthetic) agg.input += part.text
-                    }
-                    if (part.type === "file") agg.parts.push(part)
-                    return agg
-                  },
-                  { input: "", parts: [] as PromptInfo["parts"] },
-                )
-              : undefined
+            const prompt = message()?.role === "user" ? messagePrompt(parts()) : undefined
             route.navigate({
               sessionID: result.data!.id,
               type: "session",

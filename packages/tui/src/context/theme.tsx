@@ -300,6 +300,11 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
       toolSyntax,
       /** The Vibeterm section's bar: tui.json `vibeterm_color`, Vibeterm's brand color by default. */
       vibeterm,
+      /**
+       * Input opencode wrote into a user message for the model: a quiet slate apart from the agent colors (the
+       * theme's accents), OMO's agent colors and Vibeterm's magenta.
+       */
+      automatic: () => values().diffContext,
       mode: () => store.mode,
       locked: () => store.lock !== undefined,
       lock: () => pin(store.mode),

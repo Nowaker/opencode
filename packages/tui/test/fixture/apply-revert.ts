@@ -76,6 +76,8 @@ export type Rig = ReturnType<typeof createRig>
 export async function withApp(
   options: {
     width: number
+    /** Rows of the terminal; 40 unless a scenario needs more on screen at once. */
+    height?: number
     reverted?: boolean
     mode?: "dark" | "light"
     turns?: boolean
@@ -101,7 +103,7 @@ export async function withApp(
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
-  const setup = await createTestRenderer({ width: options.width, height: 40, useThread: false })
+  const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({
     ...core,
@@ -348,6 +350,16 @@ function createRig(input: {
       const gate = Promise.withResolvers<Response>()
       input.gates.set(path, [...(input.gates.get(path) ?? []), gate])
       return gate
+    },
+    /** The foreground of one cell as 0-255 RGB, to tell which color a bar or label is drawn in. */
+    cellColor(x: number, y: number) {
+      const line = input.setup.captureSpans().lines[y]
+      let column = 0
+      for (const span of line?.spans ?? []) {
+        if (column + span.width > x) return [span.fg.r, span.fg.g, span.fg.b].map((value) => Math.round(value * 255))
+        column += span.width
+      }
+      throw new Error(`no cell at ${x},${y}:\n${frame()}`)
     },
     // `row` picks the line by another text on it, for a label that shows on more than one line.
     async click(label: string, row?: string) {

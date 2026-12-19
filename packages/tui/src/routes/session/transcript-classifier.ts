@@ -1,16 +1,25 @@
 import type { Message, Part, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { humanDeliveryKind, isAutomatedVtCall } from "../../util/content-class/deliveries"
+import { AutomaticInput } from "./automatic-input"
 import { readPartProvenance } from "../../util/vibeterm-provenance"
 
-export function userKind(parts: readonly Part[]): "prompts" | "notices" {
+// A user message is a notice when every text it shows is marked for the reader only, as Vibeterm's user_message is; it
+// belongs with the compaction when only the automatic continuation after one wrote it; otherwise it is a prompt,
+// whether a person typed it or opencode wrote it.
+export function userKind(parts: readonly Part[]): "prompts" | "notices" | "compaction" {
   const texts = parts.filter((part) => part.type === "text" && !part.synthetic)
-  return texts.length > 0 && texts.every((part) => part.type === "text" && part.ignored) ? "notices" : "prompts"
+  if (texts.length === 0) return AutomaticInput.continuesCompaction(parts) ? "compaction" : "prompts"
+  return texts.every((part) => part.type === "text" && part.ignored) ? "notices" : "prompts"
 }
 
 export type PromptKind = ReturnType<typeof userKind> | "forwarded_prompts" | "machine_prompts" | "question_answers"
 
 export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "promptOrigin">): PromptKind {
-  const notice = userKind(parts) === "notices"
+  const user = userKind(parts)
+  if (user === "compaction") return user
+  if (!parts.some((part) => (part.type === "text" && !part.synthetic) || part.type === "file") && parts.some(AutomaticInput.isAutomatic))
+    return "machine_prompts"
+  const notice = user === "notices"
   const first = parts.find((part) => part.type === "text" && !part.synthetic && (notice || !part.ignored))
   const entries = first?.type === "text" ? readPartProvenance(first)?.entries : undefined
   const origin = entries?.find((entry) => entry.key === "call" && entry.value.kind === "scalar") ??
