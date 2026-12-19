@@ -201,7 +201,7 @@ it.instance("archive and unarchive do not retry the retired bound input when a f
   }),
 )
 
-for (const state of ["continue", "stop", "prepared", "unfinished summary"] as const) {
+for (const state of ["continue", "stop", "prepared", "unfinished summary", "unfinished continuation"] as const) {
 it.instance(`native fork copies only finalized historical compaction checkpoints (${state})`, () =>
   Effect.gen(function* () {
     const { sessions, sessionID, binding } = yield* setup()
@@ -221,7 +221,7 @@ it.instance(`native fork copies only finalized historical compaction checkpoints
     yield* sessions.updatePart({
       id: PartID.ascending(), messageID: markerID, sessionID, type: "text", text: "checkpoint",
       ignored: true, synthetic: true,
-      metadata: { turnRouteCompaction: { sessionID, anchorID, tailID, state: state === "unfinished summary" ? "continue" : state } },
+      metadata: { turnRouteCompaction: { sessionID, anchorID, tailID, state: state.startsWith("unfinished") ? "continue" : state } },
     })
     yield* sessions.updateMessage({
       id: summaryID, sessionID, role: "assistant", parentID: markerID, agent: "compaction", mode: "compaction",
@@ -230,20 +230,29 @@ it.instance(`native fork copies only finalized historical compaction checkpoints
       time: state === "unfinished summary" ? time : { ...time, completed: time.created }, summary: true, finish: "end_turn",
     })
     yield* sessions.updatePart({ id: PartID.ascending(), messageID: summaryID, sessionID, type: "text", text: "summary" })
+    if (state === "continue") {
+      const id = MessageID.ascending()
+      yield* sessions.updateMessage({
+        id, sessionID, role: "assistant", parentID: anchorID, agent: "build", mode: "build",
+        ...model, path: { cwd: directory, root: directory }, cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { ...time, completed: time.created }, finish: "stop",
+      })
+    }
 
     const child = yield* sessions.fork({ sessionID })
 
     const rows = yield* sessions.messages({ sessionID: child.id })
     const [anchor, tail, marker] = rows.map((row) => row.info.id)
-    expect(rows).toHaveLength(4)
+    expect(rows).toHaveLength(state === "continue" ? 5 : 4)
     expect(rows.every((row) => row.info.sessionID === child.id)).toBe(true)
     expect(rows.some((row) => [anchorID, tailID, markerID, summaryID].includes(row.info.id))).toBe(false)
     expect((yield* sessions.get(child.id)).metadata?.turnRoute).toBeUndefined()
-    if (state === "prepared" || state === "unfinished summary") {
+    if (state === "unfinished summary") {
       expect(rows[2].parts.some((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)).toBe(false)
     } else {
       expect(SessionTurnRoute.compaction(rows[2].parts)).toMatchObject({
-        sessionID: child.id, anchorID: anchor, tailID: tail, state, part: { messageID: marker },
+        sessionID: child.id, anchorID: anchor, tailID: tail, state: state === "continue" ? "continue" : "stop", part: { messageID: marker },
       })
     }
     expect(rows[2].parts.find((part) => part.type === "compaction")).toMatchObject({

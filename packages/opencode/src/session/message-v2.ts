@@ -1043,13 +1043,18 @@ export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: Ses
 
 function compactionCut() {
   const completed = new Set<MessageID>()
+  const retired = new Set<MessageID>()
   let retain: Set<MessageID> | undefined
   return (msg: WithParts) => {
+    const anchor = retiredTurnAnchor(msg)
+    if (anchor) retired.add(anchor)
     if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error)
       completed.add(msg.info.parentID)
     if (msg.info.role === "user" && completed.has(msg.info.id)) {
       const part = ownedCompactionPart(msg.parts) ?? msg.parts.find((item) => item.type === "compaction")
       const bound = SessionTurnRoute.compaction(msg.parts)
+      // A summary removed from projection cannot also serve as the cut for unrelated history.
+      if (bound && retired.has(bound.anchorID)) return false
       if (part && !retain) retain = new Set(part.tail_start_id ? [part.tail_start_id] : [])
       if (bound && retain) {
         // A queued row can precede the tool results of the turn it waited behind. Read its older anchor as
@@ -1065,11 +1070,9 @@ function compactionCut() {
 
 function orderCompacted(result: WithParts[]) {
   result.reverse()
-  const retired = new Set(result.flatMap(({ info, parts }) => info.role === "assistant" &&
-    AbortedError.isInstance(info.error) && parts.some((part) => part.type === "text" && part.ignored && part.synthetic &&
-      part.metadata?.turnRouteRetired === true) ? [info.parentID] : []))
-  const summaries = result.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)
-  let projected = result
+  const retired = new Set(result.flatMap((msg) => retiredTurnAnchor(msg) ?? []))
+  let projected = hideRetiredTurns(result, retired)
+  const summaries = projected.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)
   for (const summary of summaries) {
     if (summary.info.role !== "assistant") continue
     const { parentID } = summary.info
@@ -1079,7 +1082,7 @@ function orderCompacted(result: WithParts[]) {
     const summaryIndex = projected.findIndex((msg) => msg.info.id === summary.info.id)
     if (summaryIndex < 0) continue
     projected = orderBoundCompaction(projected, summaryIndex, marker, control)
-    if (summary === summaries.at(-1)) return hideRetiredTurns(projected, retired)
+    if (summary === summaries.at(-1)) return projected
   }
   const compactionIndex = projected.findLastIndex(
     (msg) => msg.info.role === "user" && compactionTail(msg.parts) !== undefined,
@@ -1097,13 +1100,19 @@ function orderCompacted(result: WithParts[]) {
     : -1
   const tailIndex = tail ? projected.findIndex((msg) => msg.info.id === tail) : -1
   if (tailIndex >= 0 && tailIndex < compactionIndex && retainedSummaryIndex > compactionIndex) {
-    return hideRetiredTurns([
+    return [
       ...projected.slice(compactionIndex, retainedSummaryIndex + 1),
       ...projected.slice(tailIndex, compactionIndex),
       ...projected.slice(retainedSummaryIndex + 1),
-    ], retired)
+    ]
   }
-  return hideRetiredTurns(projected, retired)
+  return projected
+}
+
+function retiredTurnAnchor({ info, parts }: WithParts) {
+  if (info.role === "assistant" && info.time.completed !== undefined && info.finish === "error" &&
+    AbortedError.isInstance(info.error) && parts.some((part) => part.type === "text" && part.ignored && part.synthetic &&
+      part.metadata?.turnRouteRetired === true)) return info.parentID
 }
 
 function hideRetiredTurns(history: WithParts[], retired: ReadonlySet<MessageID>) {

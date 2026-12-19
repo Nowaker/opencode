@@ -990,9 +990,13 @@ const layer: Layer.Layer<
       const target = input.messageID ? msgs.findIndex((msg) => msg.info.id === input.messageID) : msgs.length
       const settledAt = Date.now()
       const copied = msgs.slice(0, target < 0 ? msgs.length : target)
-      const complete = new Set(copied.flatMap(({ info }) =>
-        info.role === "assistant" && info.summary && info.finish && info.time.completed !== undefined && !info.error ? [info.parentID] : [],
-      ))
+      const summaries = new Map<MessageID, number>()
+      const completedTurns = new Map<MessageID, number>()
+      for (const [index, { info }] of copied.entries()) {
+        if (info.role !== "assistant" || !info.finish || info.time.completed === undefined || info.error) continue
+        if (info.summary) summaries.set(info.parentID, index)
+        else if (info.finish !== "tool-calls" && info.finish !== "unknown") completedTurns.set(info.parentID, index)
+      }
       const context =
         input.history === "context" ? new Set(MessageV2.filterCompacted([...copied].reverse()).map((msg) => msg.info.id)) : undefined
 
@@ -1030,12 +1034,14 @@ const layer: Layer.Layer<
             if (p.continuation_message_id) p.continuation_message_id = idMap.get(p.continuation_message_id)
           }
           if (p.type === "text" && p.metadata?.turnRouteCompaction !== undefined) {
-            if (checkpoint?.part.id !== part.id || checkpoint.state === "prepared" || !complete.has(msg.info.id)) continue
+            const summary = summaries.get(msg.info.id)
+            if (checkpoint?.part.id !== part.id || summary === undefined) continue
             const anchorID = idMap.get(checkpoint.anchorID)
             if (!anchorID) continue
             const tailID = checkpoint.tailID && idMap.get(checkpoint.tailID)
             p.metadata = { ...p.metadata, turnRouteCompaction: {
-              sessionID: session.id, anchorID, ...(tailID && { tailID }), state: checkpoint.state,
+              sessionID: session.id, anchorID, ...(tailID && { tailID }),
+              state: checkpoint.state === "continue" && (completedTurns.get(checkpoint.anchorID) ?? -1) > summary ? "continue" : "stop",
             } }
           }
           if (p.type === "step-finish") {
