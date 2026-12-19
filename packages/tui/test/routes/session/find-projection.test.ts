@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { ReasoningPart, TextPart } from "@opencode-ai/sdk/v2"
-import { assistantBodySources, userBodySource } from "../../../src/routes/session/find-projection"
+import { assistantBodySources, userBodySources } from "../../../src/routes/session/find-projection"
 import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../../src/util/user-markdown"
 
 const message = { id: "message", time: { created: 123 } }
@@ -16,17 +16,28 @@ function reason(id: string, text: string): ReasoningPart {
 
 test("joins committed prompt parts but not queue metadata, provenance or synthetic parts", () => {
   const queued = "[vibeterm_metadata]\ncall: vibeterm_api_queue_prompt\ndelivery_id: hidden\n[/vibeterm_metadata]\n\n---\n\n\n---\n original "
-  expect(userBodySource(message, [
+  expect(userBodySources(message, [
     { ...text("one", queued), metadata: { fullText: "revoked version" } },
-    { ...text("synthetic", "private draft"), synthetic: true },
+    { ...text("empty", " "), synthetic: true },
     text("two", "**literal**"),
-  ], false)).toEqual({
+  ], false)).toEqual([{
     kind: "prompt", key: "message:body", ordinal: [0, 0], mode: "literal", text: "\n---\n original \n\n**literal**",
-  })
-  expect(userBodySource(message, [text("one", "[vibeterm_metadata]\nunfinished")], false)).toBeUndefined()
-  expect(userBodySource(message, [{ ...text("notice", "  notice  "), ignored: true }], true)).toMatchObject({
+  }])
+  expect(userBodySources(message, [text("one", "[vibeterm_metadata]\nunfinished")], false)).toEqual([])
+  expect(userBodySources(message, [{ ...text("notice", "  notice  "), ignored: true }], true)).toMatchObject([{
     kind: "notice", text: "  notice  ", createdAt: 123,
-  })
+  }])
+})
+
+test("indexes typed text on each side of automatic input as the sections it is drawn in", () => {
+  expect(userBodySources(message, [
+    text("one", "before"),
+    { ...text("auto", "file contents"), synthetic: true },
+    text("two", "after"),
+  ], false).map((body) => [body.key, body.ordinal, body.text])).toEqual([
+    ["message:body", [0, 0], "before"],
+    ["message:body.1", [1, 0], "after"],
+  ])
 })
 
 test("keeps reasoning title, body, speech and turn error in render order without exposing redactions", () => {

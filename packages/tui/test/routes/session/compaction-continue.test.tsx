@@ -19,7 +19,7 @@ function part(rig: Rig, part: Part) {
   rig.emit({ id: `evt_${part.id}`, type: "message.part.updated", properties: { sessionID, part, time: created } })
 }
 
-test("the continuation after an automatic compaction shows its profile and text, never as QUEUED", async () => {
+test("the continuation after an automatic compaction shows its profile and text under the divider, never as QUEUED", async () => {
   await withApp({ width: 160 }, async (rig) => {
     await rig.ready("second answer")
     rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
@@ -62,8 +62,13 @@ test("the continuation after an automatic compaction shows its profile and text,
 
     await rig.until("the continuation line", () => rig.frame().includes("Continue if you have next steps"))
     const frame = rig.frame()
-    expect(frame).toContain("auto-continue after compaction · Hephaestus · Model · high")
+    expect(frame).toContain("automatic · after compaction · Hephaestus · Model · high")
     expect(frame).not.toContain("QUEUED")
-    expect(frame).not.toContain("plugin note")
+    const lines = frame.split("\n")
+    expect(lines.findIndex((line) => line.includes("Compaction ─"))).toBeLessThan(
+      lines.findIndex((line) => line.includes("automatic · after compaction")),
+    )
+    // Any other text opencode wrote for the model shows as automatic input too.
+    expect(frame).toContain("plugin note")
   })
 })

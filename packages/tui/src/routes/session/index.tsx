@@ -71,7 +71,8 @@ import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem } from "../../component/todo-item"
 import { DialogMessage } from "./dialog-message"
-import { applyRevertSession, revertSession, unrevertSession } from "./revert"
+import { applyRevertSession, messagePrompt, revertSession, unrevertSession } from "./revert"
+import { AutomaticInput } from "./automatic-input"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import type { PromptInfo } from "../../component/prompt/history"
 import { DialogConfirm } from "../../ui/dialog-confirm"
@@ -194,7 +195,7 @@ import { useSessionFind } from "./find-session"
 import { findBarStatus } from "./find-status"
 import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
-import { userBodySource } from "./find-projection"
+import { userBodyKey, userBodySources } from "./find-projection"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -706,19 +707,7 @@ export function Session(props: {
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),
     )
-    const parts = sync.data.part[message.id]
-    prompt?.set(
-      parts.reduce(
-        (agg, part) => {
-          if (part.type === "text") {
-            if (!part.synthetic) agg.input += part.text
-          }
-          if (part.type === "file") agg.parts.push(part)
-          return agg
-        },
-        { input: "", parts: [] as PromptInfo["parts"] },
-      ),
-    )
+    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []))
     dialog.clear()
   }
 
@@ -1198,6 +1187,18 @@ export function Session(props: {
       },
       run: () => {
         batch(toggleAllProvenance)
+        dialog.clear()
+      },
+    },
+    {
+      title: AutomaticInput.expandedAll() ? "Collapse automatic input" : "Expand automatic input",
+      value: "session.toggle.automatic_input",
+      category: "Session",
+      slash: {
+        name: "automatic",
+      },
+      run: () => {
+        batch(AutomaticInput.toggleAll)
         dialog.clear()
       },
     },
@@ -1802,7 +1803,7 @@ export function Session(props: {
                 part.type === "file" ||
                 part.type === "compaction" ||
                 (part.type === "text" && !part.synthetic && part.text),
-            ) || Boolean(TranscriptFilter.compactionContinue(parts))
+            ) || parts.some(AutomaticInput.isAutomatic)
           )
         }
         if (message.id === lastAssistant()?.id || TranscriptFilter.finalAnswer(message) || message.error) return true
@@ -1922,10 +1923,16 @@ export function Session(props: {
     const message = messages().find((x) => x.id === messageID)
     if (!message) return
     const idle = () => (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle"
-    // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
+    // A stored approved-action outcome is the owner's record, and automatic input nobody typed is no one's
+    // request: neither is a prompt to unqueue or resend.
     const humanPrompt = () => {
       const parts = sync.data.part[messageID] ?? []
-      return message.role === "user" && TranscriptFilter.userKind(parts) === "prompts" && !parts.some(isReceipt)
+      return (
+        message.role === "user" &&
+        TranscriptFilter.userKind(parts) === "prompts" &&
+        !parts.some(isReceipt) &&
+        parts.some((part) => part.type === "text" && !part.synthetic)
+      )
     }
     dialog.replace(() => (
       <DialogMessage
@@ -2430,22 +2437,16 @@ function UserMessage(props: {
 }) {
   const ctx = use()
   const local = useLocal()
-  const text = createMemo(() => {
-    const texts = props.parts
-      .map((x) => {
-        if (x.type === "text" && !x.synthetic) {
-          return x.text
-        }
-        return null
-      })
-      .filter(Boolean)
-    return texts.join("\n\n")
-  })
   const files = createMemo(() => props.parts.flatMap((x) => (x.type === "file" ? [x] : [])))
-  const { theme } = useTheme()
-  const [hover, setHover] = createSignal(false)
-  // A notice never reaches the model, so it is never waiting for the turn to pick it up.
-  const prompt = createMemo(() => TranscriptFilter.userKind(props.parts) === "prompts")
+  const { theme, automatic } = useTheme()
+  // Which of the message's boxes the pointer is over; the whole message highlights while it is over any of them.
+  const [hover, setHover] = createSignal<string>()
+  const kind = createMemo(() => TranscriptFilter.userKind(props.parts))
+  // Only a prompt someone typed waits on a turn: a notice never reaches the model, and automatic input claims no
+  // delivery of its own.
+  const prompt = createMemo(
+    () => kind() === "prompts" && props.parts.some((x) => x.type === "text" && !x.synthetic),
+  )
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
@@ -2458,23 +2459,27 @@ function UserMessage(props: {
     ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
   )
   const metadataVisible = createMemo(() => badge() || midTurn() || time() || machine() || messageID())
-  const actionsButton = () => TuiConfig.promptActionsButton(ctx.tui.message_actions)
+  // The continuation belongs to the compaction it follows, which has no menu of its own.
+  const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
-  const continuation = createMemo(() => TranscriptFilter.compactionContinue(props.parts))
-  const continuationID = () => (!text() && !files().length ? props.message.id : undefined)
-  const compactionCompact = () => !ctx.filter().compaction.shown
-  const kind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
-  const compact = () => !ctx.filter()[kind()].shown || (!prompt() && !ctx.filter().notices.shown)
-  const label = {
+  // The continuation after an automatic compaction shows with it; everything else by who sent it.
+  const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
+  const compact = () => !ctx.filter()[filterKind()].shown || (kind() === "notices" && !ctx.filter().notices.shown)
+  const filterLabel = {
     prompts: "Prompt",
     forwarded_prompts: "Forwarded prompt",
     machine_prompts: "Machine prompt",
     question_answers: "Question answer",
     notices: "Notice",
+    compaction: "Compaction",
   }
   const head = createMemo(() => vibetermHead(props.parts))
-  const body = createMemo(() => head()?.body ?? text())
+  const segments = createMemo(() => AutomaticInput.segments(props.parts, head()?.lead))
+  const last = createMemo(() => segments().at(-1))
+  // The agent's color carries what the user owns: typed text, attached files and the footer. A message ending in
+  // automatic input with neither files nor a footer ends in the automatic color.
+  const tail = createMemo(() => files().length > 0 || !!metadataVisible() || actions() || !last()?.automatic)
   // Times convert only in what no person typed: a notice opencode or a plugin wrote, an approved
   // action's outcome, or one of Vibeterm's machine deliveries. A typed prompt, a person's answer or
   // paste, and a delivery the shared list does not know, stay exactly as written.
@@ -2482,15 +2487,39 @@ function UserMessage(props: {
     const found = head()
     return !prompt() || props.parts.some(isReceipt) || (found !== undefined && machineDelivery(found))
   })
-  const searchableBody = () => userBodySource(props.message, props.parts, written()) !== undefined
-  const findRef = findTextRef(props.message.id, props.message.id, `${props.message.id}:body`, 0, searchableBody)
+  const typed = createMemo(() => segments().filter((segment) => !segment.automatic))
+  const findRef = (segment: AutomaticInput.Segment) => {
+    const index = typed().indexOf(segment)
+    const source = () => userBodySources(props.message, props.parts, written())[index]
+    return findTextRef(
+      props.message.id,
+      props.message.id,
+      userBodyKey(props.message.id, index),
+      findBodyOrdinal(index),
+      () => source() !== undefined,
+    )
+  }
+  // The continuation after an automatic compaction starts the next turn on the profile it names.
+  const label = (segment: AutomaticInput.Segment) =>
+    [
+      "automatic",
+      ...segment.sources,
+      ...(kind() === "compaction"
+        ? [
+            Locale.titlecase(props.message.agent),
+            Model.label(ctx.providers(), props.message.model.providerID, props.message.model.modelID, ctx.tui.model_label),
+            ...(props.message.model.variant ? [props.message.model.variant] : []),
+          ]
+        : []),
+    ].join(" · ")
+  const leave = (key: string) => setHover((current) => (current === key ? undefined : current))
 
   return (
     <>
-      <Show when={text() || files().length > 0}>
+      <Show when={segments().length || files().length}>
         <TranscriptDisclosure
           compact={compact()}
-          label={kind() === "machine_prompts" && !prompt() ? "Machine notice" : label[kind()]}
+          label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
           id={props.message.id}
           findReveal={ctx.find.revealed() === props.message.id}
         >
@@ -2506,134 +2535,168 @@ function UserMessage(props: {
                 </VibetermSection>
               )}
             </Show>
-            <box border={["left"]} borderColor={color()} customBorderChars={SplitBorder.customBorderChars}>
-              <box
-                onMouseOver={() => {
-                  setHover(true)
-                }}
-                onMouseOut={() => {
-                  setHover(false)
-                }}
-                onMouseUp={props.onMouseUp}
-                paddingTop={head() ? 0 : 1}
-                paddingBottom={1}
-                paddingLeft={2}
-                backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-                flexShrink={0}
-              >
-                <Show when={body()}>
-                  <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} findRef={findRef} />
-                </Show>
-                <Show when={files().length}>
+            <For each={segments()}>
+              {(segment, index) => (
+                <box
+                  border={["left"]}
+                  borderColor={segment.automatic ? automatic() : color()}
+                  customBorderChars={SplitBorder.customBorderChars}
+                >
                   <box
-                    flexDirection="row"
-                    paddingBottom={metadataVisible() ? 1 : 0}
-                    paddingTop={1}
-                    gap={1}
-                    flexWrap="wrap"
+                    onMouseOver={() => setHover(segment.id)}
+                    onMouseOut={() => leave(segment.id)}
+                    onMouseUp={props.onMouseUp}
+                    paddingLeft={2}
+                    backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+                    flexShrink={0}
+                    paddingTop={index() === 0 && head() ? 0 : 1}
+                    paddingBottom={segment === last() && !tail() ? 1 : 0}
                   >
-                    <For each={files()}>
-                      {(file) => {
-                        const directory = file.mime === "application/x-directory"
-                        return (
-                          <text fg={theme.text}>
-                            <span style={{ bg: theme.secondary, fg: theme.background }}>
-                              {directory ? " Directory " : " File "}
-                            </span>
-                            <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename} </span>
-                          </text>
-                        )
-                      }}
-                    </For>
-                  </box>
-                </Show>
-                <Show when={metadataVisible() || actionsButton()}>
-                  <box
-                    flexDirection="row"
-                    gap={2}
-                    marginTop={
-                      body() &&
-                      userFooterGap(
-                        body(),
-                        files().length,
-                        actionsButton() || time() || midTurn() || !!machine() || messageID(),
-                      )
-                        ? 1
-                        : 0
-                    }
-                  >
-                    <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
-                      <Show
-                        when={badge()}
-                        fallback={
-                          <Show when={time()}>
-                            <span style={{ fg: theme.textMuted }}>
-                              {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
-                            </span>
-                          </Show>
-                        }
-                      >
-                        <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
-                      </Show>
-                      <Show when={midTurn()}>
-                        <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
-                      </Show>
-                      <Show when={machine()}>
-                        <span style={{ fg: theme.textMuted }}>
-                          {badge() || midTurn() || time() ? " · " : ""}@{machine()}
-                        </span>
-                      </Show>
-                      <Show when={messageID()}>
-                        <span style={{ fg: theme.textMuted }}>
-                          {badge() || midTurn() || time() || machine() ? " · " : ""}
-                          {props.message.id}
-                        </span>
-                      </Show>
-                    </text>
-                    <Show when={actionsButton()}>
-                      <ActionsButton messageID={props.message.id} />
+                    <Show
+                      when={segment.automatic}
+                      fallback={
+                        <UserText text={segment.text} createdAt={written() ? props.message.time.created : undefined} findRef={findRef(segment)} />
+                      }
+                    >
+                      <AutomaticText segment={segment} label={label(segment)} createdAt={props.message.time.created} />
                     </Show>
                   </box>
-                </Show>
+                </box>
+              )}
+            </For>
+            <Show when={tail()}>
+              <box border={["left"]} borderColor={color()} customBorderChars={SplitBorder.customBorderChars}>
+                <box
+                  onMouseOver={() => setHover("tail")}
+                  onMouseOut={() => leave("tail")}
+                  onMouseUp={props.onMouseUp}
+                  paddingLeft={2}
+                  paddingBottom={1}
+                  backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+                  flexShrink={0}
+                >
+                  <Show when={files().length}>
+                    <box
+                      flexDirection="row"
+                      paddingBottom={metadataVisible() ? 1 : 0}
+                      paddingTop={1}
+                      gap={1}
+                      flexWrap="wrap"
+                    >
+                      <For each={files()}>
+                        {(file) => {
+                          const directory = file.mime === "application/x-directory"
+                          return (
+                            <text fg={theme.text}>
+                              <span style={{ bg: theme.secondary, fg: theme.background }}>
+                                {directory ? " Directory " : " File "}
+                              </span>
+                              <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename} </span>
+                            </text>
+                          )
+                        }}
+                      </For>
+                    </box>
+                  </Show>
+                  <Show when={metadataVisible() || actions()}>
+                    <box
+                      flexDirection="row"
+                      gap={2}
+                      marginTop={
+                        files().length === 0 &&
+                        (last()?.automatic ||
+                          userFooterGap(
+                            last()?.text ?? "",
+                            0,
+                            actions() || time() || midTurn() || !!machine() || messageID(),
+                          ))
+                          ? 1
+                          : 0
+                      }
+                    >
+                      <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+                        <Show
+                          when={badge()}
+                          fallback={
+                            <Show when={time()}>
+                              <span style={{ fg: theme.textMuted }}>
+                                {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
+                              </span>
+                            </Show>
+                          }
+                        >
+                          <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                        </Show>
+                        <Show when={midTurn()}>
+                          <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
+                        </Show>
+                        <Show when={machine()}>
+                          <span style={{ fg: theme.textMuted }}>
+                            {badge() || midTurn() || time() ? " · " : ""}@{machine()}
+                          </span>
+                        </Show>
+                        <Show when={messageID()}>
+                          <span style={{ fg: theme.textMuted }}>
+                            {badge() || midTurn() || time() || machine() ? " · " : ""}
+                            {props.message.id}
+                          </span>
+                        </Show>
+                      </text>
+                      <Show when={actions()}>
+                        <ActionsButton messageID={props.message.id} />
+                      </Show>
+                    </box>
+                  </Show>
+                </box>
               </box>
-            </box>
+            </Show>
           </box>
         </TranscriptDisclosure>
       </Show>
-      <Show when={compaction() || continuation()}>
-        <TranscriptDisclosure compact={compactionCompact()} label="Compaction" id={continuationID()}>
-          <Show when={compaction()}>
-            <box
-              marginTop={1}
-              border={["top"]}
-              title={
-                ctx.footer("time", "compaction", props.message.id)
-                  ? ` Compaction · ${Locale.todayTimeOrDateFirst(props.message.time.created, ctx.tui.datetime_format)} `
-                  : " Compaction "
-              }
-              titleAlignment="center"
-              borderColor={theme.borderActive}
-            />
-          </Show>
-          {/* Not a prompt anyone typed and never queued behind one: it starts the next turn on the profile it names. */}
-          <Show when={continuation()}>
-            {(part) => (
-              <box id={compactionCompact() ? undefined : continuationID()} marginTop={1} paddingLeft={3}>
-                <text fg={theme.textMuted}>
-                  auto-continue after compaction · {Locale.titlecase(props.message.agent)} ·{" "}
-                  {Model.label(
-                    ctx.providers(),
-                    props.message.model.providerID,
-                    props.message.model.modelID,
-                    ctx.tui.model_label,
-                  )}
-                  {props.message.model.variant ? ` · ${props.message.model.variant}` : ""}
-                </text>
-                <text fg={theme.textMuted}>{part().text}</text>
-              </box>
-            )}
-          </Show>
+      <Show when={compaction()}>
+        <TranscriptDisclosure compact={!ctx.filter().compaction.shown} label="Compaction">
+          <box
+            marginTop={1}
+            border={["top"]}
+            title={
+              ctx.footer("time", "compaction", props.message.id)
+                ? ` Compaction · ${Locale.todayTimeOrDateFirst(props.message.time.created, ctx.tui.datetime_format)} `
+                : " Compaction "
+            }
+            titleAlignment="center"
+            borderColor={theme.borderActive}
+          />
         </TranscriptDisclosure>
+      </Show>
+    </>
+  )
+}
+
+// Text opencode wrote for the model into a user message, under a label naming it as such. Long text starts with its
+// own first lines; a click on the line under it, the message's actions or the session command open it whole, and that
+// click never opens the message's actions.
+function AutomaticText(props: { segment: AutomaticInput.Segment; label: string; createdAt: number }) {
+  const { theme, automatic } = useTheme()
+  const collapsed = createMemo(() => AutomaticInput.preview(props.segment.text))
+  const open = () => AutomaticInput.expanded(props.segment.id)
+  const toggle = onClick(() => AutomaticInput.setExpanded([props.segment.id], !open()))
+  return (
+    <>
+      <text fg={automatic()}>{props.label}</text>
+      <UserText text={!open() ? (collapsed()?.text ?? props.segment.text) : props.segment.text} createdAt={props.createdAt} />
+      <Show when={collapsed()}>
+        {(found) => (
+          <text
+            fg={theme.textMuted}
+            onMouseDown={toggle.onMouseDown}
+            onMouseUp={(event: MouseEvent) => {
+              event.stopPropagation()
+              toggle.onMouseUp(event)
+            }}
+          >
+            {open() ? "▾ Click to collapse" : `▸ ${found().rest} · Click to expand`}
+          </text>
+        )}
       </Show>
     </>
   )

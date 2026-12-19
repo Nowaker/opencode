@@ -71,6 +71,8 @@ export function vibetermHead(parts: Part[]) {
   return {
     id: first.id,
     head: split.head,
+    /** The first text without its blocks; `body` adds the later texts. */
+    lead: body,
     fields: queued === undefined ? split.fields : "",
     body: [body, ...texts.slice(1).map((part) => part.text)].filter(Boolean).join("\n\n"),
     full:

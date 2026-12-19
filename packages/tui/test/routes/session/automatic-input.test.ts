@@ -1,0 +1,78 @@
+import { expect, test } from "bun:test"
+import type { Message, Part } from "@opencode-ai/sdk/v2"
+import { AutomaticInput } from "../../../src/routes/session/automatic-input"
+import { TranscriptFilter } from "../../../src/routes/session/transcript-filter"
+import { messagePrompt } from "../../../src/routes/session/revert"
+
+let next = 0
+const text = (value: string, extra: Record<string, unknown> = {}) =>
+  ({ id: `prt_${++next}`, sessionID: "ses", messageID: "msg", type: "text", text: value, ...extra }) as Part
+const auto = (value: string, extra: Record<string, unknown> = {}) => text(value, { synthetic: true, ...extra })
+const receipt = { vibetermApprovedAction: { version: 1, sessionID: "ses", actionID: "act", messageID: "msg" } }
+
+test("automatic input is synthetic text the model reads: not ignored, not blank, not a receipt", () => {
+  expect(AutomaticInput.isAutomatic(auto("Summarize the task tool output above"))).toBe(true)
+  expect(AutomaticInput.isAutomatic(text("typed"))).toBe(false)
+  expect(AutomaticInput.isAutomatic(auto("never sent", { ignored: true }))).toBe(false)
+  expect(AutomaticInput.isAutomatic(auto("  \n"))).toBe(false)
+  expect(AutomaticInput.isAutomatic(auto("receipt", { metadata: receipt }))).toBe(false)
+})
+
+test("segments keep stored order, join neighbours by author and name the sources their markers give", () => {
+  const parts = [
+    text("Check this file"),
+    auto("Called the Read tool"),
+    auto("<file>"),
+    auto("hidden", { ignored: true }),
+    { id: "prt_file", sessionID: "ses", messageID: "msg", type: "file", mime: "text/plain", url: "file:///a" } as Part,
+    auto("result", { metadata: { backgroundTaskResult: { sessionID: "ses_c", messageID: "msg_c" } } }),
+    text("and then this"),
+  ]
+  expect(AutomaticInput.segments(parts).map((segment) => [segment.automatic, segment.text, segment.sources])).toEqual([
+    [false, "Check this file", []],
+    [true, "Called the Read tool\n\n<file>\n\nresult", ["background task result"]],
+    [false, "and then this", []],
+  ])
+  expect(AutomaticInput.segments([text("[vibeterm_metadata]…body"), auto("x")], "body")[0].text).toBe("body")
+})
+
+test("short automatic text shows whole; long text starts with its own lines and says what expanding adds", () => {
+  expect(AutomaticInput.preview("one\ntwo")).toBeUndefined()
+  const long = Array.from({ length: 10 }, (_, line) => `line ${line + 1}`).join("\n")
+  expect(AutomaticInput.preview(long)).toEqual({ text: "line 1\nline 2\nline 3", rest: "7 more lines" })
+  const wide = "x".repeat(900)
+  expect(AutomaticInput.preview(wide)).toEqual({ text: `${"x".repeat(300)}…`, rest: "900 characters in full" })
+})
+
+test("expansion: one text at a time, the session-wide toggle resets them", () => {
+  AutomaticInput.setExpanded(["a"], true)
+  expect(AutomaticInput.expanded("a")).toBe(true)
+  expect(AutomaticInput.expanded("b")).toBe(false)
+  AutomaticInput.toggleAll()
+  expect(AutomaticInput.expanded("b")).toBe(true)
+  AutomaticInput.setExpanded(["b"], false)
+  expect(AutomaticInput.expanded("b")).toBe(false)
+  AutomaticInput.toggleAll()
+  expect(AutomaticInput.expanded("a")).toBe(false)
+})
+
+test("taking a message back keeps what was typed, or the automatic text when nobody typed anything", () => {
+  const file = { id: "prt_f", sessionID: "ses", messageID: "msg", type: "file", mime: "text/plain", url: "file:///a" }
+  expect(messagePrompt([text("Check this"), auto("<file>"), file as Part]).input).toBe("Check this")
+  const report = "<task_result>\nBackground task completed\n</task_result>"
+  expect(messagePrompt([auto(report), auto("tail")]).input).toBe(`${report}\n\ntail`)
+  expect(messagePrompt([auto("never sent", { ignored: true })]).input).toBe("")
+  expect(AutomaticInput.messageText([auto(report)])).toBe(report)
+})
+
+test("a continuation-only message files under compaction; other automatic messages are machine prompts", () => {
+  const continuation = auto("Continue if you have next steps", { metadata: { compaction_continue: true } })
+  expect(TranscriptFilter.userKind([continuation])).toBe("compaction")
+  expect(TranscriptFilter.userKind([auto("The following tool was executed by the user")])).toBe("prompts")
+  expect(TranscriptFilter.userKind([text("typed"), continuation])).toBe("prompts")
+  expect(TranscriptFilter.promptKind([continuation])).toBe("compaction")
+  expect(TranscriptFilter.promptKind([text("typed"), auto("<file>")])).toBe("prompts")
+  const user = { id: "m1", sessionID: "ses", role: "user", time: { created: 1 } } as Message
+  const counts = TranscriptFilter.count([user], () => [auto("The following tool was executed by the user")])
+  expect(counts.kinds).toMatchObject({ prompts: 0, machine_prompts: 1 })
+})
