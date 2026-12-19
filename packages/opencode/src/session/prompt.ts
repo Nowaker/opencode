@@ -225,7 +225,8 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
   const prompt = msgs.find((msg) => msg.info.id === last.parentID)?.info
   if (!prompt) return msgs
   const held = (msg: SessionV1.WithParts, position: number) =>
-    position < index && msg.info.role === "user" && compareMessageTime(msg.info, prompt) > 0
+    position < index && msg.info.role === "user" && compareMessageTime(msg.info, prompt) > 0 &&
+    !SessionTurnRoute.compaction(msg.parts)
   const moved = msgs.filter(held)
   if (moved.length === 0) return msgs
   const kept = msgs.filter((msg, position) => !held(msg, position))
@@ -244,11 +245,7 @@ function projectTurnHistory(
 ) {
   const target = exact && msgs.find((msg) => msg.info.id === exact)?.info
   const pinned = target?.role === "user" ? target : undefined
-  if (!pinned && turnEnd) {
-    const projected = answerAfterTurn(holdForTurnEnd(msgs))
-    const latest = MessageV2.latest(projected).user
-    return chosen && latest ? adoptProfile(projected, chosen, (info) => info.id !== latest.id) : projected
-  }
+  if (!pinned && turnEnd) return answerAfterTurn(holdForTurnEnd(msgs))
 
   const last = MessageV2.latest(msgs).assistant
   const parentMsg = last && msgs.find((msg) => msg.info.id === last.parentID)
@@ -280,9 +277,9 @@ function projectTurnHistory(
     ? undefined
     : active
       ? parentMsg && isMachineInput(parentMsg)
-        ? chosen ?? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0)
+        ? newestUser(msgs, (msg) => !isMachineInput(msg) && compareMessageTime(msg.info, parentMsg.info) < 0) ?? chosen
         : undefined
-      : steer ?? chosen ?? newestUser(msgs, (msg) => !isMachineInput(msg))
+      : steer ?? newestUser(msgs, (msg) => !isMachineInput(msg)) ?? chosen
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
   const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
   const cutoff = !pinned && first?.role === "user" && profile
@@ -314,10 +311,10 @@ function boundHistory(history: SessionV1.WithParts[], binding: SessionTurnRoute.
   const anchor = history.find((msg) => msg.info.id === binding.messageID)
   if (!anchor || anchor.info.role !== "user" || MessageV2.isNotice(anchor) || isLoopTask(anchor)) return
   const latest = MessageV2.latest(history).assistant
-  // If a replacement/summary has already crossed this input but never transferred its binding, its outcome is unknown.
-  if (latest && latest.parentID !== binding.messageID && compareMessageTime(latest, anchor.info) > 0) return
+  const compaction = boundCompaction(history, binding, latest)
+  if (latest && latest.parentID !== binding.messageID && compareMessageTime(latest, anchor.info) > 0 && !compaction) return
   if (!inFlight && latest?.parentID === binding.messageID && (
-    !latest.finish || history.find((msg) => msg.info.id === latest.id)?.parts.some((part) =>
+    (!latest.finish && !compaction) || history.find((msg) => msg.info.id === latest.id)?.parts.some((part) =>
       part.type === "tool" && !part.metadata?.providerExecuted && (
         part.state.status === "running" || (part.state.status === "pending" && !isDeferredToolPart(part)) ||
         isOrphanedInterruptedTool(part)
@@ -325,6 +322,23 @@ function boundHistory(history: SessionV1.WithParts[], binding: SessionTurnRoute.
     )
   )) return
   return anchor
+}
+
+function boundCompaction(
+  history: SessionV1.WithParts[],
+  binding: SessionTurnRoute.Binding,
+  latest = MessageV2.latest(history).assistant,
+) {
+  if (latest?.summary && latest.finish && !latest.error) {
+    const marker = history.find((msg) => msg.info.id === latest.parentID)
+    const checkpoint = marker && SessionTurnRoute.compaction(marker.parts)
+    if (checkpoint?.anchorID === binding.messageID && checkpoint.state !== "stop")
+      return { part: marker?.parts.find((part) => part.type === "compaction"), checkpoint }
+  }
+  const overflow = MessageV2.latest(history).tasks.findLast((part) =>
+    part.type === "compaction" && part.overflow && part.continuation_message_id === binding.messageID,
+  )
+  if (overflow?.type === "compaction") return { part: overflow, checkpoint: undefined }
 }
 
 function newestUser(msgs: SessionV1.WithParts[], accept: (msg: SessionV1.WithParts) => boolean) {
@@ -611,12 +625,43 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
+    const retireCancelledTurn = Effect.fnUntraced(function* (binding: SessionTurnRoute.Binding, options?: SessionAbort.CancelOptions) {
+      const { sessionID } = binding
+      yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+        if (!(yield* sessions.setTurnRoute(sessionID, binding, undefined))) return
+        const pause = yield* pauses.get(sessionID)
+        if (pause?.error?.retryMessageID === binding.messageID) {
+          const { error: _, stoppedAt: __, ...held } = pause
+          yield* pauses.write(sessionID, { ...held, reason: "The selected turn was cancelled; later inputs are still held." })
+        }
+        const target = yield* db.select({ id: MessageTable.id }).from(MessageTable)
+          .where(and(eq(MessageTable.session_id, sessionID), eq(MessageTable.id, binding.messageID)))
+          .get().pipe(Effect.orDie)
+        if (!target) return
+        const ctx = yield* InstanceState.context
+        const now = Date.now()
+        yield* sessions.createMessage({
+          id: MessageID.ascending(), sessionID, role: "assistant", parentID: binding.messageID,
+          mode: binding.selection.agent, agent: binding.selection.agent,
+          providerID: binding.selection.model.providerID, modelID: binding.selection.model.modelID,
+          variant: binding.selection.model.variant,
+          path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: now, completed: now }, finish: "error",
+          error: new SessionV1.AbortedError({ message: "The selected turn was cancelled", cause: "cancel", ...options }).toObject(),
+        })
+      }))).pipe(Effect.catchTag("SqlError", Effect.die), Effect.ignore)
+    })
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      const before = yield* sessions.get(sessionID).pipe(Effect.option)
+      const binding = Option.isSome(before) ? SessionTurnRoute.read(before.value) : undefined
       yield* state.cancel(sessionID, options)
+      if (binding) yield* retireCancelledTurn(binding, options)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -1575,15 +1620,6 @@ const layer = Layer.effect(
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
           const turnRoute = SessionTurnRoute.read(current)
-          if (turnRoute && !MessageV2.isNotice(message)) {
-            const tail = yield* db.select({ id: MessageTable.id, created: MessageTable.time_created })
-              .from(MessageTable).where(eq(MessageTable.session_id, input.sessionID))
-              .orderBy(desc(MessageTable.time_created), desc(MessageTable.id)).limit(1).get().pipe(Effect.orDie)
-            if (tail) admittedInfo.time = {
-              ...admittedInfo.time,
-              created: Math.max(admittedInfo.time.created, tail.created + Number(admittedInfo.id <= tail.id)),
-            }
-          }
           const escape = pause && turnRoute === undefined && liftedByRoute(pause, admittedInfo)
           const resumeBound = pause && !pause.error && explicitResume && SessionTurnRoute.same(turnRoute, explicitResume.binding) &&
             explicitResume.sequence === (yield* EventV2.latestSequence(db, input.sessionID))
@@ -1595,10 +1631,8 @@ const layer = Layer.effect(
             input.noReply === true &&
             MessageV2.isNotice(message) &&
             parts.some((part) => part.type === "text" && part.metadata?.pause)
-          const machineInherits = !cleared && (input.noReply === true || !!pause) && !!chosenProfile(current) && isMachineInput(message)
           if (
             !pauseNotice &&
-            !machineInherits &&
             !isDerivedInput(parts) &&
             (current.agent !== info.agent ||
               current.model?.providerID !== info.model.providerID ||
@@ -1613,17 +1647,11 @@ const layer = Layer.effect(
                 providerID: info.model.providerID,
                 variant: info.model.variant ?? "default",
               },
-              time: admittedInfo.time.created,
+              time: info.time.created,
             })
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
-          if (escape && isMachineInput(message) && !(yield* sessions.setTurnRoute(input.sessionID, undefined, {
-            sessionID: input.sessionID,
-            messageID: admittedInfo.id,
-            selection: { agent: admittedInfo.agent, model: admittedInfo.model },
-            kind: "manual",
-          }))) return yield* new AdmissionRejected({ message: "Vibeterm inbox route park changed before admission" })
           const held = input.noReply !== true && (heldWhilePaused(input) || turnRoute !== undefined) &&
             (yield* hold(input.sessionID, message))
           return { message, held, cleared }
@@ -2102,7 +2130,9 @@ const layer = Layer.effect(
       const selection = input.selection && { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       if (selection) {
         const model = yield* provider.getModel(selection.model.providerID, selection.model.modelID).pipe(Effect.option)
-        if (Option.isNone(model) || !(yield* agents.get(selection.agent)))
+        const variant = selection.model.variant
+        if (Option.isNone(model) || (variant !== undefined && variant !== "default" && !Object.hasOwn(model.value.variants ?? {}, variant)) ||
+          !(yield* agents.get(selection.agent)))
           return yield* new SessionPause.ChangedError({ sessionID })
       }
       const sequence = yield* EventV2.latestSequence(db, sessionID)
@@ -2129,12 +2159,13 @@ const layer = Layer.effect(
       const target = exact ? history.find((msg) => msg.info.id === exact) : turn && !turn.finished
         ? history.find((msg) => msg.info.id === turn.latest.user?.id) : undefined
       const user = target?.info.role === "user" && !MessageV2.isNotice(target) && !isLoopTask(target) ? target.info : undefined
-      const choice = selection ?? (target && isMachineInput(target) ? chosenProfile(stored) ?? user : undefined)
-      const journal = user && choice && (!binding || selection) ? {
+      const newest = MessageV2.latest(history.filter((msg) => !isLoopTask(msg))).user
+      const journal = user && selection ? {
         sessionID,
         messageID: user.id,
-        selection: { agent: choice.agent, model: choice.model },
-        kind: selection ? "manual" : "machine",
+        ...(process.env.VIBETERM_MACHINE_ID && { machineID: process.env.VIBETERM_MACHINE_ID }),
+        selection,
+        kind: "manual",
         ...(selection && activeInput === user.id && { pending: true }),
       } satisfies SessionTurnRoute.Binding : undefined
 
@@ -2156,7 +2187,7 @@ const layer = Layer.effect(
             return yield* new SessionPause.ChangedError({ sessionID })
 
           if (journal && !(yield* sessions.setTurnRoute(sessionID, binding, journal, {
-            select: !!selection && !journal.pending,
+            select: !journal.pending && newest?.id === user?.id,
             recordExecution: hasPauseExpectation(input),
           })))
             return yield* new SessionPause.ChangedError({ sessionID })
@@ -2738,9 +2769,6 @@ const layer = Layer.effect(
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
           Busy.focus(turnSpan, stepSpan)
           yield* input?.advance() ?? Effect.void
-          const current = yield* sessions.requireExecutionHome(sessionID)
-          const chosen = chosenProfile(current)
-          const binding = SessionTurnRoute.read(current)
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -2749,9 +2777,11 @@ const layer = Layer.effect(
             Effect.provideService(Database.Service, database),
           )
           const holding = (yield* config.get()).queued_prompts === "turn_end"
-          const paused = yield* pauses.get(sessionID)
-          if (released !== releasedInput.get(sessionID) ||
-            !SessionTurnRoute.same(binding, SessionTurnRoute.read(yield* sessions.requireExecutionHome(sessionID)))) continue
+          const current = yield* sessions.requireExecutionHome(sessionID)
+          const chosen = chosenProfile(current)
+          const binding = SessionTurnRoute.read(current)
+          const paused = SessionPause.read(current.metadata)
+          if (released !== releasedInput.get(sessionID)) continue
           const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const bound = binding && boundHistory(history, binding)
           if (binding === null || (binding && !bound)) {
@@ -2762,16 +2792,22 @@ const layer = Layer.effect(
           if (!paused) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
-          const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
+          const { assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
+          const lastUser = binding && bound?.info.role === "user"
+            ? msgs.find((msg) => msg.info.role === "user" && msg.info.id === binding.messageID)?.info
+            : turn.latest.user
+          const checkpoint = binding ? boundCompaction(history, binding, lastAssistant) : undefined
+          if (checkpoint?.checkpoint?.state === "prepared" && checkpoint.part?.type === "compaction" && !tasks.includes(checkpoint.part))
+            tasks.push(checkpoint.part)
           // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
           // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
           // the summary already holds.
           if (!binding && tasks.at(-1)?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
 
-          if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+          if (lastUser?.role !== "user") throw new Error("No user message found in stream. This should never happen.")
 
-          if (turn.finished) {
+          if (turn.finished && tasks.length === 0) {
             if (binding) {
               yield* sessions.setTurnRoute(sessionID, binding, undefined)
               nextInput = undefined
@@ -2807,28 +2843,16 @@ const layer = Layer.effect(
           if (binding?.pending && bound?.info.role === "user") {
             const { pending: _, ...applied } = binding
             const user = bound.info
-            yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+            const sequence = yield* EventV2.latestSequence(db, sessionID)
+            const available = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+            const newest = MessageV2.latest(available.filter((msg) => !isLoopTask(msg) && !run.withdrawn.has(msg.info.id))).user
+            yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
               if (yield* pauses.get(sessionID)) return
-              const newest = MessageV2.latest(history.filter((msg) => !isLoopTask(msg))).user
+              if (sequence !== (yield* EventV2.latestSequence(db, sessionID))) return
               if (!(yield* sessions.setTurnRoute(sessionID, binding, applied, { select: newest?.id === user.id }))) return
               yield* applyResumeSelection(user, binding.selection)
-            })).pipe(Effect.catchTag("SqlError", Effect.die))
+            }))).pipe(Effect.catchTag("SqlError", Effect.die))
             yield* input?.advance(true) ?? Effect.void
-            continue
-          }
-          const userInput = history.find((msg) => msg.info.id === lastUser.id)
-          if (!binding && userInput && !isLoopTask(userInput) && isMachineInput(userInput)) {
-            const model = lastUser.model
-            const agent = yield* effectivePrimaryAgent(lastUser)
-            yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
-              const row = yield* sessions.requireExecutionHome(sessionID)
-              if (yield* pauses.get(sessionID)) return false
-              const latest = chosenProfile(row)
-              if (!!chosen !== !!latest || (chosen && latest && !sameProfile(chosen, latest))) return false
-              return yield* sessions.setTurnRoute(sessionID, undefined, {
-                sessionID, messageID: lastUser.id, selection: { agent, model }, kind: "machine",
-              })
-            })).pipe(Effect.catchTag("SqlError", Effect.die))
             continue
           }
           const resumed = released !== undefined && released !== activeRelease
@@ -3011,7 +3035,8 @@ const layer = Layer.effect(
               },
             })
             if (result === "stop") {
-              if (binding) yield* pause({ sessionID, reason: "OpenCode paused because compaction did not safely continue the selected turn." })
+              if (binding && SessionTurnRoute.read(yield* sessions.requireExecutionHome(sessionID)) !== undefined)
+                yield* pause({ sessionID, reason: "OpenCode paused because compaction did not safely continue the selected turn." })
               break
             }
             continue
@@ -3759,12 +3784,13 @@ const layer = Layer.effect(
         tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider), Effect.ensuring(processor.settle(sessionID)),
           Effect.onInterrupt(() => Effect.gen(function* () {
-            if ((yield* SessionAbort.metadata)?.cause !== "cancel" || !run.activeInput || (yield* pauses.get(sessionID))) return
-            const row = yield* sessions.get(sessionID).pipe(Effect.option)
-            if (Option.isNone(row)) return
-            const binding = SessionTurnRoute.read(row.value)
-            if (binding?.messageID === run.activeInput)
-              yield* sessions.setTurnRoute(sessionID, binding, undefined).pipe(Effect.ignore)
+            const why = yield* SessionAbort.metadata
+            if (why?.cause !== "cancel") return
+            const current = yield* sessions.get(sessionID).pipe(Effect.option)
+            if (Option.isNone(current)) return
+            const binding = SessionTurnRoute.read(current.value)
+            if (binding && (!run.activeInput || binding.messageID === run.activeInput))
+              yield* retireCancelledTurn(binding, why)
           })),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),

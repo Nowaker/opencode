@@ -361,6 +361,7 @@ const setup = Effect.fn("test.setup")(function* (config?: Partial<ConfigV1.Info>
             "test-model": {
               id: "test-model",
               name: "Test Model",
+              variants: { low: {}, high: {} },
               attachment: false,
               reasoning: false,
               temperature: false,
@@ -373,6 +374,7 @@ const setup = Effect.fn("test.setup")(function* (config?: Partial<ConfigV1.Info>
             "other-model": {
               id: "other-model",
               name: "Other Model",
+              variants: { high: {} },
               attachment: false,
               reasoning: false,
               temperature: false,
@@ -1121,44 +1123,52 @@ it.instance(
   { git: true },
 )
 
-it.instance("guarded unpause with an unknown model leaves the exact pause and does not replay a held prompt", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const sessionID = ctx.chat.id
-    yield* ctx.llm.text("initial answer")
-    yield* ctx.prompt.prompt(text(sessionID, "human input"))
-    yield* ctx.prompt.pause({ sessionID })
-    const held = yield* ctx.prompt.prompt(text(sessionID, "held input"))
-    const pause = yield* ctx.pauses.get(sessionID)
-    if (!pause) throw new Error("expected the held input's pause")
-    expect(pause.held?.map((input) => input.messageID)).toEqual([held.info.id])
+for (const invalid of ["model", "variant"] as const) {
+  it.instance(`guarded unpause with an unknown ${invalid} leaves the exact pause and does not replay a held prompt`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      yield* ctx.llm.text("initial answer")
+      yield* ctx.prompt.prompt(text(sessionID, "human input"))
+      yield* ctx.prompt.pause({ sessionID })
+      const held = yield* ctx.prompt.prompt(text(sessionID, "held input"))
+      const pause = yield* ctx.pauses.get(sessionID)
+      if (!pause) throw new Error("expected the held input's pause")
+      expect(pause.held?.map((input) => input.messageID)).toEqual([held.info.id])
 
-    const marker = path.join(ctx.directory, "unexpected-replay.txt")
-    yield* ctx.llm.tool("bash", { command: `printf x >> ${JSON.stringify(marker)}`, description: "Record replay" })
-    const result = yield* ctx.prompt.unpause({
-      sessionID,
-      expectedPauseAt: pause.at,
-      expectedPauseSource: pause.source,
-      selection: { agent: "build", model: { ...ref, modelID: ModelV2.ID.make("unknown-model") } },
-    }).pipe(Effect.result)
+      const marker = path.join(ctx.directory, "unexpected-replay.txt")
+      yield* ctx.llm.tool("bash", { command: `printf x >> ${JSON.stringify(marker)}`, description: "Record replay" })
+      const result = yield* ctx.prompt.unpause({
+        sessionID,
+        expectedPauseAt: pause.at,
+        expectedPauseSource: pause.source,
+        selection: {
+          agent: "build",
+          model: invalid === "model"
+            ? { ...ref, modelID: ModelV2.ID.make("unknown-model") }
+            : { ...other, variant: "unknown-variant" },
+        },
+      }).pipe(Effect.result)
 
-    expect(result._tag).toBe("Failure")
-    expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
-    expect(yield* ctx.llm.calls).toBe(1)
-    expect(toolParts(yield* ctx.sessions.messages({ sessionID }))).toEqual([])
-    expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
-  }),
-)
+      expect(result._tag).toBe("Failure")
+      expect(yield* ctx.pauses.get(sessionID)).toEqual(pause)
+      expect(yield* ctx.llm.calls).toBe(1)
+      expect(toolParts(yield* ctx.sessions.messages({ sessionID }))).toEqual([])
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+  )
+}
 
-for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as const) {
+for (const scenario of ["inherit", "off", "compact", "compact same profile", "reload", "cold queue", "overflow", "cold human preference"] as const) {
   it.instance(`unpause keeps the selected GPT route after a machine input runs a tool (${scenario})`, () =>
     Effect.gen(function* () {
       const claude = { providerID: ProviderV2.ID.make("fixture-claude"), modelID: ModelV2.ID.make("claude-test") }
       const gpt = { providerID: ProviderV2.ID.make("fixture-gpt"), modelID: ModelV2.ID.make("gpt-test") }
       const llm = yield* TestLLMServer
+      const human = scenario === "cold human preference" ? ref : gpt
       const ctx = yield* setup({
-        enabled_providers: [claude.providerID, gpt.providerID],
-        provider: Object.fromEntries([claude, gpt].map(({ providerID, modelID }) => [providerID, {
+        enabled_providers: [claude.providerID, gpt.providerID, ref.providerID],
+        provider: Object.fromEntries([claude, gpt, ref].map(({ providerID, modelID }) => [providerID, {
           name: providerID,
           env: [],
           npm: "@ai-sdk/openai-compatible",
@@ -1196,12 +1206,18 @@ for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as 
       const gate = yield* Deferred.make<void>()
       const summaryGate = yield* Deferred.make<void>()
       const step = reply().tool("bash", { command: `printf x >> ${JSON.stringify(marker)}`, description: "Record one tool run" })
-      const coldQueue = scenario === "cold queue"
-      const gated = scenario === "compact" || scenario === "reload" || coldQueue
+      const coldQueue = scenario === "cold queue" || scenario === "cold human preference"
+      const compact = scenario === "compact" || scenario === "compact same profile"
+      const laterRoute = coldQueue ? human : scenario === "compact same profile" ? gpt : claude
+      const gated = compact || scenario === "reload" || coldQueue
       yield* llm.push(gated ? step.wait(Effect.runPromise(Deferred.await(gate))) : step)
-      if (scenario === "compact") yield* llm.push(reply().text("summary of the active work").wait(Effect.runPromise(Deferred.await(summaryGate))))
+      if (scenario === "overflow") {
+        yield* llm.error(400, { type: "error", error: { code: "context_length_exceeded" } })
+        yield* llm.text("summary after provider overflow")
+      }
+      if (compact) yield* llm.push(reply().text("summary of the active work").wait(Effect.runPromise(Deferred.await(summaryGate))))
       yield* llm.text("finished after the tool")
-      if (scenario === "compact" || coldQueue) yield* llm.text("answered the later question")
+      if (compact || coldQueue) yield* llm.text("answered the later question")
 
       yield* ctx.prompt.unpause({
         sessionID,
@@ -1210,11 +1226,11 @@ for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as 
         selection: { agent: "build", model: gpt },
       }).pipe(Effect.provideService(AutoSwitch.Owner, () => sessionID), Effect.provideService(AutoSwitch.Policy, policy))
       const lateText = "late queued question"
-      const later = text(sessionID, lateText, { model: coldQueue ? gpt : claude })
+      const later = text(sessionID, lateText, { model: laterRoute })
       if (gated) {
         yield* awaitWithTimeout(llm.wait(2), "the resumed GPT step never started", "10 seconds")
-        const boundary = scenario !== "compact" ? yield* ctx.prompt.pause({ sessionID }) : undefined
-        if (scenario === "compact") {
+        const boundary = !compact ? yield* ctx.prompt.pause({ sessionID }) : undefined
+        if (compact) {
           yield* Effect.gen(function* () {
             const compaction = yield* SessionCompaction.Service
             yield* compaction.create({ sessionID, agent: "build", model: gpt, auto: false })
@@ -1254,27 +1270,36 @@ for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as 
           })).deferred).toBe(1)
         }
       }
-      yield* settledWithin(ctx, sessionID, llm.wait(scenario === "compact" ? 5 : coldQueue ? 4 : 3), "unpause did not finish the expected provider requests")
+      yield* settledWithin(ctx, sessionID, llm.wait(compact ? 5 : coldQueue ? 4 : 3), "unpause did not finish the expected provider requests")
       yield* idle(sessionID)
 
       const history = yield* ctx.sessions.messages({ sessionID })
       const requests = (yield* llm.inputs).slice(1)
-      if (scenario === "compact") {
+      if (scenario === "overflow") {
+        expect({
+          models: requests.map((input) => input.model),
+          summaries: history.filter(({ info }) => info.role === "assistant" && info.summary).length,
+          toolRuns: yield* Effect.promise(() => Bun.file(marker).text()),
+          paused: !!(yield* ctx.pauses.get(sessionID)),
+        }).toEqual({ models: Array(4).fill(gpt.modelID), summaries: 1, toolRuns: "x", paused: false })
+        return
+      }
+      if (compact) {
         expect(requests.map((input) => ({ model: input.model, later: JSON.stringify(input.messages).includes(lateText) }))).toEqual([
           { model: gpt.modelID, later: false },
           { model: gpt.modelID, later: false },
           { model: gpt.modelID, later: false },
-          { model: claude.modelID, later: true },
+          { model: laterRoute.modelID, later: true },
         ])
         expect(history.filter(({ info }) => info.role === "assistant" && info.summary)).toHaveLength(1)
         const final = history.at(-1)?.info
-        expect(final).toMatchObject({ role: "assistant", providerID: claude.providerID })
+        expect(final).toMatchObject({ role: "assistant", providerID: laterRoute.providerID })
         const answered = final?.role === "assistant" && history.find(({ info }) => info.id === final.parentID)
         expect(answered && answered.parts.some((part) => part.type === "text" && part.text === lateText)).toBe(true)
       }
       if (coldQueue) {
         expect(requests.map((input) => JSON.stringify(input.messages).includes(lateText))).toEqual([false, false, true])
-        expect(history.at(-1)?.info).toMatchObject({ role: "assistant", parentID: later.messageID, providerID: gpt.providerID })
+        expect(history.at(-1)?.info).toMatchObject({ role: "assistant", parentID: later.messageID, providerID: human.providerID })
       }
       expect({
         requests: requests.map((input) => input.model),
@@ -1284,13 +1309,26 @@ for (const scenario of ["inherit", "off", "compact", "reload", "cold queue"] as 
           ? [info.providerID] : []),
         pause: yield* ctx.pauses.get(sessionID),
       }).toEqual({
-        requests: scenario === "compact" ? [gpt.modelID, gpt.modelID, gpt.modelID, claude.modelID]
-          : coldQueue ? [gpt.modelID, claude.modelID, gpt.modelID] : [gpt.modelID, gpt.modelID],
+        requests: compact ? [gpt.modelID, gpt.modelID, gpt.modelID, laterRoute.modelID]
+          : coldQueue ? [gpt.modelID, claude.modelID, human.modelID] : [gpt.modelID, gpt.modelID],
         toolRuns: 1,
         toolResults: ["completed"],
-        assistants: scenario === "compact" ? [gpt.providerID] : [gpt.providerID, coldQueue ? claude.providerID : gpt.providerID],
+        assistants: [gpt.providerID, coldQueue ? claude.providerID : gpt.providerID],
         pause: undefined,
       })
+      if (scenario === "cold human preference") {
+        yield* llm.text("answered the ordinary machine notice")
+        yield* ctx.prompt.prompt(text(sessionID, "Ordinary notice\n<!-- OMO_INTERNAL_INITIATOR -->", { model: claude }))
+        expect({
+          preferred: AutoSwitch.preferred(yield* ctx.sessions.get(sessionID))?.modelID,
+          models: (yield* llm.inputs).map((input) => input.model),
+          toolRuns: yield* Effect.promise(() => Bun.file(marker).text()),
+        }).toEqual({
+          preferred: human.modelID,
+          models: [claude.modelID, gpt.modelID, claude.modelID, human.modelID, human.modelID],
+          toolRuns: "x",
+        })
+      }
     }),
   )
 }

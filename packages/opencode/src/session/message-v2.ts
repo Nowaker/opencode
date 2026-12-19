@@ -1,5 +1,6 @@
 import { SessionID, MessageID, PartID } from "./schema"
 import { Busy } from "@/busy"
+import { SessionTurnRoute } from "./turn-route"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import {
@@ -1042,14 +1043,19 @@ export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: Ses
 
 function compactionCut() {
   const completed = new Set<MessageID>()
-  let retain: MessageID | undefined
+  let retain: Set<MessageID> | undefined
   return (msg: WithParts) => {
-    if (retain) return msg.info.id === retain
+    if (retain) {
+      retain.delete(msg.info.id)
+      return retain.size === 0
+    }
     if (msg.info.role === "user" && completed.has(msg.info.id)) {
       const part = ownedCompactionPart(msg.parts) ?? msg.parts.find((item) => item.type === "compaction")
       if (!part) return false
-      retain = part.tail_start_id
-      return !retain || msg.info.id === retain
+      const bound = SessionTurnRoute.compaction(msg.parts)
+      const ids = [part.tail_start_id, bound?.anchorID, bound?.tailID].flatMap((id) => id && id !== msg.info.id ? [id] : [])
+      retain = new Set(ids)
+      return retain.size === 0
     }
     if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish && !msg.info.error)
       completed.add(msg.info.parentID)
@@ -1059,13 +1065,26 @@ function compactionCut() {
 
 function orderCompacted(result: WithParts[]) {
   result.reverse()
-  const compactionIndex = result.findLastIndex(
+  const summaries = result.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)
+  let projected = result
+  for (const summary of summaries) {
+    if (summary.info.role !== "assistant") continue
+    const { parentID } = summary.info
+    const marker = projected.find((msg) => msg.info.id === parentID)
+    const control = marker && SessionTurnRoute.compaction(marker.parts)
+    if (!marker || !control) continue
+    const summaryIndex = projected.findIndex((msg) => msg.info.id === summary.info.id)
+    if (summaryIndex < 0) continue
+    projected = orderBoundCompaction(projected, summaryIndex, marker, control)
+    if (summary === summaries.at(-1)) return projected
+  }
+  const compactionIndex = projected.findLastIndex(
     (msg) => msg.info.role === "user" && compactionTail(msg.parts) !== undefined,
   )
-  const compaction = result[compactionIndex]
+  const compaction = projected[compactionIndex]
   const tail = compaction && compactionTail(compaction.parts)
-  const summaryIndex = compaction
-    ? result.findIndex(
+  const retainedSummaryIndex = compaction
+    ? projected.findIndex(
         (msg, index) =>
           index > compactionIndex &&
           msg.info.role === "assistant" &&
@@ -1073,15 +1092,41 @@ function orderCompacted(result: WithParts[]) {
           msg.info.parentID === compaction.info.id,
       )
     : -1
-  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : -1
-  if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
+  const tailIndex = tail ? projected.findIndex((msg) => msg.info.id === tail) : -1
+  if (tailIndex >= 0 && tailIndex < compactionIndex && retainedSummaryIndex > compactionIndex) {
     return [
-      ...result.slice(compactionIndex, summaryIndex + 1),
-      ...result.slice(tailIndex, compactionIndex),
-      ...result.slice(summaryIndex + 1),
+      ...projected.slice(compactionIndex, retainedSummaryIndex + 1),
+      ...projected.slice(tailIndex, compactionIndex),
+      ...projected.slice(retainedSummaryIndex + 1),
     ]
   }
-  return result
+  return projected
+}
+
+function orderBoundCompaction(
+  history: WithParts[],
+  summaryIndex: number,
+  marker: WithParts,
+  control: NonNullable<ReturnType<typeof SessionTurnRoute.compaction>>,
+) {
+  const anchor = history.find((msg) => msg.info.id === control.anchorID)
+  if (!anchor) return history
+  const tail = control.tailID ? history.findIndex((msg) => msg.info.id === control.tailID) : -1
+  const kept = history.slice(0, summaryIndex).flatMap((msg, index): WithParts[] => {
+    if (msg.info.id === marker.info.id) return []
+    if (msg.info.id === anchor.info.id) {
+      if (control.state === "prepared") return [msg]
+      if (control.state === "stop") return [{ ...msg, parts: [] }]
+      return [{ ...msg, parts: [{
+        type: "text", id: control.part.id, sessionID: msg.info.sessionID, messageID: msg.info.id, synthetic: true,
+        text: "Continue the work described in the summary if there are remaining steps.",
+        metadata: { compaction_continue: true },
+      }] }]
+    }
+    if (isAfter(msg.info, anchor.info) && msg.info.role === "user" && !msg.parts.some((part) => part.type === "compaction")) return [msg]
+    return tail >= 0 && index >= tail && !isAfter(msg.info, anchor.info) ? [msg] : []
+  })
+  return [marker, history[summaryIndex], ...kept, ...history.slice(summaryIndex + 1)]
 }
 
 // filterCompacted reorders messages for model consumption
@@ -1092,10 +1137,16 @@ export function latest(msgs: WithParts[]) {
   let user: User | undefined
   let assistant: Assistant | undefined
   let finished: Assistant | undefined
+  const marker = msgs[0]
+  const control = marker && SessionTurnRoute.compaction(marker.parts)
+  const finalized = control && control.state !== "prepared" ? { id: marker.info.id, ...control } : undefined
   for (const msg of msgs) {
     const info = msg.info
-    if (info.role === "user" && isAfter(info, user) && !isNotice(msg)) user = info
-    if (info.role === "assistant" && isAfter(info, assistant)) assistant = info
+    if (info.role === "user" && isAfter(info, user) && !isNotice(msg) && finalized?.id !== info.id) user = info
+    if (info.role === "assistant" && isAfter(info, assistant)) {
+      assistant = info.summary && finalized?.id === info.parentID && finalized.state === "stop"
+        ? { ...info, parentID: finalized.anchorID } : info
+    }
     if (info.role === "assistant" && info.finish && isAfter(info, finished)) finished = info
   }
   const tasks = msgs.flatMap((m) => {
@@ -1124,10 +1175,12 @@ export function unread(msgs: WithParts[]) {
 export function answered(msgs: WithParts[], messageID: string) {
   const target = msgs.find((msg) => msg.info.id === messageID)?.info
   if (!target) return true
-  const byID = new Map(msgs.map((msg) => [msg.info.id, msg.info]))
+  const byID = new Map(msgs.map((msg) => [msg.info.id, msg]))
   return msgs.some(({ info }) => {
     if (info.role !== "assistant") return false
-    const reads = (!info.summary && byID.get(info.parentID)) || info
+    const marker = info.summary ? byID.get(info.parentID) : undefined
+    const bound = marker && SessionTurnRoute.compaction(marker.parts)
+    const reads = (bound ? byID.get(bound.anchorID)?.info : !info.summary && byID.get(info.parentID)?.info) || info
     return reads.id === target.id || isAfter(reads, target)
   })
 }

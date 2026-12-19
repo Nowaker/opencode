@@ -38,7 +38,6 @@ const TOOL_OUTPUT_MAX_CHARS = 2_000
 const PRUNE_PROTECTED_TOOLS = ["skill"]
 const MIN_PRESERVE_RECENT_TOKENS = 2_000
 const MAX_PRESERVE_RECENT_TOKENS = 15_000
-const rejectedRebind = Symbol("compaction turn route no longer matches")
 const compareChronology = (left: SessionV1.WithParts["info"], right: SessionV1.WithParts["info"]) =>
   left.time.created - right.time.created || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
 
@@ -263,6 +262,64 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const live = yield* LiveEvents.Service
 
+    const autocontinue = Effect.fnUntraced(function* (message: SessionV1.User, overflow: boolean) {
+      const info = yield* provider.getProvider(message.model.providerID)
+      return (yield* plugin.trigger("experimental.compaction.autocontinue", {
+        sessionID: message.sessionID,
+        agent: message.agent,
+        model: yield* provider.getModel(message.model.providerID, message.model.modelID).pipe(Effect.orDie),
+        provider: { source: info.source, info, options: info.options },
+        message,
+        overflow,
+      }, { enabled: true })).enabled
+    })
+
+    const checkpoint = Effect.fnUntraced(function* (input: {
+      readonly binding: SessionTurnRoute.Binding
+      readonly part: SessionV1.TextPart
+      readonly anchorID: MessageID
+      readonly tailID?: MessageID
+      readonly state: "prepared" | "continue" | "stop"
+    }) {
+      const { sessionID } = input.binding
+      return yield* live.guard(sessionID, DatabaseTransaction.batch(database.db, Effect.gen(function* () {
+        const marker = yield* MessageV2.get({ sessionID, messageID: input.part.messageID }).pipe(
+          Effect.provideService(Database.Service, database), Effect.option,
+        )
+        if (Option.isNone(marker) || !marker.value.parts.some((part) => part.type === "compaction")) return false
+        const parts = marker.value.parts.filter((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)
+        if (input.state === "prepared") {
+          if (parts.length) return false
+        } else {
+          const stored = SessionTurnRoute.compaction(marker.value.parts)
+          if (parts.length !== 1 || !stored || stored.state !== "prepared" || stored.part.id !== input.part.id ||
+              stored.anchorID !== input.anchorID || stored.tailID !== input.tailID) return false
+        }
+        if (!(yield* session.setTurnRoute(sessionID, input.binding, input.state === "stop" ? undefined : input.binding))) return false
+        yield* session.updatePart({
+          ...input.part,
+           metadata: { turnRouteCompaction: {
+             sessionID, anchorID: input.anchorID, ...(input.tailID && { tailID: input.tailID }), state: input.state,
+          } },
+        })
+        return true
+      }))).pipe(Effect.catchTag("SqlError", Effect.die))
+    })
+
+    const finalizeBound = Effect.fnUntraced(function* (input: {
+      readonly binding: SessionTurnRoute.Binding
+      readonly user: SessionV1.User
+      readonly part: SessionV1.TextPart
+      readonly tailID?: MessageID
+      readonly overflow: boolean
+    }) {
+      const enabled = yield* autocontinue({ ...input.user, ...input.binding.selection }, input.overflow)
+      const state = enabled ? "continue" : "stop"
+      if (!(yield* checkpoint({ ...input, anchorID: input.binding.messageID, state }))) return "stop"
+      yield* events.publish(Event.Compacted, { sessionID: input.binding.sessionID })
+      return state
+    })
+
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
       model: Provider.Model
@@ -409,6 +466,22 @@ const layer = Layer.effect(
           return "stop"
         }
       }
+      const boundUser = binding && anchor?.info.role === "user" ? anchor.info : undefined
+      const markerParts = parent.parts.filter((part) => part.type === "text" && part.metadata?.turnRouteCompaction !== undefined)
+      if (markerParts.length) {
+        const plan = SessionTurnRoute.compaction(parent.parts)
+        if (!binding || !boundUser || !compactionPart || markerParts.length !== 1 || !plan ||
+            plan.anchorID !== binding.messageID) return "stop"
+        if (plan.state !== "prepared") return plan.state
+        const summaries = input.messages.filter((msg) => msg.info.role === "assistant" && msg.info.parentID === parentID)
+        const summary = summaries[0]
+        if (summaries.length !== 1 || summary?.info.role !== "assistant" || !summary.info.summary ||
+             !summary.info.finish || summary.info.time.completed === undefined || summary.info.error || !summaryText(summary)) return "stop"
+        return yield* finalizeBound({ binding, user: boundUser, part: plan.part, tailID: plan.tailID, overflow: overflow === true })
+      }
+      if (binding && (!compactionPart || input.messages.some((msg) => msg.info.role === "assistant" && msg.info.parentID === parentID))) {
+        return "stop"
+      }
 
       let messages = input.messages
       let replay:
@@ -417,18 +490,6 @@ const layer = Layer.effect(
             parts: SessionV1.Part[]
           }
         | undefined
-      // With persisted tool results, resume from the summary instead of issuing the original request again.
-      const toolProgress = binding && input.messages.some((msg) =>
-        msg.info.role === "assistant" && msg.info.parentID === binding.messageID &&
-        msg.parts.some((part) => part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")),
-      )
-      if (overflow && binding && anchor?.info.role === "user" && !toolProgress) {
-        const earlier = input.messages.slice(0, anchorIndex)
-        if (earlier.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction"))) {
-          replay = { info: anchor.info, parts: anchor.parts }
-          messages = earlier
-        }
-      }
       if (overflow && !binding) {
         const idx = input.messages.findIndex((m) => m.info.id === parentID)
         for (let i = idx - 1; i >= 0; i--) {
@@ -536,7 +597,11 @@ const layer = Layer.effect(
         },
         { context: [], prompt: undefined, previousSummary, stopSequences: [] },
       )
-      const msgs = structuredClone(selected.head)
+      const msgs = structuredClone(binding
+        ? [...selected.head, ...visible.slice(selected.head.length).filter((msg) =>
+          msg.info.id === binding.messageID || (msg.info.role === "assistant" && msg.info.parentID === binding.messageID),
+        )]
+        : selected.head)
       yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
       const conversation = msgs.map(serialize).filter(Boolean).join("\n\n")
       const nextPrompt =
@@ -577,6 +642,13 @@ const layer = Layer.effect(
           created: Date.now(),
         },
       }
+      const planPart = binding && {
+        type: "text" as const, id: PartID.ascending(), sessionID: input.sessionID, messageID: parentID,
+        text: "", ignored: true, synthetic: true,
+      }
+      if (binding && planPart && !(yield* checkpoint({
+        binding, part: planPart, anchorID: binding.messageID, tailID: selected.tail_start_id, state: "prepared",
+      }))) return "stop"
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
@@ -624,29 +696,25 @@ const layer = Layer.effect(
       const updateTail = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? session.updatePart({ ...compactionPart, tail_start_id: selected.tail_start_id })
         : Effect.void
-      if (!binding) yield* updateTail
-      if (binding && (result !== "continue" || processor.message.error)) return "stop"
+      if (binding && boundUser && planPart) {
+        if (result !== "continue" || processor.message.error || !processor.message.finish) return "stop"
+        const persisted = yield* MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).pipe(
+          Effect.provideService(Database.Service, database), Effect.option,
+        )
+        if (Option.isNone(persisted) || persisted.value.info.role !== "assistant" ||
+            !persisted.value.info.finish || persisted.value.info.error || !summaryText(persisted.value)) return "stop"
+        return yield* finalizeBound({ binding, user: boundUser, part: planPart, tailID: selected.tail_start_id, overflow: overflow === true })
+      }
+      yield* updateTail
 
       const continueEnabled = yield* Effect.gen(function* () {
-        if (result !== "continue" || !(binding || auto || input.resume) || replay) return false
-        if (!binding && !queued.every((msg) => input.profileDeferred?.has(msg.info.id))) return false
-        const info = yield* provider.getProvider(continueAs.model.providerID)
-        return (yield* plugin.trigger(
-          "experimental.compaction.autocontinue",
-          {
-            sessionID: input.sessionID,
-            agent: continueAs.agent,
-            model: yield* provider.getModel(continueAs.model.providerID, continueAs.model.modelID).pipe(Effect.orDie),
-            provider: { source: info.source, info, options: info.options },
-            message: continueAs,
-            overflow: overflow === true,
-          },
-          { enabled: true },
-        )).enabled
+        if (result !== "continue" || !(auto || input.resume) || replay) return false
+        if (!queued.every((msg) => input.profileDeferred?.has(msg.info.id))) return false
+        return yield* autocontinue(continueAs, overflow === true)
       })
 
       const persistContinuation = Effect.gen(function* () {
-        if (result !== "continue" || !(binding || auto || input.resume)) return
+        if (result !== "continue" || !(auto || input.resume)) return
         if (replay) {
           const original = replay.info
           const replayID = MessageID.ascending()
@@ -656,8 +724,8 @@ const layer = Layer.effect(
             role: "user",
             sessionID: input.sessionID,
             time: { created: Date.now() },
-            agent: binding?.selection.agent ?? original.agent,
-            model: binding?.selection.model ?? original.model,
+            agent: original.agent,
+            model: original.model,
             format: original.format,
             tools: original.tools,
             system: original.system,
@@ -688,10 +756,9 @@ const layer = Layer.effect(
             agent: continueAs.agent,
             model: continueAs.model,
             promptOrigin: continuationOrigin,
-            ...(binding && { format: continueAs.format, tools: continueAs.tools, system: continueAs.system }),
           })
           const text =
-            (overflow && !toolProgress
+            (overflow
               ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
               : "") +
             "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed."
@@ -741,57 +808,8 @@ const layer = Layer.effect(
         }
       })
 
-      if (binding) {
-        const rebound = yield* live.guard(
-          input.sessionID,
-          DatabaseTransaction.batch(database.db, Effect.gen(function* () {
-            const current = yield* session.get(input.sessionID).pipe(Effect.option)
-            if (Option.isNone(current) || !SessionTurnRoute.same(SessionTurnRoute.read(current.value), binding)) {
-              return yield* Effect.fail<typeof rejectedRebind>(rejectedRebind)
-            }
-            const pending: SessionV1.WithParts[] = []
-            let after: string | undefined = binding.messageID
-            while (after !== undefined) {
-              const page: Effect.Success<ReturnType<typeof MessageV2.page>> = yield* MessageV2.page({ sessionID: input.sessionID, after, limit: 64, includeDiffBodies: true }).pipe(
-                Effect.provideService(Database.Service, database),
-                Effect.catchIf(NotFoundError.isInstance, () => Effect.fail<typeof rejectedRebind>(rejectedRebind)),
-              )
-              pending.push(...page.items)
-              after = page.cursor
-            }
-            const currentQueue = queueCandidates(pending, parentID)
-            yield* updateTail
-            const messageID = yield* persistContinuation
-            if (!(yield* session.setTurnRoute(input.sessionID, binding, messageID ? { ...binding, messageID } : undefined))) {
-              return yield* Effect.fail<typeof rejectedRebind>(rejectedRebind)
-            }
-            let previousID = messageID ?? processor.message.id
-            let created = Date.now()
-            for (const msg of currentQueue) {
-              if (msg.info.role !== "user") continue
-              const user = msg.info
-              created = Math.max(created + Number(user.id <= previousID), Date.now())
-              // The projector keeps creation time on update; reinsert without changing the ID an unqueue may hold.
-              yield* session.removeMessage({ sessionID: input.sessionID, messageID: user.id })
-              yield* session.updateMessage({
-                ...user,
-                promptOrigin: MessageV2.storedPromptOrigin(user),
-                time: { ...user.time, created },
-              })
-              for (const part of msg.parts) yield* session.updatePart(part)
-              previousID = user.id
-            }
-            return true
-          })),
-        ).pipe(
-          Effect.catchTag("SqlError", Effect.die),
-          Effect.catchIf((error): error is typeof rejectedRebind => error === rejectedRebind, () => Effect.succeed(false)),
-        )
-        if (!rebound) return "stop"
-      } else {
-        yield* persistContinuation
-        yield* moveQueue
-      }
+      yield* persistContinuation
+      yield* moveQueue
 
       if (processor.message.error) return "stop"
       if (result === "continue") {
