@@ -902,6 +902,33 @@ it.instance("an OMO notice leaves the session's chosen agent and model alone", (
   }),
 )
 
+it.instance("an OMO notice stamped with another agent and a GPT route leaves a Sisyphus/Opus profile whole", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const parent = yield* sessions.create({
+      title: "Parent",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const chosen = { id: ModelV2.ID.make("claude-opus-5-5"), providerID: ProviderV2.ID.make("anthropic"), variant: "high" }
+    yield* sessions.setAgentModel({ sessionID: parent.id, agent: "Sisyphus - ultraworker", model: chosen, time: Date.now() })
+
+    // OMO's wake copies the stamp of the session's recent messages, here a GPT child's.
+    yield* prompt.prompt({
+      sessionID: parent.id,
+      agent: "plan",
+      model: { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-6.2-sol") },
+      variant: "low",
+      noReply: true,
+      parts: [{ type: "text", text: "background task finished\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+
+    const stored = yield* sessions.get(parent.id)
+    expect({ agent: stored.agent, model: stored.model }).toEqual({ agent: "Sisyphus - ultraworker", model: chosen })
+  }),
+)
+
 it.instance("persists the original HEIC and never sends raw HEIC to the model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => {
