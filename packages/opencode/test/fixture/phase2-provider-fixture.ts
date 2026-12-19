@@ -119,14 +119,14 @@ async function requestBody(request: Request) {
   return value as Record<string, unknown>
 }
 
-export function createProviderFixture(gptModel = "gpt-6.2-sol") {
+export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
   const captured: Captured[] = []
   const unexpected: string[] = []
   const queues: Record<Wire, Reply[]> = { anthropic: [], openai: [], availability: [] }
   let id = 0
   const server = Bun.serve({
     hostname: "127.0.0.1",
-    port: 0,
+    port,
     async fetch(request) {
       const url = new URL(request.url)
       const path = url.pathname

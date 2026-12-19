@@ -174,12 +174,44 @@ const requestBody = Schema.fromJsonString(Schema.Struct({
   output_config: Schema.optionalKey(Schema.Struct({ effort: Schema.optionalKey(Schema.String) })),
 }))
 
+/** Whether a request goes to the transport's own endpoint, which `wrapFetch` alone governs. */
+export function targets(transport: Transport, input: Parameters<Fetch>[0], init?: Parameters<Fetch>[1]) {
+  const url = URL.parse(typeof input === "string" || input instanceof URL ? input : input.url)
+  return url?.href === transport.endpoint.href && init?.method === "POST"
+}
+
+/*
+ * The fetch a model request is sent through. A request to the transport endpoint gets its preservation header from
+ * `wrapFetch` alone, under its restricted, fence and direct-ingress gates. Every other request to an
+ * attribution-allowlisted Meridian base still carries the session's preference: Meridian uses it to keep a turn on or
+ * off the accounts held for cybersec work, whatever endpoint a routing transport names (70670dfde3 dropped it).
+ */
+export function dispatchFetch(
+  fetch: Fetch,
+  input: {
+    readonly transport?: Transport
+    readonly attribution?: MeridianAttribution.RequestAttribution
+    readonly preservation?: CybersecPreservation.Preference
+  },
+): Fetch {
+  const attributed = (preservation?: CybersecPreservation.Preference) =>
+    input.attribution || preservation ? MeridianAttribution.wrapFetch(fetch, input.attribution, preservation) : fetch
+  const elsewhere = attributed(input.preservation)
+  const transport = input.transport
+  if (!transport) return elsewhere
+  const endpoint = attributed()
+  return wrapFetch(
+    (request, init) => (targets(transport, request, init) ? endpoint : elsewhere)(request, init),
+    transport,
+    input.preservation,
+  )
+}
+
 export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: CybersecPreservation.Preference): Fetch {
   let requests = 0
   return async (input, init) => {
-    const url = URL.parse(typeof input === "string" || input instanceof URL ? input : input.url)
     const headers = new Headers(init?.headers)
-    const matches = url?.href === transport.endpoint.href && init?.method === "POST" &&
+    const matches = targets(transport, input, init) &&
       (!transport.restricted || headers.get("x-meridian-require") === "restricted")
     const body = typeof init?.body === "string"
       ? Option.getOrUndefined(Schema.decodeUnknownOption(requestBody)(init.body))
@@ -187,7 +219,9 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
     const fence = transport.fence
     const effort = transport.type === "claude" ? body?.output_config?.effort : body?.reasoning?.effort
     const pinned = headers.has("x-meridian-profile")
-    const canPreserve = () => transport.type === "claude" && !transport.restricted && directPreservation(transport.endpoint, init)
+    // The preservation allowlist alone says where the preference may go; matching the transport endpoint is not trust.
+    const canPreserve = () => transport.type === "claude" && !transport.restricted &&
+      directPreservation(transport.endpoint, init) && MeridianAttribution.listsTransportEndpoint(transport.endpoint)
     const requiresPreservation = fence && (preservation === "on" || preservation === "off")
     if (requiresPreservation && (!canPreserve() || headers.has("x-meridian-require")))
       throw new DispatchBlocked()

@@ -145,9 +145,12 @@ export function stream(input: StreamInput): StreamResult {
           )
         const stream = provider.pipe(Stream.concat(Stream.fromQueue(results)))
         if (
-          fetch || (!input.attribution && !input.cybersecPreservation) ||
-          input.auth?.type === "oauth" || input.provider.options.fetch != null ||
-          !MeridianAttribution.matchesBase(current.baseURL ?? input.model.api.url, input.model.api.npm)
+          fetch || input.auth?.type === "oauth" || input.provider.options.fetch != null ||
+          !(
+            (input.attribution && MeridianAttribution.matchesBase(current.baseURL ?? input.model.api.url, input.model.api.npm)) ||
+            (input.cybersecPreservation &&
+              MeridianAttribution.matchesPreservationBase(current.baseURL ?? input.model.api.url, input.model.api.npm))
+          )
         ) return stream
         const currentFetch = yield* FetchHttpClient.Fetch
         if (currentFetch !== globalThis.fetch) return stream

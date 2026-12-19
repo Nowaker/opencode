@@ -1,4 +1,5 @@
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
+import path from "node:path"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -64,11 +65,12 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
   readonly managedClaude?: boolean
+  readonly port?: number
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
   const anthropic = fixtureOptions.routes?.target ?? claude
   const fixture = yield* Effect.acquireRelease(
-    Effect.sync(() => createProviderFixture(openai.modelID)),
+    Effect.sync(() => createProviderFixture(openai.modelID, fixtureOptions.port)),
     (server) => Effect.promise(() => server.close()),
   )
   const options = { apiKey: "fixture-only", baseURL: new URL("/v1", fixture.url).href }
@@ -131,23 +133,60 @@ function submission(sessionID: SessionID, model: Route, text: string) {
   return { sessionID, messageID: MessageID.ascending(), model, agent: model.agent, variant: model.variant, parts: [{ type: "text", text }] } satisfies SessionPrompt.PromptInput
 }
 
-for (const preference of ["on", "off", "inherit"] as const) {
-  it.instance(`preserves Claude pool ${preference} from readiness through managed native inference`, () =>
-    Effect.gen(function* () {
-      const ctx = yield* setup({ managedClaude: true })
-      yield* ctx.sessions.setCybersecPreservation({ sessionID: ctx.sessionID, preference, current: () => Effect.succeed(true) })
-      ctx.fixture.enqueue("openai", refusal)
-      ctx.fixture.enqueue("anthropic", "Claude used the requested pool")
-      const input = submission(ctx.sessionID, gpt, "Use the requested pool.")
+// The preference reaches the managed route only because the preservation allowlist names it, and that allowlist is read
+// once when the engine loads. These cases therefore run in a child process whose allowlist names the fixture's route.
+const managedPort = process.env.AUTO_SWITCH_MATRIX_MANAGED_PORT
+if (managedPort) {
+  for (const preference of ["on", "off", "inherit"] as const) {
+    it.instance(`preserves Claude pool ${preference} from readiness through managed native inference`, () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup({ managedClaude: true, port: Number(managedPort) })
+        yield* ctx.sessions.setCybersecPreservation({ sessionID: ctx.sessionID, preference, current: () => Effect.succeed(true) })
+        ctx.fixture.enqueue("openai", refusal)
+        ctx.fixture.enqueue("anthropic", "Claude used the requested pool")
+        const input = submission(ctx.sessionID, gpt, "Use the requested pool.")
 
-      expectAnswer(yield* ctx.submit(input), claude, input.messageID, "Claude used the requested pool")
-      expect(ctx.fixture.captured.filter((request) => request.wire === "availability" || request.wire === "anthropic").map((request) => ({
-        method: request.method,
-        preference: request.headers["x-meridian-cybersec-preservation"],
-        attribution: request.headers["x-meridian-client"],
-      }))).toEqual(["GET", "POST"].map((method) => ({ method, preference: preference === "inherit" ? undefined : preference, attribution: undefined })))
-    }),
-  )
+        expectAnswer(yield* ctx.submit(input), claude, input.messageID, "Claude used the requested pool")
+        expect(ctx.fixture.captured.filter((request) => request.wire === "availability" || request.wire === "anthropic").map((request) => ({
+          method: request.method,
+          preference: request.headers["x-meridian-cybersec-preservation"],
+          attribution: request.headers["x-meridian-client"],
+        }))).toEqual(["GET", "POST"].map((method) => ({ method, preference: preference === "inherit" ? undefined : preference, attribution: undefined })))
+      }),
+    )
+  }
+} else {
+  test("managed native inference keeps the Claude pool preference on an allowlisted managed route", async () => {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+    const port = probe.port
+    await probe.stop(true)
+    const child = Bun.spawn(
+      [process.execPath, "test", import.meta.path, "--timeout", "30000", "-t", "from readiness through managed native inference"],
+      {
+        cwd: path.resolve(import.meta.dir, "../.."),
+        env: {
+          ...process.env,
+          AUTO_SWITCH_MATRIX_MANAGED_PORT: String(port),
+          VIBETERM_MERIDIAN_PRESERVATION_ENDPOINTS: JSON.stringify([`http://meridian-proxy.localhost:${port}/v1/messages`]),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    try {
+      const [code, output, errors] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ])
+      const report = `${output}\n${errors}`
+      if (code !== 0) throw new Error(report)
+      expect(report).toMatch(/\b3 pass\b/)
+    } finally {
+      if (child.exitCode === null) child.kill("SIGTERM")
+      await child.exited
+    }
+  }, 120_000)
 }
 
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {

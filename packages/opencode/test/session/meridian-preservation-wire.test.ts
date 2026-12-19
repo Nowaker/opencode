@@ -65,6 +65,11 @@ test.each(["ai-sdk", "native"] as const)("sends session preservation only on all
     },
   }
   const databasePath = path.join(home.path, "opencode.db")
+  const allowlist = JSON.stringify([
+    new URL("/v1/messages", trusted.url).href,
+    new URL("/v1/responses", trusted.url).href,
+    new URL("/messages", wrongPath.url).href,
+  ])
   const cli = path.resolve(import.meta.dir, "../../src/index.ts")
   const child = Bun.spawn(
     [
@@ -99,11 +104,9 @@ test.each(["ai-sdk", "native"] as const)("sends session preservation only on all
           formatter: false,
           lsp: false,
         }),
-        VIBETERM_MERIDIAN_ATTRIBUTION_ENDPOINTS: JSON.stringify([
-          new URL("/v1/messages", trusted.url).href,
-          new URL("/v1/responses", trusted.url).href,
-          new URL("/messages", wrongPath.url).href,
-        ]),
+        VIBETERM_MERIDIAN_ATTRIBUTION_ENDPOINTS: allowlist,
+        // Tools hand the preservation allowlist beside the attribution one; it alone decides where the preference goes.
+        VIBETERM_MERIDIAN_PRESERVATION_ENDPOINTS: allowlist,
         ...(native ? { OPENCODE_EXPERIMENTAL_NATIVE_LLM: "1" } : {
           // Even an exact routing transport match is not attribution allowlisting.
           VIBETERM_AUTO_SWITCH_CLAUDE_INFERENCE_URL: new URL("/v1/messages", wrongPath.url).href,

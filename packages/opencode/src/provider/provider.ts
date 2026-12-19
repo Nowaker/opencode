@@ -109,11 +109,11 @@ type ResolvedLanguageOptions = LanguageOptions<MeridianAttribution.PreservationP
 function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions) {
   const customFetch = options["fetch"]
   const transport = request?.transport
-  const preservation = transport ? undefined : request?.cybersecPreservation
-  const nativeFetch = request?.attribution || preservation
-    ? MeridianAttribution.wrapFetch(fetch, request?.attribution, preservation)
-    : fetch
-  const fetchFn = customFetch ?? (transport ? MeridianRouting.wrapFetch(nativeFetch, transport, request?.cybersecPreservation) : nativeFetch)
+  const fetchFn = customFetch ?? MeridianRouting.dispatchFetch(fetch, {
+    transport,
+    attribution: request?.attribution,
+    preservation: request?.cybersecPreservation,
+  })
   const chunkTimeout = options["chunkTimeout"] ?? 300_000
   const headerTimeout = options["headerTimeout"] ?? 300_000
   const timeout = options["timeout"]
@@ -2209,13 +2209,12 @@ const layer = Layer.effect(
       const runtimeModel = restoredHeaders?.length
         ? { ...model, headers: { ...model.headers, ...Object.fromEntries(restoredHeaders) } }
         : model
-      const attributedBase = (request?.attribution || request?.cybersecPreservation) &&
-        MeridianAttribution.matchesBase(
-          resolveBaseURL({ model, options: provider.options, varsLoader: s.varsLoaders[model.providerID], envs }),
-          model.api.npm,
-        )
+      const base = resolveBaseURL({ model, options: provider.options, varsLoader: s.varsLoaders[model.providerID], envs })
+      const attributedBase = !!request?.attribution && MeridianAttribution.matchesBase(base, model.api.npm)
+      const preservedBase = !!request?.cybersecPreservation && MeridianAttribution.matchesPreservationBase(base, model.api.npm)
       const nativePreservation = model.providerID === "anthropic" && request?.transport?.type === "claude"
-      const hints = (attributedBase || (nativePreservation && request?.cybersecPreservation)) && provider.options.fetch == null &&
+      const hints = (attributedBase || preservedBase || (nativePreservation && request?.cybersecPreservation)) &&
+        provider.options.fetch == null &&
         (yield* auth.get(model.providerID).pipe(Effect.match({
           onFailure: () => false,
           onSuccess: (info) => info?.type !== "oauth",
@@ -2223,7 +2222,7 @@ const layer = Layer.effect(
           ? request
           : undefined
       const attribution = attributedBase ? hints?.attribution : undefined
-      const cybersecPreservation = (request?.transport ? nativePreservation : attributedBase) && hints?.cybersecPreservation
+      const cybersecPreservation = (request?.transport ? nativePreservation : preservedBase) && hints?.cybersecPreservation
         ? yield* hints.cybersecPreservation
         : undefined
       const reference = s.authReferences.get(model.providerID)
