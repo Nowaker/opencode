@@ -177,6 +177,28 @@ it.instance("derived notices, turnless and held input and a session this engine 
   }),
 )
 
+it.instance("a Vibeterm notice runs its turn on the session's profile, and the next delivery takes the override", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("anthropic", "Finish notice answered")
+    ctx.fixture.enqueue("openai", "Delivery on the override")
+    yield* ctx.set(gptProfile)
+    const delivery = (text: string, notice?: object) => ({
+      ...typed(ctx.sessionID, text),
+      parts: [{ type: "text" as const, text, metadata: { ...notice, vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+    })
+
+    const finished = delivery("A child session finished", { source: "vibeterm_watcher", kind: "notification" })
+    expect(answeredBy(yield* ctx.submit(finished))).toEqual([claude.providerID, claude.modelID, claude.variant])
+    expect(yield* ctx.read()).toMatchObject({ pending: { profile: gptProfile } })
+
+    const asked = delivery("Another session asks for this")
+    expect(answeredBy(yield* ctx.submit(asked))).toEqual([gpt.providerID, gpt.modelID, gpt.variant])
+    expect(yield* ctx.read()).toMatchObject({ pending: null })
+    expect(postedModels(ctx.fixture)).toEqual([claude.modelID, gpt.modelID])
+  }),
+)
+
 it.instance("a write must name the owner's epoch and revision, and clearing drops the override", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

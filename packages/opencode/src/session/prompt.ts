@@ -337,6 +337,15 @@ function isDerivedInput(parts: readonly SessionV1.Part[]) {
   return parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))
 }
 
+/*
+ * A notice Vibeterm sends on its own (a session's finish, a watcher or outbox notification, an abort reason) names
+ * its sender and kind in the part's metadata. Nobody asked for the turn it starts, so it leaves the session's
+ * next-turn override for a prompt somebody sent.
+ */
+function isVibetermNotice(part: PromptInput["parts"][number]) {
+  return part.type === "text" && typeof part.metadata?.source === "string" && typeof part.metadata.kind === "string"
+}
+
 // Input whose stamp the session row took when it was admitted: neither a derived notice nor a one-turn profile.
 function wroteRow(msg: SessionV1.WithParts) {
   return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info)
@@ -1125,6 +1134,7 @@ const layer = Layer.effect(
       if (MessageV2.isOneTurn({ role: "user", promptOptions: input.promptOptions })) return undefined
       const typed = input.parts.some((part) => (part.type === "text" && !part.ignored && !part.synthetic) || part.type === "file")
       if (!typed || input.parts.some((part) => part.type === "text" && INTERNAL_INITIATOR.test(part.text))) return undefined
+      if (input.parts.some(isVibetermNotice)) return undefined
       const stored = input.messageID
         ? yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
           .pipe(Effect.orDie)
