@@ -19,6 +19,7 @@ import { NextTurn } from "./next-turn"
 import { AutoSwitchAdmission } from "./auto-switch-admission"
 import { AutoSwitchSchema } from "./auto-switch-schema"
 import { AutoSwitchTranscript } from "./auto-switch-transcript"
+import { RecoveryPointerProjection } from "./recovery-pointer-projection"
 import { CybersecPreservation } from "./cybersec-preservation"
 
 import { type Tool as AITool, tool, jsonSchema } from "ai"
@@ -3354,6 +3355,9 @@ const layer = Layer.effect(
               )
               sourceRequestChanged =
                 beforeTransform !== undefined && beforeTransform !== routeHistory(attemptMessages)
+              // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
+              // preferred and alternate attempts get the same request.
+              const requestMessages = RecoveryPointerProjection.project(attemptMessages)
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -3361,14 +3365,14 @@ const layer = Layer.effect(
               // on an assistant message, which claude-opus-4.x and gpt-5.x-codex
               // reject as an unsupported prefill (HTTP 400). Drop that tail so
               // the request ends on the preceding user/tool content.
-              const lastMsg = attemptMessages[attemptMessages.length - 1]
+              const lastMsg = requestMessages[requestMessages.length - 1]
               const promptMsgs =
                 lastMsg && lastMsg.info.role === "assistant" && (!lastMsg.info.finish || lastMsg.info.error)
-                  ? attemptMessages.slice(0, -1)
-                  : attemptMessages
+                  ? requestMessages.slice(0, -1)
+                  : requestMessages
 
               const projected = input.projectHistory
-                ? AutoSwitchTranscript.project({ messages: attemptMessages, model })
+                ? AutoSwitchTranscript.project({ messages: requestMessages, model })
                 : undefined
               if (projected?.kind === "blocked") {
                 projectionReason = projected.reason

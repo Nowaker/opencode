@@ -1135,6 +1135,35 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "summarizes each stored background-task reminder as written, without the chat request's grouping",
+    () => {
+      const stub = llm()
+      let captured = ""
+      stub.push(reply("summary", (input) => (captured = JSON.stringify(input.messages))))
+      const runID = "00000000-0000-0000-0000-000000000002"
+      const reminder = `<system-reminder>\n[BACKGROUND TASK RESULTS ABOVE]\nA background task notice above still needs your attention.\n<resume-run-id>${runID}</resume-run-id>\n</system-reminder>\n<!-- OMO_INTERNAL_INITIATOR -->`
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const burst = yield* createUserMessage(session.id, reminder)
+        for (const key of ["c", "d"]) {
+          yield* ssn.updatePart({
+            id: PartID.ascending(), messageID: burst.id, sessionID: session.id, type: "text", text: reminder,
+            metadata: { omoParentWake: key.repeat(64) },
+          })
+        }
+        yield* createSummaryCompaction(session.id)
+
+        const msgs = yield* ssn.messages({ sessionID: session.id })
+        yield* SessionCompaction.use.process({ parentID: msgs.at(-1)!.info.id, messages: msgs, sessionID: session.id, auto: false })
+
+        expect(captured.split(`<resume-run-id>${runID}</resume-run-id>`)).toHaveLength(4)
+      }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 0 }) }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
     "falls back to full summary when even one recent turn exceeds preserve token budget",
     () => {
       const stub = llm()
