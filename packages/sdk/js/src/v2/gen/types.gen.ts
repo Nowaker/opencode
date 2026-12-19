@@ -260,6 +260,12 @@ export type PromptOptions = {
   priority?: "now" | "P0" | "P1" | "P2" | "P3"
   autoSwitch?: "inherit" | "on" | "off"
   autoReturn?: "inherit" | "on" | "off"
+  agent?: string
+  model?: {
+    providerID: string
+    modelID: string
+  }
+  variant?: string
 }
 
 export type OutputFormatText = {

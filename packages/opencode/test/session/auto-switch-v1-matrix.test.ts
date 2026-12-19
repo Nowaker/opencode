@@ -180,6 +180,32 @@ for (const choice of ["on", "inherit"] as const) {
   }))
 }
 
+it.instance("runs one turn on the prompt's one-turn model, then the next prompt goes back to the session's", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", "Claude first", "Claude again")
+  ctx.fixture.enqueue("openai", "GPT once")
+  const first = submission(ctx.sessionID, claude, "First prompt")
+  expectAnswer(yield* ctx.submit(first), claude, first.messageID, "Claude first")
+
+  const promptOptions = {
+    priority: "P1", model: { providerID: gpt.providerID, modelID: gpt.modelID }, variant: gpt.variant,
+  } as const
+  const once = { ...submission(ctx.sessionID, claude, "Once on GPT"), promptOptions }
+  expectAnswer(yield* ctx.submit(once), gpt, once.messageID, "GPT once")
+  expect((yield* ctx.sessions.get(ctx.sessionID)).model).toMatchObject({ providerID: claude.providerID, id: claude.modelID, variant: claude.variant })
+
+  const nextID = MessageID.ascending()
+  const next = yield* ctx.submit({ sessionID: ctx.sessionID, messageID: nextID, parts: [{ type: "text", text: "Back to the session's" }] })
+  expect(next.info).toMatchObject({ role: "assistant", parentID: nextID, providerID: claude.providerID, modelID: claude.modelID })
+  expect(next.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["Claude again"])
+
+  const messages = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+  expect(messages.find(({ info }) => info.id === once.messageID)?.info).toMatchObject({
+    role: "user", agent: claude.agent, model: { providerID: gpt.providerID, modelID: gpt.modelID, variant: gpt.variant }, promptOptions,
+  })
+  expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages"])
+}))
+
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {
   expect(result.info).toMatchObject({ role: "assistant", parentID, ...model })
   if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()

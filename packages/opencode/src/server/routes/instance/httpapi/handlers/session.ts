@@ -405,7 +405,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       const messages = yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
       const defaultAgent = yield* agentSvc.defaultAgent()
-      const currentAgent = messages.findLast((message) => message.info.role === "user")?.info.agent ?? defaultAgent
+      const currentAgent =
+        messages.findLast((message) => message.info.role === "user" && !MessageV2.isOneTurn(message.info))?.info.agent ??
+        defaultAgent
 
       yield* compactSvc.create({
         sessionID: ctx.params.sessionID,

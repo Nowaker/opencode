@@ -710,7 +710,10 @@ type SdkResponse<T> = {
 }
 
 type MessageInfo = {
+  readonly id?: Message["id"]
   readonly role?: Message["role"]
+  readonly parentID?: Extract<Message, { role: "assistant" }>["parentID"]
+  readonly promptOptions?: Extract<Message, { role: "user" }>["promptOptions"]
   readonly model?: Extract<Message, { role: "user" }>["model"]
   readonly providerID?: Extract<Message, { role: "assistant" }>["providerID"]
   readonly modelID?: Extract<Message, { role: "assistant" }>["modelID"]
@@ -1156,8 +1159,20 @@ function sameModel(left: Directory.DefaultModel, right: Directory.DefaultModel |
 }
 
 function restoreFromMessages(messages: readonly MessageInfo[]) {
+  // A one-turn prompt and its replies ran on that turn's own profile, not the session's.
+  const oneTurn = new Set(
+    messages
+      .filter(
+        (message) =>
+          message.role === "user" &&
+          (message.promptOptions?.agent !== undefined ||
+            message.promptOptions?.model !== undefined ||
+            message.promptOptions?.variant !== undefined),
+      )
+      .map((message) => message.id),
+  )
   const user = messages.findLast(
-    (message) => message.role === "user" && message.model?.providerID && message.model.modelID,
+    (message) => message.role === "user" && message.model?.providerID && message.model.modelID && !(message.id && oneTurn.has(message.id)),
   )
   if (user?.model?.providerID && user.model.modelID) {
     return {
@@ -1167,7 +1182,9 @@ function restoreFromMessages(messages: readonly MessageInfo[]) {
     }
   }
 
-  const assistant = messages.findLast((message) => message.providerID && message.modelID)
+  const assistant = messages.findLast(
+    (message) => message.providerID && message.modelID && !(message.parentID && oneTurn.has(message.parentID)),
+  )
   if (assistant?.providerID && assistant.modelID) {
     return {
       model: { providerID: assistant.providerID as ProviderV2.ID, modelID: assistant.modelID as ModelV2.ID },

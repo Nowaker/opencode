@@ -352,10 +352,18 @@ export const PromptOrigin = Schema.Struct({
 }).annotate({ identifier: "PromptOrigin" })
 
 const TurnPreference = Schema.Literals(["inherit", "on", "off"])
+/**
+ * `agent`, `model` and `variant` run THIS turn only. The message's own `agent` and `model` record what the turn ran
+ * on, while readers of "the session's current agent and model" skip a message whose `promptOptions` names any of the
+ * three (and the assistant messages answering it), so the next prompt goes back to the session's choice.
+ */
 export const PromptOptions = Schema.Struct({
   priority: Schema.optionalKey(Schema.Literals(["now", "P0", "P1", "P2", "P3"])),
   autoSwitch: Schema.optionalKey(TurnPreference),
   autoReturn: Schema.optionalKey(TurnPreference),
+  agent: Schema.optionalKey(Schema.String),
+  model: Schema.optionalKey(Schema.Struct({ providerID: Provider.ID, modelID: Model.ID })),
+  variant: Schema.optionalKey(Schema.String),
 }).annotate({ identifier: "PromptOptions" })
 export type PromptOptions = typeof PromptOptions.Type
 
