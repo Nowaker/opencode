@@ -19,6 +19,7 @@ import { locationServiceMapLayer } from "@opencode-ai/core/location-services"
 import { NotFoundError } from "@/storage/storage"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
+import { SessionTurnRoute } from "@/session/turn-route"
 import { eq } from "drizzle-orm"
 import { getColumns } from "drizzle-orm"
 import { and } from "drizzle-orm"
@@ -544,6 +545,12 @@ export interface Interface {
   }) => Effect.Effect<void>
   readonly setArchived: (input: { sessionID: SessionID; time?: number }) => Effect.Effect<void>
   readonly setMetadata: (input: typeof SetMetadataInput.Type) => Effect.Effect<void>
+  readonly setTurnRoute: (
+    sessionID: SessionID,
+    expected: SessionTurnRoute.Binding | null | undefined,
+    next: SessionTurnRoute.Binding | undefined,
+    options?: { readonly select?: boolean; readonly recordExecution?: boolean },
+  ) => Effect.Effect<boolean, MachineProvenance.ExecutionError>
   readonly setCybersecPreservation: (input: {
     readonly sessionID: SessionID
     readonly preference: CybersecPreservation.Preference
@@ -653,7 +660,7 @@ const layer: Layer.Layer<
     }) {
       const ctx = yield* InstanceState.context
       const id = SessionID.descending(input.id)
-      const { messageHistory, ...incoming } = input.metadata ?? {}
+      const { messageHistory, turnRoute, ...incoming } = input.metadata ?? {}
       const metadata = withoutRoutingJournals(input.metadata && incoming)
       const result: Info = {
         id,
@@ -1090,7 +1097,7 @@ const layer: Layer.Layer<
         Effect.gen(function* () {
           // Generic metadata writers cannot replace the owner journals or roll back their revisions.
           const current = yield* get(input.sessionID)
-          const { messageHistory: ignoredHistory, ...incoming } = input.metadata
+          const { messageHistory: ignoredHistory, turnRoute: ignoredRoute, ...incoming } = input.metadata
           const previous = current.metadata?.vibeterm
           const { autoSwitch, autoSwitchEpisode, cybersecPreservation, lastExecution, transferHome, transferPending, transferReplica } = previous ?? {}
           const {
@@ -1109,6 +1116,9 @@ const layer: Layer.Layer<
             ...(current.metadata && Object.hasOwn(current.metadata, "messageHistory") && {
               messageHistory: current.metadata.messageHistory,
             }),
+            ...(current.metadata && Object.hasOwn(current.metadata, "turnRoute") && {
+              turnRoute: current.metadata.turnRoute,
+            }),
             ...((previous || incoming.vibeterm) && {
               vibeterm: {
                 ...vibeterm,
@@ -1126,6 +1136,39 @@ const layer: Layer.Layer<
           yield* publishPatch(input.sessionID, { metadata, time: { updated: Date.now() } })
         }),
       )
+    })
+
+    const setTurnRoute: Interface["setTurnRoute"] = Effect.fn("Session.setTurnRoute")(function* (sessionID, expected, next, options) {
+      return yield* live.guard(
+        sessionID,
+        DatabaseTransaction.batch(db, Effect.gen(function* () {
+          const current = yield* requireExecutionHome(sessionID)
+          const route = SessionTurnRoute.read(current)
+          if (!SessionTurnRoute.same(route, expected)) return false
+          const validated = next === undefined ? undefined : SessionTurnRoute.read({ id: sessionID, metadata: { turnRoute: next } })
+          if (validated === null) return false
+          if (SessionTurnRoute.same(route, validated) && !options?.select && !options?.recordExecution) return true
+          const { turnRoute, ...metadata } = current.metadata ?? {}
+          const selection = options?.select ? validated?.selection : undefined
+          const stamp = options?.recordExecution ? MachineProvenance.execution(sessionID) : undefined
+          yield* events.publish(SessionV1.Event.Updated, { sessionID, info: {
+            ...current,
+            ...(selection && {
+              agent: selection.agent,
+              model: { id: selection.model.modelID, providerID: selection.model.providerID, variant: selection.model.variant ?? "default" },
+            }),
+            metadata: {
+              ...metadata,
+              ...(validated && { turnRoute: validated }),
+              ...(stamp && { vibeterm: { ...metadata.vibeterm, lastExecution: stamp } }),
+            },
+            time: options?.select || options?.recordExecution
+              ? { ...current.time, updated: stamp?.at ?? Date.now() }
+              : current.time,
+          } })
+          return true
+        })),
+      ).pipe(Effect.catchTag("SqlError", Effect.die))
     })
 
     const setCybersecPreservation: Interface["setCybersecPreservation"] = (input) =>
@@ -1356,6 +1399,7 @@ const layer: Layer.Layer<
       setTitle,
       setArchived,
       setMetadata,
+      setTurnRoute,
       setCybersecPreservation,
       updateAutoSwitch,
       setModel,
