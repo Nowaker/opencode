@@ -65,6 +65,67 @@ it.instance("evicts older parts by serialized byte weight across exact and page 
   }),
 )
 
+// Three messages of one session, each with one 12 MiB part: 36 MiB together, over the part cache's 32 MiB.
+const largeHistory = Effect.fnUntraced(function* () {
+  const sessions = yield* Session.Service
+  const { db } = yield* Database.Service
+  const session = yield* sessions.create({})
+  const messages = yield* Effect.forEach([1, 2, 3], (created) =>
+    sessions.updateMessage({
+      id: MessageID.ascending(),
+      sessionID: session.id,
+      role: "user",
+      time: { created },
+      agent: "build",
+      model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") },
+    }),
+  )
+  const rows = messages.map((message) => ({
+    id: PartID.ascending(),
+    session_id: session.id,
+    message_id: message.id,
+    time_created: 1,
+    time_updated: 1,
+    data: { type: "text" as const, text: "界".repeat(4 * 1024 * 1024) },
+  }))
+  yield* Effect.addFinalizer(() => Effect.sync(() => rows.forEach((row) => MessageV2.forgetPart(row.id))))
+  for (const row of rows) yield* db.insert(PartTable).values(row).run().pipe(Effect.orDie)
+  return { sessionID: session.id, messages }
+})
+
+it.instance("keeps serving a history walked page by page in a loop that is larger than the part cache", () =>
+  Effect.gen(function* () {
+    const history = yield* largeHistory()
+    // Newest page first, then older pages through the cursor, the way a client walks a whole history.
+    const walk = Effect.gen(function* () {
+      const newest = yield* MessageV2.page({ sessionID: history.sessionID, limit: 1 })
+      const middle = yield* MessageV2.page({ sessionID: history.sessionID, limit: 1, before: newest.cursor })
+      const oldest = yield* MessageV2.page({ sessionID: history.sessionID, limit: 1, before: middle.cursor })
+      return [newest, middle, oldest].map((page) => page.items[0]?.parts[0])
+    })
+    const first = yield* walk
+    const second = yield* walk
+
+    expect(second.map((part) => part?.id)).toEqual(first.map((part) => part?.id))
+    // The newest and middle parts fit and are served from the cache; the oldest did not fit and was not let in.
+    expect(second.map((part, index) => part === first[index])).toEqual([true, true, false])
+  }),
+)
+
+it.instance("evicts the part read longest ago, not the one stored first", () =>
+  Effect.gen(function* () {
+    const history = yield* largeHistory()
+    const [oldest, middle, newest] = history.messages
+    const [oldestFirst] = yield* MessageV2.parts(oldest!.id)
+    const [middleFirst] = yield* MessageV2.parts(middle!.id)
+    yield* MessageV2.parts(oldest!.id)
+    yield* MessageV2.parts(newest!.id)
+
+    expect((yield* MessageV2.parts(oldest!.id))[0] === oldestFirst).toBe(true)
+    expect((yield* MessageV2.parts(middle!.id))[0] === middleFirst).toBe(false)
+  }),
+)
+
 it.instance("invalidates cached parts on a session write even when time_updated is unchanged", () =>
   Effect.gen(function* () {
     const sessions = yield* Session.Service
