@@ -10713,6 +10713,7 @@ export type SessionUpdateData = {
       providerID: string
       variant?: string
     }
+    agent?: string
     /**
      * Session metadata; vibeterm.lastExecution is the latest actual same-session runner admission, ordered by at, executionId, machineId.
      */

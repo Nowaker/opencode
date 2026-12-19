@@ -558,11 +558,12 @@ export interface Interface {
     readonly episode: AutoSwitchSchema.Episode | undefined
   }) => Effect.Effect<boolean>
   readonly setModel: (input: { sessionID: SessionID; model: NonNullable<Info["model"]> }) => Effect.Effect<void>
+  /** Without `time`, the choice is not activity: timestamps stay as they are, as with setModel. */
   readonly setAgentModel: (input: {
     sessionID: SessionID
     agent: string
     model: NonNullable<Info["model"]>
-    time: number
+    time?: number
   }) => Effect.Effect<void>
   readonly setPermission: (input: { sessionID: SessionID; permission: PermissionV1.Ruleset }) => Effect.Effect<void>
   readonly setRevert: (input: {
@@ -1209,12 +1210,12 @@ const layer: Layer.Layer<
       sessionID: SessionID
       agent: string
       model: NonNullable<Info["model"]>
-      time: number
+      time?: number
     }) {
       yield* patch(input.sessionID, {
         agent: input.agent,
         model: input.model,
-        time: { updated: input.time },
+        ...(input.time !== undefined && { time: { updated: input.time } }),
       }).pipe(Effect.orDie)
     })
 

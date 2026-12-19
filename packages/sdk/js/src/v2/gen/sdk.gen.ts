@@ -4022,6 +4022,7 @@ export class Session2 extends HeyApiClient {
         providerID: string
         variant?: string
       }
+      agent?: string
       metadata?: {
         [key: string]: unknown
       }
@@ -4042,6 +4043,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "title" },
             { in: "body", key: "model" },
+            { in: "body", key: "agent" },
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
             { in: "body", key: "time" },
