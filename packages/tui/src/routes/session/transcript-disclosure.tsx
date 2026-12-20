@@ -1,0 +1,87 @@
+import { MouseButton, type MouseEvent } from "@opentui/core"
+import { createSignal, Show, type JSX } from "solid-js"
+import { useTheme } from "../../context/theme"
+import { onClick } from "../../ui/click"
+
+export function TranscriptDisclosure(props: {
+  readonly compact: boolean
+  readonly label: string
+  readonly id?: string
+  readonly expandable?: boolean
+  readonly children?: JSX.Element
+}) {
+  return (
+    <Show
+      when={props.compact ? (props.expandable === false ? "opaque" : "disclosure") : undefined}
+      keyed
+      fallback={props.children}
+    >
+      {(mode) => {
+        const { theme } = useTheme()
+        const [hover, setHover] = createSignal(false)
+        // Full and opaque modes retire the local reveal. Label and body updates do not.
+        const [expanded, setExpanded] = createSignal(false)
+        let plainPress = false
+        const click = onClick((event: MouseEvent) => {
+          if (!plainPress || !plainLeft(event)) return
+          event.stopPropagation()
+          setExpanded((open) => !open)
+        })
+        return (
+          <box id={props.id} flexDirection="column" flexShrink={0}>
+            <text
+              height={1}
+              alignSelf="flex-start"
+              maxWidth="100%"
+              wrapMode="none"
+              truncate
+              fg={mode === "opaque" ? theme.textMuted : hover() ? theme.text : theme.primary}
+              onMouseOver={mode === "disclosure" ? () => setHover(true) : undefined}
+              onMouseOut={
+                mode === "disclosure"
+                  ? () => {
+                      plainPress = false
+                      setHover(false)
+                    }
+                  : undefined
+              }
+              onMouseDown={
+                mode === "disclosure"
+                  ? (event) => {
+                      plainPress = plainLeft(event)
+                      click.onMouseDown(event)
+                      if (!plainPress) return
+                      // The label is selectable, but the renderer must not focus the transcript's scrollbox.
+                      event.preventDefault()
+                    }
+                  : undefined
+              }
+              onMouseUp={
+                mode === "disclosure"
+                  ? (event) => {
+                      click.onMouseUp(event)
+                      plainPress = false
+                    }
+                  : undefined
+              }
+              onMouseDragEnd={mode === "disclosure" ? () => (plainPress = false) : undefined}
+            >
+              {`${mode === "opaque" ? "" : expanded() ? "▾ " : "▸ "}${props.label.replace(/\s+/g, " ").trim()}`}
+            </text>
+            <Show when={expanded()}>{props.children}</Show>
+          </box>
+        )
+      }}
+    </Show>
+  )
+}
+
+function plainLeft(event: MouseEvent) {
+  return (
+    event.button === MouseButton.LEFT &&
+    !event.defaultPrevented &&
+    !event.modifiers.alt &&
+    !event.modifiers.ctrl &&
+    !event.modifiers.shift
+  )
+}
