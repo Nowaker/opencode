@@ -59,9 +59,11 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
   }
 }
 
-function parsePage(records: Response["data"], headers: Headers, sessionID: string, anchor: FindHistoryBoundary): FindHistoryPage {
+function parsePage(wire: Response["data"], headers: Headers, sessionID: string, anchor: FindHistoryBoundary): FindHistoryPage {
   const invalid = { type: "failed", reason: "invalid-page" } as const
-  if (!records || !validRecords(records) || records.length > pageSize) return invalid
+  if (!Array.isArray(wire) || wire.length > pageSize || wire.some((row) => !row?.info || !Array.isArray(row.parts))) return invalid
+  const records = wire.map(({ info, parts }) => ({ info: omitWireNulls(info), parts: parts.map(omitWireNulls) }))
+  if (!validRecords(records)) return invalid
   const boundaries = records.map(({ info }) => ({ id: info.id, time: info.time.created }))
   if (new Set(boundaries.map((item) => item.id)).size !== records.length) return invalid
   if (records.some(({ info, parts }) => info.sessionID !== sessionID || info.id === anchor.id ||
@@ -82,6 +84,16 @@ function parsePage(records: Response["data"], headers: Headers, sessionID: strin
     return { type: "failed", reason: "incomplete" }
   }
   return { type: "page", records, next, ...(total === undefined ? {} : { total }) }
+}
+
+// The typed HTTP success path encodes absent fields as null; raw cursor pages can omit them.
+function omitWireNulls<T extends object>(value: T): T {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value
+  const omitted = Object.keys(value).filter((key) => Reflect.get(value, key) === null)
+  if (!omitted.length) return value
+  const copy = { ...value }
+  for (const key of omitted) Reflect.deleteProperty(copy, key)
+  return copy
 }
 
 // MessageV2 pages strictly before (creation timestamp, ID), but returns rows

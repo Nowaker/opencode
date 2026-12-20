@@ -27,7 +27,19 @@ export function findBarStatus(session: FindSession, coverage: "empty" | "working
   if (state.kind === "working" || coverage === "working" || older?.kind === "scanning")
     return status(count ? `${results} · searching…` : "Searching…")
   if (older?.kind === "limit" || find.limited()) return status(`${results} so far · search limit reached`)
-  if (older?.kind === "incomplete") return status(`${results} so far · older search incomplete`, true)
+  if (older?.kind === "incomplete") {
+    const reason = {
+      request: "could not read the older page",
+      timeout: "older search timed out",
+      "invalid-page": "the older page did not match the transcript",
+      incomplete: "the server did not confirm older coverage",
+      coverage: "older history changed or coverage was incomplete",
+      projection: "could not prepare all text on the older page",
+      "match-limit": "too many matches on the older page",
+      failed: "older search failed",
+    }[older.reason]
+    return status(`${results} so far · ${reason}`, true)
+  }
   if (older?.kind === "invalid-pattern") return status(`Invalid pattern: ${older.reason}`, true)
   if (partial) return status(scanned ? `${results} so far · ${scanned} older checked` : `${results} so far · partial chat`)
   return status(count ? results : "No matches")

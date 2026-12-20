@@ -33,6 +33,16 @@ test("reads an indexed before page and keeps the cursor for the oldest row, even
     .toEqual({ type: "page", records, next, total: 30 })
 })
 
+test("decodes the final history page's optional wire nulls without dropping its committed text", async () => {
+  const first = record("msg_01")
+  const part = { id: "prt_01", sessionID, messageID: first.info.id, type: "text" as const, text: "committed" }
+  const client = session(() => Response.json([{
+    info: { ...first.info, promptOrigin: null, system: null }, parts: [{ ...part, time: null, synthetic: null }],
+  }], { headers: { "X-Total-Count": "2" } }))
+  expect(await readFindHistoryPage({ session: client, sessionID, before, signal: new AbortController().signal }))
+    .toEqual({ type: "page", records: [{ info: first.info, parts: [part] }], next: null, total: 2 })
+})
+
 test.each([
   { name: "empty final page", body: [], headers: { "X-Total-Count": "26" }, expected: { type: "page", records: [], next: null, total: 26 } },
   { name: "full final page", body: records, headers: { "X-Total-Count": "26" }, expected: { type: "page", records, next: null, total: 26 } },
