@@ -4,6 +4,7 @@ import { $ } from "bun"
 import path from "path"
 import { fileURLToPath } from "url"
 import pkg from "../package.json"
+import { installTargetNative } from "./target-native"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -152,12 +153,11 @@ const treeSitterWorker = await Bun.file(fileURLToPath(import.meta.resolve("@open
 await $`rm -rf dist`
 
 const binaries: Record<string, string> = {}
-if (!skipInstall) {
-  const saveFlags = explicitTarget ? ["--no-save"] : []
+if (!explicitTarget && !skipInstall) {
   // Bun 1.4.4 skips native packages for the other libc by default, but the musl targets need them.
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
-  await $`bun install ${saveFlags} --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
+  await $`bun install --os="*" --cpu="*" --libc="*" @ff-labs/fff-bun@${pkg.dependencies["@ff-labs/fff-bun"]}`
 }
 for (const item of targets) {
   const name = [
@@ -178,7 +178,7 @@ for (const item of targets) {
   const treeSitterWorkerPath = "opentui-tree-sitter-worker.js"
   const bunfsRoot = item.os === "win32" ? "B:/~BUN/root/" : "/$bunfs/root/"
 
-  await Bun.build({
+  const buildOptions = {
     conditions: ["bun", "node"],
     tsconfig: "./tsconfig.json",
     plugins: [plugin],
@@ -223,7 +223,18 @@ for (const item of targets) {
       OPENCODE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "",
       ...(item.os === "linux" ? { "process.env.OPENTUI_LIBC": JSON.stringify(item.abi ?? "glibc") } : {}),
     },
-  })
+  } satisfies Bun.BuildConfig
+
+  const restore = explicitTarget ? await installTargetNative(dir, explicitTarget) : undefined
+  try {
+    await Bun.build(buildOptions)
+  } catch (error) {
+    await restore?.().catch((restoreError: unknown) => {
+      throw new AggregateError([error, restoreError], `Could not compile ${name} or restore its native packages`)
+    })
+    throw error
+  }
+  await restore?.()
 
   // Embedding the bundle invalidates the linker's ad-hoc signature, and macOS 27+
   // SIGKILLs binaries with invalid pages. Re-sign ad-hoc; release CI re-signs with Developer ID.
