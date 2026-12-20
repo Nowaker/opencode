@@ -83,7 +83,7 @@ export function useSessionFind(input: {
   }
   const olderView = older?.window ?? (() => undefined)
   const olderByID = createMemo(() => new Map(older?.matches().map(({ match }) => [match.id, match])))
-  const partial = () => input.partial() || !!input.older?.gap() && !older?.coverage()?.exhausted
+  const partial = () => input.partial() || older?.coverage()?.partial === true || !!input.older?.gap() && !older?.coverage()?.exhausted
   const revealed = createMemo(() => {
     const hit = find.active()
     if (hit) return position(hit.id)?.anchorID

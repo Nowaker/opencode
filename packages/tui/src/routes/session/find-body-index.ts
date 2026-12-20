@@ -67,6 +67,7 @@ type Options = {
   readonly messages: () => readonly FindMessageBody[]
   readonly localizeUser: Parameters<typeof chatBodySources>[1]
   readonly tool?: ProjectTool
+  readonly hasUnindexedToolText?: (part: Extract<Part, { type: "tool" }>) => boolean
   readonly preparation: () => Omit<FindPrepareOptions, "signal" | "budget">
   readonly register: (leaf: Omit<FindLeaf, "target">) => () => void
   readonly projectionCoverage: (value: "empty" | "working" | "complete" | "partial") => void
@@ -112,6 +113,7 @@ export function indexLoadedFindBodies(options: Options) {
         break
       }
       const message = messages[index]
+      if (unindexedTools(message, options.hasUnindexedToolText)) complete = false
       for (const body of chatBodySources(message, options.localizeUser, options.tool).toReversed()) {
         const size = Math.max(body.text.length, "written" in body ? body.written?.length ?? 0 : 0)
         if (size > sourceBudget || sources.length >= loadedLeafLimit) {
@@ -190,6 +192,7 @@ export async function projectOlderFindBody(
   input: {
     readonly localizeUser: Parameters<typeof chatBodySources>[1]
     readonly tool?: ProjectTool
+    readonly hasUnindexedToolText?: Options["hasUnindexedToolText"]
     readonly preparation: Omit<FindPrepareOptions, "signal" | "budget">
   },
   budget: { readonly signal: AbortSignal; readonly maxLeaves: number; readonly maxCharacters: number },
@@ -205,5 +208,9 @@ export async function projectOlderFindBody(
       leaves.push({ id: findBodyKey(entry.info.id, body, shown.key), text: shown.text })
     }
   }
-  return { complete: true, leaves }
+  return { complete: true, leaves, ...(unindexedTools(entry, input.hasUnindexedToolText) ? { partial: true } : {}) }
+}
+
+function unindexedTools(message: FindMessageBody, hasUnindexed?: Options["hasUnindexedToolText"]) {
+  return hasUnindexed && message.info.role === "assistant" && message.parts.some((part) => part.type === "tool" && hasUnindexed(part))
 }

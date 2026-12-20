@@ -100,3 +100,17 @@ test.each(["partial", "characters", "leaves"])("does not report no hits from a %
   }) })
   expect(result).toEqual({ kind: "incomplete", reason: "projection", coverage: { scanned: 0, unsearchable: 0, exhausted: false, next: before } })
 })
+
+test("keeps real matches when the final page has known unsearchable displayed text", async () => {
+  const input = options(new Map([[before.id, () => Response.json([record(29)], { headers: { "X-Total-Count": "30" } })]]))
+  const result = await scanFindHistoryPage({
+    ...input,
+    gap: { before, hidden: 1 },
+    project: () => ({ ...hit("visible-tool-label"), partial: true }),
+  })
+  expect(result).toEqual({
+    kind: "page",
+    coverage: { scanned: 1, unsearchable: 0, partial: true, exhausted: true, next: null },
+    hits: [{ match: { id: "visible-tool-label", messageID: "msg_29", messageTime: 100, leafOrdinal: 0, start: 0, end: 3, before }, text: "hit" }],
+  })
+})

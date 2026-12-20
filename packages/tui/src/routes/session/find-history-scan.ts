@@ -8,11 +8,12 @@ type HistoryRecord = Extract<FindHistoryPage, { type: "page" }>["records"][numbe
 type Before = PageRequest["before"]
 type Leaf = { readonly id: string; readonly text: string }
 type Budget = { readonly signal: AbortSignal; readonly maxLeaves: number; readonly maxCharacters: number }
-type Projection = { readonly leaves: readonly Leaf[]; readonly complete: boolean }
+type Projection = { readonly leaves: readonly Leaf[]; readonly complete: boolean; readonly partial?: boolean }
 
 export type FindHistoryCoverage = {
   readonly scanned: number
   readonly unsearchable: number
+  readonly partial?: boolean
 } & (
   | { readonly exhausted: false; readonly next: Before }
   | { readonly exhausted: true; readonly next: null }
@@ -81,6 +82,7 @@ export async function scanFindHistoryPage(options: Options): Promise<Result> {
   const owners = new Map<string, { readonly position: LeafPosition; readonly text: string }>()
   let characters = 0
   let unsearchable = coverage.unsearchable
+  let partial = coverage.partial
   for (const record of records) {
     const projection = await options.project(record, {
       signal: options.signal,
@@ -89,6 +91,7 @@ export async function scanFindHistoryPage(options: Options): Promise<Result> {
     })
     if (options.signal.aborted) return { kind: "cancelled" }
     if (!projection.complete || projection.leaves.length > maxLeaves - leaves.length) return incomplete("projection")
+    partial ||= projection.partial
     if (projection.leaves.length === 0) unsearchable++
     for (const [leafOrdinal, leaf] of projection.leaves.entries()) {
       characters += leaf.text.length
@@ -113,9 +116,10 @@ export async function scanFindHistoryPage(options: Options): Promise<Result> {
   })
   return {
     kind: "page",
-    coverage: exhausted || page.next === null
-      ? { scanned, unsearchable, exhausted: true, next: null }
-      : { scanned, unsearchable, exhausted: false, next: page.next },
+    coverage: {
+      scanned, unsearchable, ...(partial ? { partial } : {}),
+      ...(exhausted || page.next === null ? { exhausted: true, next: null } : { exhausted: false, next: page.next }),
+    },
     hits,
   }
 }

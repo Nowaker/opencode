@@ -41,6 +41,7 @@ export function findBarStatus(session: FindSession, coverage: "empty" | "working
     return status(`${results} so far · ${reason}`, true)
   }
   if (older?.kind === "invalid-pattern") return status(`Invalid pattern: ${older.reason}`, true)
+  if (session.older?.coverage()?.partial) return status(`${results} so far · some older text not searchable`)
   if (partial) return status(scanned ? `${results} so far · ${scanned} older checked` : `${results} so far · partial chat`)
   return status(count ? results : "No matches")
 }
