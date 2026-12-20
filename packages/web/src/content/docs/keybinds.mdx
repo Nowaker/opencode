@@ -213,7 +213,7 @@ On Windows, `terminal_suspend` is forced to `none`, because native Windows termi
 
 Find starts in case-insensitive text mode. Toggle regular expressions, case sensitivity, and whole words independently. The **Older** button searches another page when earlier history has not been searched yet. A partial result is not a search of the entire chat.
 
-Find searches rendered chat text, including Markdown code and table cells. It does not search the draft, concealed or redacted text, attachment contents, or the contents of diff widgets. A selected match can temporarily open a fold; closing Find does not change the visibility settings. For terminals that cannot distinguish Shift+Enter, use **Prev** or the Up arrow in the Find field.
+Find searches rendered chat text, including Markdown code and table cells, displayed tool URLs and queries, and formatted tool paths. It does not search the draft, concealed or redacted text, attachment contents, or the contents of diff widgets. Some tool text, including diagnostics and nested execution summaries, is not searchable yet; Find reports partial coverage when such text is present. A selected match can temporarily open a fold; closing Find does not change the visibility settings. For terminals that cannot distinguish Shift+Enter, use **Prev** or the Up arrow in the Find field.
 
 Change `session_find` in `tui.json` to use a different shortcut. Outside the normal session transcript and composer, <kbd>ctrl+f</kbd> keeps its existing behavior in the model and session lists, permission prompts, and diff viewer.
 
