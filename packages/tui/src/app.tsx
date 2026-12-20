@@ -63,6 +63,8 @@ import { DialogConsoleOrg } from "./component/dialog-console-org"
 import { ThemeProvider, useTheme } from "./context/theme"
 import { Home } from "./routes/home"
 import { Session } from "./routes/session"
+import { createSessionChatVisibility } from "./routes/session/session-chat-visibility"
+import { TranscriptFilter } from "./routes/session/transcript-filter"
 import { PromptHistoryProvider } from "./component/prompt/history"
 import { FrecencyProvider } from "./component/prompt/frecency"
 import { PromptStashProvider } from "./component/prompt/stash"
@@ -443,6 +445,11 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   const dialog = useDialog()
   const local = useLocal()
   const kv = useKV()
+  const chatVisibility = createSessionChatVisibility({
+    sessionId: () => (route.data.type === "session" ? route.data.sessionID : undefined),
+    baseline: () => TranscriptFilter.resolve(tuiConfig, kv),
+    legacyThinking: () => kv.get("thinking_mode") ?? (kv.get("thinking_visibility") === true ? "show" : "hide"),
+  })
   const keymap = useOpencodeKeymap()
   const event = useEvent()
   const sdk = useSDK()
@@ -1215,7 +1222,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
             </Match>
             <Match when={route.data.type === "session"}>
               <Show when={route.data.type === "session" ? route.data.sessionID : undefined} keyed>
-                {(_) => <Session textClicks={textClicks} />}
+                {(_) => <Session textClicks={textClicks} chatVisibility={chatVisibility} />}
               </Show>
             </Match>
           </Switch>

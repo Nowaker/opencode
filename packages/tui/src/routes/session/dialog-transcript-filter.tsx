@@ -1,119 +1,173 @@
-import { ScrollBoxRenderable, TextAttributes } from "@opentui/core"
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createMemo, createSignal, For, onMount, Show, untrack } from "solid-js"
+import { createMemo, createSignal, For, onMount, Show, untrack, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
-import { useKV } from "../../context/kv"
 import { useSync } from "../../context/sync"
 import { useTuiConfig } from "../../config"
 import { useBindings } from "../../keymap"
 import { useDialog } from "../../ui/dialog"
-import { useToast } from "../../ui/toast"
 import { onClick } from "../../ui/click"
 import { getScrollAcceleration } from "../../util/scroll"
 import { Locale } from "../../util/locale"
 import { TranscriptFilter } from "./transcript-filter"
+import type { ChatVisibilityField, ChatVisibilityScope } from "./chat-visibility-settings"
 
 // Second-level rows offered for tool calls: the session's most used tools, then "Other tools".
 const TOP_TOOLS = 10
 
-type Row = {
-  kind: TranscriptFilter.Kind
-  label: string
-  count: number
-  depth: 0 | 1
-  // A second-level row's name; null is "Other tools".
-  name?: string | null
+type NamedKind = "tools" | "file_actions"
+type ToggleKind = Exclude<TranscriptFilter.Kind, "thinking">
+
+export type TranscriptFilterControls = {
+  selection(): TranscriptFilter.Selection
+  thinking(): "stream" | "header" | "compact"
+  toolsMode(): "all" | "important" | "compact"
+  toggleKind(kind: ToggleKind): void
+  toggleName(kind: NamedKind, name?: string, pin?: readonly string[]): void
+  cycleThinking(): void
+  cycleTools(): void
+  source?(field: ChatVisibilityField): ChatVisibilityScope | undefined
 }
 
-// Every kind of transcript entry with a checkbox, most important first; ticked shows. Unticking
-// Tool calls or File actions opens their second level, to show only some of them. Changes apply to
-// the transcript at once. Arrows move, space or a click toggles, enter or esc closes.
-export function DialogTranscriptFilter(props: { sessionID: string }) {
+export type TranscriptFilterSaveAction = {
+  readonly id: string
+  readonly label: string
+  readonly disabled?: boolean
+  run(): void
+}
+
+type Row = { readonly label: string; readonly count?: number } & (
+  | { readonly id: ToggleKind; readonly kind: ToggleKind; readonly name?: undefined }
+  | { readonly id: ChatVisibilityField; readonly kind: NamedKind; readonly name: string | null }
+  | { readonly id: "thinking"; readonly kind: "thinking" }
+  | { readonly id: "tools_mode"; readonly kind: "tools-mode" }
+  | { readonly id: `save:${string}`; readonly kind: "save"; readonly action: TranscriptFilterSaveAction }
+)
+
+const promptLabels: Partial<Record<TranscriptFilter.Kind, string>> = {
+  forwarded_prompts: "VT-forwarded prompts",
+  machine_prompts: "Machine messages",
+  question_answers: "Question answers",
+}
+
+export function DialogTranscriptFilter(props: {
+  sessionID: string
+  controls: TranscriptFilterControls
+  save?: JSX.Element
+  saveActions?: readonly TranscriptFilterSaveAction[]
+}) {
   const dialog = useDialog()
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
-  const kv = useKV()
   const sync = useSync()
-  const toast = useToast()
   const dimensions = useTerminalDimensions()
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
   const counts = untrack(() =>
     TranscriptFilter.count(sync.data.message[props.sessionID] ?? [], (id) => sync.data.part[id] ?? []),
   )
   const topTools = counts.tools.slice(0, TOP_TOOLS)
-  const otherTools = counts.tools.slice(TOP_TOOLS).reduce((sum, tool) => sum + tool.count, 0)
-  const selection = createMemo(() => TranscriptFilter.resolve(tuiConfig, kv))
-  const [selected, setSelected] = createSignal(0)
+  const selection = createMemo(() => props.controls.selection())
+  const [cursor, setCursor] = createSignal<Row>()
   // The list's measured width, so a long name is cut in the middle: MCP tools share long prefixes.
   const [listWidth, setListWidth] = createSignal(56)
   let scroll: ScrollBoxRenderable | undefined
 
-  const rows = createMemo(() =>
-    TranscriptFilter.Kinds.flatMap((kind): Row[] => {
-      const row: Row = { kind: kind.key, label: kind.label, count: counts.kinds[kind.key], depth: 0 }
-      if (selection()[kind.key].shown) return [row]
-      if (kind.key === "tools")
-        return [
-          row,
-          ...topTools.map(
-            (tool): Row => ({ kind: "tools", label: tool.name, count: tool.count, depth: 1, name: tool.name }),
-          ),
-          { kind: "tools", label: "Other tools", count: otherTools, depth: 1, name: null },
-        ]
-      if (kind.key === "file_actions")
-        return [
-          row,
-          ...TranscriptFilter.FileActions.toSorted((a, b) => counts.files[b.key] - counts.files[a.key]).map(
-            (action): Row => ({
-              kind: "file_actions",
-              label: action.label,
-              count: counts.files[action.key],
-              depth: 1,
-              name: action.key,
-            }),
-          ),
-        ]
-      return [row]
-    }),
+  const kinds: Row[] = [
+    { id: "thinking", kind: "thinking", label: "Thinking", count: counts.kinds.thinking },
+    { id: "tools_mode", kind: "tools-mode", label: "Tools baseline" },
+    ...TranscriptFilter.Kinds.filter((kind) => kind.key !== "thinking").map(({ key, label }) => ({
+      id: key,
+      kind: key,
+      label: promptLabels[key] ?? label,
+      count: counts.kinds[key],
+    })),
+  ]
+  const named: Record<NamedKind, Row[]> = {
+    tools: [
+      ...topTools.map((tool): Row => ({ ...tool, id: `tools.only.${tool.name}`, kind: "tools", label: tool.name })),
+      {
+        id: "tools.other",
+        kind: "tools",
+        label: "Other tools",
+        name: null,
+        count: counts.tools.slice(TOP_TOOLS).reduce((sum, tool) => sum + tool.count, 0),
+      },
+    ],
+    file_actions: TranscriptFilter.FileActions.toSorted((a, b) => counts.files[b.key] - counts.files[a.key]).map(
+      (action) => ({
+        id: `file_actions.only.${action.key}`,
+        kind: "file_actions",
+        label: action.label,
+        name: action.key,
+        count: counts.files[action.key],
+      }),
+    ),
+  }
+  const saves = createMemo(() =>
+    (props.saveActions ?? []).map(
+      (action): Row => ({ id: `save:${action.id}`, kind: "save", label: action.label, action }),
+    ),
   )
+  const rows = createMemo(() => [
+    ...kinds.flatMap((row) =>
+      (row.kind === "tools" || row.kind === "file_actions") && !selection()[row.kind].shown
+        ? [row, ...named[row.kind]]
+        : [row],
+    ),
+    ...saves(),
+  ])
+  const selected = createMemo(() => {
+    const row = cursor()
+    if (!row) return 0
+    const index = rows().findIndex((item) => item.id === row.id)
+    if (index >= 0) return index
+    const parent = rows().findIndex((item) => item.id === row.kind)
+    return parent >= 0 ? parent : rows().length - 1
+  })
 
-  const checked = (row: Row) => {
+  function mode(row: Row) {
+    if (row.kind === "thinking") return props.controls.thinking()
+    if (row.kind === "tools-mode") return props.controls.toolsMode()
+  }
+
+  function marker(row: Row) {
+    if (row.kind === "save") return row.action.disabled ? "    " : "›   "
+    if (row.kind === "tools-mode" || row.kind === "thinking") return "↻   "
     const group = selection()[row.kind]
-    if (row.name === undefined) return group.shown
-    if (row.name === null) return group.other
-    return group.only[row.name] ?? group.other
+    const checked =
+      row.name === undefined ? group.shown : row.name === null ? group.other : (group.only[row.name] ?? group.other)
+    return checked ? "[x] " : "[ ] "
   }
 
   function toggle(row: Row) {
-    const message =
-      row.name === undefined
-        ? TranscriptFilter.toggleKind(tuiConfig, kv, row.kind)
-        : TranscriptFilter.toggleName(
-            tuiConfig,
-            kv,
-            row.kind as "tools" | "file_actions",
-            row.name ?? undefined,
-            topTools.map((tool) => tool.name),
-          )
-    if (message) toast.show({ message, variant: "info" })
+    if (row.kind === "save") {
+      if (!row.action.disabled) row.action.run()
+      return
+    }
+    const controls = props.controls
+    if (row.kind === "tools-mode") return controls.cycleTools()
+    if (row.kind === "thinking") return controls.cycleThinking()
+    if (row.name === undefined) return controls.toggleKind(row.kind)
+    const pin = row.name === null ? topTools.map((tool) => tool.name) : undefined
+    return controls.toggleName(row.kind, row.name ?? undefined, pin)
   }
 
   function moveTo(index: number) {
-    const total = rows().length
-    const next = (index + total) % total
-    setSelected(next)
-    const target = scroll?.content.getChildren()[next]
-    if (!scroll || !target) return
-    const y = target.y - scroll.viewport.y
+    const list = rows()
+    const next = (index + list.length) % list.length
+    setCursor(list[next])
+    if (!scroll) return
+    const y = next - scroll.scrollTop
     if (y < 0) scroll.scrollBy(y)
     if (y >= scroll.viewport.height) scroll.scrollBy(y - scroll.viewport.height + 1)
   }
 
-  // The dialog starts a quarter of the way down the screen (ui/dialog.tsx); around the list it has
-  // its top padding, the title, a gap, the hint row and its bottom padding, plus a one-row margin.
-  const height = createMemo(() =>
-    Math.max(3, Math.min(rows().length, dimensions().height - Math.ceil(dimensions().height / 4) - 6)),
-  )
+  // Only the list scrolls. Keep its height independent of expansion so the close target never moves.
+  const height = createMemo(() => {
+    const terminalHeight = dimensions().height
+    const chrome = props.save ? 9 : 7
+    return Math.max(1, Math.min(kinds.length, terminalHeight - Math.ceil(terminalHeight / 4) - chrome))
+  })
 
   useBindings(() => ({
     commands: [
@@ -152,7 +206,7 @@ export function DialogTranscriptFilter(props: { sessionID: string }) {
       ]),
       {
         key: "space",
-        desc: "Show or hide the selected kind",
+        desc: "Change the selected option",
         group: "Dialog",
         cmd: () => {
           const row = rows()[selected()]
@@ -168,7 +222,7 @@ export function DialogTranscriptFilter(props: { sessionID: string }) {
     <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
       <box flexDirection="row" justifyContent="space-between" gap={2}>
         <text attributes={TextAttributes.BOLD} fg={theme.text} wrapMode="none">
-          Transcript filter
+          Chat visibility
         </text>
         <text fg={theme.textMuted} wrapMode="none" {...onClick(() => dialog.clear())}>
           esc
@@ -185,31 +239,53 @@ export function DialogTranscriptFilter(props: { sessionID: string }) {
         <For each={rows()}>
           {(row, index) => {
             const current = () => selected() === index()
-            const count = row.count > 0 ? row.count.toLocaleString("en-US") : ""
-            // Indent, right padding, the checkbox and the count with its gap.
-            const label = () =>
-              Locale.truncateMiddle(row.label, listWidth() - (2 + row.depth * 4) - 4 - (count ? count.length + 1 : 0))
+            const disabled = row.kind === "save" && row.action.disabled
+            const state = () => mode(row)
+            const count = row.count ? row.count.toLocaleString("en-US") : ""
+            const indent = "name" in row ? 5 : 1
+            const available = () => listWidth() - indent - 5 - (count ? count.length + 1 : 0) - (state() ? 10 : 0)
+            const source = () => {
+              if (!current() || row.kind === "save") return
+              const scope = props.controls.source?.(row.id)
+              if (!scope) return
+              const label = `From ${Locale.titlecase(scope)}`
+              if (row.label.length + label.length + 1 <= available()) return label
+            }
+            const fg = () => {
+              if (disabled) return theme.textMuted
+              if (current()) return theme.selectedListItemText
+              return row.count === 0 && !state() ? theme.textMuted : theme.text
+            }
             return (
               <box
                 flexDirection="row"
                 gap={1}
-                paddingLeft={1 + row.depth * 4}
+                height={1}
+                flexShrink={0}
+                paddingLeft={indent}
                 paddingRight={1}
-                backgroundColor={current() ? theme.primary : undefined}
+                backgroundColor={current() ? (disabled ? theme.backgroundElement : theme.primary) : undefined}
                 {...onClick(() => {
-                  setSelected(index())
+                  setCursor(row)
                   toggle(row)
                 })}
               >
-                <text
-                  flexGrow={1}
-                  flexShrink={1}
-                  wrapMode="none"
-                  fg={current() ? theme.selectedListItemText : row.count === 0 ? theme.textMuted : theme.text}
-                >
-                  {checked(row) ? "[x] " : "[ ] "}
-                  {label()}
+                <text flexGrow={1} flexShrink={1} wrapMode="none" fg={fg()}>
+                  {marker(row)}
+                  {Locale.truncateMiddle(row.label, Math.max(1, available()))}
                 </text>
+                <Show when={source()}>
+                  <text flexShrink={0} fg={theme.selectedListItemText} wrapMode="none">
+                    {source()}
+                  </text>
+                </Show>
+                <Show when={state()}>
+                  {(value) => (
+                    <text flexShrink={0} fg={current() ? theme.selectedListItemText : theme.text} wrapMode="none">
+                      {Locale.titlecase(value()).padStart(9)}
+                    </text>
+                  )}
+                </Show>
                 <Show when={count}>
                   <text flexShrink={0} fg={current() ? theme.selectedListItemText : theme.textMuted}>
                     {count}
@@ -220,13 +296,23 @@ export function DialogTranscriptFilter(props: { sessionID: string }) {
           }}
         </For>
       </scrollbox>
-      <box flexDirection="row" justifyContent="flex-end" gap={3}>
-        <text fg={theme.text} wrapMode="none">
-          space <span style={{ fg: theme.textMuted }}>show/hide</span>
+      <box flexShrink={0}>
+        <Show when={props.save}>
+          <box height={2} overflow="hidden">
+            {props.save}
+          </box>
+        </Show>
+        <text fg={theme.textMuted} wrapMode="none">
+          Unsaved edits last until exit.
         </text>
-        <text fg={theme.text} wrapMode="none" {...onClick(() => dialog.clear())}>
-          enter <span style={{ fg: theme.textMuted }}>close</span>
-        </text>
+        <box flexDirection="row" justifyContent="flex-end" gap={2}>
+          <text fg={theme.text} wrapMode="none">
+            space <span style={{ fg: theme.textMuted }}>change</span>
+          </text>
+          <text fg={theme.text} wrapMode="none" flexShrink={0} {...onClick(() => dialog.clear())}>
+            enter <span style={{ fg: theme.textMuted }}>close</span>
+          </text>
+        </box>
       </box>
     </box>
   )
