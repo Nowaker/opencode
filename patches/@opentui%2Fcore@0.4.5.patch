@@ -122,6 +122,36 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+@@ -10812,6 +10877,8 @@ class TextBuffer {
+   }
+   setText(text) {
+     this.guard();
++    this.baseChunks = undefined;
++    this.decorated = false;
+     this._textBytes = this.lib.encoder.encode(text);
+     if (this._memId === undefined) {
+       this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
+@@ -10847,8 +10914,20 @@ class TextBuffer {
+   setStyledText(text) {
+     this.guard();
++    this.baseChunks = text.chunks;
++    this.decorated = false;
+     this.lib.textBufferSetStyledText(this.bufferPtr, text.chunks);
+     this._length = this.lib.textBufferGetLength(this.bufferPtr);
+     this._byteSize = this.lib.textBufferGetByteSize(this.bufferPtr);
+     this._lineInfo = undefined;
+   }
++  getBaseChunks() {
++    return this.baseChunks ??= [{ __isChunk: true, text: this.getPlainText() }];
++  }
++  setDecoration(chunks) {
++    if (!chunks && !this.decorated)
++      return;
++    const base = this.getBaseChunks();
++    this.lib.textBufferSetStyledText(this.bufferPtr, chunks ?? base);
++    this.decorated = !!chunks;
++  }
+   setDefaultFg(fg2) {
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
 index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b53fab7b19 100644
 --- a/chunk-bun-tkm837n2.js
@@ -135,7 +165,130 @@ index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b5
      this.onMouseEvent(event);
      if (this.parent && !event.propagationStopped) {
        this.parent.processMouseEvent(event);
-@@ -6754,6 +6754,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
+@@ -2872,6 +2872,28 @@ class TextBufferRenderable extends Renderable {
+   }
+   get plainText() {
+     return this.textBuffer.getPlainText();
+   }
++  get decorationBase() {
++    return this.textBuffer.getBaseChunks();
++  }
++  async prepareDecorationBase() {
++    this.onLifecyclePass?.();
++    return this.decorationBase;
++  }
++  setTextDecoration(transform) {
++    this.decorationTransform = transform;
++    this.decoratedBase = null;
++    if (transform) this.refreshTextDecoration();
++    else this.textBuffer.setDecoration();
++    this.requestRender();
++  }
++  refreshTextDecoration() {
++    const base = this.decorationBase;
++    if (this.decoratedBase === base)
++      return;
++    const chunks = base && this.decorationTransform(base);
++    this.textBuffer.setDecoration(chunks === base ? undefined : chunks);
++    this.decoratedBase = base;
++  }
+   get textLength() {
+     return this.textBuffer.length;
+@@ -3073,5 +3095,7 @@ class TextBufferRenderable extends Renderable {
+   }
+   renderSelf(buffer) {
++    if (this.decorationTransform)
++      this.refreshTextDecoration();
+     if (this.textBuffer.ptr) {
+       buffer.drawTextBuffer(this.textBufferView, this._screenX, this._screenY);
+     }
+@@ -3323,6 +3347,6 @@ class CodeRenderable extends TextBufferRenderable {
+     }
+   }
+-  async startHighlight() {
++  async startHighlight(quiet = false) {
+     const content = this._content;
+     const filetype = this._filetype;
+     const snapshotId = ++this._highlightSnapshotId;
+@@ -3351,7 +3375,7 @@ class CodeRenderable extends TextBufferRenderable {
+           highlights = modified;
+         }
+       }
+-      if (snapshotId !== this._highlightSnapshotId) {
++      if (snapshotId !== this._highlightSnapshotId || this._highlightsDirty) {
+         this.requestRender();
+         return;
+       }
+@@ -3379,7 +3403,7 @@ class CodeRenderable extends TextBufferRenderable {
+         });
+         const renderedLineSources = this._onChunks ? undefined : this.getConcealLinesSourceMap(content, highlights);
+         chunks = await this.transformChunks(chunks, context);
+-        if (snapshotId !== this._highlightSnapshotId) {
++        if (snapshotId !== this._highlightSnapshotId || this._highlightsDirty) {
+           this.requestRender();
+           return;
+         }
+@@ -3390,6 +3414,7 @@ class CodeRenderable extends TextBufferRenderable {
+         this.textBuffer.setText(content);
+         this.setRenderedLineSources(undefined);
+       }
++      this.failedDecorationSnapshot = result.error ? snapshotId : undefined;
+       this._shouldRenderTextBuffer = true;
+       this._isHighlighting = false;
+       this._highlightsDirty = false;
+@@ -3398,12 +3423,13 @@ class CodeRenderable extends TextBufferRenderable {
+     } catch (error) {
+-      if (snapshotId !== this._highlightSnapshotId) {
++      if (snapshotId !== this._highlightSnapshotId || this._highlightsDirty) {
+         this.requestRender();
+         return;
+       }
+-      console.warn("Code highlighting failed, falling back to plain text:", error);
++      if (!quiet) console.warn("Code highlighting failed, falling back to plain text:", error);
+       if (this.isDestroyed)
+         return;
+       this.textBuffer.setText(content);
++      this.failedDecorationSnapshot = snapshotId;
+       this.setRenderedLineSources(undefined);
+       this._shouldRenderTextBuffer = true;
+       this._isHighlighting = false;
+@@ -3504,7 +3530,21 @@ class CodeRenderable extends TextBufferRenderable {
+   getLineHighlights(lineIdx) {
+     return this.textBuffer.getLineHighlights(lineIdx);
+   }
+-  renderSelf(buffer) {
++  get decorationBase() {
++    if (this._filetype && (this._highlightsDirty || this._isHighlighting || !this._content.length ||
++        this.failedDecorationSnapshot === this._highlightSnapshotId))
++      return;
++    return super.decorationBase;
++  }
++  async prepareDecorationBase() {
++    if (this.isDestroyed) return;
++    let root = this;
++    while (root.parent) root = root.parent;
++    this.prepareHighlighting(root !== this._ctx.root);
++    await this.highlightingDone;
++    if (!this.isDestroyed) return this.decorationBase;
++  }
++  prepareHighlighting(quiet = false) {
+     if (this._highlightsDirty) {
+       if (this.isDestroyed)
+         return;
+@@ -3519,8 +3559,11 @@ class CodeRenderable extends TextBufferRenderable {
+         this._highlightsDirty = false;
+-        this._highlightingPromise = this.startHighlight();
++        this._highlightingPromise = this.startHighlight(quiet);
+       }
+     }
++  }
++  renderSelf(buffer) {
++    this.prepareHighlighting();
+     if (!this._shouldRenderTextBuffer)
+       return;
+     super.renderSelf(buffer);
+   }
+@@ -6754,6 +6794,9 @@ class ScrollbackSnapshotRenderContext extends EventEmitter5 {
      return this.currentFocusedRenderable;
    }
    requestSelectionUpdate() {}
@@ -928,6 +1081,112 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+diff --git a/index.bun.js b/index.bun.js
+--- a/index.bun.js
++++ b/index.bun.js
+@@ -8277,6 +8277,42 @@ class TextTableRenderable extends Renderable {
+   set content(value) {
+     this._content = value ?? [];
+     this.rebuildCells();
++    if (this.cellDecoration)
++      this.setCellDecoration(this.cellDecoration);
++  }
++  *decorationCells() {
++    for (const [row, cells] of this._cells.entries()) {
++      for (const [column, cell] of cells.entries()) {
++        yield this.describeDecorationCell(row, column, cell);
++      }
++    }
++  }
++  describeDecorationCell(row, column, cell) {
++    return { row, column, text: cell.textBuffer.getPlainText(), chunks: cell.textBuffer.getBaseChunks() };
++  }
++  getDecorationCellLayout(row, column) {
++    const cell = this._cells[row]?.[column];
++    if (!cell || this.width <= 0 || this.isDestroyed)
++      return;
++    this.ensureLayoutReady();
++    return {
++      text: cell.textBuffer.getPlainText(),
++      top: this._layout.rowOffsets[row] + 1 + this._cellPaddingY,
++      width: Math.max(1, this._layout.columnWidths[column] - this.getHorizontalCellPadding()),
++      widthMethod: this._ctx.widthMethod,
++      lineInfo: cell.textBufferView.lineInfo
++    };
++  }
++  setCellDecoration(transform) {
++    if (this.isDestroyed || (!this.cellDecoration && !transform))
++      return;
++    this.cellDecoration = transform;
++    for (const [row, cells] of this._cells.entries()) {
++      for (const [column, cell] of cells.entries()) {
++        cell.textBuffer.setDecoration(transform?.(this.describeDecorationCell(row, column, cell)));
++      }
++    }
++    this.invalidateRasterOnly();
+   }
+   get wrapMode() {
+     return this._wrapMode;
+@@ -8621,6 +8657,8 @@ class TextTableRenderable extends Renderable {
+   toStyledText(content) {
++    if (isStyledText(content))
++      return content;
+     if (Array.isArray(content)) {
+       return new StyledText(content);
+     }
+     if (content === null || content === undefined) {
+       return stringToStyledText("");
+diff --git a/renderables/TextTable.d.ts b/renderables/TextTable.d.ts
+--- a/renderables/TextTable.d.ts
++++ b/renderables/TextTable.d.ts
+@@ -5,7 +5,15 @@
+ import { RGBA, type ColorInput } from "../lib/RGBA.js";
+ import { type TextChunk } from "../text-buffer.js";
+-import type { RenderContext } from "../types.js";
+-export type TextTableCellContent = TextChunk[] | null | undefined;
++import type { RenderContext, WidthMethod } from "../types.js";
++import type { LineInfo } from "../zig.js";
++import type { StyledText } from "../lib/styled-text.js";
++export type TextTableDecorationCell = {
++    readonly row: number;
++    readonly column: number;
++    readonly text: string;
++    readonly chunks: readonly TextChunk[];
++};
++export type TextTableCellContent = string | StyledText | TextChunk[] | null | undefined;
+ export type TextTableContent = TextTableCellContent[][];
+ export type TextTableColumnWidthMode = "content" | "full";
+ export type TextTableColumnFitter = "proportional" | "balanced";
+@@ -68,6 +76,16 @@ export declare class TextTableRenderable extends Renderable {
+     constructor(ctx: RenderContext, options?: TextTableOptions);
+     get content(): TextTableContent;
+     set content(value: TextTableContent);
++    decorationCells(): IterableIterator<TextTableDecorationCell>;
++    getDecorationCellLayout(row: number, column: number): {
++        readonly text: string;
++        readonly top: number;
++        readonly width: number;
++        readonly widthMethod: WidthMethod;
++        readonly lineInfo: LineInfo;
++    } | undefined;
++    setCellDecoration(transform?: (cell: TextTableDecorationCell) => TextChunk[] | undefined): void;
++    private describeDecorationCell;
+     get wrapMode(): "none" | "char" | "word";
+     set wrapMode(value: "none" | "char" | "word");
+     get columnWidthMode(): TextTableColumnWidthMode;
+diff --git a/renderables/TextBufferRenderable.d.ts b/renderables/TextBufferRenderable.d.ts
+--- a/renderables/TextBufferRenderable.d.ts
++++ b/renderables/TextBufferRenderable.d.ts
+@@ -66,6 +66,9 @@ export declare abstract class TextBufferRenderable extends Renderable implements LineInfoProvider {
+     get maxScrollX(): number;
+     protected updateViewportOffset(): void;
+     get plainText(): string;
++    get decorationBase(): readonly import("../text-buffer.js").TextChunk[] | undefined;
++    prepareDecorationBase(): Promise<readonly import("../text-buffer.js").TextChunk[] | undefined>;
++    setTextDecoration(transform?: (base: readonly import("../text-buffer.js").TextChunk[]) => import("../text-buffer.js").TextChunk[] | undefined): void;
+     get textLength(): number;
+     get fg(): RGBA;
+     set fg(value: RGBA | string | undefined);
 diff --git a/renderer.d.ts b/renderer.d.ts
 index 56a8dc98d3697f8fa9748c18bf761301b0002267..0672d49074e4d6ae59b90c6f762e6aef6f3d8606 100644
 --- a/renderer.d.ts
