@@ -30,15 +30,6 @@ export function turnChoices(session: boolean): readonly { value: TurnChoice | un
   ]
 }
 
-/** Each choice that differs from its default, as the summary line names it: `P0 · auto-switch off`. */
-export function changedPromptOptions(options: TuiPromptOptions, defaultPriority: DefaultPromptPriority) {
-  return [
-    ...(options.priority === undefined || options.priority === defaultPriority ? [] : [options.priority]),
-    ...(options.autoSwitch === undefined ? [] : [`auto-switch ${options.autoSwitch}`]),
-    ...(options.autoReturn === undefined ? [] : [`auto-return ${options.autoReturn}`]),
-  ]
-}
-
 /** The prompt request's `promptOptions`: the choices made, with the priority always named. */
 export function promptOptionsRequest(options: TuiPromptOptions, defaultPriority: DefaultPromptPriority) {
   return { promptOptions: { ...options, priority: options.priority ?? defaultPriority } }
@@ -55,31 +46,6 @@ export function readPromptOptions(value: TuiPromptOptions | undefined): TuiPromp
     ...(autoSwitch && { autoSwitch }),
     ...(autoReturn && { autoReturn }),
   }
-}
-
-export type OptionsSummaryMode = "always" | "changed" | "never"
-
-/** Whether the prompt shows its one-line summary of the advanced options (tui.json `prompt.options_summary`). */
-export function showsOptionsSummary(mode: OptionsSummaryMode | undefined, changed: readonly string[]) {
-  if (mode === "always") return true
-  if (mode === "never") return false
-  return changed.length > 0
-}
-
-/** The summary line's parts: `▸ Advanced options (ctrl+o)`, or `▸ Advanced: P0 · auto-switch off (ctrl+o)`. */
-export function optionsSummary(changed: readonly string[], key: string | undefined) {
-  return {
-    lead: changed.length > 0 ? "▸ Advanced: " : "▸ Advanced options",
-    changed: changed.join(" · "),
-    hint: key ? ` (${key})` : "",
-  }
-}
-
-/** The session's own changed options, as the summary names them after the prompt's: `session priority low`. */
-export function changedSessionOptions(options: TuiSessionOptions | undefined) {
-  return (options?.rows ?? [])
-    .filter((row) => row.scope === "session" && row.changed)
-    .map((row) => `session ${row.label.toLowerCase().replace(/^session /, "")} ${row.value ?? row.resolved.toLowerCase()}`)
 }
 
 type EngineToggle = { text: string; detail?: string }

@@ -1,6 +1,7 @@
 export * as InstantSession from "./session"
 
 import { TuiLayout } from "../layout"
+import { Definitions } from "../config/keybind-definitions"
 import { InstantCache } from "./cache"
 import type { InstantConfig } from "./config"
 import { InstantEditor } from "./editor"
@@ -74,6 +75,9 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     { lineDiscard: init.config.lineDiscard },
   )
   const bindings = InstantEditor.bindings(init.config.keybinds)
+  const advancedKeys = InstantEditor.parseBinding(
+    "prompt_options" in init.config.keybinds ? init.config.keybinds.prompt_options : Definitions.prompt_options.default,
+  ).filter((key) => key.ctrl || key.alt || key.super)
   let parser = InstantKeys.createParser()
   let scroll = state?.scroll ?? 0
   let spinner = state?.spinner ?? 0
@@ -83,6 +87,8 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
   let clicked = state?.action
   let press: number | undefined
   let down: { x: number; y: number } | undefined
+  let pressedCommand: string | undefined
+  let dragged = false
   let mark: InstantFrame.Mark | undefined
   let frame: InstantFrame.Output | undefined
 
@@ -97,12 +103,6 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return typeof value === "string" && value !== "none" ? value.split(",")[0].trim() : fallback
     }
     return { agents: first("agent_cycle", "tab"), commands: first("command_list", "ctrl+p") }
-  }
-  // Unset is the default ctrl+o; "none" unbinds it, and the summary then names no key, as the TUI's does.
-  const optionsKey = () => {
-    const value = init.config.keybinds.prompt_options
-    if (value === "none") return undefined
-    return typeof value === "string" ? value.split(",")[0].trim() : "ctrl+o"
   }
 
   // The renderer asks for a frame on every spinner tick; the grid is rebuilt
@@ -124,7 +124,6 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       session: init.session,
       tips: init.tips,
       shortcuts: shortcuts(),
-      optionsKey: optionsKey(),
       cwd: init.cwd,
       home: init.home,
       version: init.version,
@@ -167,6 +166,10 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return
     }
     if ((key.name === "c" || key.name === "d") && key.ctrl && !editor.text) return "quit"
+    if (init.screen && advancedKeys.some((binding) => InstantEditor.sameKey(binding, key))) {
+      clicked = "prompt.options"
+      return
+    }
     const action = InstantEditor.match(bindings, key)
     if (!action) return
     if (action === "submit") {
@@ -200,9 +203,9 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       // A press and release on the same cell of an agent, model, variant, hint
       // or session title queues the command the TUI runs for that click, the
       // way an early Enter queues the submit; the latest click wins.
-      const moved = !!down && !samePoint(down, at)
+      const moved = !!down && (dragged || !samePoint(down, at))
       const command = down && !moved ? InstantFrame.targetAt(frame, event.x, event.y) : undefined
-      if (command) clicked = command
+      if (command && command === pressedCommand) clicked = command
       if (mark && moved) {
         mark.to = at
         copy(InstantFrame.markedText(frame.grid, mark))
@@ -212,10 +215,13 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       if (press !== undefined && moved && range) copy(editor.text.slice(range.start, range.end))
       press = undefined
       down = undefined
+      pressedCommand = undefined
       return
     }
     if (event.action === "press") {
       down = at
+      dragged = false
+      pressedCommand = InstantFrame.targetAt(frame, event.x, event.y)
       mark = undefined
       press = undefined
     }
@@ -237,6 +243,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return
     }
     if (event.action !== "drag") return
+    if (down && !samePoint(down, at)) dragged = true
     if (press !== undefined) editor.select(press, InstantEditor.offsetAt(lines, row, col))
     if (mark) mark.to = at
   }

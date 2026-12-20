@@ -19,9 +19,8 @@ function measure(frame: string) {
     rows,
     logo: logo === -1 ? undefined : logo - 1,
     prompt: bars[0],
-    // The bar runs down the padding, the text, the padding, the agent/model row and, when shown, the
-    // advanced options summary.
-    textRows: bars.length - 3 - (rows.some((row) => row.includes("▸ Advanced")) ? 1 : 0),
+    // The bar runs down the padding, the text, the padding and the identity row.
+    textRows: bars.length - 3,
     // The frame's bottom edge spans the prompt's width.
     width: (() => {
       const edge = rows.find((row) => row.includes("╹▀")) ?? ""
@@ -70,6 +69,7 @@ function instantInput(options: Options): InstantFrame.Input {
     homeTips: config.home?.tips,
     homePromptPosition: config.home?.prompt_position,
     optionsSummary: config.prompt?.options_summary,
+    defaultPriority: config.prompt?.default_priority,
   }
   return {
     width: options.width,
@@ -78,7 +78,6 @@ function instantInput(options: Options): InstantFrame.Input {
     entry: { branch: "main", at: 0 },
     tips: config.home?.tips,
     shortcuts: { agents: "tab", commands: "ctrl+p" },
-    optionsKey: "ctrl+o",
     cwd: directory,
     home: "/nonexistent",
     version: "local",
@@ -219,12 +218,23 @@ describe("home screen layout", () => {
     expect(empty.textRows).toBe(4)
   }, 60_000)
 
-  test("prompt.options_summary always gives the summary a row of its own, the TUI and the instant screen alike", async () => {
-    const tall = (summary: "always" | "changed") =>
-      home({ width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999, options_summary: summary } } })
-    const shown = await tall("always")
-    expect(shown.rows.some((row) => row.includes("▸ Advanced options (ctrl+o)"))).toBe(true)
-    expect(shown.textRows).toBe((await tall("changed")).textRows - 1)
+  test("Advanced shares the composer identity, and hides only glyphs when configured", async () => {
+    for (const mode of ["always", "never"] as const) {
+      await withPrompt(async (rig) => {
+        await rig.press("keep my draft")
+        const frame = measure(await rig.settle())
+        const y = frame.rows.findIndex((row) => row.includes("Advanced"))
+        const line = frame.rows[y]
+        expect(line).toMatch(/┃  Build · Model Test +Advanced/)
+        expect(line.trimEnd()).toEndWith(mode === "never" ? "Advanced" : "Advanced: !")
+        expect(frame.rows[y + 1]).toContain("╹")
+        await rig.click(line.indexOf(mode === "never" ? "Advanced" : "!"), y)
+        expect(await rig.settle()).toContain("Advanced options")
+        expect(rig.frame()).toContain("Priority !")
+        await rig.press("\x1b")
+        expect(rig.text()).toBe("keep my draft")
+      }, { home: true, width: 60, height: 24, config: { prompt: { default_priority: "P2", options_summary: mode } } })
+    }
   }, 30_000)
 
   const cases: Options[] = [

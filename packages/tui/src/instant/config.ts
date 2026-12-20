@@ -4,6 +4,7 @@ import fs from "fs"
 import path from "path"
 import { parse } from "jsonc-parser"
 import { GlobalPath } from "@opencode-ai/core/global-path"
+import type { DefaultPromptPriority } from "../component/prompt/prompt-options"
 import type { TuiLayout } from "../layout"
 import type { LineDiscard } from "../util/line-discard"
 
@@ -25,8 +26,9 @@ export type Settings = {
   homePromptPosition?: TuiLayout.PromptPosition
   sidebarSessionId?: boolean
   keybinds: Record<string, unknown>
-  // prompt.options_summary: whether the prompt shows its advanced options summary; unset is "changed".
+  // `never` suppresses only the indicators; keep older config spellings.
   optionsSummary?: "always" | "changed" | "never"
+  defaultPriority?: DefaultPromptPriority
   lineDiscard?: LineDiscard
   mouse: boolean
   cursor?: { style: "block" | "underline" | "line" | "default"; blinking: boolean }
@@ -101,6 +103,7 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
     keybinds: isRecord(raw.keybinds) ? raw.keybinds : {},
     optionsSummary:
       prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,
+    defaultPriority: (["P0", "P1", "P2", "P3"] as const).find((priority) => priority === prompt.default_priority),
     lineDiscard: isRecord(raw.input) && raw.input.line_discard === "zsh" ? "zsh" : undefined,
     mouse: raw.mouse !== false && disableMouse !== "1" && disableMouse !== "true",
     cursor: cursor

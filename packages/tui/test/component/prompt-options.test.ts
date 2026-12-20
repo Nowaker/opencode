@@ -2,10 +2,6 @@ import { describe, expect, test } from "bun:test"
 import type { TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import {
   advancedRows,
-  changedPromptOptions,
-  changedSessionOptions,
-  optionsSummary,
-  showsOptionsSummary,
   promptOptionsRequest,
   readPromptOptions,
   turnChoices,
@@ -13,13 +9,6 @@ import {
 } from "../../src/component/prompt/prompt-options"
 
 describe("prompt options", () => {
-  test("the summary names only what differs from the defaults", () => {
-    expect(changedPromptOptions({}, "P1")).toEqual([])
-    expect(changedPromptOptions({ priority: "P1" }, "P1")).toEqual([])
-    expect(changedPromptOptions({ priority: "P0", autoSwitch: "off" }, "P1")).toEqual(["P0", "auto-switch off"])
-    expect(changedPromptOptions({ priority: "now", autoReturn: "inherit" }, "P2")).toEqual(["now", "auto-return inherit"])
-  })
-
   test("a request carries the choices made and always names the priority", () => {
     expect(promptOptionsRequest({}, "P2")).toEqual({ promptOptions: { priority: "P2" } })
     expect(promptOptionsRequest({ priority: "P0", autoSwitch: "off", autoReturn: "inherit" }, "P1")).toEqual({
@@ -53,15 +42,6 @@ describe("prompt options", () => {
     })
   })
 
-  test("the summary line shows by its setting and names only what changed", () => {
-    expect(showsOptionsSummary(undefined, [])).toBe(false)
-    expect(showsOptionsSummary("changed", ["P0"])).toBe(true)
-    expect(showsOptionsSummary("always", [])).toBe(true)
-    expect(showsOptionsSummary("never", ["P0"])).toBe(false)
-    expect(optionsSummary([], "ctrl+o")).toEqual({ lead: "▸ Advanced options", changed: "", hint: " (ctrl+o)" })
-    expect(optionsSummary(["P0", "auto-switch off"], undefined)).toEqual({ lead: "▸ Advanced: ", changed: "P0 · auto-switch off", hint: "" })
-  })
-
   const catalog: TuiSessionOptions = {
     sessionID: "ses_a",
     rows: [
@@ -71,11 +51,6 @@ describe("prompt options", () => {
       { key: "session.subtaskModel", scope: "session", label: "Subtask model", value: "openai/gpt-6.2-sol xhigh", resolved: "openai/gpt-6.2-sol xhigh", source: { kind: "agent-pin", label: "Sisyphus-Junior pin" }, summary: "openai/gpt-6.2-sol xhigh · Sisyphus-Junior pin", changed: false, editable: false },
     ],
   }
-
-  test("the session's own changes follow the prompt's in the summary", () => {
-    expect(changedSessionOptions(undefined)).toEqual([])
-    expect(changedSessionOptions(catalog)).toEqual(["session priority low"])
-  })
 
   test("the modal lists this prompt's rows, then the session's from the host, and only the prompt's without one", () => {
     const rows = advancedRows({ options: { priority: "P0" }, defaultPriority: "P1", session: true, catalog })
@@ -105,7 +80,6 @@ describe("prompt options", () => {
       ["session.autoSwitch", "On · default", false],
       ["session.autoReturn", "Off", true],
     ])
-    expect(changedSessionOptions(stock)).toEqual(["session auto-return off"])
     const hosted = withEngineSessionRows(catalog, engine)
     expect(hosted.rows.map((row) => [row.key, row.summary])).toEqual([
       ["prompt.autoSwitch", "Off · as the session"],

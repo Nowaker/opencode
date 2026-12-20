@@ -132,7 +132,7 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     // Editing started no turn and left the draft alone.
     expect(rig.draft().input).toBe("half-typed thought")
     await rig.until("the waiting item", () => rig.frame().includes("Next turn override · waiting for the next turn"))
-    await rig.until("the summary", () => rig.frame().includes("next turn Plan · test/other max"))
+    await rig.until("the pending glyph", () => rig.frame().includes("Advanced: »"))
     await rig.evidence("next-turn-pending")
     const shown = lastText(rig.frame())
     const waiting = shown.findIndex((line) => line.includes("waiting for the next turn"))
@@ -155,8 +155,11 @@ test("Clear drops the override through the owner and the waiting item goes", asy
   await withApp({ width: 120, choices: true, nextTurn: fake.source }, async (rig) => {
     await rig.ready("second answer")
     await rig.until("the waiting item", () => rig.frame().includes("waiting for the next turn"))
-    await rig.press(CTRL_O)
+    await rig.until("the pending glyph on the identity row", () => rig.frame().includes("Advanced: »"))
+    expect(rig.fg("»", "Advanced:")).toEqual(rgb(rig.theme().success))
+    await rig.click(" »", "Advanced:")
     await rig.until("the Next turn row", () => lines(rig.frame()).some((line) => line.includes("Next turn") && line.includes("until used")))
+    expect(rig.frame()).toContain("Next turn »")
     // The row leads with the agent in its color; the status words are muted, never the warning color an agent can have.
     expect(rgb(rig.theme().textMuted)).not.toEqual(rgb(rig.theme().warning))
     expect(rig.fg("Plan", "until used")).toEqual(planColor(rig))

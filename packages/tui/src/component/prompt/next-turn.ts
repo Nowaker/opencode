@@ -225,8 +225,3 @@ export function profileLabel(profile: NextTurnProfile, agentTitle: (name: string
 export function nextTurnFooter(state: NextTurnState, agentTitle: (name: string) => string) {
   return hasProfile(state.pending) ? `${profileLabel(state.pending, agentTitle)} · until used` : "Session's choice"
 }
-
-/** As the advanced options summary names it: `next turn Plan · test/other max`. */
-export function changedNextTurn(state: NextTurnState | undefined, agentTitle: (name: string) => string) {
-  return state && hasProfile(state.pending) ? [`next turn ${profileLabel(state.pending, agentTitle)}`] : []
-}

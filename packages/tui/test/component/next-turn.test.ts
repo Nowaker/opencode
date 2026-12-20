@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { createRoot } from "solid-js"
 import {
-  changedNextTurn,
   createNextTurn,
   engineNextTurn,
   mergeNextTurn,
@@ -181,9 +180,6 @@ describe("next-turn override", () => {
     expect(nextTurnFooter(state({ pending }), title)).toBe("Plan · test/other max · until used")
     expect(nextTurnFooter(state(), title)).toBe("Session's choice")
     expect(nextTurnFooter(state({ pending: {} }), title)).toBe("Session's choice")
-    expect(changedNextTurn(state({ pending }), title)).toEqual(["next turn Plan · test/other max"])
-    expect(changedNextTurn(state(), title)).toEqual([])
-    expect(changedNextTurn(undefined, title)).toEqual([])
   })
 
   test("the modal lists the row first under the session, and only for a session whose owner offers it", () => {
