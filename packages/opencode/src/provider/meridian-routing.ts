@@ -263,7 +263,7 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
 
       const request = { requestID, wireModel: transport.wireModel }
       const error = transport.type === "claude"
-        ? await MeridianRefusal.attest(response, { ...request, type: "claude", variant: effort })
+        ? await MeridianRefusal.attest(response, { ...request, type: "claude", variant: effort }, transport.restricted || headers.has("x-meridian-require"))
         : effort && await MeridianRefusal.attest(response, { ...request, type: "chatgpt", variant: effort })
       if (!error) return response
       await response.body?.cancel()

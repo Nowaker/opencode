@@ -65,6 +65,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly routes?: { readonly source: Route; readonly target: Route }
   readonly disableClaudeEffort?: boolean
   readonly managedClaude?: boolean
+  readonly restrictedClaude?: boolean
   readonly port?: number
   readonly observePreference?: (preference: string, returnPreference: string) => void
 } = {}) {
@@ -103,6 +104,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
           ...model, limit: { ...model.limit, input: fixtureOptions.claudeInputLimit }, variants: {
             [anthropic.variant]: { effort: anthropic.variant, disabled: fixtureOptions.disableClaudeEffort },
           },
+          headers: fixtureOptions.restrictedClaude ? { "x-meridian-require": "restricted" } : undefined,
         } },
       },
     },
@@ -244,6 +246,51 @@ it.instance("runs one turn on the prompt's one-turn model, then the next prompt 
   })
   expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses", "/v1/messages"])
 }))
+
+it.instance("backs up a marked Claude managed pool refusal with one GPT attempt without changing the preferred model", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", { refusal: "managed_pool_blocked" })
+  ctx.fixture.enqueue("openai", "GPT backup")
+  const input = submission(ctx.sessionID, claude, "Use backup if the pool is unavailable.")
+
+  const result = yield* ctx.submit(input)
+  expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses"])
+  expectAnswer(result, gpt, input.messageID, "GPT backup")
+  expect((yield* ctx.sessions.get(ctx.sessionID)).model).toMatchObject({ providerID: claude.providerID, id: claude.modelID, variant: claude.variant })
+}))
+
+it.instance("accepts legacy Claude quota proof without a response marker", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", refusal)
+  ctx.fixture.enqueue("openai", "GPT backup")
+  const input = submission(ctx.sessionID, claude, "Use backup if quota is exhausted.")
+
+  expectAnswer(yield* ctx.submit(input), gpt, input.messageID, "GPT backup")
+  expectPosts(ctx.fixture, ["/v1/messages", "/v1/responses"])
+}))
+
+for (const source of ["unmarked Claude", "marked restricted Claude", "marked GPT", "Claude without proof", "Claude with a different request receipt", "Claude after an ambiguous failure"] as const) {
+  it.instance(`does not switch for a managed pool refusal from ${source}`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ restrictedClaude: source === "marked restricted Claude" })
+    const wire = source === "marked GPT" ? "openai" : "anthropic"
+    if (source === "Claude after an ambiguous failure") ctx.fixture.enqueue(wire, { claudeFailure: "retryable" })
+    ctx.fixture.enqueue(wire, {
+      refusal: "managed_pool_blocked",
+      omitResponseMarker: source === "unmarked Claude" || source === "Claude without proof",
+      claudeFailure: source === "Claude without proof" ? "missing-proof" :
+        source === "Claude with a different request receipt" ? "wrong-request" : undefined,
+    })
+    ctx.fixture.enqueue(wire === "anthropic" ? "openai" : "anthropic", "Unexpected backup")
+    const input = submission(ctx.sessionID, wire === "anthropic" ? claude : gpt, "Do not switch on untrusted evidence.")
+
+    yield* ctx.submit(input)
+    if (source === "marked restricted Claude") {
+      expect(ctx.fixture.captured.find((request) => request.wire === "anthropic")?.headers["x-meridian-require"]).toBe("restricted")
+    }
+    const path = wire === "anthropic" ? "/v1/messages" : "/v1/responses"
+    expectPosts(ctx.fixture, source === "Claude after an ambiguous failure" ? [path, path] : [path])
+  }))
+}
 
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {
   expect(result.info).toMatchObject({ role: "assistant", parentID, ...model })

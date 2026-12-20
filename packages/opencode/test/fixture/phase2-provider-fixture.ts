@@ -4,8 +4,9 @@ export type Reply = string | boolean | {
   readonly text?: string
   readonly reasoning?: string | { readonly text: string; readonly signature?: string; readonly encryptedContent?: string }
   readonly tool?: ToolReply
-  readonly refusal?: boolean | "quota_exhausted" | "reserve_held"
+  readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
+  readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable"
   readonly omitResponseMarker?: boolean
   readonly available?: boolean
   readonly routableAllotment?: number
@@ -163,6 +164,9 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
         if (queued === undefined) return Response.json({ error: `No ${wire} fixture reply queued` }, { status: 409 })
         const reply = normalize(queued)
         id++
+        if (wire === "anthropic" && reply.claudeFailure === "retryable") {
+          return Response.json({ type: "error", error: { type: "api_error", message: "Inference outcome unknown" } }, { status: 500 })
+        }
         if (wire === "openai" && reply.ordinaryRefusal) {
           return Response.json({
             error: {
@@ -183,10 +187,11 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
               error: {
                 type: "rate_limit_error",
                 code: "no_routable_account",
-                request_id: requestID,
-                route_refusal: { version: 1, phase: "before_inference", sent: false, provider: "claude", model: body.model, reason },
+                request_id: reply.claudeFailure === "wrong-request" ? crypto.randomUUID() : requestID,
+                route_refusal: reply.claudeFailure === "missing-proof" ? undefined :
+                  { version: 1, phase: "before_inference", sent: false, provider: "claude", model: body.model, reason },
               },
-            }, { status: 429 })
+            }, { status: 429, headers: reason === "managed_pool_blocked" && !reply.omitResponseMarker ? { "x-meridian-route-refusal": "1" } : {} })
           }
           const effort = (body.reasoning as { effort?: unknown } | undefined)?.effort
           if (request.headers.get("x-meridian-route-refusal") !== "1" || typeof effort !== "string") {

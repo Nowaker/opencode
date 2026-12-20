@@ -62,6 +62,8 @@ The record carries `sessionID`, `step`, `gate`, and public `reason`, not request
 
 - GPT-origin refusals can now continue on a policy-approved Claude route when trusted pre-inference refusal evidence and fresh exact allowance agree. The same step continues once without rerunning completed tools or changing the saved preference. When enabled, return waits for a fresh submission after clean idle and restores the exact preferred route. See the [Phase 2 session record](../sessions/2026-11-25-cross-provider-switch-phase-two.md) for stable seams, tests and deployment evidence.
 
+- For ordinary unpinned Claude work, Meridian can attest that managed policy blocked the entire request pool before inference, even if it cannot attest pool-wide quota exhaustion. OpenCode accepts `managed_pool_blocked` only with Meridian's response marker on the exact refusal. An old Meridian's unmarked quota proof still works; a refusal without proof still parks. A refusal after a request with an uncertain outcome does not authorize replay on GPT. The isolated engine cases live in `packages/opencode/test/session/auto-switch-v1-matrix.test.ts`.
+
 ## Rationale and constraints
 
 - Inside a 200 stream, `@ai-sdk/anthropic` parses the SSE error frame with a zod schema `{type, error:{type, message}}` that strips unknown keys, so only the message reaches opencode. Hence the prefix fallback, and the incident is read from the message's trailing `(incident inc_<ms>_<seq>)` token, which Meridian added to the contract for this reason. A pre-stream HTTP 429 keeps the full body.
