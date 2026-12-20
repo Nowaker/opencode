@@ -2,7 +2,6 @@ import { CliRenderEvents, type InputRenderable, type Renderable } from "@opentui
 import { useRenderer } from "@opentui/solid"
 import { createEffect, createSignal, onCleanup, type Accessor } from "solid-js"
 import type { PromptRef } from "../../component/prompt"
-import type { TuiComposerCaret } from "@opencode-ai/plugin/tui"
 import { useTuiConfig } from "../../config"
 import { OPENCODE_BASE_MODE, useBindings, useKeymapSelector, useOpencodeModeStack } from "../../keymap"
 import { useDialog } from "../../ui/dialog"
@@ -22,7 +21,7 @@ export function useFindFocus(options: {
   const mode = useKeymapSelector(() => modes.current())
   const [input, setInput] = createSignal<InputRenderable>()
   const [pendingOpen, setPendingOpen] = createSignal(false)
-  let composerCaret: { prompt: PromptRef; revision: number; caret: TuiComposerCaret } | undefined
+  let composerSelection: { prompt: PromptRef; restore: () => void } | undefined
   const unblocked = () => options.available() && dialog.stack.length === 0
   const available = () => unblocked() && modes.current() === OPENCODE_BASE_MODE
   const active = () => options.opened() && mode() === OPENCODE_BASE_MODE && available()
@@ -53,9 +52,8 @@ export function useFindFocus(options: {
     if (!canOpen()) return false
     if (!options.opened()) {
       const prompt = options.prompt()
-      const handoff = prompt?.handoff
-      const caret = handoff?.caret?.()
-      composerCaret = prompt && handoff && caret ? { prompt, revision: handoff.revision, caret } : undefined
+      const restore = prompt?.holdSelection?.()
+      composerSelection = prompt && restore ? { prompt, restore } : undefined
       options.open()
     }
     focusInput()
@@ -67,16 +65,15 @@ export function useFindFocus(options: {
     const field = input()
     const previous = renderer.currentFocusedRenderable
     const restore = active() && (!previous || previous === field)
-    const saved = composerCaret
-    composerCaret = undefined
+    const saved = composerSelection
+    composerSelection = undefined
     options.close()
     setInput(undefined)
     const focused = renderer.currentFocusedRenderable
     const prompt = options.prompt()
     if (restore && available() && !options.opened() && (!focused || focused === field || focused.isDestroyed || prompt?.focused)) {
       prompt?.focus()
-      const handoff = prompt?.handoff
-      if (saved && prompt === saved.prompt && handoff?.revision === saved.revision) handoff.place?.(saved.caret)
+      if (saved && prompt === saved.prompt) saved.restore()
     }
   }
 

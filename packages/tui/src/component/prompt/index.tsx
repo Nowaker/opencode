@@ -179,6 +179,7 @@ export type PromptRef = {
   reset(): void
   blur(): void
   focus(): void
+  holdSelection?(): (() => void) | undefined
   submit(startup?: { readonly input: string; readonly title: string }): void
 }
 
@@ -1276,6 +1277,9 @@ export function Prompt(props: PromptProps) {
     },
     focus() {
       input.focus()
+    },
+    holdSelection() {
+      return input?.holdSelection(() => input, () => untrack(handoffRevision))
     },
     blur() {
       input.blur()

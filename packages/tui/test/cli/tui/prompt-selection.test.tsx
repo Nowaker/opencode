@@ -11,7 +11,7 @@ import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 // The prompt's subclass and a stock textarea under the real opencode keymap: the stock one is the in-test witness
 // of OpenTUI 0.4.5's two-cell keyboard selection, so the bug's reproduction never depends on a mutant.
 async function mount() {
-  const editors: { prompt?: TextareaRenderable; control?: TextareaRenderable } = {}
+  const editors: { prompt?: PromptTextareaRenderable; control?: TextareaRenderable } = {}
   function Harness() {
     const renderer = useRenderer()
     const keymap = createDefaultOpenTuiKeymap(renderer)
@@ -30,6 +30,76 @@ async function mount() {
   if (!editors.prompt || !editors.control) throw new Error("both editors must mount")
   return { app, prompt: editors.prompt, control: editors.control }
 }
+
+test.each([
+  { start: 2, key: "\x1b[1;2C", endpoint: 5 },
+  { start: 5, key: "\x1b[1;2D", endpoint: 2 },
+])("restoring a held draft selection keeps the active endpoint at $endpoint", async ({ start, key, endpoint }) => {
+  const { app, prompt, control } = await mount()
+  try {
+    prompt.setText("abcatde")
+    prompt.focus()
+    prompt.cursorOffset = start
+    await app.renderOnce()
+    for (let i = 0; i < 3; i++) app.renderer.stdin.emit("data", Buffer.from(key))
+    expect({ caret: prompt.cursorOffset, selected: prompt.getSelectedText() }).toEqual({ caret: endpoint, selected: "cat" })
+    const restore = prompt.holdSelection(() => prompt, () => 1)
+    control.focus()
+    prompt.focus()
+
+    restore?.()
+
+    expect({ caret: prompt.cursorOffset, range: prompt.getSelection(), selected: prompt.getSelectedText() })
+      .toEqual({ caret: endpoint, range: { start: 2, end: 5 }, selected: "cat" })
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test.each(["live edit", "restored live content", "selection changed", "editor rebound", "store changed", "another editor focused"])(
+  "does not restore a held selection after %s", async (change) => {
+    const { app, prompt, control } = await mount()
+    try {
+      let current: PromptTextareaRenderable | undefined = prompt
+      let revision = 1
+      prompt.setText("abcatde")
+      prompt.focus()
+      prompt.setSelection(2, 5)
+      prompt.cursorOffset = 5
+      const restore = prompt.holdSelection(() => current, () => revision)
+      expect(restore).toBeDefined()
+      expect(prompt.getSelection()).toBeNull()
+      if (change === "live edit") prompt.setText("abdogde")
+      if (change === "restored live content") {
+        prompt.setText("abdogde")
+        prompt.setText("abcatde")
+        prompt.cursorOffset = 5
+      }
+      if (change === "selection changed") {
+        prompt.setSelection(0, 2)
+        prompt.clearSelection()
+        prompt.cursorOffset = 5
+      }
+      if (change === "editor rebound") {
+        current = new PromptTextareaRenderable(app.renderer, { width: 60, height: 3 })
+        app.renderer.root.add(current)
+        current.setText("abcatde")
+        current.cursorOffset = 5
+      }
+      if (change === "store changed") revision++
+      if (change === "another editor focused") control.focus()
+      const before = { text: prompt.plainText, caret: prompt.cursorOffset, focus: app.renderer.currentFocusedRenderable }
+
+      restore?.()
+
+      expect(prompt.getSelection()).toBeNull()
+      expect(current?.getSelection()).toBeNull()
+      expect({ text: prompt.plainText, caret: prompt.cursorOffset, focus: app.renderer.currentFocusedRenderable }).toEqual(before)
+    } finally {
+      app.renderer.destroy()
+    }
+  },
+)
 
 test("prompt keyboard selection keeps its anchor at the original caret boundary", async () => {
   const { app, prompt, control } = await mount()

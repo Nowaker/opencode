@@ -5,12 +5,63 @@ import { markdownBackspace, markdownIndent, markdownIndentApplies, markdownNewli
 export class PromptTextareaRenderable extends TextareaRenderable {
   private selectionAnchor = 0
   private selecting = false
+  private selectionRevision = 0
+  private contentRevision = 0
   // Markdown list help (tui.json prompt.lists, prompt.indent_width), set by the prompt.
   listEditing = true
   indentWidth = 2
   // Where the caret stood right after the prompt put a list marker in. Backspace there takes the
   // whole marker; a marker typed by hand keeps the ordinary one-character backspace.
   private freshMarker: number | undefined
+
+  constructor(...args: ConstructorParameters<typeof TextareaRenderable>) {
+    super(...args)
+    this.editBuffer.on("content-changed", () => {
+      this.contentRevision++
+    })
+  }
+
+  override setText(text: string) {
+    this.contentRevision++
+    super.setText(text)
+  }
+
+  holdSelection(current: () => PromptTextareaRenderable | undefined, revision: () => number) {
+    if (this.isDestroyed) return
+    const selection = this.getSelection()
+    if (!selection || selection.start === selection.end) return
+    const caret = this.cursorOffset
+    const text = this.plainText
+    const stored = revision()
+    this.clearSelection()
+    const idleCaret = this.cursorOffset
+    const liveContent = this.contentRevision
+    const liveSelection = this.selectionRevision
+    return () => {
+      if (current() !== this || this.isDestroyed || !this.focused || revision() !== stored) return
+      if (
+        this.contentRevision !== liveContent ||
+        this.selectionRevision !== liveSelection ||
+        this.plainText !== text ||
+        this.cursorOffset !== idleCaret ||
+        this.getSelection()
+      ) return
+      this.setSelection(selection.start, selection.end)
+      // OpenTUI sets the caret to the start of a programmatically restored range.
+      this.cursorOffset = caret
+    }
+  }
+
+  override setSelection(start: number, end: number) {
+    super.setSelection(start, end)
+    this.selectionRevision++
+  }
+
+  override clearSelection() {
+    const cleared = super.clearSelection()
+    if (cleared) this.selectionRevision++
+    return cleared
+  }
 
   protected override updateSelectionForMovement(select: boolean, before: boolean) {
     if (!this.selectable || !select) return super.updateSelectionForMovement(select, before)
@@ -27,6 +78,14 @@ export class PromptTextareaRenderable extends TextareaRenderable {
   }
 
   override onSelectionChanged(selection: Selection | null) {
+    const previous = this.getSelection()
+    const selected = this.updatePromptSelection(selection)
+    const current = this.getSelection()
+    if (previous?.start !== current?.start || previous?.end !== current?.end) this.selectionRevision++
+    return selected
+  }
+
+  private updatePromptSelection(selection: Selection | null) {
     if (!selection) this.editorView.resetSelection()
     if (!this.selecting || !selection) return super.onSelectionChanged(selection)
 
