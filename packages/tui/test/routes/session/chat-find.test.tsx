@@ -142,17 +142,17 @@ test("an older page never searches the raw text of a receipt that renders as a n
   })
 })
 
-function completedTool(messageID: string, tool: string, input: Record<string, string>) {
+function completedTool(messageID: string, tool: string, input: Record<string, string>, metadata: Record<string, unknown> = {}) {
   return {
     id: `prt_${messageID}_${tool}`, sessionID, messageID, type: "tool" as const, callID: `call_${tool}`, tool,
     state: {
-      status: "completed" as const, title: tool, input, output: "raw-withheld-payload", metadata: {},
+      status: "completed" as const, title: tool, input, output: "raw-withheld-payload", metadata,
       time: { start: 1_700_000_000_005, end: 1_700_000_000_006 },
     },
   }
 }
 
-test("Find highlights loaded WebFetch URLs, WebSearch queries, and displayed Read paths", async () => {
+test("Find highlights loaded tool summaries and exact result counters", async () => {
   const url = "https://fixture.invalid/loaded-token"
   const query = "orbital ceramics"
   const file = "notes/fixture-ledger.txt"
@@ -160,7 +160,9 @@ test("Find highlights loaded WebFetch URLs, WebSearch queries, and displayed Rea
     await rig.ready("second answer")
     for (const part of [
       completedTool("msg_0004", "webfetch", { url }),
-      completedTool("msg_0004", "websearch", { query }),
+      completedTool("msg_0004", "websearch", { query }, { numResults: 3 }),
+      completedTool("msg_0004", "glob", { pattern: "*.ts" }, { count: 1 }),
+      completedTool("msg_0004", "grep", { pattern: "needle" }, { matches: 14 }),
       completedTool("msg_0004", "read", { filePath: `${directory}/${file}` }),
     ]) {
       rig.emit({ id: `evt_${part.id}`, type: "message.part.updated", properties: { sessionID, time: part.state.time.end, part } })
@@ -172,6 +174,9 @@ test("Find highlights loaded WebFetch URLs, WebSearch queries, and displayed Rea
       { text: url, row: `WebFetch ${url}` },
       { text: query, row: `"${query}"` },
       { text: file, row: `Read ${file}` },
+      { text: "(3 results)", row: "(3 results)" },
+      { text: "(1 match)", row: "(1 match)" },
+      { text: "(14 matches)", row: "(14 matches)" },
     ]) {
       await rig.press(text)
       await rig.until(`the passive highlight for ${text}`, () =>
@@ -189,15 +194,38 @@ test("Find highlights loaded WebFetch URLs, WebSearch queries, and displayed Rea
   })
 })
 
-test("Find pages in an older WebFetch URL and highlights it in the preview", async () => {
-  const url = "https://fixture.invalid/older-token"
+function unindexedPatch(messageID: string) {
+  return completedTool(messageID, "apply_patch", {}, {
+    files: [{ type: "delete", filePath: `${directory}/unsupported-patch-detail`, relativePath: "unsupported-patch-detail", patch: "", deletions: 1 }],
+  })
+}
+
+test("Find qualifies a loaded miss when visible patch labels are not searchable", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const part = unindexedPatch("msg_0004")
+    rig.emit({ id: `evt_${part.id}`, type: "message.part.updated", properties: { sessionID, time: part.state.time.end, part } })
+    await rig.until("the unsupported patch label to render", () => rig.frame().includes("unsupported-patch-detail"))
+    await openFind(rig)
+    await rig.press("unsupported-patch-detail")
+    await rig.until("the loaded miss to remain qualified", () => findStatus(rig).includes("0 matches so far · partial chat"))
+  })
+})
+
+const olderURL = "https://fixture.invalid/older-token"
+test.each([
+  { query: "unsupported-patch-detail", row: undefined },
+  { query: olderURL, row: `WebFetch ${olderURL}` },
+  { query: "(3 results)", row: "(3 results)" },
+])("Find reports partial older coverage for $query without losing known hits", async ({ query, row }) => {
   await withApp({
     width: 120,
     config: { transcript: { max_messages: 2 } },
     history: (request, messages) => json(
       request.searchParams.has("before")
         ? messages.slice(0, 2).map((message) => message.info.id === "msg_0002"
-          ? { ...message, parts: [...message.parts, completedTool(message.info.id, "webfetch", { url })] }
+          ? { ...message, parts: [...message.parts, completedTool(message.info.id, "webfetch", { url: olderURL }),
+            completedTool(message.info.id, "websearch", { query: "older search" }, { numResults: 3 }), unindexedPatch(message.info.id)] }
           : message)
         : request.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-2),
       { headers: { "x-total-count": String(messages.length) } },
@@ -205,14 +233,17 @@ test("Find pages in an older WebFetch URL and highlights it in the preview", asy
   }, async (rig) => {
     await rig.until("recent chat to render", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
     await openFind(rig)
-    await rig.press(url)
-    await rig.until("the older URL to be outside initial coverage", () => findStatus(rig).includes("partial chat"))
+    await rig.press(query)
+    await rig.until("the older page to be outside initial coverage", () => findStatus(rig).includes("partial chat"))
     await rig.click("Older", scope)
-    await rig.until("Find to discover the older URL without opening it", () => findStatus(rig).includes("1 match"))
-    expect(rig.frame()).not.toContain(`WebFetch ${url}`)
+    await rig.until("Find to qualify the older result count without opening the preview", () =>
+      findStatus(rig).includes(`${row ? "1 match" : "0 matches"} so far · some older text not searchable`),
+    )
+    if (!row) return
+    expect(rig.frame()).not.toContain("Older chat · Esc")
     await rig.press(ENTER)
-    await rig.until("the older preview to paint the active URL", () =>
-      rig.frame().includes("Older chat · Esc") && rig.hasBackground(url, `WebFetch ${url}`, rig.theme().primary),
+    await rig.until("the older preview to paint the active match", () =>
+      rig.frame().includes("Older chat · Esc") && rig.hasBackground(query, row, rig.theme().primary),
     )
   })
 })

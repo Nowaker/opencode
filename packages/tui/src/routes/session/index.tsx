@@ -1831,6 +1831,8 @@ export function Session(props: {
     if (part.state.status === "pending" && part.state.metadata?.deferred) return []
     const summary = toolCallText(part, (path) => formatPath(path, location()?.directory || paths.cwd, paths.home))
     const title: ToolBodySource[] = summary ? [{ key: `${part.id}:summary`, kind: "tool-input", ordinal: 0, leaf: -1, text: summary }] : []
+    const result = toolResultText(part)
+    if (result) title.push({ key: `${part.id}:output.result`, kind: "tool-output", ordinal: 1, leaf: -1, text: result })
     const display = toolDisplay(part.tool)
     if (display === "bash") return [...title, ...toolBodySources(part, { kind: "shell", output: true })]
     if (display === "write") return [...title, ...toolBodySources(part, { kind: "write" })]
@@ -3211,7 +3213,7 @@ function hasUnindexedToolText(part: ToolPart) {
     const diagnostics = recordValue(metadata?.diagnostics)
     return Object.keys(diagnostics ?? {}).some((file) => parseDiagnostics(diagnostics, file).length > 0)
   }
-  if (display === "task") return state.status === "running" || state.status === "completed" && metadata?.background === true
+  if (display === "task") return (state.status === "running" || state.status === "completed") && !!stringValue(state.input.description)
   return false
 }
 
@@ -4171,11 +4173,25 @@ function Write(props: ToolProps) {
   )
 }
 
-function ToolResultLine(props: { readonly children: JSX.Element }) {
+function toolResultText(part: ToolPart) {
+  if (part.state.status === "pending") return
+  const metadata = part.state.metadata
+  const field = part.tool === "websearch" ? "numResults" : part.tool === "glob" ? "count" : part.tool === "grep" ? "matches" : undefined
+  const count = field && numberValue(metadata?.[field])
+  if (count) return `(${count} ${part.tool === "websearch" ? "results" : count === 1 ? "match" : "matches"})`
+}
+
+function ToolResultCounter(props: { readonly part: ToolPart; readonly text: string }) {
+  const scope = useContext(toolCallScope)
+  const ref = findTextRef(props.part.messageID, toolOutputRowID(props.part.id), `${props.part.id}:output.result`, findBodyOrdinal(scope?.findOrdinal() ?? 0, 1, -1))
+  return <ToolResultLine textRef={ref}>{props.text}</ToolResultLine>
+}
+
+function ToolResultLine(props: { readonly children: JSX.Element; readonly textRef?: (target: TextRenderable) => void }) {
   const { theme } = useTheme()
   return (
     <box paddingLeft={3}>
-      <text paddingLeft={3} fg={theme.textMuted}>
+      <text paddingLeft={3} fg={theme.textMuted} ref={props.textRef}>
         {props.children}
       </text>
     </box>
@@ -4191,12 +4207,10 @@ function Glob(props: ToolProps) {
           {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
-      <Show when={numberValue(props.metadata.count)}>
-        {(count) => (
+      <Show when={toolResultText(props.part)}>
+        {(result) => (
           <ToolOutputDisclosure part={props.part}>
-            <ToolResultLine>
-              ({count()} {count() === 1 ? "match" : "matches"})
-            </ToolResultLine>
+            <ToolResultCounter part={props.part} text={result()} />
           </ToolOutputDisclosure>
         )}
       </Show>
@@ -4261,7 +4275,7 @@ function Grep(props: ToolProps) {
   const summary = useToolCallSummary(props.part)
   const found = useFoundOutput(props)
   const outputRef = toolFindRef(props.part, true)
-  const matches = () => numberValue(props.metadata.matches)
+  const matches = () => toolResultText(props.part)
   const model = createMemo(() =>
     found.available() && ctx.tui.syntax?.file_output === true
       ? grepToolOutputModel(props.output ?? "")
@@ -4284,11 +4298,7 @@ function Grep(props: ToolProps) {
       <Show when={matches() || found.outputShown()}>
         <ToolOutputDisclosure part={props.part} held={!matches() && found.held()}>
           <Show when={matches()}>
-            {(count) => (
-              <ToolResultLine>
-                ({count()} {count() === 1 ? "match" : "matches"})
-              </ToolResultLine>
-            )}
+            {(result) => <ToolResultCounter part={props.part} text={result()} />}
           </Show>
           <Show when={found.outputShown()}>
             <FoundToolPreview found={found} held={Boolean(matches()) && found.held()}>
@@ -4367,10 +4377,10 @@ function WebSearch(props: ToolProps) {
           {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
-      <Show when={numberValue(props.metadata.numResults)}>
-        {(count) => (
+      <Show when={toolResultText(props.part)}>
+        {(result) => (
           <ToolOutputDisclosure part={props.part}>
-            <ToolResultLine>({count()} results)</ToolResultLine>
+            <ToolResultCounter part={props.part} text={result()} />
           </ToolOutputDisclosure>
         )}
       </Show>
