@@ -75,8 +75,11 @@ test("the toggle beside the model saves through the owner, shows Saving, and kee
     await rig.until("the owner's acknowledgement", () => /Off\s*$/.test(switchRow(rig.frame()).trimEnd()))
     expect(switchRow(rig.frame())).not.toContain("Saving")
     await rig.press(ESC)
-    await rig.until("the explicit off glyph", () => metaRow(rig.frame()).includes("Advanced: ↔"))
-    expect(rig.fg("↔", "Advanced:")).toEqual(rgb(rig.theme().textMuted))
+    const muted = rgb(rig.theme().textMuted)
+    await rig.until("the undimmed composer to show the muted switch glyph", () => {
+      const actual = rig.fg("↔", "Advanced:")
+      return !rig.frame().includes("Advanced options") && actual?.every((channel, i) => channel === muted[i]) === true
+    })
     expect(rig.draft().input).toBe("half-typed thought")
   })
 })
