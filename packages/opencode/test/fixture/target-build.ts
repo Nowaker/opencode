@@ -57,7 +57,7 @@ const credentials = { SENTRY_AUTH_TOKEN: "fixture-token", SENTRY_ORG: "fixture-o
 
 type BuildInvocation = {
   readonly args: readonly string[]
-  readonly outcome?: "success" | "error" | "TERM" | "integrity-error"
+  readonly outcome?: "success" | "error" | "TERM" | "KILL" | "integrity-error"
   readonly credentials?: "inherited" | "dotenv"
 }
 
@@ -186,6 +186,7 @@ export async function targetBuildFixture() {
         }
         if (process.env.FIXTURE_OUTCOME === "error") throw new Error("fixture compile failure")
         if (process.env.FIXTURE_OUTCOME === "TERM") process.kill(process.pid, "SIGTERM")
+        if (process.env.FIXTURE_OUTCOME === "KILL") process.kill(process.pid, "SIGKILL")
         await Bun.write(options.compile.outfile, "#!/bin/sh\\nprintf 'fixture-version\\n'\\n")
         await chmod(options.compile.outfile, 0o755)
         return { success: true, outputs: [], logs: [] }
@@ -233,6 +234,7 @@ export async function targetBuildFixture() {
         return output[scope]
       },
       rootModules: path.join(root, "node_modules"),
+      targetStage: path.join(cli, "dist-target-native"),
       compiledNativePayloads: (): Promise<Record<string, string[]>> =>
         Bun.file(path.join(cli, "compiled-native-payloads.json")).json(),
       consumers: {
@@ -277,7 +279,7 @@ export async function targetBuildFixture() {
           new Response(child.stdout).text(),
           new Response(child.stderr).text(),
         ])
-        const expected = { success: 0, error: 1, TERM: "SIGTERM", "integrity-error": 1 }[input.outcome ?? "success"]
+        const expected = { success: 0, error: 1, TERM: "SIGTERM", KILL: "SIGKILL", "integrity-error": 1 }[input.outcome ?? "success"]
         const actual = child.signalCode ?? exit
         if (actual !== expected)
           throw new Error(`Build fixture exited ${actual} (expected ${expected}):\n${stdout}${stderr}`)

@@ -228,9 +228,13 @@ for (const item of targets) {
   const restore = explicitTarget ? await installTargetNative(dir, explicitTarget) : undefined
   try {
     await Bun.build(buildOptions)
-  } finally {
-    await restore?.()
+  } catch (error) {
+    await restore?.().catch((restoreError: unknown) => {
+      throw new AggregateError([error, restoreError], `Could not compile ${name} or restore its native packages`)
+    })
+    throw error
   }
+  await restore?.()
 
   // Embedding the bundle invalidates the linker's ad-hoc signature, and macOS 27+
   // SIGKILLs binaries with invalid pages. Re-sign ad-hoc; release CI re-signs with Developer ID.

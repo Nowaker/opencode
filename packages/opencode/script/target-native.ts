@@ -1,5 +1,5 @@
 import { $ } from "bun"
-import { lstat, mkdir, mkdtemp, rename, rm, rmdir } from "node:fs/promises"
+import { lstat, mkdir, rename, rm, rmdir } from "node:fs/promises"
 import path from "node:path"
 
 type Target = { readonly os: string; readonly arch: "arm64" | "x64" }
@@ -33,7 +33,9 @@ export async function installTargetNative(dir: string, target: Target) {
   const entries = new Map<string, unknown>(Object.entries(lock.packages))
   const dependencies = Object.fromEntries(
     Object.entries(parents).map(([name, parent]) => {
-      const version = lockedOptionalVersion(entries.get(parent), name)
+      const parentEntry = lockedParentEntry(entries, parent)
+      if (!parentEntry) throw new Error(`Expected exactly one locked version of ${parent} in ${lockPath}`)
+      const version = lockedOptionalVersion(parentEntry, name)
       if (!version) throw new Error(`Expected ${name} in the locked optional dependencies of ${parent} in ${lockPath}`)
       return [name, version]
     }),
@@ -48,25 +50,46 @@ export async function installTargetNative(dir: string, target: Target) {
     }),
   )
 
-  // A later build clears dist; keep any originals left by an interrupted build outside it.
-  const stage = await mkdtemp(path.join(dir, "dist-target-native-"))
+  // A later build clears dist; keep host originals stranded by a killed build outside it, under one fixed name
+  // so the next build refuses instead of treating the stranded target leaves as host packages.
+  const stage = path.join(dir, "dist-target-native")
+  await mkdir(stage).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      throw new Error(
+        `An interrupted or concurrent target build left ${stage}; restore ${stage}/host/* into ${path.join(root, "node_modules")} and remove it`,
+      )
+    }
+    throw error
+  })
   const modules = path.join(root, "node_modules")
   const undo: (() => Promise<void>)[] = []
   async function ensureDirectory(directory: string) {
     const created = await mkdir(directory, { recursive: true })
     if (created) undo.push(() => rmdir(created))
   }
-  async function restore() {
-    const errors: unknown[] = []
-    for (const action of undo.toReversed()) {
-      try {
-        await action()
-      } catch (error) {
-        errors.push(error)
+  const signals = ["SIGINT", "SIGTERM"] as const
+  function interrupted(signal: NodeJS.Signals) {
+    void restore()
+      .catch((error: unknown) => console.error(error))
+      .finally(() => process.kill(process.pid, signal))
+  }
+  for (const signal of signals) process.once(signal, interrupted)
+  let restoring: Promise<void> | undefined
+  function restore() {
+    for (const signal of signals) process.off(signal, interrupted)
+    restoring ??= (async () => {
+      const errors: unknown[] = []
+      for (const action of undo.toReversed()) {
+        try {
+          await action()
+        } catch (error) {
+          errors.push(error)
+        }
       }
-    }
-    if (errors.length) throw new AggregateError(errors, `Could not restore native packages; kept stage at ${stage}`)
-    await rm(stage, { recursive: true, force: true })
+      if (errors.length) throw new AggregateError(errors, `Could not restore native packages; kept stage at ${stage}`)
+      await rm(stage, { recursive: true, force: true })
+    })()
+    return restoring
   }
   try {
     const name = "opencode-target-native"
@@ -96,10 +119,10 @@ export async function installTargetNative(dir: string, target: Target) {
       if (existing) {
         const original = path.join(stage, "host", name)
         await mkdir(path.dirname(original), { recursive: true })
-        await rename(destination, original)
+        await move(destination, original)
         undo.push(() => rename(original, destination))
       }
-      await rename(path.join(stage, "node_modules", name), destination)
+      await move(path.join(stage, "node_modules", name), destination)
       undo.push(() => rm(destination, { recursive: true, force: true }))
     }
     return restore
@@ -109,6 +132,26 @@ export async function installTargetNative(dir: string, target: Target) {
     })
     throw error
   }
+}
+
+async function move(from: string, to: string) {
+  await rename(from, to).catch((error: unknown) => {
+    if (error instanceof Error && "code" in error && error.code === "EXDEV") {
+      throw new Error(`The target-native stage and node_modules must share a filesystem: cannot move ${from} to ${to}`)
+    }
+    throw error
+  })
+}
+
+// Refuse when any nested lock key pins the parent to another version, so the leaf version read here is the one compiled.
+function lockedParentEntry(entries: Map<string, unknown>, parent: string) {
+  const specs = new Set<unknown>()
+  for (const [key, entry] of entries) {
+    if (key === parent || key.endsWith(`/${parent}`)) specs.add(Array.isArray(entry) ? entry[0] : undefined)
+  }
+  const entry = entries.get(parent)
+  if (specs.size !== 1 || !Array.isArray(entry) || typeof entry[0] !== "string" || !entry[0].startsWith(`${parent}@`)) return
+  return entry
 }
 
 function lockedOptionalVersion(entry: unknown, name: string) {

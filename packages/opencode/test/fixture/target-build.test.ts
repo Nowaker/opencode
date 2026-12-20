@@ -106,8 +106,25 @@ describe(linux ? "target builds" : "target builds (requires Linux x64 host leave
       expect(await fixture.embeddedPage()).toBe("<main>Fixture Web UI</main>\n")
       expect(await fixture.manifests()).toEqual([...fixture.originalManifests])
       expect(await fixture.lockState()).toEqual(original)
+      expect(await fixture.nativePayloads(fixture.consumers.cli)).toEqual([])
+      await expect(stat(fixture.targetStage)).rejects.toMatchObject({ code: "ENOENT" })
     })
   }
+
+  linuxTest("a build killed mid-compile leaves its stage, and the next build refuses instead of adopting it", async () => {
+    await using fixture = await targetBuildFixture()
+    await fixture.seedLock()
+    const args = ["--target=linux-x64"]
+    await fixture.run({ args, outcome: "KILL" })
+    const stranded = await fixture.nativePayloads(fixture.consumers.cli)
+    expect(stranded).toEqual(expect.arrayContaining(linuxLeaves))
+
+    const output = await fixture.run({ args, outcome: "error" })
+
+    expect(output).toContain(`An interrupted or concurrent target build left ${fixture.targetStage}`)
+    expect((await stat(fixture.targetStage)).isDirectory()).toBe(true)
+    expect(await fixture.nativePayloads(fixture.consumers.cli)).toEqual(stranded)
+  })
 
   linuxTest("cross-target preparation preserves the frozen host install and lockfile", async () => {
     await using fixture = await targetBuildFixture()
