@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
+import { createSignal } from "solid-js"
 import {
   DialogTranscriptFilter,
   type TranscriptFilterControls,
+  type TranscriptFilterSaveAction,
 } from "../../../src/routes/session/dialog-transcript-filter"
 import { TranscriptFilter } from "../../../src/routes/session/transcript-filter"
 import { createTranscriptVisibility } from "../../../src/routes/session/transcript-visibility"
@@ -94,6 +96,95 @@ test("keyboard reaches footer actions from a short viewport without submitting o
 
       expect(saved).toEqual(["session"])
       expect(rig.frame()).not.toContain("Chat visibility")
+    },
+    { width: 40, height: 24 },
+  )
+}, 15_000)
+
+test.each([
+  { width: 80, height: 48, refused: false },
+  { width: 40, height: 24, refused: true },
+])(
+  "keeps the save cursor visible as actions disappear and return at $width columns",
+  async (size) => {
+    await withPrompt(async (rig) => {
+      const model = visibility()
+      const [actions, setActions] = createSignal<readonly TranscriptFilterSaveAction[]>([])
+      const triggered: string[] = []
+      const scopes = (): readonly TranscriptFilterSaveAction[] => [
+        {
+          id: "project",
+          label: "Save to Project",
+          run: () => {
+            triggered.push("project")
+            setActions([])
+          },
+        },
+        { id: "global", label: "Save to Global", run: () => triggered.push("global") },
+      ]
+      setActions(scopes())
+      rig.api.ui.dialog.replace(() => (
+        <DialogTranscriptFilter
+          sessionID="ses_modal"
+          controls={model.controls}
+          save={<text>Save status</text>}
+          saveActions={actions()}
+        />
+      ))
+      const close = locate(await rig.settle(), "enter close")
+      await rig.press(END)
+      await rig.press(UP)
+
+      await rig.press(SPACE)
+      expect(rig.frame()).not.toContain("Save to Project")
+      expect(rig.frame()).toContain("Turn footers")
+      if (size.refused) {
+        setActions([
+          {
+            id: "refresh",
+            label: "Refresh settings",
+            run: () => {
+              triggered.push("refresh")
+              setActions([])
+            },
+          },
+        ])
+        expect(await rig.settle()).toContain("Refresh settings")
+        await rig.press(SPACE)
+      }
+      setActions(scopes())
+      expect(await rig.settle()).toContain("Save to Project")
+      expect(locate(rig.frame(), "enter close")).toEqual(close)
+      await rig.press(SPACE)
+
+      expect(triggered).toEqual(size.refused ? ["project", "refresh", "project"] : ["project", "project"])
+    }, size)
+  },
+  15_000,
+)
+
+test("an update to the same save action does not pull the manually scrolled list back", async () => {
+  await withPrompt(
+    async (rig) => {
+      const model = visibility()
+      const [disabled, setDisabled] = createSignal(false)
+      rig.api.ui.dialog.replace(() => (
+        <DialogTranscriptFilter
+          sessionID="ses_modal"
+          controls={model.controls}
+          saveActions={[{ id: "session", label: "Save to Session", disabled: disabled(), run() {} }]}
+        />
+      ))
+      await rig.settle()
+      await rig.press(END)
+      const cell = locate(rig.frame(), "Save to Session")
+      await rig.press(`\x1b[<64;${cell.x + 1};${cell.y + 1}M`.repeat(20))
+      const currentlyVisible = locate(rig.frame(), "Tools baseline")
+
+      setDisabled(true)
+
+      expect(locate(await rig.settle(), "Tools baseline")).toEqual(currentlyVisible)
+      expect(rig.frame()).not.toContain("Save to Session")
     },
     { width: 40, height: 24 },
   )

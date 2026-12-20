@@ -1,6 +1,6 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createMemo, createSignal, For, onMount, Show, untrack, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, on, onMount, Show, untrack, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { useSync } from "../../context/sync"
 import { useTuiConfig } from "../../config"
@@ -119,11 +119,27 @@ export function DialogTranscriptFilter(props: {
   const selected = createMemo(() => {
     const row = cursor()
     if (!row) return 0
-    const index = rows().findIndex((item) => item.id === row.id)
+    const list = rows()
+    const index = list.findIndex((item) => item.id === row.id)
     if (index >= 0) return index
-    const parent = rows().findIndex((item) => item.id === row.kind)
-    return parent >= 0 ? parent : rows().length - 1
+    const fallback =
+      row.kind === "save"
+        ? list.findLastIndex((item) => item.kind === "save" && !item.action.disabled)
+        : list.findIndex((item) => item.id === row.kind)
+    return fallback >= 0 ? fallback : list.length - saves().length - 1
   })
+  const selectedID = createMemo(() => rows()[selected()]?.id)
+  createEffect(
+    on([cursor, selectedID], ([anchor, target], previous) => {
+      if (anchor?.kind !== "save" || anchor !== previous?.[0] || target === previous[1]) return
+      // The scrollbar clamps against the old content height until the changed rows have been laid out.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (cursor() === anchor && selectedID() === target) reveal(selected())
+        }),
+      )
+    }),
+  )
 
   function mode(row: Row) {
     if (row.kind === "thinking") return props.controls.thinking()
@@ -156,8 +172,12 @@ export function DialogTranscriptFilter(props: {
     const list = rows()
     const next = (index + list.length) % list.length
     setCursor(list[next])
-    if (!scroll) return
-    const y = next - scroll.scrollTop
+    reveal(next)
+  }
+
+  function reveal(index: number) {
+    if (!scroll || scroll.isDestroyed) return
+    const y = index - scroll.scrollTop
     if (y < 0) scroll.scrollBy(y)
     if (y >= scroll.viewport.height) scroll.scrollBy(y - scroll.viewport.height + 1)
   }
@@ -266,7 +286,7 @@ export function DialogTranscriptFilter(props: {
                 paddingRight={1}
                 backgroundColor={current() ? (disabled ? theme.backgroundElement : theme.primary) : undefined}
                 {...onClick(() => {
-                  setCursor(row)
+                  if (row.kind !== "save" || !current()) setCursor(row)
                   toggle(row)
                 })}
               >
