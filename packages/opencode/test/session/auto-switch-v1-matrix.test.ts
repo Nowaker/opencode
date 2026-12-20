@@ -595,7 +595,8 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
       if (pinnedProfile) {
         expect(source?.headers["x-meridian-profile"]).toBe(pinnedProfile)
         expect(source?.headers["x-meridian-route-refusal"]).toBeUndefined()
-        expect(source?.headers["x-request-id"]).toBeUndefined()
+        // A pinned request still carries an id for Meridian's telemetry; only the refusal marker is withheld.
+        expect(source?.headers["x-request-id"]).toEqual(expect.stringMatching(uuid))
       } else {
         expect(pause?.error?.request_id).toEqual(expect.stringMatching(uuid))
         expect(source?.headers["x-request-id"]).toBe(pause?.error?.request_id)
