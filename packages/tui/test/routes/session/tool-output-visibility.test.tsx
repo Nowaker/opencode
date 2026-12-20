@@ -66,29 +66,49 @@ const parts = [
   }),
 ]
 
-const messages: { info: Message; parts: Part[] }[] = [
-  {
-    info: { id: "msg_0001", sessionID, role: "user", agent: "build", model, time: { created } },
-    parts: [{ id: "prt_user", sessionID, messageID: "msg_0001", type: "text", text: "Tool transcript fixture" }],
-  },
-  {
-    info: {
-      id: "msg_0002",
-      sessionID,
-      role: "assistant",
-      parentID: "msg_0001",
-      mode: "build",
-      agent: "build",
-      ...model,
-      path: { cwd: directory, root: directory },
-      cost: 0,
-      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-      time: { created, completed: created + 1 },
-      finish: "tool-calls",
+const readPath = `${directory}/fixture-read.txt`
+const metadataParts = [
+  tool("read", { filePath: readPath }, {
+    metadata: { loaded: [`${directory}/fixture-instructions.md`] },
+    output: [
+      `<path>${readPath}</path>`,
+      "<type>file</type>",
+      "<content>",
+      "1: Read preview line",
+      "</content>",
+      "<system-reminder>Raw instructions</system-reminder>",
+    ].join("\n"),
+  }),
+  tool("glob", { pattern: "fixture-glob-*" }, { metadata: { count: 2 }, output: "Raw glob paths" }),
+  tool("grep", { pattern: "fixture-grep" }, { metadata: { matches: 4 }, output: "Raw grep preview" }),
+  tool("websearch", { query: "Fixture query" }, { metadata: { provider: "exa", numResults: 5 }, output: "Raw web hits" }),
+] as const
+
+function messages(parts: readonly ToolPart[]): { info: Message; parts: readonly Part[] }[] {
+  return [
+    {
+      info: { id: "msg_0001", sessionID, role: "user", agent: "build", model, time: { created } },
+      parts: [{ id: "prt_user", sessionID, messageID: "msg_0001", type: "text", text: "Tool transcript fixture" }],
     },
-    parts,
-  },
-]
+    {
+      info: {
+        id: "msg_0002",
+        sessionID,
+        role: "assistant",
+        parentID: "msg_0001",
+        mode: "build",
+        agent: "build",
+        ...model,
+        path: { cwd: directory, root: directory },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created, completed: created + 1 },
+        finish: "tool-calls",
+      },
+      parts,
+    },
+  ]
+}
 
 const callMarkers = [
   "Generic argument",
@@ -110,15 +130,15 @@ const outputMarkers = [
 ] as const
 const omitted = ["Generic middle", "Bash middle", "Raw success payload", "Runtime error 5"] as const
 
-async function withTools(body: (rig: PromptRig) => Promise<void>, mode: "calls" | "outputs" | "legacy") {
+async function withTools(body: (rig: PromptRig) => Promise<void>, mode: "calls" | "outputs" | "legacy" | "metadata") {
   await withPrompt(body, {
     width: 100,
     height: 72,
     fetch: (url) => {
-      if (url.pathname === `/session/${sessionID}/message`) return json(messages)
+      if (url.pathname === `/session/${sessionID}/message`) return json(messages(mode === "metadata" ? metadataParts : parts))
     },
     config: {
-      syntax: { bash: false, files: false, tool_input: mode === "legacy" },
+      syntax: { bash: false, files: false, tool_input: mode === "legacy", file_output: mode === "metadata" },
       tool_output: mode === "legacy" ? undefined : {
         collapse: { generic: 3, bash: 3 },
         tail: { generic: true, bash: true },
@@ -187,3 +207,40 @@ test("clicking the legacy generic call still opens output held by the generic ou
     expect(frame.match(/Generic head/g)).toHaveLength(1)
   }, "legacy")
 }, 30_000)
+
+const metadataCalls = ["Read fixture-read.txt", "fixture-glob-*", "fixture-grep", "Exa Web Search"] as const
+const metadataResults = ["↳ Loaded fixture-instructions.md", "(2 matches)", "(4 matches)", "(5 results)"] as const
+const otherPayloads = ["Raw instructions", "Raw glob paths", "Raw grep preview", "Raw web hits"] as const
+
+test.each(["calls", "outputs"] as const)(
+  "compacting %s affects only that scope for tool metadata results",
+  async (scope) => {
+    await withTools(async (rig) => {
+      const initial = await rig.settle()
+      expect(present(initial, metadataCalls)).toEqual(metadataCalls)
+      expect(present(initial, metadataResults)).toEqual(metadataResults)
+
+      rig.api.keymap.dispatchCommand("session.transcript_filter")
+      await rig.settle()
+      if (scope === "calls") {
+        await click(rig, "[x] File actions")
+        await click(rig, "[x] Tool calls")
+      }
+      if (scope === "outputs") await click(rig, "[x] Tool outputs")
+      await rig.press("\r")
+
+      const compacted = await rig.settle()
+      expect(present(compacted, metadataCalls)).toEqual(scope === "calls" ? [] : metadataCalls)
+      expect(present(compacted, metadataResults)).toEqual(scope === "calls" ? metadataResults : [])
+      expect(compacted).not.toContain("Read preview line")
+
+      await click(rig, scope === "calls" ? "▸ File preview" : "▸ Tool output")
+      const revealed = await rig.settle()
+      expect(revealed).toContain("Read preview line")
+      expect(revealed.match(/Loaded fixture-instructions\.md/g)).toHaveLength(1)
+      expect(present(revealed, metadataResults)).toEqual(scope === "calls" ? metadataResults : [metadataResults[0]])
+      expect(present(revealed, otherPayloads)).toEqual([])
+    }, "metadata")
+  },
+  30_000,
+)

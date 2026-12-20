@@ -183,7 +183,7 @@ import { RunningToolProgress } from "./tool-live-progress"
 import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
-import { TranscriptDisclosure } from "./transcript-disclosure"
+import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
 import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
@@ -2880,6 +2880,12 @@ function ToolPart(props: { part: ToolPart }) {
           <Match when={display() === "grep"}>
             <Grep {...toolprops} />
           </Match>
+          <Match when={display() === "glob"}>
+            <Glob {...toolprops} />
+          </Match>
+          <Match when={display() === "websearch"}>
+            <WebSearch {...toolprops} />
+          </Match>
           <Match when={display() === "write"}>
             <Write {...toolprops} />
           </Match>
@@ -2898,14 +2904,8 @@ function ToolPart(props: { part: ToolPart }) {
           <Match when={true}>
             <ToolCallDisclosure part={props.part}>
               <Switch>
-                <Match when={display() === "glob"}>
-                  <Glob {...toolprops} />
-                </Match>
                 <Match when={display() === "webfetch"}>
                   <WebFetch {...toolprops} />
-                </Match>
-                <Match when={display() === "websearch"}>
-                  <WebSearch {...toolprops} />
                 </Match>
                 <Match when={display() === "task"}>
                   <Task {...toolprops} />
@@ -2962,9 +2962,11 @@ function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children:
       ? props.held === true || !ctx.filter().tool_outputs.shown
       : call?.compact() === true
   return (
-    <TranscriptDisclosure compact={compact()} label="Tool output">
-      {props.children}
-    </TranscriptDisclosure>
+    <box id={toolOutputRowID(props.part.id)} flexDirection="column" flexShrink={0}>
+      <TranscriptDisclosure compact={compact()} label="Tool output">
+        {props.children}
+      </TranscriptDisclosure>
+    </box>
   )
 }
 
@@ -3889,21 +3891,41 @@ function Write(props: ToolProps) {
   )
 }
 
+function ToolResultLine(props: { readonly children: JSX.Element }) {
+  const { theme } = useTheme()
+  return (
+    <box paddingLeft={3}>
+      <text paddingLeft={3} fg={theme.textMuted}>
+        {props.children}
+      </text>
+    </box>
+  )
+}
+
 function Glob(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   return (
-    <InlineTool icon="✱" pending="Finding files…" complete={stringValue(props.input.pattern)} part={props.part}>
-      Glob "{stringValue(props.input.pattern)}"{" "}
-      <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <InlineTool icon="✱" pending="Finding files…" complete={stringValue(props.input.pattern)} part={props.part}>
+          Glob "{stringValue(props.input.pattern)}"
+          <Show when={stringValue(props.input.path)}> in {pathFormatter.format(stringValue(props.input.path))}</Show>
+        </InlineTool>
+      </ToolCallDisclosure>
       <Show when={numberValue(props.metadata.count)}>
-        ({numberValue(props.metadata.count)} {numberValue(props.metadata.count) === 1 ? "match" : "matches"})
+        {(count) => (
+          <ToolOutputDisclosure part={props.part}>
+            <ToolResultLine>
+              ({count()} {count() === 1 ? "match" : "matches"})
+            </ToolResultLine>
+          </ToolOutputDisclosure>
+        )}
       </Show>
-    </InlineTool>
+    </>
   )
 }
 
 function Read(props: ToolProps) {
-  const { theme } = useTheme()
   const ctx = use()
   const pathFormatter = usePathFormatter()
   const isRunning = createMemo(() => props.part.state.status === "running")
@@ -3923,6 +3945,7 @@ function Read(props: ToolProps) {
   })
   const title = () =>
     `Read ${pathFormatter.format(stringValue(props.input.filePath))} ${input(props.input, ["filePath"])}`
+  const preview = () => found.outputShown() && display()
   return (
     <>
       <ToolCallDisclosure part={props.part}>
@@ -3936,26 +3959,17 @@ function Read(props: ToolProps) {
         >
           {title()}
         </InlineTool>
-        <Show when={!found.expanded()}>
-          <For each={loaded()}>
-            {(filepath) => (
-              <box paddingLeft={3}>
-                <text paddingLeft={3} fg={theme.textMuted}>
-                  ↳ Loaded {pathFormatter.format(filepath)}
-                </text>
-              </box>
-            )}
-          </For>
-        </Show>
       </ToolCallDisclosure>
-      <Show when={found.outputShown() && display()}>
-        <ToolOutputDisclosure part={props.part} held={found.held()}>
-          <BlockTool
-            hint={found.expanded() ? "Click to collapse" : undefined}
-            onClick={found.expanded() ? found.toggle() : undefined}
-          >
-            <FileOutput model={model()} shown={display()} />
-          </BlockTool>
+      <Show when={loaded().length > 0 || preview()}>
+        <ToolOutputDisclosure part={props.part} held={loaded().length === 0 && found.held()}>
+          <For each={loaded()}>
+            {(filepath) => <ToolResultLine>↳ Loaded {pathFormatter.format(filepath)}</ToolResultLine>}
+          </For>
+          <Show when={preview()}>
+            <FoundToolPreview found={found} held={loaded().length > 0 && found.held()}>
+              <FileOutput model={model()} shown={display()} />
+            </FoundToolPreview>
+          </Show>
         </ToolOutputDisclosure>
       </Show>
     </>
@@ -3966,6 +3980,7 @@ function Grep(props: ToolProps) {
   const ctx = use()
   const pathFormatter = usePathFormatter()
   const found = useFoundOutput(props)
+  const matches = () => numberValue(props.metadata.matches)
   const model = createMemo(() =>
     found.available() && ctx.tui.syntax?.file_output === true
       ? grepToolOutputModel(props.output ?? "")
@@ -3981,24 +3996,44 @@ function Grep(props: ToolProps) {
           part={props.part}
           onClick={found.toggle()}
         >
-          Grep "{stringValue(props.input.pattern)}"{" "}
-          <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
-          <Show when={numberValue(props.metadata.matches)}>
-            ({numberValue(props.metadata.matches)} {numberValue(props.metadata.matches) === 1 ? "match" : "matches"})
-          </Show>
+          Grep "{stringValue(props.input.pattern)}"
+          <Show when={stringValue(props.input.path)}> in {pathFormatter.format(stringValue(props.input.path))}</Show>
         </InlineTool>
       </ToolCallDisclosure>
-      <Show when={found.outputShown()}>
-        <ToolOutputDisclosure part={props.part} held={found.held()}>
-          <BlockTool
-            hint={found.expanded() ? "Click to collapse" : undefined}
-            onClick={found.expanded() ? found.toggle() : undefined}
-          >
-            <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
-          </BlockTool>
+      <Show when={matches() || found.outputShown()}>
+        <ToolOutputDisclosure part={props.part} held={!matches() && found.held()}>
+          <Show when={matches()}>
+            {(count) => (
+              <ToolResultLine>
+                ({count()} {count() === 1 ? "match" : "matches"})
+              </ToolResultLine>
+            )}
+          </Show>
+          <Show when={found.outputShown()}>
+            <FoundToolPreview found={found} held={Boolean(matches()) && found.held()}>
+              <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
+            </FoundToolPreview>
+          </Show>
         </ToolOutputDisclosure>
       </Show>
     </>
+  )
+}
+
+function FoundToolPreview(props: {
+  readonly found: ReturnType<typeof useFoundOutput>
+  readonly held: boolean
+  readonly children: JSX.Element
+}) {
+  return (
+    <TranscriptDisclosure compact={props.held} label="File preview">
+      <BlockTool
+        hint={props.found.expanded() ? "Click to collapse" : undefined}
+        onClick={props.found.expanded() ? props.found.toggle() : undefined}
+      >
+        {props.children}
+      </BlockTool>
+    </TranscriptDisclosure>
   )
 }
 
@@ -4041,10 +4076,20 @@ function WebFetch(props: ToolProps) {
 
 function WebSearch(props: ToolProps) {
   return (
-    <InlineTool icon="◈" pending="Searching web…" complete={stringValue(props.input.query)} part={props.part}>
-      {webSearchProviderLabel(props.metadata.provider)} "{stringValue(props.input.query)}"{" "}
-      <Show when={numberValue(props.metadata.numResults)}>({numberValue(props.metadata.numResults)} results)</Show>
-    </InlineTool>
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <InlineTool icon="◈" pending="Searching web…" complete={stringValue(props.input.query)} part={props.part}>
+          {webSearchProviderLabel(props.metadata.provider)} "{stringValue(props.input.query)}"
+        </InlineTool>
+      </ToolCallDisclosure>
+      <Show when={numberValue(props.metadata.numResults)}>
+        {(count) => (
+          <ToolOutputDisclosure part={props.part}>
+            <ToolResultLine>({count()} results)</ToolResultLine>
+          </ToolOutputDisclosure>
+        )}
+      </Show>
+    </>
   )
 }
 
