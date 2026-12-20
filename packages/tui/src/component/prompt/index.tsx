@@ -2570,6 +2570,7 @@ export function Prompt(props: PromptProps) {
   >()
   const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
   const [edits, setEdits] = createSignal(0)
+  const [startupSubmission, setStartupSubmission] = createSignal<number>()
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
@@ -2638,6 +2639,7 @@ export function Prompt(props: PromptProps) {
     let offeredCaret = restored ? readCaret().offset : undefined
     closeStartup = watchStartupDraft(transfer, (request) => {
       if (!ownsStartup(target) || store.mode !== "normal" || disabled() || input.isDestroyed || submitting ||
+          startupSubmission() !== undefined ||
           dialog.stack.length > 0 || untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions)
         return "conflict"
       const current = startupDraft()
@@ -2693,6 +2695,7 @@ export function Prompt(props: PromptProps) {
     const request = startupDraft()
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
       return false
+    if (startupSubmission() === edits()) return true
     setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() })
     return true
   }
@@ -2750,7 +2753,7 @@ export function Prompt(props: PromptProps) {
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
     const profileReady = !request || resolveStartupProfile(request)
-    if (notice?.type !== "queued") return
+    if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     const current = startupSelection()
     if (!current) return
     const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
@@ -2777,11 +2780,16 @@ export function Prompt(props: PromptProps) {
       !workspace.creating() && !move.creating() && !auto()?.visible && edits() === revision &&
       untrack(handoffRevision) === draftRevision && input.plainText === expected.input && typing.draftID === draftID &&
       store.mode === mode && promptOptions() === settings && startupDraft() === request && sameStartupSelection(current, startupSelection())
+    setStartupSubmission(revision)
     setStartupNotice(undefined)
     void untrack(() => whilePending(async () => {
-      await Bun.sleep(0)
-      await Bun.sleep(0)
-      await submit({ typed: true, expected, startupGuard })
+      try {
+        await Bun.sleep(0)
+        await Bun.sleep(0)
+        await submit({ typed: true, expected, startupGuard })
+      } finally {
+        setStartupSubmission(undefined)
+      }
     }))
   })
   // A click on the instant startup screen's agent, model, variant, hints or
