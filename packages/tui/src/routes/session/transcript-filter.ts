@@ -177,7 +177,10 @@ export function count(messages: readonly Message[], partsOf: (messageID: string)
     if (message.time.completed) kinds.footers++
     if (message.error && message.error.name !== "MessageAbortedError") kinds.errors++
     for (const part of parts) {
-      if (part.type === "text" && part.text.trim()) kinds[proseKind(message, parts, part)]++
+      if (part.type === "text" && part.text.trim()) {
+        const prose = proseKind(message, parts, part)
+        if (prose) kinds[prose]++
+      }
       if (part.type === "reasoning" && part.text.trim()) kinds.thinking++
       if (part.type !== "tool") continue
       if (questionAnswers(part)) kinds.question_answers++

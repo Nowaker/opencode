@@ -1,7 +1,6 @@
 import type { Message, Part, ToolPart, UserMessage } from "@opencode-ai/sdk/v2"
-import { LEADING_BLOCK } from "@opencode-ai/core/util/vibeterm-head"
-import { humanDeliveryKind, isAutomatedVtCall, isTransportVtCall } from "../../util/content-class/deliveries"
-import { fullProvenanceText, parseProvenanceBlock } from "../../util/vibeterm-provenance"
+import { humanDeliveryKind, isAutomatedVtCall } from "../../util/content-class/deliveries"
+import { readPartProvenance } from "../../util/vibeterm-provenance"
 
 export function userKind(parts: readonly Part[]): "prompts" | "notices" {
   const texts = parts.filter((part) => part.type === "text" && !part.synthetic)
@@ -13,7 +12,11 @@ export type PromptKind = ReturnType<typeof userKind> | "forwarded_prompts" | "ma
 export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "promptOrigin">): PromptKind {
   const notice = userKind(parts) === "notices"
   const first = parts.find((part) => part.type === "text" && !part.synthetic && (notice || !part.ignored))
-  const delivery = first?.type === "text" ? openingDelivery(fullProvenanceText(first)) : undefined
+  const entries = first?.type === "text" ? readPartProvenance(first)?.entries : undefined
+  const origin = entries?.find((entry) => entry.key === "call" && entry.value.kind === "scalar") ??
+    entries?.find((entry) => entry.key === "source" && entry.value.kind === "scalar")
+  const call = origin?.value.kind === "scalar" ? origin.value.value : undefined
+  const delivery = entries && call ? { entries, call } : undefined
   if (notice) return delivery?.call === "vibeterm_user_message" ? "machine_prompts" : "notices"
   const human = delivery && humanDeliveryKind(delivery.call)
   if (!delivery || !human) {
@@ -34,29 +37,17 @@ export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "
   return "prompts"
 }
 
-function openingDelivery(text: string) {
-  let body = text
-  let delivery: { readonly call: string; readonly entries: NonNullable<ReturnType<typeof parseProvenanceBlock>> } | undefined
-  while (true) {
-    const block = LEADING_BLOCK.exec(body)?.[0]
-    if (!block) break
-    const entries = parseProvenanceBlock(block)
-    if (!entries) break
-    const found = entries.find((entry) => entry.key === "call" && entry.value.kind === "scalar") ??
-      entries.find((entry) => entry.key === "source" && entry.value.kind === "scalar")
-    if (found?.value.kind !== "scalar") break
-    delivery = { call: found.value.value, entries }
-    if (!isTransportVtCall(delivery.call)) break
-    body = body.slice(block.length).trimStart().replace(/^---[ \t]*\r?\n\s*/, "")
-  }
-  return delivery
-}
-
-export function proseKind(message: Message, parts: readonly Part[], part?: Extract<Part, { type: "text" }>): "answers" | "notes" {
-  if (message.role !== "assistant" || message.error || message.summary) return "notes"
+export function proseKind(message: Message, parts: readonly Part[], part?: Extract<Part, { type: "text" }>): "answers" | "notes" | undefined {
+  if (message.role !== "assistant") return "notes"
+  const index = part ? parts.findIndex((item) => item.id === part.id) : -1
+  if (index >= 0 && parts.slice(index + 1).some((item) =>
+    item.type === "tool" || ((item.type === "text" || item.type === "reasoning") && item.text.trim()),
+  )) return "notes"
+  if (message.time.completed === undefined) return
+  if (message.error || message.summary) return "notes"
   if (message.finish !== "stop" && message.finish !== "length") return "notes"
   const lastTool = parts.findLastIndex((item) => item.type === "tool")
-  return lastTool < 0 || (part && parts.findIndex((item) => item.id === part.id) > lastTool) ? "answers" : "notes"
+  return lastTool < 0 || index > lastTool ? "answers" : "notes"
 }
 
 export function importantTool(tool: string): boolean {
