@@ -2,7 +2,7 @@
 
 Status: READY ARTIFACT AND PUSHED HEAD; FILING HELD. The issue link, source, docs, verification and review are prepared. Filing requires explicit authorization and an available slot; the three-slot cap is currently full.
 
-2026-12-19: head `92688cd116` conflicts with upstream `dev` `a1616e79c4` (`packages/core/src/session/inbox.ts`, `message-updater.ts`, `projector.ts`); rebase before filing.
+2026-12-19: not rebased; needs a new port. A rebase onto upstream `dev` `c3a0e3dea1` stopped: upstream [`29e0256eb0`](https://github.com/anomalyco/opencode/commit/29e0256eb0) deleted `packages/session-ui` (the timeline and browser tests this branch changes) when the web UI moved to Rune Web, and [`8a931cdba3`](https://github.com/anomalyco/opencode/commit/8a931cdba3) moved synthetic admission to `packages/core/src/session/synthetic.ts` and tied wake-up to the durable doorbell. Upstream still lacks ignored notes. Porting means redoing the core part against `synthetic.ts` and building the web display in Rune Web; handed to the v2 coordinator. Branch tips unchanged on both mirrors (`92688cd116`).
 
 - Repository and base: `anomalyco/opencode`, `dev` at `7bac5bad02f68b95fc5c2c022252c0635ea61abe`.
 - Head: `Nowaker:v2-ignored-notes`, `92688cd11664dc80ea76d0fb6ed285a540a04932` (seven commits above the cut point).

@@ -1,8 +1,6 @@
 # 04 - Skip doom-loop permission for provider-executed tools
 
-Status: HEAD VERIFIED AND PUSHED; FILING BLOCKED - no linked upstream issue has been verified. All three upstream PR slots are occupied. Opening a PR or issue requires separate authorization.
-
-2026-12-19: slots are free and the head merges cleanly onto `v1` `c618499abc`, but upstream's `triage-pr-standards` requires `#N` in a `fix` PR's issue section; this entry still has no issue. See [00-open-slots](00-open-slots.md).
+Status: READY ONCE ITS ISSUE IS OPEN, NOT FILED. Reproduced on stock `v1` `c618499abc` on 2026-12-19 (below). No upstream issue describes this bug, so open the issue drafted below when this entry is next to file and a slot is free, then replace `#ISSUE` in the PR body with its number. Slot state: [00-open-slots](00-open-slots.md).
 
 - Repository and base: `anomalyco/opencode`, `v1` at `006d837c5022ea5278162307c04c78412cfae9f3`.
 - Head: `Nowaker:doom-loop-upstream`, `a9e993aeee1dcfb25fae344419ae4b1e308549a1`.
@@ -16,6 +14,46 @@ Status: HEAD VERIFIED AND PUSHED; FILING BLOCKED - no linked upstream issue has 
 - QA harness correction: an initial isolated run disabled the test's project config and failed with the fixture model missing. The successful 19-test run restored fixture config while keeping HOME, XDG, temporary and tool-data paths isolated. No source change was required.
 - Issue search evidence: a public API search for `repo:anomalyco/opencode is:issue doom_loop tool_search` returned zero results. A `doom providerExecuted` query returned an unrelated tool-call repair issue. No matching issue is inferred from either query.
 
+## Reproduction on stock v1 (2026-12-19, hania-arch)
+
+The branch's test changes alone, applied onto unmodified `v1` `c618499abc`: `bun test test/session/processor-effect.test.ts` from `packages/opencode` gives 18 pass, 1 fail - "skip doom_loop for repeated provider-executed calls" records a doom-loop ask. With the source change on the same base: 19 pass, 0 fail.
+
+## Upstream issue (open before filing; bug-report form)
+
+Title: `doom_loop asks permission for provider-executed tool calls such as hosted tool_search`
+
+```markdown
+### Description
+
+On OpenCode 1, the doom-loop guard asks for permission after three identical tool calls in a row. It also counts calls the provider has already executed itself (OpenAI's hosted `tool_search` or `web_search`). By the time OpenCode sees such a call it has already run, so the ask cannot stop anything: it only pauses the turn until someone answers it.
+
+Expected: provider-executed calls don't trigger the doom-loop ask. Calls OpenCode executes itself keep the guard.
+
+### Plugins
+
+None needed.
+
+### OpenCode version
+
+1.19.6 (`v1` at c618499abc)
+
+### Steps to reproduce
+
+1. Use an OpenAI model with deferred tools, so the model uses the hosted `tool_search`.
+2. Let the model search tools three times with the same arguments in one turn (it happens naturally when it searches before each step).
+3. OpenCode shows a doom_loop permission prompt for `tool_search`, and the turn waits on it.
+
+### Operating System
+
+macOS and Linux
+
+### Terminal
+
+Not terminal-specific.
+```
+
+OpenCode 2 has no working doom-loop guard at all ([#59339](https://github.com/anomalyco/opencode/issues/59339)), so this bug exists only on `v1`.
+
 ## Title
 
 `fix(opencode): skip the doom_loop ask for provider-executed tool calls`
@@ -25,7 +63,7 @@ Status: HEAD VERIFIED AND PUSHED; FILING BLOCKED - no linked upstream issue has 
 <!-- BEGIN PR BODY -->
 ### Issue for this PR
 
-No existing issue has been verified for this bug. Filing is blocked until an issue is selected or its creation is authorized; no issue number is implied here.
+Fixes #ISSUE
 
 ### Type of change
 
@@ -42,7 +80,7 @@ Skip that guard when the persisted tool part is marked `providerExecuted`. Clien
 
 ### How did you verify your code works?
 
-`bun run test test/session/processor-effect.test.ts` from `packages/opencode` on this exact head: 19 pass, 0 fail. The processor consumes an LLM event stream and records permission asks: three provider-executed calls produce no doom-loop ask, while three identical client calls still produce exactly one.
+`bun run test test/session/processor-effect.test.ts` from `packages/opencode`, with this head merged onto current `v1`: 19 pass, 0 fail; the new case fails on unmodified `v1`. The processor consumes an LLM event stream and records permission asks: three provider-executed calls produce no doom-loop ask, while three identical client calls still produce exactly one.
 
 `bun typecheck` in `packages/opencode` passed. The test run used isolated HOME, XDG, temporary and tool-data roots with the test's own project config.
 
@@ -58,7 +96,7 @@ Not a UI change.
 This PR is AI generated, but under direct supervision and on request of @Nowaker.
 <!-- END PR BODY -->
 
-## Filing command - prepared, do not execute while blocked
+## Filing command - run after the issue exists and `#ISSUE` is replaced
 
 Requires Bash and `gh` on the filing host. The credential comes from the existing private env file and is never written into this artifact. Extracting the body uses this same canonical file; it requires no new prose.
 
@@ -72,4 +110,4 @@ Requires Bash and `gh` on the filing host. The credential comes from the existin
 )
 ```
 
-The main coordinator must resolve the issue gate, approve filing and confirm a free slot before this command is used. The current known open PRs are [#54578](https://github.com/anomalyco/opencode/pull/54578), [#63062](https://github.com/anomalyco/opencode/pull/63062), and [#63063](https://github.com/anomalyco/opencode/pull/63063).
+Before filing: open the issue above, put its number in place of `#ISSUE`, recheck upstream `v1` and a free slot, and verify the branch still merges cleanly.

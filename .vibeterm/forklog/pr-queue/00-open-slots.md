@@ -16,28 +16,34 @@ Filed by [`ses_d7046bb4effeSIdgY28SGOMxWs`](https://portal.vibeterm.m4max.ts.now
 
 - `triage-pr-standards`: a `fix`/`chore`/`test` PR needs `#N` in its "Issue for this PR" section, or gets `needs:issue`; `feat`/`docs`/`refactor` are exempt. Every PR needs the template's sections (Issue, Type of change with one box checked, What does this PR do, How did you verify, Checklist).
 - `triage-compliance-close`: a PR still labelled `needs:compliance` 72 hours after its compliance comment is closed.
-- `triage-close-prs`: daily at 22:00 UTC, a PR older than one month with fewer than 2 positive reactions (thumbs-up, heart, celebration, rocket) is closed. The bot invites a comment and says a maintainer may reopen.
+- `triage-close-prs`: daily at 22:00 UTC, the cleanup bot closes a PR older than one month with fewer than 2 positive reactions (thumbs-up, heart, celebration, rocket). The bot invites a comment and says a maintainer may reopen. #73621, #73622 and #73623 reach one month on 2027-01-19 and are closed by the first run after that unless they have 2 positive reactions or are merged.
+- GitHub enforces a per-author open-PR limit on this repository: `gh pr reopen 63897` on 2026-12-19 failed with "You've reached this repository's open pull request limit" while #73621-#73623 were open, so a closed PR can only come back when a slot is free.
+- Maintainer policy since 2026-10-11 (thdxr on [#49279](https://github.com/anomalyco/opencode/issues/49279)): "OpenCode 2.0 is now out and development is focused on V2, so we're closing issues filed against OpenCode 1." Fixes into `v1` still merge: 23 PRs landed on `v1` after that date, almost all by the team or bots, plus our [#54936](https://github.com/anomalyco/opencode/pull/54936) on 2026-10-27. A new `v1` bug issue risks the same closure, so each issue draft below says whether v2 has the same bug where that is known.
 - `triage-slop`: a maintainer-applied `slop` label closes the PR and clears its title and body.
 
 ## Queue state (2026-12-19, upstream `v1` `c618499abc`, `dev` `a1616e79c4`)
 
 | Entry | State on GitHub | Applies to its target | Disposition |
 |---|---|---|---|
-| [01](01-ignored-notes.md) v2 ignored notes | never filed | conflicts with `dev` (`session/inbox.ts`, `message-updater.ts`, `projector.ts`) | rebase first; still held for authorization |
-| [02](02-metadata-merge.md) v2 metadata merge | never filed | conflicts with `dev` (`bus.ts`, `session/session.ts`, `protocol/src/groups/session.ts`) | rebase first; still waits for upstream design acceptance |
+| [01](01-ignored-notes.md) v2 ignored notes | never filed | can't be rebased: upstream deleted `packages/session-ui` and moved synthetic admission to `session/synthetic.ts` | needs a new port (core against `synthetic.ts`, web display in Rune Web); handed to the v2 coordinator |
+| [02](02-metadata-merge.md) v2 metadata merge | never filed | ported onto `dev` `120cbfc0e3` as `d1b7fa7bc0` 2026-12-20; tests, typechecks and race red/green pass | waits for upstream design acceptance (a feature needs an approved feature request first) |
 | [03](03-snapshot-lock.md) snapshot index lock | **filed #73621** | clean | open |
-| [04](04-doom-loop.md) doom-loop provider-executed | never filed | clean | needs an upstream issue (no `#N`) |
+| [04](04-doom-loop.md) doom-loop provider-executed | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
 | [05](05-file-metadata.md) file tool metadata | never filed | head `c22174c762` not on GitHub | blocked on [qst_1a57627a7001EnfvHzCtQOQwQ2](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1a57627a7001EnfvHzCtQOQwQ2) |
-| [06](06-snapshot-unborn.md) nested unborn repositories | #63897 closed unmerged 2026-12-14 by the automated cleanup | clean | Nowaker asked for a reopen 2026-12-16; not reopened |
-| [07](07-stored-diff-caps.md) stored diff caps | never filed | clean | needs an upstream issue (no `#N`) |
+| [06](06-snapshot-unborn.md) nested unborn repositories | #63897 closed unmerged 2026-12-14 by the automated cleanup | clean | Nowaker asked for a reopen 2026-12-16; an author reopen on 2026-12-19 was refused by the open-PR limit; reopen when a slot frees |
+| [07](07-stored-diff-caps.md) stored diff caps | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
 | [08](08-send-now.md), [09](09-session-pause.md), [11](11-follow-latest-selection.md) | never filed | no upstream branch | port first |
 | [10](10-shell-late-output.md) shell late output | **filed #73622** | clean | open |
-| [12](12-atomic-prompt-admission.md) atomic prompt admission | never filed | clean | body needs the PR template and an issue |
-| [13](13-cold-submit.md) cold submit (v2) | never filed | conflicts with `dev` (`CHANGELOG.md`, `bun.lock`, `package.json`) | rebase onto `dev` first |
-| [14](14-prompt-keyboard-selection.md) prompt keyboard selection | never filed | clean | needs an upstream issue (no `#N`) |
+| [12](12-atomic-prompt-admission.md) atomic prompt admission | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first; rerun the whole test file on a quiet machine |
+| [13](13-cold-submit.md) cold submit (v2) | never filed | rebased onto `dev` `c3a0e3dea1` as `4e04986612` 2026-12-20; red on stock `dev`, green with the fix | PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
+| [14](14-prompt-keyboard-selection.md) prompt keyboard selection | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
 | [15](15-textual-attachments.md) textual attachments | **filed #73623** | clean | open |
-| [16](16-automatic-title-race.md), [17](17-snapshot-diff-deadline.md), [18](18-plugin-args-decode.md) | never filed | clean | body needs the PR template and an issue |
+| [16](16-automatic-title-race.md) rename during title generation | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
+| [17](17-snapshot-diff-deadline.md) snapshot diff deadline | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
+| [18](18-plugin-args-decode.md) plugin tool args decode | never filed | clean (rebased onto `v1` as `2e2e8968f7`) | reproduced on stock `v1` 2026-12-19; cites existing [#49279](https://github.com/anomalyco/opencode/issues/49279); **ready to file as-is** |
 | 90-99 | never filed | not checked | holding records, not admitted to the queue |
+
+Next to file when a slot frees, in queue order: 04, 07, 12, 13 (v2, base `dev`), 14, 16, 17 each need their drafted issue opened first (the draft is in the entry); 18 can be filed directly. 06 (#63897) can be reopened instead of filing a new PR. Issues are opened only when an entry is next and a slot is free, so the issue and PR land together.
 
 None of the applying entries is already in upstream `v1`: each head still adds changes (`git cherry` and `git merge-tree` against `c618499abc`). The two earlier PRs without entries, #63062 (`snapshot-gc-repair` `c67b4f3a07`) and #63063 (`serverurl-honest` `c333ffb3cc`), were closed unmerged on 2026-12-10 by the same cleanup and still merge cleanly onto `v1`; nobody asked for a reopen.
 

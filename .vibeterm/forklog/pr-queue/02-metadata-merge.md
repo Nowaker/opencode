@@ -2,10 +2,12 @@
 
 Status: REVIEWED ARTIFACT AND PUSHED HEAD; FILING BLOCKED. Filing requires explicit authorization, a free slot and upstream feature-design acceptance. No upstream acceptance of atomic metadata merging has been verified.
 
-2026-12-19: head `421b573fcd` conflicts with upstream `dev` `a1616e79c4` (`packages/core/src/bus.ts`, `session/session.ts`, `packages/protocol/src/groups/session.ts`); rebase before filing.
+2026-12-20: ported onto upstream `dev` `120cbfc0e3` as [`d1b7fa7bc0`](https://github.com/Nowaker/opencode/commit/d1b7fa7bc0) (three commits: `cb44ba4449`, `1d33e3dc31`, `d1b7fa7bc0`), pushed to both mirrors with a lease on the old `421b573fcd`. Upstream's Bus commit callback now runs after projection, so it can't prepare the merged payload; the port adds `Bus.publishPrepared`, which reads and merges the metadata inside the immediate write transaction under the aggregate lock, keeping upstream's sequence-recovery and replay checks. The protocol commit also carries the two API skill docs upstream's `generate:api-skill` now produces (`plugin/skill/opencode/api/info.md`, `api/session/index.md`).
+
+2026-12-20 verification on mini: Core `bus-prepared` + `session-metadata` 27 pass, `session-create` + `bus` 101 pass; Server `session-metadata-merge` + `session-metadata-concurrent` 9 pass; Protocol suite 17 pass; Client `session-update` 2 pass; Core, Protocol, Server and Client typechecks pass; Protocol and Client generators are a no-op on the head. Red check: with the merged-metadata read moved outside the write transaction (still under the in-process lock), the two-process race test fails and three Core `publishPrepared` rollback checks fail; the file was restored afterwards. Filing still needs upstream design acceptance, as before.
 
 - Repository and base: `anomalyco/opencode`, `dev` at `7bac5bad02f68b95fc5c2c022252c0635ea61abe`.
-- Head: `Nowaker:v2-metadata-merge`, `421b573fcdb34d225e0ad6b57c73e132e60cd852`.
+- Head: `Nowaker:v2-metadata-merge`, `d1b7fa7bc0` on `dev` `120cbfc0e3` (until 2026-12-20: `421b573fcdb34d225e0ad6b57c73e132e60cd852` on `7bac5bad02`).
 - Mirror evidence: ordinary pushes succeeded; `git ls-remote` at `2026-11-11T12:26:07Z` independently returned this exact head for both `origin` and `nowaker-github`. No PR command was executed.
 - Current upstream preflight: `dev` advanced to `611cee9d4b667b459f19ca0cbf6e76d8647535fb` during preparation. Its two commits touch provider startup tests/code and a release verification script, with no overlap with this port. `git merge-tree --write-tree` succeeds (combined tree `ab321f32c1132a76a86b95b66984413f93120a1c`). Tests below bind the original cut plus this head, not a separately executed merge with the newer tip.
 - Live-ref check: `2026-11-11T12:12:12Z`, using `git ls-remote`; path-set intersection between upstream changes since the cut and this head is empty (0 paths). The unchanged head follows the main coordinator's approved no-overlap procedure.

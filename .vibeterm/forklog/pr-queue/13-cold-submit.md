@@ -1,13 +1,49 @@
 # 13 - Keep a submit pressed while model catalogs load
 
-Status: READY TO FILE, NOT FILED. Damian approved queuing it on [2026-11-26 CST](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1f17844ba001uVrVonrX41LQ9i). The daily PR drain files it after entries 10, 11 and 12 when one of the [three author slots](00-open-slots.md) frees. Recheck upstream `dev` and rerun the regression if the base has moved.
+Status: READY ONCE ITS ISSUE IS OPEN, NOT FILED. Damian approved queuing it on [2026-11-26 CST](https://portal.vibeterm.desktop.ts.nowaker.net/question/qst_1f17844ba001uVrVonrX41LQ9i). Rebased onto upstream `dev` and reverified on 2026-12-20 (below). No upstream issue describes this bug, so open the issue drafted below when this entry is next to file and a slot is free, then replace `#ISSUE` in the PR body with its number. Slot state: [00-open-slots](00-open-slots.md).
 
-2026-12-19: head `34c8882550` conflicts with upstream `dev` `a1616e79c4` (`CHANGELOG.md`, `bun.lock`, `package.json`); rebase onto the live `dev` before filing.
+- 2026-12-20 rebase: only the fix commit was moved, off the `v2.2.7` release commit and onto upstream `dev` `c3a0e3dea1`, as [`4e04986612`](https://github.com/Nowaker/opencode/commit/4e04986612) on both mirrors (lease on the old `34c8882550`). Conflicts resolved: `prompt/index.tsx` keeps upstream's multiline Down binding beside the pending submit; `context/local.tsx` keeps upstream's model lookup and adds the explicit-choice signal; `test/fixture/app.ts` keeps upstream's theme defaults and binds the fixture to loopback.
+- 2026-12-20 verification on mini, from `packages/tui`: `bun test test/prompt-catalog-enter.test.tsx` 1 pass, 0 fail; with the two source files reverted to upstream `dev` the same test fails ("Enter pressed while catalogs load admits the retained prompt once with the session selection": the admitted-prompt frame never appears). The prompt, footer, submit, lifecycle and command-selection suites (40 files, run in pairs) pass 344/0, and `bun run typecheck` passes.
+- Issue search 2026-12-20 (`enter loading models prompt not sent`, `prompt submit ignored startup`, `enter does nothing while loading`): closest is [#61745](https://github.com/anomalyco/opencode/issues/61745), a feature request to buffer keystrokes typed before the prompt exists - a different case.
 
-- Target: `anomalyco/opencode:dev`. Branch cut from tag `v2.2.7` (`fedc6f208a`): [`Nowaker:cold-submit-upstream`](https://github.com/Nowaker/opencode/tree/cold-submit-upstream), `34c8882550`, on both fork mirrors. Not merged into `v2-nowaker`.
+- Target: `anomalyco/opencode:dev`. Branch [`Nowaker:cold-submit-upstream`](https://github.com/Nowaker/opencode/tree/cold-submit-upstream), `4e04986612` on `dev` `c3a0e3dea1` (until 2026-12-20: `34c8882550` on tag `v2.2.7` `fedc6f208a`), on both fork mirrors. Not merged into `v2-nowaker`.
 - Live target check 2026-11-19: `dev` at `88ca792e02` changed `packages/tui/src/component/prompt/index.tsx` since the tag (#63605, #63265, #63262, #63275); the commit applies onto it without conflicts (`git merge-tree --merge-base fedc6f208a github/dev 34c8882550`, clean). Tests have not been rerun on that base.
 - Fork source: `24042aa0df` on `v2-nowaker` (cold-submit retention), which builds on fork-only composer pieces; this branch re-derives the fix on the tag's own submit path in two files.
 - Owner: [`ses_e3832b1b0ffe6q98OeUzhgqhjQ`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e3832b1b0ffe6q98OeUzhgqhjQ), writer [`ses_e13dd719effeDdZZ2WKkYCPE2l`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e13dd719effeDdZZ2WKkYCPE2l), under [v2 coordinator `ses_e383ee7faffe6JX8m2EP26dXUC`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_e383ee7faffe6JX8m2EP26dXUC).
+
+## Upstream issue (open before filing; bug-report form)
+
+Title: `tui: Enter pressed while the agent list or model catalog is still loading is silently dropped`
+
+```markdown
+### Description
+
+If you type a prompt and press Enter while the TUI is still loading the agent list or the model catalog (a cold start, a slow network or a large provider list), nothing happens: the text stays in the composer, nothing is sent and nothing says why. After the catalogs finish loading, the prompt is still not sent; you have to notice and press Enter again.
+
+Expected: the Enter is kept and the prompt is sent once, after the agent and model it will use are known, or the TUI says it is waiting.
+
+### Plugins
+
+None.
+
+### OpenCode version
+
+`dev` at c3a0e3dea1
+
+### Steps to reproduce
+
+1. Start the TUI with a slow connection to the provider catalogs (or a server that delays `/api/agent` and the model list).
+2. Type a prompt and press Enter before the agent and model appear in the footer.
+3. Nothing is sent, and nothing is sent after the catalogs load either.
+
+### Operating System
+
+Linux and macOS
+
+### Terminal
+
+Not terminal-specific.
+```
 
 ## Title
 
@@ -18,7 +54,7 @@ Status: READY TO FILE, NOT FILED. Damian approved queuing it on [2026-11-26 CST]
 <!-- BEGIN PR BODY -->
 ### Issue for this PR
 
-None filed. Found while starting the TUI on a slow connection.
+Fixes #ISSUE
 
 ### Type of change
 
@@ -42,7 +78,7 @@ New `packages/tui/test/prompt-catalog-enter.test.tsx` drives the real renderer a
 - Before this change: Enter during the load leaves the text in the composer and sends nothing, and after release the prompt is still never sent (red).
 - With this change: during the load nothing is sent yet; after release the composer clears and exactly one prompt request arrives (1 pass, 0 fail).
 
-The existing TUI prompt, footer, session-submit, lifecycle and command-selection suites pass (18 files, 134 pass, 0 fail), `bun run typecheck` in `packages/tui` passes, and workspace `bun turbo typecheck` passes (34/34).
+The existing TUI prompt, footer, session-submit, lifecycle and command-selection suites pass (40 files, 344 pass, 0 fail), and `bun run typecheck` in `packages/tui` passes.
 
 ### Visual
 
