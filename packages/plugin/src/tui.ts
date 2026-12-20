@@ -734,12 +734,22 @@ export type TuiSessionOptionRow = {
   details?: { label: string; value: string }[]
 }
 
-export type TuiSessionOptions = { sessionID: string | null; rows: TuiSessionOptionRow[] }
+export type TuiSessionOptions = {
+  sessionID: string | null
+  rows: TuiSessionOptionRow[]
+  /** Provenance for the Advanced trigger, supplied by a local options source only. */
+  advanced?: {
+    readonly customized: Readonly<Partial<Record<string, "active" | "muted">>>
+    readonly inheritSwitch?: boolean
+    readonly inheritReturn?: boolean
+    readonly switchAllowed?: boolean
+  }
+}
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
   /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
-  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string }) => Promise<TuiSessionOptions | undefined>
+  read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
 }
