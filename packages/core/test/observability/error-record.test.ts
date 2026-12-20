@@ -79,8 +79,18 @@ describe("ErrorRecord", () => {
     writer.record(new Error("later"), "uncaughtException")
 
     const written = await records(log.file)
-    expect(written).toHaveLength(ErrorRecord.MAX_PER_MINUTE + 1)
+    expect(written).toHaveLength(ErrorRecord.MAX_PER_MINUTE + 2)
+    expect(written.at(-2)).toMatchObject({ origin: "suppressed", count: 10, since: new Date(1_000_000).toISOString() })
     expect(written.at(-1)).toMatchObject({ message: "later" })
+  })
+
+  test("takes a per-writer budget", async () => {
+    await using log = await scratch()
+    const writer = ErrorRecord.writer({ file: log.file, process: "tui", version: "local", now: () => 1, limit: 2 })
+
+    for (const text of ["a", "b", "c"]) writer.record(new Error(text), "console")
+
+    expect((await records(log.file)).map((record) => record.message)).toEqual(["a", "b"])
   })
 
   test("moves a full file aside before appending", async () => {

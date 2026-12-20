@@ -19,6 +19,7 @@ import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runti
 import { Global } from "@opencode-ai/core/global"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { ErrorRecord } from "@opencode-ai/core/observability/error-record"
+import { StrayOutput } from "@opencode-ai/core/observability/stray-output"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import path from "path"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -36,9 +37,48 @@ const errors = ErrorRecord.writer({
   version: InstallationVersion,
 })
 
-const onUnhandledRejection = (error: unknown) => errors.record(error, "unhandledRejection")
+// The worker shares the terminal the TUI draws on, and has nothing of its own to print there: a warning, console
+// line or stray write goes to output.jsonl instead. --print-logs asks for log lines on stderr, so it keeps them.
+if (process.env.OPENCODE_PRINT_LOGS !== "1")
+  StrayOutput.install({
+    record: ErrorRecord.writer({
+      file: path.join(Global.Path.log, "output.jsonl"),
+      process: "tui-worker",
+      version: InstallationVersion,
+      limit: StrayOutput.PER_MINUTE,
+    }),
+  })
 
-const onUncaughtException = (error: Error) => errors.record(error, "uncaughtException")
+// A caught error is still one the person should know about: a toast says so, at most every half minute.
+let toastedAt = 0
+function toastError(error: unknown) {
+  const now = Date.now()
+  if (now - toastedAt < 30_000) return
+  toastedAt = now
+  const message = error instanceof Error ? error.message : String(error)
+  GlobalBus.emit("event", {
+    directory: process.cwd(),
+    payload: {
+      type: "tui.toast.show",
+      properties: {
+        title: "Internal error",
+        message: `${message.length > 200 ? `${message.slice(0, 200)}...` : message} (details in ${path.join(Global.Path.log, "errors.jsonl")})`,
+        variant: "error",
+        duration: 10_000,
+      },
+    },
+  })
+}
+
+const onUnhandledRejection = (error: unknown) => {
+  errors.record(error, "unhandledRejection")
+  toastError(error)
+}
+
+const onUncaughtException = (error: Error) => {
+  errors.record(error, "uncaughtException")
+  toastError(error)
+}
 
 process.on("unhandledRejection", onUnhandledRejection)
 process.on("uncaughtException", onUncaughtException)

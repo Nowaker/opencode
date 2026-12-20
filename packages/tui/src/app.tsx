@@ -1,3 +1,4 @@
+import path from "path"
 import { render, TimeToFirstDraw, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { registerOpencodeSpinner } from "./component/register-spinner"
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
@@ -5,6 +6,8 @@ import { Deferred, Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { ErrorRecord } from "@opencode-ai/core/observability/error-record"
+import { StrayOutput } from "@opencode-ai/core/observability/stray-output"
 import { ClipboardProvider, useClipboard, type ClipboardService } from "./context/clipboard"
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
@@ -220,6 +223,24 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
           }),
       )
       win32DisableProcessedInput()
+      // Until the renderer is gone, a warning, console line or stray write would land over the screen at the
+      // cursor; it goes to output.jsonl in the log directory instead, and console lines still reach the overlay.
+      // --print-logs asks for log lines on stderr, so it keeps the terminal as it was.
+      if (process.env.OPENCODE_PRINT_LOGS !== "1")
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            StrayOutput.install({
+              record: ErrorRecord.writer({
+                file: path.join(global.log, "output.jsonl"),
+                process: "tui",
+                version: InstallationVersion,
+                limit: StrayOutput.PER_MINUTE,
+              }),
+              keepConsole: true,
+            }),
+          ),
+          (uninstall) => Effect.sync(uninstall),
+        )
       const [instant, setInstant] = createSignal(InstantPrompt.screen())
       yield* Effect.acquireRelease(
         Effect.sync(() => {

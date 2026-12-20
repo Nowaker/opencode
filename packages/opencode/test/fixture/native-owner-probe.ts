@@ -1,4 +1,5 @@
 import type { TuiPluginModule } from "@opencode-ai/plugin/tui"
+import { appendFileSync } from "node:fs"
 import { isRecord } from "../../src/util/record"
 
 // Observe the chosen session and try a normal quota write through the real
@@ -6,6 +7,10 @@ import { isRecord } from "../../src/util/record"
 export default {
   id: "fixture.native-owner-probe",
   async tui(api) {
+    // A running TUI keeps its terminal for itself (stray output goes to its log), so the probe reports to a file.
+    const file = process.env.NATIVE_OWNER_TEST_PROBE
+    if (!file) throw new Error("Missing NATIVE_OWNER_TEST_PROBE")
+    const publish = (line: string) => appendFileSync(file, `${line}\n`)
     const seen = new Set<string>()
     const attachSelection = process.env.NATIVE_OWNER_TEST_ATTACH_SELECTION
     let wasHome = false
@@ -19,7 +24,7 @@ export default {
           api.route.navigate("session", { sessionID: attachSelection })
           return
         }
-        if (!wasHome) process.stdout.write("\nNATIVE_OWNER_HOME_READY\n")
+        if (!wasHome) publish("NATIVE_OWNER_HOME_READY")
         wasHome = true
         return
       }
@@ -40,11 +45,11 @@ export default {
         .then((result) => {
           const { status } = result.response
           const preference = result.data?.preference ?? "none"
-          process.stdout.write(`\nNATIVE_OWNER_RESULT ${sessionID} ${status} ${preference} ${forkedFrom}\n`)
+          publish(`NATIVE_OWNER_RESULT ${sessionID} ${status} ${preference} ${forkedFrom}`)
         })
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error)
-          process.stdout.write(`\nNATIVE_OWNER_PROBE_ERROR ${message}\n`)
+          publish(`NATIVE_OWNER_PROBE_ERROR ${message}`)
         })
     }
     api.renderer.on("frame", probe)

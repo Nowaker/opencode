@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { Effect } from "effect"
 import { mkdir, realpath } from "node:fs/promises"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { cliIt, testModelID } from "../../lib/cli-process"
 import { pollWithTimeout } from "../../lib/effect"
@@ -27,6 +28,7 @@ const launch = Effect.fnUntraced(function* (input: {
     plugin: [probe],
     keybinds: { session_new: "ctrl+n" },
   })))
+  const probeFile = path.join(directory, "probe.log")
   const decoder = new TextDecoder()
   let output = ""
   const child = yield* Effect.acquireRelease(
@@ -74,6 +76,7 @@ const launch = Effect.fnUntraced(function* (input: {
         BUN_CONFIG_REGISTRY: llmOrigin,
         NATIVE_OWNER_TEST_ORIGINS: input.listener ? `${llmOrigin} ${new URL(input.listener.url).origin}` : llmOrigin,
         NATIVE_OWNER_TEST_ATTACH_SELECTION: input.listener?.attachSelection,
+        NATIVE_OWNER_TEST_PROBE: probeFile,
         TERM: "xterm-256color",
       },
       terminal: {
@@ -93,26 +96,31 @@ const launch = Effect.fnUntraced(function* (input: {
 
   const terminal = child.terminal
   if (!terminal) return yield* Effect.fail(new Error("test PTY did not open"))
-  const waitFor = (pattern: RegExp, since = 0) => pollWithTimeout(Effect.sync(() => {
-    const match = pattern.exec(output.slice(since))
+  // The terminal for what a process prints (serve's address); the probe's own file for what the TUI plugin reports.
+  const probed = () => (existsSync(probeFile) ? readFileSync(probeFile, "utf8") : "")
+  const waitIn = (read: () => string) => (pattern: RegExp, since = 0) => pollWithTimeout(Effect.sync(() => {
+    const text = read()
+    const match = pattern.exec(text.slice(since))
     if (match) return { match, end: since + match.index + match[0].length }
-    if (child.exitCode !== null || child.signalCode !== null || output.includes("NATIVE_OWNER_PROBE_ERROR")) {
-      throw new Error(`CLI stopped before ${pattern}: ${JSON.stringify(output.slice(-3000))}`)
+    if (child.exitCode !== null || child.signalCode !== null || probed().includes("NATIVE_OWNER_PROBE_ERROR")) {
+      throw new Error(`CLI stopped before ${pattern}: ${JSON.stringify(probed())} ${JSON.stringify(output.slice(-3000))}`)
     }
   }), `CLI did not publish ${pattern}`, "30 seconds").pipe(
-    Effect.mapError((error) => new Error(`${error.message}: ${JSON.stringify(output.slice(-3000))}`)),
+    Effect.mapError((error) => new Error(`${error.message}: ${JSON.stringify(probed())} ${JSON.stringify(output.slice(-3000))}`)),
   )
+  const waitFor = waitIn(() => output)
+  const waitForProbe = waitIn(probed)
 
   return {
     waitFor,
-    result: (since?: number) => waitFor(resultLine, since).pipe(Effect.map((found) => ({
+    result: (since?: number) => waitForProbe(resultLine, since).pipe(Effect.map((found) => ({
       sessionID: found.match[1],
       status: Number(found.match[2]),
       preference: found.match[3],
       forkedFrom: found.match[4],
       end: found.end,
     }))),
-    submit: (since?: number) => waitFor(/NATIVE_OWNER_HOME_READY\r?\n/, since).pipe(
+    submit: (since?: number) => waitForProbe(/NATIVE_OWNER_HOME_READY\r?\n/, since).pipe(
       Effect.tap(() => Effect.sync(() => terminal.write(`${prompt}\r`))),
     ),
     newSession: () => terminal.write("\x0e"),
