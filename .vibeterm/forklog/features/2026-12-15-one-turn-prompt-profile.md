@@ -46,6 +46,7 @@ Damian, relayed by coordinator `ses_d887e9c9affebQndlW8hi6e2s4`:
 ## Timeline
 
 - 2026-12-15 `ses_d8872c791ffehsT555OVZ9EzO3` - initial build.
+- 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; the plugin `TuiPromptOptions` type narrowed to what the composer keeps (`26ea86eb47`).
 
 ## Current maintenance notes
 

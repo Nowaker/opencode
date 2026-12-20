@@ -54,6 +54,7 @@
 ## Timeline
 
 - 2026-12-15 [`ses_d849b992bffe2FC072MkunShB3`](../sessions/2026-12-15-composer-lists-and-options.md) - initial build on `feat/composer-lists-and-options`, not merged or installed.
+- 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - the re-ported `composer-lists-rebased` rebased onto `3d96a94cf1` and landed on `dev-nowaker` as `5431bf25e8`.
 
 ## Current maintenance notes
 
