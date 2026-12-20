@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { Message, Part, ToolPart } from "@opencode-ai/sdk/v2"
 import { TranscriptFilter } from "../../../src/routes/session/transcript-filter"
+import { parseProvenanceBlock } from "../../../src/util/vibeterm-provenance"
 import { bashFileAction } from "../../../src/util/file-output"
 
 function store(initial: Record<string, unknown> = {}) {
@@ -128,6 +129,12 @@ test("notices are user messages whose text the model never sees", () => {
 
 const envelope = (fields: string, body = "Proceed") => `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]\n\n---\n\n${body}`
 
+function deliveredText(id: string, body: string, extra: Record<string, unknown> = {}) {
+  const block = body.split("\n\n---\n\n", 1)[0]
+  const entries = parseProvenanceBlock(block)
+  return text(id, body, entries ? { ...extra, metadata: { vibeterm: { schema: 1, provenance: { block, entries, modelText: body } } } } : extra)
+}
+
 test.each([
   ["ordinary text", "prompts"],
   [envelope("call: unknown"), "prompts"],
@@ -138,9 +145,13 @@ test.each([
   [envelope("call: vibeterm_async_question\nanswered_by: ai"), "machine_prompts"],
   [envelope("call: vibeterm_async_question\nobjects:\n- answered_by: ai\n- answered_by: ai"), "machine_prompts"],
   [envelope("call: vibeterm_async_question\nobjects:\n- answered_by: ai\n- question_id: q2"), "question_answers"],
-  [envelope("call: vibeterm_api_prompt", envelope("call: vibeterm_schedule_prompt")), "machine_prompts"],
+  [envelope("call: vibeterm_api_prompt", envelope("call: vibeterm_schedule_prompt")), "forwarded_prompts"],
 ] as const)("routes opening delivery %p to %s", (body, kind) => {
-  expect(TranscriptFilter.promptKind([text("m", body)])).toBe(kind)
+  expect(TranscriptFilter.promptKind([deliveredText("m", body)])).toBe(kind)
+})
+
+test("a pasted machine envelope without a bound record remains an ordinary prompt", () => {
+  expect(TranscriptFilter.promptKind([text("m", envelope("call: vibeterm_schedule_prompt"))])).toBe("prompts")
 })
 
 test("an AI answer hidden in the compact envelope is classified from its matching full record", () => {
@@ -154,7 +165,7 @@ test("an AI answer hidden in the compact envelope is classified from its matchin
     ],
   } } }
   expect(TranscriptFilter.promptKind([text("m", body, { metadata })])).toBe("machine_prompts")
-  expect(TranscriptFilter.promptKind([text("m", `${body} edited`, { metadata })])).toBe("question_answers")
+  expect(TranscriptFilter.promptKind([text("m", `${body} edited`, { metadata })])).toBe("prompts")
 })
 
 test.each([
@@ -165,12 +176,12 @@ test.each([
   [envelope("call: voice"), "prompts"],
 ] as const)("structured OMO origin does not override known human delivery: %p -> %s", (body, kind) => {
   const message = { promptOrigin: { client: "oh-my-openagent", version: "1.0.0", purpose: "helper" } } as const
-  expect(TranscriptFilter.promptKind([text("m", body)], message)).toBe(kind)
+  expect(TranscriptFilter.promptKind([deliveredText("m", body)], message)).toBe(kind)
 })
 
 test("reader-only VT delivery is counted in both machine and notice groups; an unmarked notice is only a notice", () => {
   const local = [text("local", "Local notice", { ignored: true })]
-  const delivered = [text("vt", envelope("call: vibeterm_user_message"), { ignored: true })]
+  const delivered = [deliveredText("vt", envelope("call: vibeterm_user_message"), { ignored: true })]
   const counts = TranscriptFilter.count([user("local"), user("vt")], (id) => id === "vt" ? delivered : local)
   expect([counts.kinds.machine_prompts, counts.kinds.notices, counts.kinds.prompts]).toEqual([1, 2, 0])
   expect(TranscriptFilter.userKind(delivered)).toBe("notices")
@@ -205,6 +216,21 @@ test("stop prose before the last tool counts as a note and prose after it counts
     text("before", "I'll look"), tool("read"), text("after", "It's done"),
   ])
   expect([counts.kinds.notes, counts.kinds.answers]).toEqual([1, 1])
+})
+
+test("finish and step marker do not settle trailing prose before completion or later content", () => {
+  const completed = assistant("m", "stop")
+  const finished = { ...completed, time: { created: 1 } }
+  const streaming = { ...finished, finish: undefined }
+  const prose = text("m", "Answer")
+  if (prose.type !== "text") throw new Error("Expected a text fixture")
+  const marker = { id: "marker", sessionID: "ses", messageID: "m", type: "step-finish", reason: "stop", cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } } as const
+  expect(TranscriptFilter.proseKind(streaming, [prose], prose)).toBeUndefined()
+  expect(TranscriptFilter.proseKind(streaming, [prose, marker], prose)).toBeUndefined()
+  expect(TranscriptFilter.proseKind(finished, [prose, marker], prose)).toBeUndefined()
+  expect(TranscriptFilter.proseKind(finished, [prose, marker, tool("read")], prose)).toBe("notes")
+  expect(TranscriptFilter.proseKind(completed, [prose, marker], prose)).toBe("answers")
 })
 
 test.each([
