@@ -129,15 +129,10 @@ export function DialogTranscriptFilter(props: {
     return fallback >= 0 ? fallback : list.length - saves().length - 1
   })
   const selectedID = createMemo(() => rows()[selected()]?.id)
+  let pendingReveal = false
   createEffect(
     on([cursor, selectedID], ([anchor, target], previous) => {
-      if (anchor?.kind !== "save" || anchor !== previous?.[0] || target === previous[1]) return
-      // The scrollbar clamps against the old content height until the changed rows have been laid out.
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          if (cursor() === anchor && selectedID() === target) reveal(selected())
-        }),
-      )
+      pendingReveal = anchor?.kind === "save" && anchor === previous?.[0] && target !== previous[1]
     }),
   )
 
@@ -252,6 +247,12 @@ export function DialogTranscriptFilter(props: {
         ref={(value: ScrollBoxRenderable) => (scroll = value)}
         height={height()}
         scrollAcceleration={scrollAcceleration()}
+        renderAfter={() => {
+          if (!pendingReveal) return
+          pendingReveal = false
+          // Scroll bounds are current only after the new rows have been laid out.
+          reveal(selected())
+        }}
         onSizeChange={function () {
           setListWidth(this.width)
         }}
