@@ -75,6 +75,7 @@ OpenCode has a list of keybinds that you can customize through `tui.json`.
     "variant_cycle": "ctrl+t",
     "variant_list": "none",
 
+    "session_find": "ctrl+f",
     "messages_page_up": "pageup,ctrl+alt+b",
     "messages_page_down": "pagedown,ctrl+alt+f",
     "messages_line_up": "ctrl+alt+y",
@@ -203,6 +204,18 @@ OpenCode has a list of keybinds that you can customize through `tui.json`.
 :::note
 On Windows, `terminal_suspend` is forced to `none`, because native Windows terminals do not support POSIX suspend.
 :::
+
+---
+
+## Find in the current chat
+
+<kbd>ctrl+f</kbd> opens Find above the terminal session's composer. Type to highlight matches without moving the transcript. Press <kbd>enter</kbd> or choose **Find** for the next match, and <kbd>shift+enter</kbd> or **Prev** for the previous match. <kbd>esc</kbd> closes Find and returns to your draft without sending it.
+
+Find starts in case-insensitive text mode. Toggle regular expressions, case sensitivity, and whole words independently. The **Older** button searches another page when earlier history has not been searched yet. A partial result is not a search of the entire chat.
+
+Find searches rendered chat text, including Markdown code and table cells. It does not search the draft, concealed or redacted text, attachment contents, or the contents of diff widgets. A selected match can temporarily open a fold; closing Find does not change the visibility settings. For terminals that cannot distinguish Shift+Enter, use **Prev** or the Up arrow in the Find field.
+
+Change `session_find` in `tui.json` to use a different shortcut. Outside the normal session transcript and composer, <kbd>ctrl+f</kbd> keeps its existing behavior in the model and session lists, permission prompts, and diff viewer.
 
 ---
 
