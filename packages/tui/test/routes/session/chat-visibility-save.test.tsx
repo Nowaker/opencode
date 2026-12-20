@@ -1,0 +1,222 @@
+/** @jsxImportSource @opentui/solid */
+import { expect, test } from "bun:test"
+import { writeFile } from "node:fs/promises"
+import path from "node:path"
+import { testRender } from "@opentui/solid"
+import { createSignal, onMount } from "solid-js"
+import { TuiConfigProvider } from "../../../src/config"
+import { KVProvider } from "../../../src/context/kv"
+import { ThemeProvider } from "../../../src/context/theme"
+import { ChatVisibilitySaveControls, createChatVisibilitySaveController } from "../../../src/routes/session/chat-visibility-save"
+import type { ChatVisibilityChanges } from "../../../src/routes/session/chat-visibility-save"
+import { readChatVisibilitySettings } from "../../../src/routes/session/chat-visibility-settings"
+import type { ChatVisibilityReadResult } from "../../../src/routes/session/chat-visibility-settings"
+import { tmpdir } from "../../fixture/fixture"
+import { TestTuiContexts } from "../../fixture/tui-environment"
+import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
+
+const first = "ses_visibility_first"
+const second = "ses_visibility_second"
+const resolved = {
+  status: "ok",
+  fields: { thinking: { value: "header", source: "global" } },
+  scopes: {
+    session: { label: "Session", token: "session-token", leaves: { thinking: { value: null, revision: 3 } } },
+    project: { reason: "no_verified_catalog_project" },
+    category: { reason: "no_enclosing_workspace_category" },
+    global: { label: "Global", token: "global-token", leaves: { thinking: { value: "header", revision: 8 } } },
+  },
+} as const satisfies ChatVisibilityReadResult
+
+async function fixture<T>(script: string, run: (directory: string) => Promise<T>) {
+  await using tmp = await tmpdir()
+  const command = path.join(tmp.path, "vibeterm-chat-visibility")
+  await writeFile(command, `#!${process.execPath}
+const input = JSON.parse(await Bun.stdin.text())
+const reply = (data) => console.log(JSON.stringify({ version: 1, ...data }))
+if (input.version !== 1) process.exit(1)
+const requests = Bun.file(import.meta.dir + "/requests.json")
+const previous = await requests.exists() ? await requests.json() : []
+const settings = ${JSON.stringify(resolved)}
+if (input.op === "save") await Bun.write(requests, JSON.stringify([...previous, input]))
+${script}
+`, { mode: 0o700 })
+  const original = process.env.VIBETERM_CHAT_VISIBILITY_COMMAND
+  process.env.VIBETERM_CHAT_VISIBILITY_COMMAND = command
+  try {
+    return await run(tmp.path)
+  } finally {
+    if (original === undefined) delete process.env.VIBETERM_CHAT_VISIBILITY_COMMAND
+    if (original !== undefined) process.env.VIBETERM_CHAT_VISIBILITY_COMMAND = original
+  }
+}
+
+function rig(refresh?: (id: string) => Promise<ChatVisibilityReadResult>) {
+  const [sessionId, setSession] = createSignal(first)
+  const [read, setRead] = createSignal<ChatVisibilityReadResult>(resolved)
+  const [changes, setChanges] = createSignal<ChatVisibilityChanges>({ thinking: null, "tools.only.safe": false })
+  const acknowledged: ChatVisibilityChanges[] = []
+  const controller = createChatVisibilitySaveController({
+    sessionId, read, changes,
+    snapshot: () => {
+      const fields = changes()
+      return { fields, acknowledge: () => { acknowledged.push(fields) } }
+    },
+    refresh: async (id) => {
+      const result = await (refresh ?? readChatVisibilitySettings)(id)
+      if (sessionId() === id) setRead(result)
+      return result
+    },
+  })
+  const action = (label: string) => {
+    const selected = controller.actions().find((item) => item.label === label)
+    if (!selected) throw new Error(`No action: ${label}`)
+    return selected.run
+  }
+  return { ...controller, action, acknowledged, setChanges, setRead, setSession }
+}
+
+test("the first click saves only edited leaves at the selected scope's revisions", async () => {
+  await fixture(`
+    if (input.op === "read") reply(settings)
+    if (input.op === "save" && input.sessionId === "${first}" && input.scope === "global" && input.token === "global-token" &&
+        Object.keys(input.changes).length === 2 && input.changes.thinking?.revision === 8 && input.changes.thinking?.value === null &&
+        input.changes["tools.only.safe"]?.revision === 0 && input.changes["tools.only.safe"]?.value === false) {
+      reply({ status: "saved", requestId: input.requestId })
+    }
+  `, async (directory) => {
+    const view = rig()
+    const save = view.action("Save to Global")
+    const pending = save()
+    expect(view.state()?.outcome?.status).toBe("saving")
+    await save()
+    await pending
+    expect(view.state()?.outcome).toEqual({ status: "saved", scope: "global" })
+    expect(await Bun.file(path.join(directory, "requests.json")).json()).toHaveLength(1)
+  })
+})
+
+test("a conflict refreshes scoped revisions without retrying or acknowledging the draft", async () => {
+  await fixture(`
+    settings.scopes.session.leaves.thinking.revision = 4
+    if (input.op === "read") reply(settings)
+    if (input.op === "save") reply(input.changes.thinking.revision === 4
+      ? { status: "saved", requestId: input.requestId }
+      : { status: "conflict", fields: ["thinking"] })
+  `, async (directory) => {
+    const view = rig()
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("conflict")
+    expect(view.acknowledged).toHaveLength(0)
+    expect(await Bun.file(path.join(directory, "requests.json")).json()).toHaveLength(1)
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("saved")
+  })
+})
+
+test("retry after a mismatched receipt uses the original write and draft despite newer edits", async () => {
+  await fixture(`
+    if (input.op === "read") reply(settings)
+    if (input.op === "save") reply({ status: "saved", requestId:
+      previous.length && JSON.stringify(previous[0]) === JSON.stringify(input) ? input.requestId : "wrong-request" })
+  `, async () => {
+    const view = rig()
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("uncertain")
+    expect(view.acknowledged).toHaveLength(0)
+
+    view.setChanges({ thinking: "compact" })
+    view.setSession(second)
+    expect(view.state()?.outcome).toBeUndefined()
+    view.setSession(first)
+    await view.action("Retry Session save")()
+    expect(view.state()?.outcome?.status).toBe("saved")
+    expect(view.acknowledged).toEqual([{ thinking: null, "tools.only.safe": false }])
+  })
+})
+
+test("a definite refusal keeps the draft and permits a fresh save after refreshing", async () => {
+  await fixture(`
+    if (input.op === "read") reply(settings)
+    if (input.op === "save" && previous.length === 0) reply({ status: "unavailable", reason: "scope_unavailable" })
+    if (input.op === "save" && previous[0]?.requestId !== input.requestId && previous.length > 0) {
+      reply({ status: "saved", requestId: input.requestId })
+    }
+  `, async () => {
+    const view = rig()
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("unavailable")
+    expect(view.acknowledged).toHaveLength(0)
+
+    await view.action("Refresh settings")()
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("saved")
+  })
+})
+
+test("a late receipt for another session stays there, and a failed saved refresh can recover without another write", async () => {
+  await fixture(`reply({ status: "saved", requestId: input.requestId })`, async (directory) => {
+    const entered = Promise.withResolvers<string>()
+    const held = Promise.withResolvers<ChatVisibilityReadResult>()
+    let recovering = false
+    const view = rig(async (id) => {
+      if (recovering) return resolved
+      entered.resolve(id)
+      return held.promise
+    })
+    const pending = view.action("Save to Session")()
+    view.setSession(second)
+    expect(await entered.promise).toBe(first)
+    expect(view.state()?.outcome).toBeUndefined()
+    held.resolve({ status: "unavailable", reason: "timeout" })
+    await pending
+    expect(view.state()?.outcome).toBeUndefined()
+    view.setSession(first)
+    expect(view.state()).toMatchObject({ outcome: { status: "saved", scope: "session" }, refresh: "failed" })
+    expect(view.acknowledged).toHaveLength(0)
+    recovering = true
+    await view.action("Refresh settings")()
+    expect(view.state()).toMatchObject({ outcome: { status: "saved", scope: "session" }, refresh: "ok" })
+    expect(view.acknowledged).toHaveLength(1)
+    expect(await Bun.file(path.join(directory, "requests.json")).json()).toHaveLength(1)
+  })
+})
+
+test("only supported scopes offer save actions, and an incompatible peer keeps the view usable", async () => {
+  await fixture(`reply({ version: 2 })`, async (directory) => {
+    const view = rig()
+    expect(view.actions().map((item) => item.label)).toEqual(["Save to Session", "Save to Global"])
+    view.setChanges({})
+    expect(view.actions().every((item) => item.disabled)).toBe(true)
+    view.setRead(await readChatVisibilitySettings(first))
+    expect(view.actions().map((item) => item.label)).toEqual(["Refresh settings"])
+
+    await Bun.write(path.join(directory, "kv.json"), "{}")
+    const ready = Promise.withResolvers<void>()
+    function Slot() {
+      onMount(() => ready.resolve())
+      return <ChatVisibilitySaveControls controller={view} />
+    }
+    const app = await testRender(() => (
+      <TestTuiContexts paths={{ state: directory }}>
+        <TuiConfigProvider config={createTuiResolvedConfig()}>
+          <KVProvider>
+            <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
+              <Slot />
+            </ThemeProvider>
+          </KVProvider>
+        </TuiConfigProvider>
+      </TestTuiContexts>
+    ), { width: 54, height: 2 })
+    try {
+      await ready.promise
+      await app.renderOnce()
+      const frame = app.captureCharFrame()
+      expect(frame).toMatch(/saving unavailable/i)
+      expect(frame).toMatch(/incompatible.*version/i)
+      expect(await Bun.file(path.join(directory, "requests.json")).exists()).toBe(false)
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+})
