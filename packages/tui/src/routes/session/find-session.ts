@@ -4,6 +4,7 @@ import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
 import type { PromptRef } from "../../component/prompt"
 import { selectedForeground, useTheme } from "../../context/theme"
 import { createFindCorpus, type FindLeaf } from "./find-corpus"
+import { findContrast } from "./find-contrast"
 import { findBodyAnchor } from "./find-body-index"
 import { useFindFocus } from "./find-focus"
 import { findMatchScrollTop, findViewportMatch, type FindRenderable } from "./find-jump"
@@ -204,8 +205,8 @@ export function useSessionFind(input: {
   })
 
   const palette = createMemo(() => ({
-    passive: { fg: selectedForeground(theme, theme.secondary), bg: theme.secondary },
-    active: { fg: selectedForeground(theme, theme.primary), bg: theme.primary },
+    passive: { fg: findContrast(selectedForeground(theme, theme.secondary), theme.secondary), bg: theme.secondary },
+    active: { fg: findContrast(selectedForeground(theme, theme.primary), theme.primary), bg: theme.primary },
   }))
   const paint = {
     isOpen: find.isOpen,

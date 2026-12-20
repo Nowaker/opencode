@@ -4,6 +4,7 @@ import { useTuiConfig } from "../../config"
 import { useTheme } from "../../context/theme"
 import { useBindings } from "../../keymap"
 import { onClick } from "../../ui/click"
+import { findContrast } from "./find-contrast"
 import type { FindQuery } from "./find-matcher"
 
 export type FindToggle = "regex" | "caseSensitive" | "wholeWord"
@@ -112,7 +113,7 @@ export function ChatFindBar(props: {
               width={full() ? fullWidth(item.full) : shortWidth(item.short)}
               run={() => props.onToggle(item.key)}
             >
-              <span style={{ fg: props.query[item.key] ? theme.primary : theme.textMuted }}>
+              <span style={{ fg: theme.text, bold: props.query[item.key] }}>
                 {props.query[item.key] ? "on" : "off"}
               </span>
             </BarButton>
@@ -130,7 +131,7 @@ export function ChatFindBar(props: {
           flexShrink={1}
           minWidth={1}
           placeholder={props.query.regex ? "Pattern" : "Text"}
-          placeholderColor={theme.textMuted}
+          placeholderColor={findContrast(theme.textMuted, theme.backgroundElement)}
           backgroundColor={theme.backgroundElement}
           focusedBackgroundColor={theme.backgroundElement}
           textColor={theme.text}
@@ -162,15 +163,15 @@ export function ChatFindBar(props: {
         </box>
       </Show>
       <box height={1} flexDirection="row" gap={gap}>
-        <text flexGrow={1} flexShrink={1} overflow="hidden" wrapMode="none" fg={theme.textMuted}>
+        <text flexGrow={1} flexShrink={1} overflow="hidden" wrapMode="none" fg={theme.text}>
           <Show when={props.width >= scopeFrom}>{props.status ? `${scope} · ` : scope}</Show>
-          <span style={{ fg: props.error ? theme.error : theme.text }}>{props.status}</span>
+          <span style={{ fg: props.error ? findContrast(theme.error, theme.background) : theme.text }}>{props.status}</span>
         </text>
         <Show when={props.older === "ready"}>
           <BarButton label="Older" width={olderWidth} run={older} />
         </Show>
         <Show when={props.older === "loading"}>
-          <text flexShrink={0} fg={theme.textMuted} wrapMode="none">
+          <text flexShrink={0} fg={theme.text} wrapMode="none">
             Loading older…
           </text>
         </Show>
@@ -197,6 +198,7 @@ function BarButton(props: {
 }) {
   const { theme } = useTheme()
   const [hover, setHover] = createSignal(false)
+  const background = () => hover() && !props.disabled ? theme.backgroundMenu : theme.backgroundElement
   let plainPress = false
   const click = onClick((event: MouseEvent) => {
     if (!plainPress || !plainLeft(event)) return
@@ -209,7 +211,7 @@ function BarButton(props: {
       width={props.width}
       paddingX={padding}
       flexShrink={0}
-      backgroundColor={hover() && !props.disabled ? theme.backgroundMenu : theme.backgroundElement}
+      backgroundColor={background()}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => {
         plainPress = false
@@ -228,7 +230,7 @@ function BarButton(props: {
       onMouseDragEnd={() => (plainPress = false)}
     >
       <text
-        fg={props.disabled || props.muted ? theme.textMuted : theme.text}
+        fg={findContrast(props.disabled || props.muted ? theme.textMuted : theme.text, background())}
         attributes={props.primary && !props.disabled ? TextAttributes.BOLD : 0}
         wrapMode="none"
       >
