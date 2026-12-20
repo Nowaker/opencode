@@ -20,7 +20,7 @@ import type {
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
-import { createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
+import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, untrack, Show, Switch, Match, For } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -113,6 +113,9 @@ import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
+import { sameDraft, watchStartupDraft, type StartupDraft } from "../../instant/startup-draft"
+import type { InstantSession } from "../../instant/session"
+import { createPromptProfile } from "../../plugin/prompt-profile"
 import { copyText, onClick } from "../../ui/click"
 import { usePromptRef } from "../../context/prompt"
 import { codePoints, createComposerTyping, type TypingBuffer } from "./typing"
@@ -182,6 +185,7 @@ type ExpectedPrompt = { readonly input: string; readonly parts: number }
 type TakePromptOptions = () => TuiPromptOptions | undefined
 type PromptSubmission = {
   readonly expected?: ExpectedPrompt
+  readonly startupGuard?: () => boolean
   readonly unarchive?: boolean
   readonly initialSessionTitle?: string
   /** A local key gesture. Used for refusal presentation only, never sent to the server. */
@@ -795,7 +799,7 @@ export function Prompt(props: PromptProps) {
         run: async (ctx: CommandContext<Renderable, KeyEvent>) => {
           if (!input.focused) return
           // HTTP TUI events and plugins can dispatch the command without a keyboard gesture.
-          const handled = await submit(ctx.event.name === "command" ? {} : { typed: true })
+          const handled = await (ctx.event.name === "command" ? submit() : submitTyped())
           if (!handled) return
 
           dialog.clear()
@@ -1308,31 +1312,6 @@ export function Prompt(props: PromptProps) {
       }))
     },
   }
-
-  onMount(() => {
-    const instant = InstantPrompt.claim()
-    if (instant) {
-      setStore("placeholder", instant.placeholder)
-      if (instant.queued) setStartupNotice({ type: "queued", selection: instant.queued.selection })
-      setStartupAction(instant.action)
-    }
-    if (instant?.text) {
-      input.setText(instant.text)
-      setStore("prompt", { input: instant.text, parts: [] })
-      InstantCaret.place(input, instant.caret, instant.selection)
-      return
-    }
-    const saved = stashed
-    stashed = undefined
-    if (store.prompt.input) return
-    if (saved && saved.prompt.input) {
-      typing.replace(saved.prompt.draftID)
-      input.setText(saved.prompt.input)
-      setStore("prompt", saved.prompt)
-      restoreExtmarksFromParts(saved.prompt.parts)
-      input.cursorOffset = saved.cursor
-    }
-  })
 
   onMount(() => queueMicrotask(settleUndo))
 
@@ -1996,7 +1975,8 @@ export function Prompt(props: PromptProps) {
   }
 
   async function submitInner(options: PromptSubmission, timeMs: number) {
-    const { expected, unarchive = false, initialSessionTitle, retry } = options
+    const { expected, unarchive = false, initialSessionTitle, retry, startupGuard } = options
+    if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
     if (startupNotice()?.type === "changed") setStartupNotice(undefined)
 
@@ -2015,10 +1995,14 @@ export function Prompt(props: PromptProps) {
     if (!store.prompt.input) return false
     // `/cybersec` is answered here: it changes the session's quota routing and is never sent as a prompt.
     const cybersecCommand = store.mode === "normal" ? parseCybersecCommand(store.prompt.input) : undefined
+    const trimmed = store.prompt.input.trim()
+    const startupOptions = startupDraft()?.promptOptions
+    if (startupGuard && startupOptions && Object.values(startupOptions).some((value) => value !== undefined) &&
+      (cybersecCommand || trimmed === "exit" || trimmed === "quit" || trimmed === ":q" ||
+        (trimmed.startsWith("/") && sync.data.command.some((command) => command.name === trimmed.slice(1).split(/\s/, 1)[0])))) return false
     if (cybersecCommand) return runCybersecCommand(cybersecCommand)
     const agent = local.agent.current()
     if (!agent) return false
-    const trimmed = store.prompt.input.trim()
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
       void exit()
       return true
@@ -2060,6 +2044,7 @@ export function Prompt(props: PromptProps) {
       const workspaceID = selectedWorkspace?.type === "existing" ? selectedWorkspace.workspaceID : undefined
 
       const directory = await move.getDirectory(store.prompt.input)
+      if (startupGuard && !startupGuard()) return false
       if (move.pending() && !directory) return false
       finishMoveProgress = Boolean(move.progress())
 
@@ -2092,6 +2077,10 @@ export function Prompt(props: PromptProps) {
     }
 
     if (expected && (store.prompt.input !== expected.input || store.prompt.parts.length !== expected.parts)) return false
+    if (startupGuard && !startupGuard()) {
+      if (finishMoveProgress) move.finishSubmit()
+      return false
+    }
     const inputText = expandTrackedPastedText(
       store.prompt.input,
       input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
@@ -2164,7 +2153,7 @@ export function Prompt(props: PromptProps) {
       } finally {
         setRecordingSubmit(false)
       }
-      if (input.isDestroyed || untrack(handoffRevision) !== revision) {
+      if (input.isDestroyed || untrack(handoffRevision) !== revision || (startupGuard && !startupGuard())) {
         toast.show({ message: "Draft changed while recording submission. Prompt was not sent.", variant: "error" })
         if (finishMoveProgress) move.finishSubmit()
         return false
@@ -2238,7 +2227,7 @@ export function Prompt(props: PromptProps) {
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,
           unarchive,
-          ...promptOptionsRequest(promptOptions(), defaultPriority()),
+          ...promptOptionsRequest({ ...startupTurnOptions(), ...promptOptions() }, defaultPriority()),
         },
         claim: admissionRequest,
         typed: options.typed,
@@ -2577,8 +2566,141 @@ export function Prompt(props: PromptProps) {
   // resolved the agent, model and variant, and only if they are the ones the
   // instant prompt showed; otherwise the user is asked to press Enter again.
   const [startupNotice, setStartupNotice] = createSignal<
-    { type: "queued"; selection?: InstantCache.Selection } | { type: "changed" }
+    ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued) | { type: "changed" }
   >()
+  const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
+  const [edits, setEdits] = createSignal(0)
+  let importingStartup = false
+  let lastText = ""
+  let closeStartup: (() => void) | undefined
+  let startupOwner = 0
+  const startupTarget = () => props.sessionID ?? null
+  const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
+    (sessionID === null ? route.data.type === "home" : route.data.type === "session" && route.data.sessionID === sessionID)
+  const startupProfile = createPromptProfile(local, () => ({ ready: startupReady(), sessionID: startupTarget() }))
+  const startupReady = () => sync.ready && local.model.ready &&
+    (!props.sessionID || sync.data.message[props.sessionID] !== undefined)
+  const startupTurnOptions = () => {
+    const request = startupDraft()
+    if (!request?.promptOptions || request.draftID !== typing.draftID || request.sessionID !== startupTarget()) return
+    const { agent, model, variant } = request.promptOptions
+    return { agent, model, variant }
+  }
+
+  function loadStartup(request: StartupDraft, text: string, caret: number, selection?: TuiComposerCaret["selection"]) {
+    importingStartup = true
+    try {
+      if (typing.draftID !== request.draftID) typing.replace(request.draftID)
+      if (input.plainText !== text) input.setText(text)
+      lastText = input.plainText
+      setStore("prompt", { input: text, parts: [] })
+      InstantCaret.place(input, caret, selection)
+      setPromptOptions(readPromptOptions(request.promptOptions))
+      setStartupDraft(request)
+    } finally {
+      importingStartup = false
+    }
+  }
+
+  function mountStartup() {
+    const target = startupTarget()
+    const instant = InstantPrompt.claim({ sessionID: target })
+    const transfer = InstantPrompt.claimDraft(target)
+    const saved = stashed
+    stashed = undefined
+    const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
+      !Object.keys(promptOptions()).length
+    if (instant) {
+      setStore("placeholder", instant.placeholder)
+      setStartupAction(instant.action)
+    }
+    const offered = instant?.draft
+    const restored = offered && pristine && ownsStartup(target) && store.mode === "normal"
+    if (restored) {
+      loadStartup(offered.draft, instant.text, instant.caret, instant.selection)
+      setEdits(instant.revision)
+    } else if (instant?.text && !offered) {
+      input.setText(instant.text)
+      setStore("prompt", { input: instant.text, parts: [] })
+      InstantCaret.place(input, instant.caret, instant.selection)
+    } else if (!store.prompt.input && saved?.prompt.input) {
+      typing.replace(saved.prompt.draftID)
+      input.setText(saved.prompt.input)
+      setStore("prompt", saved.prompt)
+      restoreExtmarksFromParts(saved.prompt.parts)
+      input.cursorOffset = saved.cursor
+    }
+    if (instant?.queued && (!offered || restored)) setStartupNotice({ type: "queued", ...instant.queued })
+    const initialID = typing.draftID
+    let baseline = untrack(handoffRevision)
+    let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
+    let initialOptions = promptOptions()
+    let offeredCaret = restored ? readCaret().offset : undefined
+    closeStartup = watchStartupDraft(transfer, (request) => {
+      if (!ownsStartup(target) || store.mode !== "normal" || disabled() || input.isDestroyed || submitting ||
+          dialog.stack.length > 0 || untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions)
+        return "conflict"
+      const current = startupDraft()
+      if (current && resolvedProfile === current && appliedProfile && !sameStartupSelection(appliedProfile, startupSelection()))
+        return "conflict"
+      if (request.phase === "offer"
+        ? !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID
+        : !current || edits() !== offeredAt || typing.draftID !== current.draftID || input.plainText !== current.text ||
+          (startupNotice()?.type === "queued" && !sameDraft(current, request))) return "conflict"
+      const caret = current && input.plainText === request.text ? readCaret() : undefined
+      const moved = caret && (caret.offset !== offeredCaret || caret.selection)
+      if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
+      batch(() => loadStartup(request, request.text, moved && caret ? caret.offset : request.caret, moved ? caret?.selection : undefined))
+      if (input.plainText !== request.text || typing.draftID !== request.draftID || !ownsStartup(target)) return "conflict"
+      offeredAt = edits()
+      baseline = untrack(handoffRevision)
+      initialOptions = promptOptions()
+      offeredCaret = readCaret().offset
+      return "accepted"
+    }, (request) => {
+      if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
+        setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
+    })
+  }
+  onMount(() => {
+    const target = startupTarget()
+    if (!InstantPrompt.expectsStartupDraft(target)) {
+      mountStartup()
+      return
+    }
+    let mounted = false
+    createEffect(() => {
+      if (mounted || !ownsStartup(target) || !input || input.isDestroyed) return
+      mounted = true
+      untrack(mountStartup)
+      onCleanup(() => {
+        startupOwner++
+        closeStartup?.()
+        setStartupNotice(undefined)
+      })
+    })
+  })
+
+  function startupTextChanged(value: string) {
+    if (lastText === value) return
+    lastText = value
+    if (importingStartup) return
+    setEdits((revision) => revision + 1)
+    if (startupNotice()) setStartupNotice(undefined)
+  }
+
+  function queueStartupEnter() {
+    const request = startupDraft()
+    if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
+      return false
+    setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() })
+    return true
+  }
+
+  function submitTyped() {
+    return queueStartupEnter() || submit({ typed: true })
+  }
+
   const startupNoticeView = () => (
     <Show
       when={startupNotice()?.type === "queued"}
@@ -2598,24 +2720,69 @@ export function Prompt(props: PromptProps) {
       variant: showVariant() ? local.model.variant.current() : undefined,
     }
   })
+  function sameStartupSelection(expected: InstantCache.Selection, current: ReturnType<typeof startupSelection>) {
+    return current !== undefined && current.agent === expected.agent && current.providerID === expected.providerID &&
+      current.modelID === expected.modelID && current.variant === expected.variant
+  }
+  let resolvedProfile: StartupDraft | undefined
+  let appliedProfile: ReturnType<typeof startupSelection>
+  let profileConfirmed = false
+  function resolveStartupProfile(request: StartupDraft) {
+    if (resolvedProfile === request) return profileConfirmed
+    resolvedProfile = request
+    const profile = request.profile
+    if (!profile) return (profileConfirmed = true)
+    const result = untrack(() => startupProfile.setProfile({ sessionID: request.sessionID, ...profile }))
+    appliedProfile = untrack(startupSelection)
+    return (profileConfirmed = result.status === "applied" &&
+      (profile.agent === undefined || profile.agent === result.profile.agent) &&
+      (profile.model === undefined || (profile.model.providerID === result.profile.model?.providerID &&
+        profile.model.modelID === result.profile.model.modelID)) &&
+      (profile.variant === undefined || profile.variant === result.profile.variant))
+  }
+
   createEffect(() => {
     const notice = startupNotice()
+    const request = startupDraft()
+    if (!request && notice?.type !== "queued") return
+    const target = request ? request.sessionID : startupTarget()
+    if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
+      workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
+    if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
+    const profileReady = !request || resolveStartupProfile(request)
     if (notice?.type !== "queued") return
-    if (!sync.ready || !local.model.ready) return
-    // A session's prompt takes its agent and model from the session's last
-    // message, so wait for the messages before comparing.
-    if (props.sessionID && !sync.data.message[props.sessionID]) return
     const current = startupSelection()
     if (!current) return
-    const same =
-      notice.selection !== undefined &&
-      current.agent === notice.selection.agent &&
-      current.providerID === notice.selection.providerID &&
-      current.modelID === notice.selection.modelID &&
-      current.variant === notice.selection.variant
-    if (!same) return setStartupNotice({ type: "changed" })
+    const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
+    const options = startupTurnOptions()
+    const optionsReady = (!options?.agent || local.agent.list().some((agent) => agent.name === options.agent)) &&
+      (!options?.model || local.model.valid(options.model)) && (!options?.variant ||
+        local.model.variants(options.model ?? (options.agent ? local.model.forAgent(options.agent) : undefined) ?? current).includes(options.variant))
+    const explicit = notice.inherited ? request?.profile : undefined
+    const cached = notice.selection
+    const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
+      (explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
+      (explicit?.variant !== undefined || current.variant === cached.variant) : !!request
+    const same = cachedMatches && (notice.mountedEnter ||
+      (profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
+    if (!same || !optionsReady) return setStartupNotice({ type: "changed" })
+    const revision = edits()
+    const draftID = typing.draftID
+    const mode = store.mode
+    const settings = promptOptions()
+    const expected = { input: input.plainText, parts: store.prompt.parts.length }
+    const draftRevision = untrack(handoffRevision)
+    const owner = startupOwner
+    const startupGuard = () => owner === startupOwner && ownsStartup(target) && startupReady() && !input.isDestroyed && !disabled() && dialog.stack.length === 0 &&
+      !workspace.creating() && !move.creating() && !auto()?.visible && edits() === revision &&
+      untrack(handoffRevision) === draftRevision && input.plainText === expected.input && typing.draftID === draftID &&
+      store.mode === mode && promptOptions() === settings && startupDraft() === request && sameStartupSelection(current, startupSelection())
     setStartupNotice(undefined)
-    void submit({ typed: true })
+    void untrack(() => whilePending(async () => {
+      await Bun.sleep(0)
+      await Bun.sleep(0)
+      await submit({ typed: true, expected, startupGuard })
+    }))
   })
   // A click on the instant startup screen's agent, model, variant, hints or
   // session title runs its command once the TUI has what that command shows.
@@ -2748,6 +2915,7 @@ export function Prompt(props: PromptProps) {
             onSizeChange={measureChrome}
             onContentChange={() => {
               const value = input.plainText
+              startupTextChanged(value)
               setStore("prompt", "input", value)
               if (startupNotice()?.type === "changed") setStartupNotice(undefined)
               auto()?.onInput(value)
@@ -2767,6 +2935,7 @@ export function Prompt(props: PromptProps) {
             }}
             onSubmit={() => {
               if (disabled()) return
+              if (queueStartupEnter()) return
               // IME: double-defer so the last composed character (e.g. Korean
               // hangul) is flushed to plainText before we read it for submission.
               void whilePending(async () => {

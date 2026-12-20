@@ -10,6 +10,7 @@ import { TuiLayout } from "../layout"
 import { InstantCache } from "./cache"
 import { InstantConfig } from "./config"
 import { InstantSession } from "./session"
+import { transfer, watchStartupDraft, type Transfer } from "./startup-draft"
 import type { Message, Reply } from "./worker"
 
 // The instant startup prompt. `opencode` calls start() before it loads the
@@ -38,6 +39,9 @@ export type Handoff = {
   selection?: { start: number; end: number }
   placeholder: number
   queued?: InstantSession.Queued
+  draft?: InstantSession.AdoptedDraft
+  revision: number
+  cachedSelection?: InstantCache.Selection
   // The command a click on the screen queued for the TUI to run.
   action?: string
   entry?: InstantCache.Directory
@@ -58,6 +62,7 @@ type Session = {
   worker?: Worker
   flags: Int32Array
   host?: Host
+  closeDraft?: () => void
   backlog: boolean
   timers: { spinner?: ReturnType<typeof setInterval>; escape?: ReturnType<typeof setTimeout> }
   listeners: {
@@ -69,6 +74,7 @@ type Session = {
 }
 
 let session: Session | undefined
+let startupDraft: Transfer | undefined
 
 const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const
 
@@ -154,6 +160,8 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
   if (!process.stdin.isTTY || !process.stdout.isTTY || env.TERM === "dumb") return
   const kind = classify(argv)
   if (!kind) return
+  if (kind.mode === "tui" || (kind.mode === "session" && kind.sessionID))
+    startupDraft = transfer(env.VIBETERM_STARTUP_DRAFT_DIR, kind.sessionID ?? null)
   const config = InstantConfig.read(env)
   const screen = kind.mode !== "mini" && config.instantPrompt
   if (!screen && !config.earlyInput) return
@@ -219,12 +227,16 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
     worker.onmessage = (event: MessageEvent<Reply>) => {
       if (event.data.type === "quit") quit(self)
     }
-    worker.onerror = () => fallback(self)
+    worker.onerror = () => {
+      startupDraft = undefined
+      fallback(self)
+    }
     worker.postMessage({
       type: "init",
       init,
       size: size(),
       flags: self.flags.buffer as SharedArrayBuffer,
+      draft: startupDraft,
     } satisfies Message)
     self.worker = worker
   } catch {
@@ -238,9 +250,17 @@ function fallback(self: Session) {
   if (self.phase !== "worker") return
   stopWorker(self)
   self.phase = "main"
+  watchDraft(self)
   process.stdin.on("data", self.listeners.data)
   process.stdin.resume()
   if (self.init.screen) self.timers.spinner = setInterval(() => write(self.core.tick()), TuiLayout.Spinner.interval)
+}
+
+function watchDraft(self: Session) {
+  self.closeDraft = watchStartupDraft(startupDraft, self.core.adopt, (request) => {
+    self.core.acknowledge(request)
+    paint(self)
+  })
 }
 
 // Stops the worker's writes at once: whatever it was painting either finished
@@ -285,6 +305,7 @@ function read(self: Session, chunk: Buffer) {
 
 function end(self: Session) {
   if (session === self) session = undefined
+  self.closeDraft?.()
   clearInterval(self.timers.spinner)
   clearTimeout(self.timers.escape)
   stopWorker(self)
@@ -321,6 +342,7 @@ export function active() {
 // prompt before dropping it: a session's prompt mounts only after the
 // session has loaded.
 export function claimGrace() {
+  if (startupDraft?.deadline !== undefined) return Math.max(0, startupDraft.deadline - Date.now())
   return session?.init.session ? 10_000 : 1_000
 }
 
@@ -348,6 +370,7 @@ export async function handover() {
   clearTimeout(self.timers.escape)
   process.stdin.off("data", self.listeners.data)
   self.phase = "gap"
+  if (!self.closeDraft) watchDraft(self)
   if (pending) process.stdin.unshift(Buffer.from(pending, "latin1"))
   if (!self.init.screen) return
   write(InstantSession.modesOff())
@@ -363,7 +386,11 @@ function fromWorker(self: Session) {
   if (!worker) return Promise.resolve("")
   silence(self)
   return new Promise<string>((resolve) => {
-    const timeout = setTimeout(() => finish(""), 1000)
+    const timeout = setTimeout(failed, 1000)
+    function failed() {
+      startupDraft = undefined
+      finish("")
+    }
     function finish(pending: string) {
       clearTimeout(timeout)
       stopWorker(self)
@@ -375,9 +402,10 @@ function fromWorker(self: Session) {
         return quit(self)
       }
       self.core = InstantSession.create(self.init, event.data.state, host)
+      startupDraft = event.data.draft
       finish(event.data.pending)
     }
-    worker.onerror = () => finish("")
+    worker.onerror = failed
     worker.postMessage({ type: "stop" } satisfies Message)
   })
 }
@@ -423,14 +451,17 @@ export function frame(width: number, height: number) {
 }
 
 // The typed state, once, for the prompt that takes over; ends the session.
-export function claim(): Handoff | undefined {
+export function claim(target?: { sessionID: string | null }): Handoff | undefined {
   const self = session
   if (!self) return
+  if (target && startupDraft && target.sessionID !== startupDraft.sessionID) return
   if (self.phase !== "gap") {
+    startupDraft = undefined
     restore(self)
     return
   }
   end(self)
+  if (!target) startupDraft = undefined
   const state = self.core.state()
   return {
     screen: self.init.screen,
@@ -439,14 +470,39 @@ export function claim(): Handoff | undefined {
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
+    draft: state.draft,
+    revision: state.revision,
+    cachedSelection: self.core.selection(),
     action: state.action,
     entry: self.init.entry,
     homeBottomRows: self.init.entry?.homeBottomRows ?? TuiLayout.defaultHomeBottomRows,
   }
 }
 
+export function expireUnclaimed() {
+  const self = session
+  if (!self) return
+  const draft = startupDraft
+  if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
+  const state = draft && self.phase === "gap" ? self.core.state() : undefined
+  claim()
+  if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
+}
+
+export function claimDraft(sessionID: string | null) {
+  if (session || startupDraft?.sessionID !== sessionID) return
+  const draft = startupDraft
+  startupDraft = undefined
+  return draft
+}
+
+export function expectsStartupDraft(sessionID: string | null) {
+  return startupDraft?.sessionID === sessionID
+}
+
 // Restores the terminal for anything other than the TUI that runs instead:
 // another command, help output or a startup error.
 export function dismiss() {
+  startupDraft = undefined
   if (session) restore(session)
 }
