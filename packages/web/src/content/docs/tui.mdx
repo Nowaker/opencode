@@ -663,7 +663,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `prompt.lists` - Markdown list editing in the prompt: newline continues a list, backspace takes back a marker the prompt added, and <kbd>tab</kbd> and <kbd>shift+tab</kbd> nest, unindent and indent selected lines. Defaults to `true`; `false` leaves a newline plain (a code fence still closes) and <kbd>tab</kbd> to agent cycling everywhere. See [Lists and code blocks in the prompt](#lists-and-code-blocks-in-the-prompt).
 - `prompt.indent_width` - Spaces one <kbd>tab</kbd> or <kbd>shift+tab</kbd> indents or unindents by in the prompt. Defaults to `2`.
 - `prompt.default_priority` - The priority a prompt starts with in its **Advanced options**: `"P0"`, `"P1"` (default), `"P2"` or `"P3"`. Vibeterm sets it from its `prompts.defaultPriority` setting. See [Advanced options](#advanced-options).
-- `prompt.options_summary` - When the prompt shows its one-line summary of the advanced options under the agent and model: `"changed"` (default) only while an option differs from its default, `"always"` also when none does, `"never"` not at all. <kbd>ctrl+o</kbd> opens the options either way. See [Advanced options](#advanced-options).
+- `prompt.options_summary` - Use `"never"` to hide the glyphs beside **Advanced**. `"changed"` and `"always"` both show confirmed customizations. The label and <kbd>ctrl+o</kbd> work in every mode. See [Advanced options](#advanced-options).
 - `input.line_discard` - What <kbd>ctrl+u</kbd> (`input_delete_to_line_start`) deletes in the prompt and every other text field: `"bash"` (default) deletes from the cursor back to the start of its line, as bash does; `"zsh"` deletes the whole line wherever the cursor is, as zsh does. In a multi-line prompt it is the cursor's line, never the rest of the prompt; on a line that is already empty, or with the cursor at its start under `"bash"`, it joins the line to the one above. <kbd>ctrl+k</kbd> (`input_delete_to_line_end`) and `input_delete_line` are unchanged, and `input_undo` brings the text back.
 - `model_label` - How message footers and the prompt name a model: `"name"` (default) shows its display name, such as `Claude Sonnet 4.5`; `"id"` shows `providerID/modelID`, such as `anthropic/claude-sonnet-4-5`.
 - `turn_timing`, `footer_variant`, `timestamps` - Older settings that `footer` replaces; they keep working. See [Older footer settings](#older-footer-settings).
@@ -1254,7 +1254,7 @@ Prompts submitted with an OpenCode version older than this setting were not reco
 
 ### Advanced options
 
-<kbd>ctrl+o</kbd> (`prompt_options`), the command palette's **Advanced options** (`/prompt-options`), or a click on the summary under the agent and model opens the prompt's advanced options, on the home screen and in a session. Each row says what the option is set to; <kbd>enter</kbd> or a click opens its choices and comes back to the list.
+<kbd>ctrl+o</kbd> (`prompt_options`), the command palette's **Advanced options** (`/prompt-options`), or a click on **Advanced** or any glyph beside it opens the same modal. The control sits at the far right of the agent and model line on the home screen and in a session. Each modal row shows its own glyph and value; <kbd>enter</kbd> or a click opens its choices and comes back to the list.
 
 **This prompt** holds the choices for the next prompt you send. They go with it, as its `promptOptions`, and then return to their defaults:
 
@@ -1265,13 +1265,13 @@ Prompts submitted with an OpenCode version older than this setting were not reco
 
 **Next turn**, the first row under **This session**, sets an agent, model and variant for the session's next turn only. It shows `Session's choice` when nothing is set, else the override and `until used`, such as `Plan · test/other max · until used`; its screen picks each part or clears it. The engine that owns the session keeps the override, so the row appears only when that engine offers it. The next prompt you send, or a Vibeterm delivery that names no agent or model of its own, runs on it once; the session keeps its own agent and model, and the turn after that goes back to them. A prompt with its own agent, model or variant leaves the override for later, and so do queued notes, OMO and bash notices and Vibeterm's own notifications. While it waits, a notice at the bottom of the transcript names it; once a turn uses it, a notice above that turn says so.
 
-The summary names each choice that differs from its default, the session's own after the prompt's, such as `▸ Advanced: P0 · auto-switch off · session priority low (ctrl+o)`, and a pending next-turn override as `next turn Plan · test/other max`; `prompt.options_summary` decides when it shows. A Vibeterm composer that hands a draft to OpenCode can preset the prompt's choices with the draft.
+The row summarizes confirmed customizations, for example `Advanced: ! ↔ »` for custom priority, auto-switch and a pending next-turn override. Active customizations are green and explicit off choices are muted. Unchanged defaults and unknown values do not get a glyph. The instant screen keeps the label available before loading: a click or a supported configured chord queues the modal to open once OpenCode is ready, without sending the draft. A Vibeterm composer that hands a draft to OpenCode can preset the prompt's choices with the draft.
 
 ```json title="tui.json"
 {
   "prompt": {
     "default_priority": "P2",
-    "options_summary": "always"
+    "options_summary": "never"
   }
 }
 ```
