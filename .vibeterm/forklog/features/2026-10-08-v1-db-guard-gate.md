@@ -67,6 +67,8 @@ From coordinator `ses_ef8235798ffejGr4sa22eXmVNv`'s brief, quoting the user:
 - 2026-11-01 [`ses_e6683c468ffewy5J1dk7eU3NGi`](../sessions/2026-11-01-upstream-1.19.5.md) -
   gate passed on desktop (npm `opencode-ai@1.19.5`, `@opencode/cli@2.2.5`) and m4max (cached `1.19.0`, `2.0.29`) for `1.19.5-vt-386-006d837c50`.
 
+- 2026-12-20: Hania's v1.19.6 qualification gate passed against the fork and npm v1.19.6 with npm v2.6.5, preserving all six guarded fixtures. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - A failing gate during a bump means the guard needs a new poison in

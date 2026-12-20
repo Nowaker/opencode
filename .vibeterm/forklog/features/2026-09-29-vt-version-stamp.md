@@ -110,6 +110,8 @@ ACP client info, the session `version` field, and the CLI daemon registry
 - 2026-11-01 [`ses_e6683c468ffewy5J1dk7eU3NGi`](../sessions/2026-11-01-upstream-1.19.5.md) -
   upstream's new `Installation.latest()` (#54904) compares and returns `InstallationBaseVersion`, so a `-vt-` stamp is not offered its own base release; `/update` keeps the base as `current`. Bumps now merge `github/v1`, so the merge-base stays on the `v1` line. Evidence: `--print-version` `1.19.5-vt-386-006d837c50`; both hosts installed it.
 
+- 2026-12-20: merging the exact v1.19.6 tag produced `1.19.6-vt-963-f5019b302d` with no version override; the upstream v1 sync commit is the tag's same-tree sibling. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - Every new `InstallationVersion` consumer that talks to a registry, a semver

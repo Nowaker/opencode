@@ -95,6 +95,8 @@ TBD - no surviving original prompt found. The recovered session title is:
   Evidence: patch-identical in `git range-diff`; that session's gates.
 - 2026-12-11 [Worker history-cache session](../sessions/2026-12-11-bound-worker-history-cache.md) - replaced the part row limit and verified UTF-8 byte eviction, unchanged row reuse and same-timestamp write invalidation.
 
+- 2026-12-20: v1.19.6's model-history image cap landed without replacing normalization or pagination; the combined message/part-cache suite passed on Hania. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - Preserve explicit fixed property lists when upstream adds optional fields.

@@ -58,6 +58,8 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - initial build; installed on the mini only.
 
+- 2026-12-20: v1.19.6 retained the fork's message and part read path; focused pagination and part-cache tests passed alongside upstream image budgeting. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - The regression test is `packages/opencode/test/session/history-read-bound.test.ts`; it counts statements through `SlowStatement.observe(..., 0)` and fails if a read starts selecting `data` (or the projection) for cached rows again.

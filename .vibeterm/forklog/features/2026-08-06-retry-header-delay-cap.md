@@ -120,6 +120,8 @@ that exact two-file diff uncommitted.
 - 2026-11-01 [`ses_e6683c468ffewy5J1dk7eU3NGi`](../sessions/2026-11-01-upstream-1.19.5.md) -
   reversed before and reapplied after merging upstream `v1` `006d837c50` (`v1.19.5`) on both hosts; `session/retry.ts` and its test are untouched upstream, so the canonical patch applies unchanged. Evidence: `retry.test.ts` 60 pass; marker in both installed binaries.
 
+- 2026-12-20: the canonical retry cap applied unchanged on v1.19.6 and the tracked builder found the compiled cap marker on Hania. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - Verify the dirty diff matches the canonical patch before every merge.

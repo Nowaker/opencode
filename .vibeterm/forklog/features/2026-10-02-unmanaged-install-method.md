@@ -77,6 +77,8 @@ verbatim:
 - 2026-11-01 [`ses_e6683c468ffewy5J1dk7eU3NGi`](../sessions/2026-11-01-upstream-1.19.5.md) -
   conflict with upstream's `ReleaseType` removal (#54904) resolved in `6b5b4898ef`; `stampedMethod` kept. Evidence: installation and upgrade tests pass.
 
+- 2026-12-20: v1.19.6 kept the fork's unmanaged startup behavior even after upstream shipped a major-upgrade offer in packaged Electron. The CLI update-suppression test passed. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - Upstream changes to `Installation.method()` or the startup check in

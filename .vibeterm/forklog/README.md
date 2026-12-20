@@ -201,6 +201,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-20 OpenCode v1.19.6 integration and Hania rollout](./sessions/2026-12-20-upstream-1.19.6.md) - exact release merged as `671b0c5de8`, with preserved message pagination, target build behavior and guarded Hania verification.
 - [2026-12-19 the session's next-turn override, engine to TUI and catalog](./sessions/2026-12-19-next-turn-override.md) - the authoring session: owner route and admission (`5adda46b22`, `f416177278`), the one-turn sticky fix (`668590b0fe`), the TUI wiring (`078e45c8ea`), the opencode-tools `session.nextTurn` catalog row and end-to-end test, and the review follow-ups up to `1db7f46a42`.
 - [2026-12-19 next-turn override, composer and carried branches landed](./sessions/2026-12-19-next-turn-landing.md) - reviewed and landed the re-ported composer (`5431bf25e8`) and `next-turn-admission` with the advanced options modal and one-turn profile it carried, plus the author's follow-ups and the queued-note ticket fix, as `8fd2416534`; fixed a turnless input using up the override (`dc716c2630`). vt-949 on hania-arch and mini; live demo on hania-arch.
 - [2026-12-19 delivered prompts ran on the last typed profile](./sessions/2026-12-19-delivered-prompt-profile.md) - `projectTurnHistory` projected every Vibeterm delivery onto the newest typed prompt's profile; `76fe8179d4` runs a delivery on its explicit profile and plain deliveries, derived notices and pending automatic compactions on the session row. `aff13c832e` runs a non-GPT prompt to Hephaestus as Sisyphus; `0f755efb2f` lets Sol at medium and high take the reverse swap to Sisyphus. vt-885 on mini, hania-arch and m4max. Later the same workday: `181a682ffa` answers an approved action's receipt with its waiting prompt, `07f983c2ec` releases a hung tool call's owner admission, `3d96a94cf1` gives cybersec preservation its own allowlist (with opencode-tools `47c865c`), `8891b92495` sets the agent with the model through PATCH, and `60490bd46c`, `2da61ad02c`, `c700047152` repair and speed up tests; vt-905 on mini, hania-arch and m4max.
@@ -832,6 +833,7 @@ Upstream integration is a session activity, not a durable customization. Full
 evidence and no-match searches are preserved in the applicable linked session
 records.
 
+- `671b0c5de8` (2026-12-20) - merge the exact upstream [`v1.19.6` tag](https://github.com/anomalyco/opencode/releases/tag/v1.19.6); the fork mirrors fast-forwarded without rewriting history. See the [session and Hania verification](./sessions/2026-12-20-upstream-1.19.6.md).
 - `0ac3fad6f` (2026-07-28) - merge `github/dev`.
 - `421923926` (2026-08-04) - merge upstream `v1.18.13`.
 - `8617f1049` (2026-08-11) - merge upstream `v1.18.16`.

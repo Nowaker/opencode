@@ -73,6 +73,8 @@ See [the session record](../sessions/2026-11-01-background-fork.md#verification)
 - 2026-11-01 [`ses_e6683c468ffewy5J1dk7eU3NGi`](../sessions/2026-11-01-upstream-1.19.5.md) -
   merged with upstream `v1.19.5` without conflict. Evidence: fork tests 9 pass, prompt suite; installed-binary smoke (caller `id`, `unsettled: "settle"`, notice, `session list`) on both hosts at `1.19.5-vt-386-006d837c50`.
 
+- 2026-12-20: the compiled v1.19.6 scratch smoke on Hania reproduced the caller-selected fork ID, copied message, ignored notice and persisted session list. [Release verification](../sessions/2026-12-20-upstream-1.19.6.md).
+
 ## Current maintenance notes
 
 - After changing `Session.ForkInput`, run `./packages/sdk/js/script/build.ts`; `packages/client` has no fork endpoint.
