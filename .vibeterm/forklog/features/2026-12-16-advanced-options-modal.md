@@ -74,6 +74,7 @@
 
 - 2026-12-16 [`ses_d8364b730ffe2xuuSleKn2rg0g`](../sessions/2026-12-16-advanced-options-modal.md) - built on `feat/advanced-options-modal`, not merged into `dev-nowaker` or installed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; dropped the false "Vibeterm sets 'always'" for `prompt.options_summary` (`26ea86eb47`).
+- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - Next turn row under **This session** (`27ddabfae0` by `ses_d7330b9d8ffeRL5ZlHL0O4iIuk`, wired to the engine by `078e45c8ea`).
 
 ## Follow-ups
 

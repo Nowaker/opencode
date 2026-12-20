@@ -61,6 +61,7 @@ See the [session record](../sessions/2026-12-19-delivered-prompt-profile.md).
 ## Timeline
 
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - initial build; vt-885 on mini, hania-arch and m4max.
+- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - merged with the one-turn profile: `choseProfile` counts a one-turn input as chosen and `wroteRow` skips it as the row's writer (`e3cec4d1ec`, tests `f30aed97c4`, `801830b4e0`).
 
 ## Current maintenance notes
 

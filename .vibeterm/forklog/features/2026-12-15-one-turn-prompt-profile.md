@@ -47,6 +47,7 @@ Damian, relayed by coordinator `ses_d887e9c9affebQndlW8hi6e2s4`:
 
 - 2026-12-15 `ses_d8872c791ffehsT555OVZ9EzO3` - initial build.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; the plugin `TuiPromptOptions` type narrowed to what the composer keeps (`26ea86eb47`).
+- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - a one-turn turn on another route neither takes nor ends the standing auto-switch alternate (`668590b0fe`); a one-turn input never counts as the input that wrote the session row (`e3cec4d1ec`); a pending next-turn override is stored as the input's one-turn `promptOptions`.
 
 ## Current maintenance notes
 

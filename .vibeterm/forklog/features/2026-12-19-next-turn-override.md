@@ -12,7 +12,11 @@
 
 ## Original request
 
-TBD - the original request reached the authoring sessions through the fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv). The coordinator's brief to the reviewer:
+Damian, `msg_28cc6546f001Bw09XMcGKThXaL` in [`ses_db3847fb5ffejnoEK26vSvBe4c`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_db3847fb5ffejnoEK26vSvBe4c), 2026-12-18 23:28 CST:
+
+> probably as a field for own session next turn agent/model/variant override - unless of course an external vtss passes it explicitly, for example. and it probably lives there once, until it has been "used", after it caused an override, it goes away and will no longer override. a user-visible-only no-AI message should show up in the chat log when an override event triggers. when it's "queued", and hasn't triggered yet, as the last entry in the chat log, it shows up as user-visible-only no-AI message informing about it, e.g. that the override is set to to this agent - model - variant. use agent colors etc.
+
+It reached the authoring sessions through the fork coordinator [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv). The coordinator's brief to the reviewer:
 
 > A "next turn" override: a session can hold one agent/model/variant choice that the next profile-free prompt runs on exactly once, leaving a receipt; the turn after goes back to the session row.
 
@@ -50,6 +54,8 @@ TBD - the original request reached the authoring sessions through the fork coord
 | `98a9ff2a69` | 2026-12-19 | the composer profile reports a pending override (`profile().nextTurn`); `setProfile` leaves it alone | `TuiComposerProfile.nextTurn` |
 | `1db7f46a42` | 2026-12-19 | docs: the Next turn row of the advanced options | `packages/web/src/content/docs/tui.mdx` |
 
+opencode-tools `master`: `5482e6b3e` owner-socket `POST /next-turn`, `f4137c497` the `session.nextTurn` catalog row behind `?nextTurn=1` (advertised `sessionOptions.nextTurn: 1`, 409 `{error, catalog}`), `478ebe13b` the isolated end-to-end test `tests/cross-provider-switch/next-turn.test.ts`, `dd634df44` a note that a 503 after a write can hide an applied write.
+
 ## Verification
 
 See the [landing session record](../sessions/2026-12-19-next-turn-landing.md).
@@ -58,7 +64,7 @@ See the [landing session record](../sessions/2026-12-19-next-turn-landing.md).
 
 ## Timeline
 
-- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d71ec0aeeffey7ILFyfdD3I4Q5) - engine override, owner route, receipt, TUI wiring, isolated end-to-end check through the Vibeterm catalog on hania-arch.
+- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - engine override, owner route, receipt, TUI wiring, isolated end-to-end check through the Vibeterm catalog on hania-arch.
 - 2026-12-19 [`ses_d7330b9d8ffeRL5ZlHL0O4iIuk`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d7330b9d8ffeRL5ZlHL0O4iIuk) - TUI row and transcript notices (`27ddabfae0`).; live end-to-end run on vt-949 passed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d704963e6ffeyPsW2cERRgHmTq) - [review and landing](../sessions/2026-12-19-next-turn-landing.md); turnless input fix `dc716c2630`.
 
@@ -66,3 +72,5 @@ See the [landing session record](../sessions/2026-12-19-next-turn-landing.md).
 
 - `isVibetermNotice` keys on Vibeterm's `notifyDeliver` stamping `metadata.source` and `metadata.kind`; a delivery a person or another session sent must never carry that pair, or it would stop taking the override.
 - Portal does not render the row yet; Vibeterm serves it behind `?nextTurn=1`.
+- `test/server/httpapi-next-turn.test.ts` starts a real worker: run it alone, never in one `bun test` with fixture-based session tests, and expect it to need more than its 25 s on a loaded host (it passed with `--timeout 120000` on m4max and timed out 3 of 3 at 25 s on hania-arch at load 55-70).
+- In the default agent set `plan` takes the theme's warning color, so the modal row's agent and its warning-colored `· until used` look alike; noted by the TUI owner, unchanged.

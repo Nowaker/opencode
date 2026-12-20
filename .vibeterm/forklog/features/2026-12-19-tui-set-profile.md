@@ -52,6 +52,7 @@ The coordinator's ask to the fork:
 ## Timeline
 
 - 2026-12-19 [`ses_d71ca1954ffedZzhSVJ2S6IdlL`](../sessions/2026-12-19-tui-set-profile.md) - initial build.
+- 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - `profile()` and `setProfile()` report a pending next-turn override as `nextTurn` and leave it alone (`98a9ff2a69`).
 
 ## Current maintenance notes
 
