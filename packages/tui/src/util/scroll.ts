@@ -26,20 +26,52 @@ export function getScrollAcceleration(tuiConfig?: ScrollConfig): ScrollAccelerat
   return new CustomSpeedScroll(3)
 }
 
-// Keeps a scrolled-up reader's place when content above the viewport changes
-// height, e.g. when the session transcript drops its oldest message. Sticky
-// scroll only follows the bottom, so without this the text slides under a fixed
-// scrollTop until it reaches the bottom and starts following again. The root
-// emits "layout-changed" after computing the new layout but before any
-// renderable reads it, so the first child that was visible is moved back to
-// where it was before anything is drawn.
+// Keep the reader's place through reflow, including when the transcript swaps
+// a full block for a compact row with the same message/part ID.
 export function keepScrollAnchor(renderer: CliRenderer, scroll: ScrollBoxRenderable) {
-  const keep = () => {
-    if (scroll.isDestroyed) return renderer.root.off("layout-changed", keep)
-    if (scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height) return
-    const anchor = scroll.getChildren().find((child) => child.y - scroll.content.y + child.height > scroll.scrollTop)
-    if (!anchor) return
-    scroll.scrollBy(anchor.getLayoutNode().getComputedLayout().top - (anchor.y - scroll.content.y))
+  let previous: { id: string; top: number; height: number }[] = []
+  let pending: { top: number; contentHeight: number; viewportHeight: number } | undefined
+
+  const restore = () => {
+    if (!pending || scroll.scrollHeight !== pending.contentHeight || scroll.viewport.height !== pending.viewportHeight)
+      return
+    const top = pending.top
+    pending = undefined
+    scroll.scrollTo(top)
   }
+
+  const keep = () => {
+    // Layout is computed here, but the scrollbox has not applied its new bounds.
+    pending = undefined
+    const old = previous
+    previous = scroll.getChildren().map((child) => {
+      const layout = child.getLayoutNode().getComputedLayout()
+      return { id: child.id, top: layout.top, height: layout.height }
+    })
+    const top = scroll.scrollTop
+    if (top >= scroll.scrollHeight - scroll.viewport.height) return
+
+    const byID = new Map(previous.map((block) => [block.id, block]))
+    for (const anchor of old) {
+      if (anchor.height === 0 || anchor.top + anchor.height <= top) continue
+      const next = byID.get(anchor.id)
+      if (!next?.height) continue
+      const target = next.top + Math.min(top - anchor.top, next.height - 1)
+      if (target === top) return
+      pending = {
+        top: target,
+        contentHeight: Math.max(1, scroll.content.getLayoutNode().getComputedLayout().height),
+        viewportHeight: Math.max(1, scroll.viewport.getLayoutNode().getComputedLayout().height),
+      }
+      restore()
+      return
+    }
+  }
+
   renderer.root.on("layout-changed", keep)
+  // These events run after the scrollbox's own resize handlers update its bounds,
+  // but before descendant positions are used to build the frame.
+  scroll.content.on("resize", restore)
+  scroll.viewport.on("resize", restore)
+  scroll.once("destroyed", () => renderer.root.off("layout-changed", keep))
 }
