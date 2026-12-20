@@ -1645,24 +1645,30 @@ const layer = Layer.effect(
             input.noReply === true &&
             MessageV2.isNotice(message) &&
             parts.some((part) => part.type === "text" && part.metadata?.pause)
+          const stamped = {
+            agent: info.agent,
+            model: { id: info.model.modelID, providerID: info.model.providerID, variant: info.model.variant ?? "default" },
+          }
+          // Derived input (OMO's own prompts and notices) never moves the session's profile, but fills what the row
+          // lacks: a task child whose every prompt comes from OMO otherwise never gets an agent, and a plain delivery
+          // to it is refused as a first prompt into a non-empty history.
+          const chosen = isDerivedInput(parts)
+            ? { agent: current.agent ?? stamped.agent, model: current.model ?? stamped.model }
+            : stamped
           if (
             !pauseNotice &&
-            !isDerivedInput(parts) &&
             // A one-turn profile (promptOptions) runs this turn only; the session keeps its own agent and model.
             !MessageV2.isOneTurn(info) &&
-            (current.agent !== info.agent ||
-              current.model?.providerID !== info.model.providerID ||
-              current.model?.id !== info.model.modelID ||
-              (current.model?.variant === "default" ? undefined : current.model?.variant) !== info.model.variant)
+            (current.agent !== chosen.agent ||
+              current.model?.providerID !== chosen.model.providerID ||
+              current.model?.id !== chosen.model.id ||
+              (current.model?.variant === "default" ? undefined : current.model?.variant) !==
+                (chosen.model.variant === "default" ? undefined : chosen.model.variant))
           ) {
             yield* sessions.setAgentModel({
               sessionID: input.sessionID,
-              agent: info.agent,
-              model: {
-                id: info.model.modelID,
-                providerID: info.model.providerID,
-                variant: info.model.variant ?? "default",
-              },
+              agent: chosen.agent,
+              model: chosen.model,
               time: info.time.created,
             })
           }

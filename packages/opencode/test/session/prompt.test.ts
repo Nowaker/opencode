@@ -936,6 +936,39 @@ for (const [typed, chosen] of [
   )
 }
 
+it.instance("a subagent whose prompts all come from OMO takes its profile from them, and a later notice never moves it", () =>
+  Effect.gen(function* () {
+    yield* useServerConfig(twoModelCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    // A task child: OMO creates it and sends every prompt, each marked as its own (m4max, ses_d6f081250ffe).
+    const child = yield* sessions.create({ title: "Task child" })
+    expect((yield* sessions.get(child.id)).agent).toBeUndefined()
+
+    yield* prompt.prompt({
+      sessionID: child.id,
+      agent: "plan",
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "1. TASK: the work\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+
+    // Without an agent on its row, a plain delivery to the child was refused as a first prompt into a non-empty
+    // history (model-unroutable).
+    expect(yield* sessions.get(child.id)).toMatchObject({ agent: "plan", model: { id: ref.modelID, providerID: ref.providerID } })
+
+    yield* prompt.prompt({
+      sessionID: child.id,
+      agent: "build",
+      model: other,
+      noReply: true,
+      parts: [{ type: "text", text: "a stale notice\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+
+    expect(yield* sessions.get(child.id)).toMatchObject({ agent: "plan", model: { id: ref.modelID } })
+  }),
+)
+
 it.instance("a one-turn delivery runs on its own profile, then a notice's tool chain and a plain delivery run on the session's", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(twoModelCfg)
