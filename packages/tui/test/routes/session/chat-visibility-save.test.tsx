@@ -32,7 +32,8 @@ async function fixture<T>(script: string, run: (directory: string) => Promise<T>
   await using tmp = await tmpdir()
   const command = path.join(tmp.path, "vibeterm-chat-visibility")
   await writeFile(command, `#!${process.execPath}
-const input = JSON.parse(await Bun.stdin.text())
+const bytes = await Bun.stdin.text()
+const input = JSON.parse(bytes)
 const reply = (data) => console.log(JSON.stringify({ version: 1, ...data }))
 if (input.version !== 1) process.exit(1)
 const requests = Bun.file(import.meta.dir + "/requests.json")
@@ -132,6 +133,48 @@ test("retry after a mismatched receipt uses the original write and draft despite
     await view.action("Retry Session save")()
     expect(view.state()?.outcome?.status).toBe("saved")
     expect(view.acknowledged).toEqual([{ thinking: null, "tools.only.safe": false }])
+  })
+})
+
+test.each([
+  ["a lost acknowledgement and a vanished scope", true],
+  ["unknown_outcome and an unavailable read", false],
+] as const)("recovers the original committed receipt after %s without replaying the write", async (_condition, scopeGone) => {
+  await fixture(`
+    const commits = Bun.file(import.meta.dir + "/commits.json")
+    const committed = await commits.exists() ? await commits.json() : []
+    if (input.op === "read") {
+      settings.scopes.session = { reason: "scope_unavailable" }
+      reply(${scopeGone} ? settings : { status: "unavailable", reason: "scope_unavailable" }); process.exit(0)
+    }
+    const receipt = committed.find((entry) => entry.requestId === input.requestId)
+    if (!receipt) {
+      await Bun.write(commits, JSON.stringify([...committed, { requestId: input.requestId, bytes }]))
+      if (${scopeGone}) process.exit(1)
+      reply({ status: "unavailable", reason: "unknown_outcome" }); process.exit(0)
+    }
+    if (receipt.bytes !== bytes || previous.length === 1) reply({ status: "unavailable", reason: "unknown_outcome" })
+    else if (previous.length === 2) reply({ status: "unavailable", reason: "scope_unavailable" })
+    else reply({ status: "saved", requestId: receipt.requestId })
+  `, async (directory) => {
+    const view = rig()
+    await view.action("Save to Session")()
+    expect(view.state()?.outcome?.status).toBe("uncertain")
+
+    const retry = view.action("Retry Session save")
+    view.setRead(await readChatVisibilitySettings(first))
+    view.setChanges({ thinking: "compact" })
+    await retry()
+    expect(view.state()?.outcome).toMatchObject({ status: "uncertain", reason: "unknown_outcome" })
+    expect(view.actions().map((action) => action.label)).toEqual(["Retry Session save"])
+    await view.action("Retry Session save")()
+    expect(view.state()?.outcome).toMatchObject({ status: "uncertain", reason: "scope_unavailable" })
+    expect(view.acknowledged).toHaveLength(0)
+    await view.action("Retry Session save")()
+
+    expect(view.state()?.outcome).toMatchObject({ status: "saved", scope: "session" })
+    expect(await Bun.file(path.join(directory, "commits.json")).json()).toHaveLength(1)
+    expect(await Bun.file(path.join(directory, "requests.json")).json()).toHaveLength(4)
   })
 })
 

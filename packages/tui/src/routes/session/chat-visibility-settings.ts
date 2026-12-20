@@ -146,12 +146,28 @@ type Transport =
     }
 
 function invoke(input: string): Promise<Transport> {
+  if (Buffer.byteLength(input) > 128 * 1024)
+    return Promise.resolve({ status: "not-started", reason: "invalid_request" })
   const override = process.env.VIBETERM_CHAT_VISIBILITY_COMMAND
   if (override !== undefined && (!path.isAbsolute(override) || override.includes("\0"))) {
     return Promise.resolve({ status: "not-started", reason: "invalid_command" })
   }
   return new Promise<Transport>((resolve) => {
-    const child = spawn(override ?? "vibeterm-chat-visibility", [], { stdio: ["pipe", "pipe", "ignore"], shell: false })
+    const env = Object.fromEntries(
+      (
+        "PATH HOME USERPROFILE SystemRoot TMPDIR TMP TEMP XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_RUNTIME_DIR " +
+        "OPENCODE_DB OPENCODE_TOOLS_DATA_DIR OPENCODE_PLUGINS_DATA_DIR VIBETERM_HOST_SHARED_DIR VIBETERM_SETTINGS " +
+        "VIBETERM_SHARED_SETTINGS VIBETERM_SYNCED_SETTINGS VIBETERM_FAILOVER_EPOCH VIBETERM_SYSTEMD VIBETERM_PROFILE_ID " +
+        "VIBETERM_OPENCODE_ENGINE VIBETERM_OPENCODE_V1_DATABASE"
+      )
+        .split(" ")
+        .map((key) => [key, process.env[key]]),
+    )
+    const child = spawn(override ?? "vibeterm-chat-visibility", [], {
+      env,
+      stdio: ["pipe", "pipe", "ignore"],
+      shell: false,
+    })
     const output: Buffer[] = []
     let bytes = 0
     let started = false
@@ -256,6 +272,6 @@ export async function saveChatVisibilitySettings(request: ChatVisibilitySave): P
     return { status: "conflict", fields: reply.fields }
   }
   if (reply.status === "unavailable" && typeof reply.reason === "string" && reply.reason)
-    return unavailable(reply.reason)
+    return reply.reason === "unknown_outcome" ? uncertain(reply.reason) : unavailable(reply.reason)
   return uncertain("invalid_response")
 }

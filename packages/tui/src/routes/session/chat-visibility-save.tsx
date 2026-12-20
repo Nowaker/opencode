@@ -76,7 +76,7 @@ export function createChatVisibilitySaveController(options: {
       case "conflict":
         return refresh(id, { status: "conflict", scope })
       case "unavailable":
-        // Failure to start a retry does not settle the first attempt.
+        // A refusal of the retry alone does not settle the first attempt.
         update(id, { outcome: retrying
           ? { status: "uncertain", attempt, reason: result.reason }
           : { status: "unavailable", scope, reason: result.reason } })
@@ -90,12 +90,26 @@ export function createChatVisibilitySaveController(options: {
   }
 
   function actions(): readonly Action[] {
-    const read = options.read()
     const current = state()
     const outcome = current?.outcome
     const id = options.sessionId()
     if (outcome?.status === "saving" || current?.refresh === "pending") return []
 
+    if (outcome?.status === "uncertain") {
+      const scope = outcome.attempt.request.scope
+      return [{
+        id: `chat-visibility-save-${scope}`,
+        label: `Retry ${labels[scope]} save`,
+        async run() {
+          // The stored receipt can be recovered even if this target is no longer writable.
+          if (options.sessionId() !== id || state() !== current) return
+          await send(outcome.attempt, true)
+        },
+      }]
+    }
+
+    const read = options.read()
+    if (read === undefined) return []
     const refreshAction: Action = {
       id: "chat-visibility-refresh",
       label: "Refresh settings",
@@ -104,20 +118,6 @@ export function createChatVisibilitySaveController(options: {
         await refresh(id, outcome)
       },
     }
-    if (outcome?.status === "uncertain") {
-      const scope = outcome.attempt.request.scope
-      if (read?.status !== "ok" || "reason" in read.scopes[scope]) return [refreshAction]
-      return [{
-        id: `chat-visibility-save-${scope}`,
-        label: `Retry ${labels[scope]} save`,
-        async run() {
-          const latest = options.read()
-          if (options.sessionId() !== id || state() !== current || latest?.status !== "ok" || "reason" in latest.scopes[scope]) return
-          await send(outcome.attempt, true)
-        },
-      }]
-    }
-    if (read === undefined) return []
     if (read.status === "unavailable" || current?.refresh === "failed" ||
         (outcome?.status === "unavailable" && current?.refresh !== "ok")) return [refreshAction]
 
@@ -188,8 +188,8 @@ export function ChatVisibilitySaveControls(props: { readonly controller: ReturnT
         : props.controller.dirty() ? "Newer view changes are not saved." : missing.slice(0, 2).join("; ")]
       case "conflict": return [`${labels[outcome.scope]} changed. Your edits are kept.`, current?.refresh === "pending" ? "Refreshing settings…"
         : current?.refresh === "failed" ? "Refresh settings before saving again." : "Review your edits, then save again."]
-      case "uncertain": return [`${labels[outcome.attempt.request.scope]} save not confirmed.`, current?.refresh === "pending" ? "Refreshing settings…"
-        : reasonText(outcome.reason)]
+      case "uncertain": return [`${labels[outcome.attempt.request.scope]} save not confirmed.`,
+        outcome.reason === "unknown_outcome" ? "Retry to check the original request." : reasonText(outcome.reason)]
       case "unavailable":
         if (current?.refresh !== "ok") return [`${labels[outcome.scope]} was not saved.`, current?.refresh === "pending" ? "Refreshing settings…"
           : reasonText(outcome.reason)]

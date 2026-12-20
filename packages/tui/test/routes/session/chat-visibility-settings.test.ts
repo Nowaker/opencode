@@ -74,6 +74,30 @@ test("a relative override does not fall back to a working PATH capability", asyn
   })
 })
 
+test("an absolute override with shell metacharacters runs literally with only bridge environment", async () => {
+  const script = `
+if (process.env.VIBETERM_SETTINGS !== "/fixture/settings.yaml" || !process.env.PATH ||
+    "CHAT_VISIBILITY_FIXTURE_SECRET" in process.env || "VIBETERM_CHAT_VISIBILITY_COMMAND" in process.env) process.exit(3);
+${readScript}`
+  await fixture(undefined, async (directory) => {
+    const command = path.join(directory, "bridge ; literal")
+    await writeFile(command, `#!${process.execPath}\n${script}\n`, { mode: 0o700 })
+    const settings = process.env.VIBETERM_SETTINGS
+    const secret = process.env.CHAT_VISIBILITY_FIXTURE_SECRET
+    try {
+      process.env.VIBETERM_CHAT_VISIBILITY_COMMAND = command
+      process.env.VIBETERM_SETTINGS = "/fixture/settings.yaml"
+      process.env.CHAT_VISIBILITY_FIXTURE_SECRET = "synthetic"
+      expect(await readChatVisibilitySettings(sessionId)).toMatchObject({ status: "ok" })
+    } finally {
+      if (settings === undefined) delete process.env.VIBETERM_SETTINGS
+      else process.env.VIBETERM_SETTINGS = settings
+      if (secret === undefined) delete process.env.CHAT_VISIBILITY_FIXTURE_SECRET
+      else process.env.CHAT_VISIBILITY_FIXTURE_SECRET = secret
+    }
+  })
+})
+
 test("v1 PATH read preserves effective sources, tombstones and unavailable scope reasons", async () => {
   await fixture(readScript, async () => {
     delete process.env.VIBETERM_CHAT_VISIBILITY_COMMAND
@@ -137,6 +161,11 @@ test.each([
   ["malformed JSON", `console.log('{');`, "invalid_response"],
   ["oversized stdout", `console.log('x'.repeat(2 * 1024 * 1024));`, "output_limit"],
   ["hung peer", `setInterval(() => {}, 1000);`, "timeout"],
+  [
+    "unknown durable outcome",
+    `console.log('{"version":1,"status":"unavailable","reason":"unknown_outcome"}');`,
+    "unknown_outcome",
+  ],
 ])("a save with %s remains uncertain and retains the retry ID", async (_name, script, reason) => {
   await fixture(`${saveScript} ${script}`, async () => {
     expect(await saveChatVisibilitySettings(request)).toEqual({ status: "uncertain", reason, requestId: "save-1" })
