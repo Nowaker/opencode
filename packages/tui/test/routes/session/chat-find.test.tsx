@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { ENTER, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
-import { json } from "../../fixture/tui-sdk"
+import { directory, json } from "../../fixture/tui-sdk"
 
 setDefaultTimeout(60_000)
 
@@ -139,5 +139,80 @@ test("an older page never searches the raw text of a receipt that renders as a n
     await rig.click("Older", scope)
 
     await rig.until("the older page to finish without exposing receipt text", () => findStatus(rig).includes("No matches"))
+  })
+})
+
+function completedTool(messageID: string, tool: string, input: Record<string, string>) {
+  return {
+    id: `prt_${messageID}_${tool}`, sessionID, messageID, type: "tool" as const, callID: `call_${tool}`, tool,
+    state: {
+      status: "completed" as const, title: tool, input, output: "raw-withheld-payload", metadata: {},
+      time: { start: 1_700_000_000_005, end: 1_700_000_000_006 },
+    },
+  }
+}
+
+test("Find highlights loaded WebFetch URLs, WebSearch queries, and displayed Read paths", async () => {
+  const url = "https://fixture.invalid/loaded-token"
+  const query = "orbital ceramics"
+  const file = "notes/fixture-ledger.txt"
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    for (const part of [
+      completedTool("msg_0004", "webfetch", { url }),
+      completedTool("msg_0004", "websearch", { query }),
+      completedTool("msg_0004", "read", { filePath: `${directory}/${file}` }),
+    ]) {
+      rig.emit({ id: `evt_${part.id}`, type: "message.part.updated", properties: { sessionID, time: part.state.time.end, part } })
+    }
+    await rig.until("all three completed calls to render", () => [url, query, file].every((text) => rig.frame().includes(text)))
+
+    await openFind(rig)
+    for (const { text, row } of [
+      { text: url, row: `WebFetch ${url}` },
+      { text: query, row: `"${query}"` },
+      { text: file, row: `Read ${file}` },
+    ]) {
+      await rig.press(text)
+      await rig.until(`the passive highlight for ${text}`, () =>
+        findStatus(rig).includes("1 match") && rig.hasBackground(text, row, rig.theme().secondary),
+      )
+      await rig.press(ENTER)
+      await rig.until(`the active highlight for ${text}`, () =>
+        findStatus(rig).includes("1 of 1") && rig.hasBackground(text, row, rig.theme().primary),
+      )
+      await rig.press("\x7f".repeat(text.length))
+    }
+
+    await rig.press("raw-withheld-payload")
+    await rig.until("raw tool output not to match", () => findStatus(rig).includes("No matches"))
+  })
+})
+
+test("Find pages in an older WebFetch URL and highlights it in the preview", async () => {
+  const url = "https://fixture.invalid/older-token"
+  await withApp({
+    width: 120,
+    config: { transcript: { max_messages: 2 } },
+    history: (request, messages) => json(
+      request.searchParams.has("before")
+        ? messages.slice(0, 2).map((message) => message.info.id === "msg_0002"
+          ? { ...message, parts: [...message.parts, completedTool(message.info.id, "webfetch", { url })] }
+          : message)
+        : request.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-2),
+      { headers: { "x-total-count": String(messages.length) } },
+    ),
+  }, async (rig) => {
+    await rig.until("recent chat to render", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
+    await openFind(rig)
+    await rig.press(url)
+    await rig.until("the older URL to be outside initial coverage", () => findStatus(rig).includes("partial chat"))
+    await rig.click("Older", scope)
+    await rig.until("Find to discover the older URL without opening it", () => findStatus(rig).includes("1 match"))
+    expect(rig.frame()).not.toContain(`WebFetch ${url}`)
+    await rig.press(ENTER)
+    await rig.until("the older preview to paint the active URL", () =>
+      rig.frame().includes("Older chat · Esc") && rig.hasBackground(url, `WebFetch ${url}`, rig.theme().primary),
+    )
   })
 })

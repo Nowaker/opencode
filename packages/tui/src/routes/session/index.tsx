@@ -63,7 +63,6 @@ import type {
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import { messageMachine } from "../../util/message-machine"
-import { webSearchProviderLabel } from "../../util/tool-display"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
@@ -163,7 +162,7 @@ import { resetSidebarOrder, sidebarOrderChanged } from "../../plugin/slots"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
 import { getRevertDiffFiles } from "../../util/revert-diff"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useOpencodeKeymap } from "../../keymap"
-import { usePathFormatter } from "../../context/path-format"
+import { formatPath, usePathFormatter } from "../../context/path-format"
 import { LocationProvider } from "../../context/location"
 import { TuiLayout } from "../../layout"
 import { cellText, idUnder, markOwnIds } from "../../ui/id-click"
@@ -197,6 +196,7 @@ import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
 import { userBodySource } from "./find-projection"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
+import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
 import type { ThinkingMode } from "./transcript-visibility"
 import { usePromptAdmission } from "../../prompt/admission"
@@ -1828,10 +1828,13 @@ export function Session(props: {
   const subtleSyntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
   const findPreparation = createMemo(() => ({ renderer, syntax: syntax(), subtleSyntax: subtleSyntax(), conceal: conceal(), format: tuiConfig.datetime_format }))
   const findTool = (part: ToolPart): ToolBodySource[] => {
+    if (part.state.status === "pending" && part.state.metadata?.deferred) return []
+    const summary = toolCallText(part, (path) => formatPath(path, location()?.directory || paths.cwd, paths.home))
+    const title: ToolBodySource[] = summary ? [{ key: `${part.id}:summary`, kind: "tool-input", ordinal: 0, leaf: -1, text: summary }] : []
     const display = toolDisplay(part.tool)
-    if (display === "bash") return toolBodySources(part, { kind: "shell", output: true })
-    if (display === "write") return toolBodySources(part, { kind: "write" })
-    if (display === "read" || display === "grep") return toolBodySources(part, { kind: display, output: tuiConfig.syntax?.file_output === true || !filter().tool_outputs.shown })
+    if (display === "bash") return [...title, ...toolBodySources(part, { kind: "shell", output: true })]
+    if (display === "write") return [...title, ...toolBodySources(part, { kind: "write" })]
+    if (display === "read" || display === "grep") return [...title, ...toolBodySources(part, { kind: display, output: tuiConfig.syntax?.file_output === true || !filter().tool_outputs.shown })]
     if (display === "question" && part.state.status === "completed" && !part.state.time.compacted) {
       return [
         ...parseQuestions(part.state.input.questions).map((row, leaf) => ({ key: `${part.id}:input.${leaf}`, kind: "tool-input", ordinal: 0, leaf, text: row.question }) as const),
@@ -1846,7 +1849,7 @@ export function Session(props: {
     if (display === "task" && part.state.status !== "pending" && stringValue(part.state.input.description)) {
       return [{ key: `${part.id}:input`, kind: "tool-input", ordinal: 0, text: String(part.state.input.description) }]
     }
-    if (display !== "generic") return []
+    if (display !== "generic") return title
     const setting = TuiConfig.toolInputSetting(tuiConfig.tool_input, part.tool, "generic")
     const yaml = setting !== undefined || tuiConfig.syntax?.tool_input === true && !fitsInline(part.state.input ?? {})
     const reach = genericFindReach(part, showGenericToolOutput(part.tool), tuiConfig.syntax?.tool_input === true, filter().tool_outputs.shown)
@@ -1873,7 +1876,7 @@ export function Session(props: {
         }
       },
       project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
-        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool }, budget),
+        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
     },
     onJump: () => { scrollReturn = undefined },
   })
@@ -1882,6 +1885,7 @@ export function Session(props: {
     messages: bodyMessages,
     localizeUser: findUserTimes,
     tool: findTool,
+    hasUnindexedToolText,
     preparation: findPreparation,
     register: find.registerProjected,
     projectionCoverage: setFindCoverage,
@@ -3000,6 +3004,20 @@ function toolFindRef(part: ToolPart, output: boolean, eligible?: () => boolean) 
   return findTextRef(part.messageID, output ? toolOutputRowID(part.id) : part.id, `${part.id}:${output ? "output" : "input"}`, ordinal, eligible)
 }
 
+function useToolCallSummary(part: ToolPart) {
+  const path = usePathFormatter()
+  const scope = useContext(toolCallScope)
+  const ctx = use()
+  const text = () => toolCallText(part, path.format) ?? ""
+  const ref = (target: TextRenderable) => ctx.find.bindPreview(target, {
+    id: findBodyKey(part.messageID, { key: `${part.id}:summary` }, "root"),
+    messageID: part.messageID,
+    anchorID: part.id,
+    ordinal: findBodyOrdinal(scope?.findOrdinal() ?? 0, 0, -1),
+  }, () => findAffixedDisplay(target, text(), "") ?? findAffixedDisplay(target, text(), "⋯ "))
+  return { text, ref }
+}
+
 function toolFindPreview(part: ToolPart, display: () => FindDisplay | undefined) {
   const ctx = use()
   const scope = useContext(toolCallScope)
@@ -3175,6 +3193,26 @@ function genericFindReach(part: ToolPart, toggle: boolean, toolInput: boolean, o
   if (part.state.status !== "completed" || part.state.time.compacted || !part.state.output.trim()) return false
   if (!outputsShown) return true
   return toolOutputReach({ output: true, toggle, toolInput, expanded: true }).shown
+}
+
+function hasUnindexedToolText(part: ToolPart) {
+  const state = part.state
+  if (state.status === "pending") return state.metadata?.deferred === true
+  const display = toolDisplay(part.tool)
+  const metadata = state.metadata
+  if (display !== "generic" && state.status === "error" && state.error &&
+      !["QuestionRejectedError", "rejected permission", "specified a rule", "user dismissed"].some((label) => state.error.includes(label))) return true
+  if (display === "execute") return executeCalls(metadata?.toolCalls).length > 0 ||
+    (state.status === "completed" && metadata?.error === true && !!state.output.trim())
+  if (display === "apply_patch") return parseApplyPatchFiles(metadata?.files).length > 0
+  if (display === "read" && state.status === "completed" && !state.time.compacted)
+    return Array.isArray(metadata?.loaded) && metadata.loaded.some((item) => typeof item === "string")
+  if (display === "write" || display === "edit") {
+    const diagnostics = recordValue(metadata?.diagnostics)
+    return Object.keys(diagnostics ?? {}).some((file) => parseDiagnostics(diagnostics, file).length > 0)
+  }
+  if (display === "task") return state.status === "running" || state.status === "completed" && metadata?.background === true
+  return false
 }
 
 function GenericTool(props: ToolProps) {
@@ -3776,7 +3814,7 @@ export function InlineToolRow(props: {
     >
       <Switch>
         <Match when={props.spinner}>
-          <Spinner color={props.color} children={props.children} />
+          <Spinner color={props.color} children={props.children} textRef={props.findRef} />
           <Show when={props.timestamp}>
             <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
               <text ref={markOwnIds} fg={props.timestampColor}>
@@ -3840,6 +3878,7 @@ export function InlineToolRow(props: {
 
 function BlockTool(props: {
   title?: string
+  titleRef?: (target: TextRenderable) => void
   children?: JSX.Element
   hint?: string
   onClick?: () => void
@@ -3884,7 +3923,7 @@ function BlockTool(props: {
           <Show
             when={props.spinner}
             fallback={
-              <text paddingLeft={3} fg={theme.textMuted}>
+              <text paddingLeft={3} fg={theme.textMuted} ref={props.titleRef}>
                 {title()}
               </text>
             }
@@ -3916,7 +3955,7 @@ function BlockTool(props: {
 
 function Shell(props: ToolProps) {
   const { theme } = useTheme()
-  const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
   const ctx = use()
   const call = useContext(toolCallScope)
   const isRunning = createMemo(() => props.part.state.status === "running")
@@ -3966,20 +4005,6 @@ function Shell(props: ToolProps) {
     ctx.tui.syntax?.file_output === true && !isRunning() ? bashOutputModel(command(), output()) : undefined,
   )
 
-  const workdirDisplay = createMemo(() => {
-    const workdir = stringValue(props.input.workdir)
-    if (!workdir || workdir === ".") return undefined
-    const formatted = pathFormatter.format(workdir)
-    if (formatted === ".") return undefined
-    return formatted
-  })
-
-  const title = createMemo(() => {
-    const wd = workdirDisplay()
-    if (!wd) return
-    return `# Running in ${wd}`
-  })
-
   return (
     <>
       <ToolCallDisclosure part={props.part}>
@@ -3992,7 +4017,8 @@ function Shell(props: ToolProps) {
           }
         >
           <BlockTool
-            title={title()}
+            title={summary.text()}
+            titleRef={summary.ref}
             part={props.part}
             action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
             hint={expandHint(commandOverflow(), commandExpanded())}
@@ -4003,11 +4029,11 @@ function Shell(props: ToolProps) {
                 when={ctx.tui.syntax?.bash !== false}
                 fallback={
                   <Show when={isRunning()} fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}>
-                    <Spinner color={theme.text}>{command()}</Spinner>
+                    <Spinner color={theme.text} textRef={inlineRef}>{command()}</Spinner>
                   </Show>
                 }
               >
-                <ShellCommand command={command()} running={isRunning()} findRef={shellRef} />
+                <ShellCommand command={command()} running={isRunning()} findRef={shellRef} runningRef={inlineRef} />
               </Show>
             </ClippedRows>
           </BlockTool>
@@ -4034,7 +4060,7 @@ function Shell(props: ToolProps) {
 // exactly as before, with each token a colored span. It draws plain at once and takes its colors
 // when the parser worker answers, which the shared cache makes immediate for a command already
 // seen. Colors come from toolSyntax, which never uses red: in the transcript red means failure.
-export function ShellCommand(props: { command: string; running: boolean; findRef?: (target: TextRenderable) => void }) {
+export function ShellCommand(props: { command: string; running: boolean; findRef?: (target: TextRenderable) => void; runningRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const ctx = use()
   const [highlighted, setHighlighted] = createSignal<{ command: string; highlights: SimpleHighlight[] }>()
@@ -4052,7 +4078,7 @@ export function ShellCommand(props: { command: string; running: boolean; findRef
   const spans = children(() => <CommandSpans segments={segments()} />)
   return (
     <Show when={props.running} fallback={<text fg={theme.text} ref={props.findRef}>$ {spans()}</text>}>
-      <Spinner color={theme.text}>{spans()}</Spinner>
+      <Spinner color={theme.text} textRef={props.runningRef}>{spans()}</Spinner>
     </Show>
   )
 }
@@ -4087,7 +4113,7 @@ function Write(props: ToolProps) {
   const scope = useContext(toolCallScope)
   const findInput = () => ctx.find.revealed() === props.part.id
   const codeRef = findRichRef(props.part.messageID, props.part.id, `${props.part.id}:input`, findBodyOrdinal(scope?.findOrdinal() ?? 0), undefined, () => !(props.part.state.status === "completed" && props.part.state.time.compacted))
-  const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
   const code = createMemo(() => {
     return stringValue(props.input.content) ?? ""
   })
@@ -4107,7 +4133,8 @@ function Write(props: ToolProps) {
         <Switch>
           <Match when={written() || writing()}>
             <BlockTool
-              title={(written() ? "# Wrote " : "# Writing ") + pathFormatter.format(stringValue(props.input.filePath))}
+              title={summary.text()}
+              titleRef={summary.ref}
               part={props.part}
               hint={collapse.hint()}
               onClick={collapse.onClick()}
@@ -4127,8 +4154,8 @@ function Write(props: ToolProps) {
             </BlockTool>
           </Match>
           <Match when={true}>
-            <InlineTool icon="←" pending="Preparing write…" complete={stringValue(props.input.filePath)} part={props.part}>
-              Write {pathFormatter.format(stringValue(props.input.filePath))}
+            <InlineTool icon="←" pending="Preparing write…" complete={stringValue(props.input.filePath)} part={props.part} findRef={summary.ref}>
+              {summary.text()}
             </InlineTool>
           </Match>
         </Switch>
@@ -4156,13 +4183,12 @@ function ToolResultLine(props: { readonly children: JSX.Element }) {
 }
 
 function Glob(props: ToolProps) {
-  const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
   return (
     <>
       <ToolCallDisclosure part={props.part}>
-        <InlineTool icon="✱" pending="Finding files…" complete={stringValue(props.input.pattern)} part={props.part}>
-          Glob "{stringValue(props.input.pattern)}"
-          <Show when={stringValue(props.input.path)}> in {pathFormatter.format(stringValue(props.input.path))}</Show>
+        <InlineTool icon="✱" pending="Finding files…" complete={stringValue(props.input.pattern)} part={props.part} findRef={summary.ref}>
+          {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={numberValue(props.metadata.count)}>
@@ -4181,6 +4207,7 @@ function Glob(props: ToolProps) {
 function Read(props: ToolProps) {
   const ctx = use()
   const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
   const isRunning = createMemo(() => props.part.state.status === "running")
   const found = useFoundOutput(props)
   const outputRef = toolFindRef(props.part, true)
@@ -4197,8 +4224,6 @@ function Read(props: ToolProps) {
     if (!value || !Array.isArray(value)) return []
     return value.filter((p): p is string => typeof p === "string")
   })
-  const title = () =>
-    `Read ${pathFormatter.format(stringValue(props.input.filePath))} ${input(props.input, ["filePath"])}`
   const preview = () => found.outputShown() && display()
   return (
     <>
@@ -4210,8 +4235,9 @@ function Read(props: ToolProps) {
           spinner={isRunning()}
           part={props.part}
           onClick={found.toggle()}
+          findRef={summary.ref}
         >
-          {title()}
+          {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={loaded().length > 0 || preview()}>
@@ -4232,7 +4258,7 @@ function Read(props: ToolProps) {
 
 function Grep(props: ToolProps) {
   const ctx = use()
-  const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
   const found = useFoundOutput(props)
   const outputRef = toolFindRef(props.part, true)
   const matches = () => numberValue(props.metadata.matches)
@@ -4250,9 +4276,9 @@ function Grep(props: ToolProps) {
           complete={stringValue(props.input.pattern)}
           part={props.part}
           onClick={found.toggle()}
+          findRef={summary.ref}
         >
-          Grep "{stringValue(props.input.pattern)}"
-          <Show when={stringValue(props.input.path)}> in {pathFormatter.format(stringValue(props.input.path))}</Show>
+          {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={matches() || found.outputShown()}>
@@ -4324,19 +4350,21 @@ function useFoundOutput(props: ToolProps) {
 }
 
 function WebFetch(props: ToolProps) {
+  const summary = useToolCallSummary(props.part)
   return (
-    <InlineTool icon="%" pending="Fetching from the web…" complete={stringValue(props.input.url)} part={props.part}>
-      WebFetch {stringValue(props.input.url)}
+    <InlineTool icon="%" pending="Fetching from the web…" complete={stringValue(props.input.url)} part={props.part} findRef={summary.ref}>
+      {summary.text()}
     </InlineTool>
   )
 }
 
 function WebSearch(props: ToolProps) {
+  const summary = useToolCallSummary(props.part)
   return (
     <>
       <ToolCallDisclosure part={props.part}>
-        <InlineTool icon="◈" pending="Searching web…" complete={stringValue(props.input.query)} part={props.part}>
-          {webSearchProviderLabel(props.metadata.provider)} "{stringValue(props.input.query)}"
+        <InlineTool icon="◈" pending="Searching web…" complete={stringValue(props.input.query)} part={props.part} findRef={summary.ref}>
+          {summary.text()}
         </InlineTool>
       </ToolCallDisclosure>
       <Show when={numberValue(props.metadata.numResults)}>
@@ -4649,7 +4677,7 @@ function Execute(props: ToolProps) {
 function Edit(props: ToolProps) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const pathFormatter = usePathFormatter()
+  const summary = useToolCallSummary(props.part)
 
   const view = createMemo(() => {
     const diffStyle = ctx.tui.diff_style
@@ -4674,13 +4702,14 @@ function Edit(props: ToolProps) {
         <Show
           when={stringValue(props.metadata.diff) !== undefined}
           fallback={
-            <InlineTool icon="←" pending="Preparing edit…" complete={stringValue(props.input.filePath)} part={props.part}>
-              Edit {pathFormatter.format(stringValue(props.input.filePath))} {input({ replaceAll: props.input.replaceAll })}
+            <InlineTool icon="←" pending="Preparing edit…" complete={stringValue(props.input.filePath)} part={props.part} findRef={summary.ref}>
+              {summary.text()}
             </InlineTool>
           }
         >
           <BlockTool
-            title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath))}
+            title={summary.text()}
+            titleRef={summary.ref}
             part={props.part}
             onClick={
               props.part.state.status !== "completed" || ctx.filter().tool_outputs.shown ? collapse.onClick() : undefined
@@ -4890,9 +4919,10 @@ function QuestionAnswers(props: { readonly answers: readonly (readonly string[])
 }
 
 function Skill(props: ToolProps) {
+  const summary = useToolCallSummary(props.part)
   return (
-    <InlineTool icon="→" pending="Loading skill…" complete={stringValue(props.input.name)} part={props.part}>
-      Skill "{stringValue(props.input.name)}"
+    <InlineTool icon="→" pending="Loading skill…" complete={stringValue(props.input.name)} part={props.part} findRef={summary.ref}>
+      {summary.text()}
     </InlineTool>
   )
 }

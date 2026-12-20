@@ -12,7 +12,7 @@ export function usePathFormatter() {
   }
 }
 
-function formatPath(input: string | undefined, base: string, home: string) {
+export function formatPath(input: string | undefined, base: string, home: string) {
   if (typeof input !== "string" || !input) return ""
 
   const absolute = path.isAbsolute(input) ? input : path.resolve(base, input)

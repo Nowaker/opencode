@@ -395,6 +395,13 @@ function createRig(input: {
       )
     },
     messageIDs: () => input.api.state.session.messages(sessionID).map((item) => item.id),
+    hasBackground(text: string, row: string, color: Parameters<typeof rgb>[0]) {
+      const expected = rgb(color).join(",")
+      return input.setup.captureSpans().lines.some((line) =>
+        line.spans.map((span) => span.text).join("").includes(row) &&
+        line.spans.some((span) => span.text.includes(text) && rgb(span.bg).join(",") === expected),
+      )
+    },
     /** The drawn foreground of the first span holding `text` on the line that also holds `row`, as 0-255 RGB. */
     fg(text: string, row = text) {
       const line = input.setup
