@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { ENTER, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import { json } from "../../fixture/tui-sdk"
 
 setDefaultTimeout(60_000)
@@ -93,5 +93,51 @@ test("Find reads the gap without loading it into the transcript, then previews t
     await rig.press("\x1b")
     await rig.until("Find to return to the recent chat", () => rig.frame().includes("second answer") && !rig.frame().includes(scope))
     expect(rig.messageIDs()).toEqual(recent)
+  })
+})
+
+test("Find never searches tool output that the transcript settings make unavailable", async () => {
+  await withApp({ width: 120, config: { syntax: { tool_input: false } } }, async (rig) => {
+    await rig.ready("second answer")
+    rig.emit({
+      id: "evt_find_hidden_result", type: "message.part.updated",
+      properties: { sessionID, time: 1_700_000_000_005, part: {
+        id: "prt_unavailable_tool", sessionID, messageID: "msg_0004", type: "tool", callID: "call_unavailable_tool",
+        tool: "fixture_lookup", state: { status: "completed", title: "Fixture lookup", input: { key: "displayed-argument" },
+          output: "unavailable-result-only", metadata: {}, time: { start: 1_700_000_000_005, end: 1_700_000_000_006 } },
+      } },
+    })
+    await rig.until("the generic call without its output", () => rig.frame().includes("displayed-argument"))
+    await openFind(rig)
+    await rig.press("unavailable-result-only")
+    await rig.until("the withheld output not to match", () => findStatus(rig).includes("No matches"))
+    expect(rig.frame().split("\n").filter((line) => line.includes("unavailable-result-only"))).toHaveLength(1)
+  })
+})
+
+test("an older page never searches the raw text of a receipt that renders as a next-turn notice", async () => {
+  await withApp({
+    width: 120,
+    config: { transcript: { max_messages: 1 } },
+    history: (url, messages) => json(
+      url.searchParams.has("before") ? messages.slice(0, -1)
+        : url.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-1),
+      { headers: { "x-total-count": String(messages.length) } },
+    ),
+    nextTurn: {
+      read: async () => undefined,
+      write: async () => ({ sessionID, ownerEpoch: "fixture", revision: "1" }),
+      subscribe: () => () => {},
+      applied: (message) => message.messageID === "msg_0003" ? { agent: "build" } : undefined,
+    },
+  }, async (rig) => {
+    await rig.until("the recent answer and composer", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
+    await openFind(rig)
+    await rig.press("second question")
+    await rig.until("the receipt's page not yet searched", () => findStatus(rig).includes("partial chat"))
+
+    await rig.click("Older", scope)
+
+    await rig.until("the older page to finish without exposing receipt text", () => findStatus(rig).includes("No matches"))
   })
 })

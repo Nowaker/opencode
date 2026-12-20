@@ -1809,10 +1809,12 @@ export function Session(props: {
 
   const [findCoverage, setFindCoverage] = createSignal<"empty" | "working" | "complete" | "partial">("empty")
   let olderScroll: ScrollBoxRenderable | undefined
+  const findReceipt = (info: { id: string; role: string }, parts: readonly Part[]) =>
+    info.role === "user" && sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: info.id, parts })
   const bodyMessages = createMemo(() => messagesBeforeRevert().flatMap((info) => {
     if (submitting().pending.has(info.id)) return []
     const parts = sync.data.part[info.id] ?? []
-    if (info.role === "user" && sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: info.id, parts })) return []
+    if (findReceipt(info, parts)) return []
     return [{ info, parts }]
   }))
   const findOrder = createMemo(() => {
@@ -1847,7 +1849,8 @@ export function Session(props: {
     if (display !== "generic") return []
     const setting = TuiConfig.toolInputSetting(tuiConfig.tool_input, part.tool, "generic")
     const yaml = setting !== undefined || tuiConfig.syntax?.tool_input === true && !fitsInline(part.state.input ?? {})
-    return toolBodySources(part, { kind: "generic", input: yaml ? "yaml" : "inline", error: yaml ? "block" : "inline", output: true, syntax: tuiConfig.syntax?.tool_output })
+    const reach = genericFindReach(part, showGenericToolOutput(part.tool), tuiConfig.syntax?.tool_input === true, filter().tool_outputs.shown)
+    return toolBodySources(part, { kind: "generic", input: yaml ? "yaml" : "inline", error: yaml ? "block" : "inline", output: reach, syntax: tuiConfig.syntax?.tool_output })
   }
   const find = useSessionFind({
     sessionID: () => route.sessionID,
@@ -1869,7 +1872,8 @@ export function Session(props: {
           hidden: gap.count,
         }
       },
-      project: (record, budget) => projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool }, budget),
+      project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
+        : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool }, budget),
     },
     onJump: () => { scrollReturn = undefined },
   })
@@ -2181,7 +2185,7 @@ export function Session(props: {
                   <scrollbox ref={(node) => (olderScroll = node)} flexGrow={1} minHeight={0} stickyScroll={false}>
                     <text fg={theme.textMuted}>Older chat · Esc returns to recent chat</text>
                     <For each={view().records}>{(record) =>
-                      record.info.role === "assistant"
+                      findReceipt(record.info, record.parts) ? undefined : record.info.role === "assistant"
                         ? <AssistantMessage message={record.info} parts={[...record.parts]} busy={false} last={false} />
                         : <UserMessage message={record.info} parts={[...record.parts]} index={0} onMouseUp={textClick.onMouseUp} />
                     }</For>
@@ -3167,6 +3171,12 @@ function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children:
   )
 }
 
+function genericFindReach(part: ToolPart, toggle: boolean, toolInput: boolean, outputsShown: boolean) {
+  if (part.state.status !== "completed" || part.state.time.compacted || !part.state.output.trim()) return false
+  if (!outputsShown) return true
+  return toolOutputReach({ output: true, toggle, toolInput, expanded: true }).shown
+}
+
 function GenericTool(props: ToolProps) {
   const { theme } = useTheme()
   const ctx = use()
@@ -3176,7 +3186,8 @@ function GenericTool(props: ToolProps) {
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
-  const findOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const findOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id) &&
+    genericFindReach(props.part, ctx.showGenericToolOutput(props.tool), ctx.tui.syntax?.tool_input === true, ctx.filter().tool_outputs.shown)
   const findInput = () => ctx.find.revealed() === props.part.id
   const outputRef = toolFindRef(props.part, true, () => limited() === output() || !!yamlOutput() && (!yamlOutput()?.overflow || outputExpanded() || findOutput()))
   const inputRef = toolFindRef(props.part, false, () => !inputBlock()?.overflow || inputExpanded() || findInput())
