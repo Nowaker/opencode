@@ -7,6 +7,7 @@ import { useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
+import { advancedGlyph } from "./prompt/advanced-control"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
 import {
   advancedRows,
@@ -40,6 +41,11 @@ type Props = {
 const rowKey = (row: AdvancedRow) =>
   row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
 
+const rowTitle = (row: AdvancedRow) => {
+  const glyph = advancedGlyph(rowKey(row))
+  return glyph ? `${row.title} ${glyph}` : row.title
+}
+
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
 // option's choices and comes back here; a read-only row shows what it is made of.
 export function DialogAdvancedOptions(props: Props) {
@@ -61,7 +67,7 @@ export function DialogAdvancedOptions(props: Props) {
   // A value never pushes its label off the row: it gets what the longest label leaves of the dialog, less the
   // dialog's and the row's padding.
   const valueRoom = createMemo(() => {
-    const labels = Math.max(...rows().map((row) => row.title.length))
+    const labels = Math.max(...rows().map((row) => Bun.stringWidth(rowTitle(row))))
     return Math.max(8, Math.min(88, dimensions().width - 2) - 4 - 6 - 3 - labels - 2)
   })
   const reopen = (cursor: string) => dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} />)
@@ -140,7 +146,7 @@ export function DialogAdvancedOptions(props: Props) {
       title="Advanced options"
       initialCursor={props.cursor}
       options={rows().map((row) => ({
-        title: row.title,
+        title: rowTitle(row),
         value: rowKey(row),
         category: row.kind === "prompt" ? "This prompt" : props.session ? "This session" : "New session",
         footer: footer(row),
