@@ -73,4 +73,4 @@ See the [landing session record](../sessions/2026-12-19-next-turn-landing.md).
 - `isVibetermNotice` keys on Vibeterm's `notifyDeliver` stamping `metadata.source` and `metadata.kind`; a delivery a person or another session sent must never carry that pair, or it would stop taking the override.
 - Portal does not render the row yet; Vibeterm serves it behind `?nextTurn=1`.
 - `test/server/httpapi-next-turn.test.ts` starts a real worker: run it alone, never in one `bun test` with fixture-based session tests, and expect it to need more than its 25 s on a loaded host (it passed with `--timeout 120000` on m4max and timed out 3 of 3 at 25 s on hania-arch at load 55-70).
-- In the default agent set `plan` takes the theme's warning color, so the modal row's agent and its warning-colored `· until used` look alike; noted by the TUI owner, unchanged.
+- The modal row never uses the warning color, because an agent's own color can be the warning color (`plan` gets it in the default agent set): the agent keeps its color, and the model and `· until used` stay in the row's muted text. `test/routes/session/next-turn.test.tsx` checks both colors against the theme.

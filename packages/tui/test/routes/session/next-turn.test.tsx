@@ -157,9 +157,10 @@ test("Clear drops the override through the owner and the waiting item goes", asy
     await rig.until("the waiting item", () => rig.frame().includes("waiting for the next turn"))
     await rig.press(CTRL_O)
     await rig.until("the Next turn row", () => lines(rig.frame()).some((line) => line.includes("Next turn") && line.includes("until used")))
-    // The row leads with the agent in its color; the rest of the value is in the warning color of a changed row.
+    // The row leads with the agent in its color; the status words are muted, never the warning color an agent can have.
+    expect(rgb(rig.theme().textMuted)).not.toEqual(rgb(rig.theme().warning))
     expect(rig.fg("Plan", "until used")).toEqual(planColor(rig))
-    expect(rig.fg("until used")).toEqual(rgb(rig.theme().warning))
+    expect(rig.fg("until used")).toEqual(rgb(rig.theme().textMuted))
     await rig.click("Next turn", "until used")
     await rig.until("Clear", () => rig.frame().includes("Use the session's choice"))
     await rig.click("Clear")

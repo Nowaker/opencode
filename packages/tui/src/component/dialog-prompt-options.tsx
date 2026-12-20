@@ -119,12 +119,14 @@ export function DialogAdvancedOptions(props: Props) {
     ))
   }
 
-  // A changed value shows in the warning color; the next-turn override leads with its agent, in that agent's color.
+  // A changed value shows in the warning color, except the next-turn override: an agent's own color can be the warning
+  // color, so there the agent keeps its color and the model and status words ("· until used") stay in muted text.
   function footer(row: AdvancedRow) {
     const text = Locale.truncate(row.footer, valueRoom())
-    if (row.kind === "nextTurn" && row.agent && text.startsWith(row.agent.title)) {
+    if (row.kind === "nextTurn") {
+      if (!row.agent || !text.startsWith(row.agent.title)) return text
       return (
-        <span style={{ fg: theme.warning }}>
+        <span>
           <span style={{ fg: local.agent.color(row.agent.name) }}>{row.agent.title}</span>
           {text.slice(row.agent.title.length)}
         </span>
