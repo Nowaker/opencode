@@ -7,7 +7,7 @@ import {
 } from "../../../src/routes/session/dialog-transcript-filter"
 import { TranscriptFilter } from "../../../src/routes/session/transcript-filter"
 import { createTranscriptVisibility } from "../../../src/routes/session/transcript-visibility"
-import { withPrompt, type PromptRig } from "../../fixture/prompt-app"
+import { wait, withPrompt, type PromptRig } from "../../fixture/prompt-app"
 
 const SPACE = " "
 const UP = "\x1b[A"
@@ -149,11 +149,13 @@ test.each([
             },
           },
         ])
-        expect(await rig.settle()).toContain("Refresh settings")
+        await wait(() => rig.frame().includes("Refresh settings"))
+        expect(rig.frame()).toContain("Refresh settings")
         await rig.press(SPACE)
       }
       setActions(scopes())
-      expect(await rig.settle()).toContain("Save to Project")
+      await wait(() => rig.frame().includes("Save to Project"))
+      expect(rig.frame()).toContain("Save to Project")
       expect(locate(rig.frame(), "enter close")).toEqual(close)
       await rig.press(SPACE)
 
