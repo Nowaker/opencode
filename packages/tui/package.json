@@ -32,6 +32,7 @@
     "./instant": "./src/instant/index.ts",
     "./instant/caret": "./src/instant/caret.ts",
     "./instant/worker": "./src/instant/worker.ts",
+    "./find-worker": "./src/routes/session/find-worker.ts",
     "./layout": "./src/layout.ts",
     "./terminal-win32": "./src/terminal-win32.ts",
     "./config/keybind": "./src/config/keybind.ts",

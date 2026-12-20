@@ -175,6 +175,7 @@ for (const item of targets) {
 
   const workerPath = "./src/cli/tui/worker.ts"
   const instantWorkerPath = "./src/cli/instant-worker.ts"
+  const findWorkerPath = "./src/cli/find-worker.ts"
   const treeSitterWorkerPath = "opentui-tree-sitter-worker.js"
   const bunfsRoot = item.os === "win32" ? "B:/~BUN/root/" : "/$bunfs/root/"
 
@@ -206,6 +207,7 @@ for (const item of targets) {
       "./src/boot.ts",
       workerPath,
       instantWorkerPath,
+      findWorkerPath,
       treeSitterWorkerPath,
       ...(embeddedFileMap ? ["opencode-web-ui.gen.ts"] : []),
     ],
@@ -216,6 +218,7 @@ for (const item of targets) {
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + treeSitterWorkerPath,
       OPENCODE_WORKER_PATH: workerPath,
       OPENCODE_INSTANT_WORKER_PATH: JSON.stringify(instantWorkerPath),
+      OPENCODE_FIND_WORKER_PATH: JSON.stringify(findWorkerPath),
       OPENCODE_CHANNEL: `'${Script.channel}'`,
       ...(process.env.OPENCODE_INSTALL_METHOD
         ? { OPENCODE_INSTALL_METHOD: JSON.stringify(process.env.OPENCODE_INSTALL_METHOD) }
