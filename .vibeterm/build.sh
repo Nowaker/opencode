@@ -55,8 +55,8 @@
 # machine, never checks for or offers upstream updates, and never upgrades
 # itself. Rebuilding with this script is its only update path.
 #
-# v1 database guard gate: before installing, the built binary is handed to
-# opencode-tools' `vibeterm-v2-guard gate --v1 <built>`. In scratch
+# v1 database guard gate: before installing, the staged binary is handed to
+# opencode-tools' `vibeterm-v2-guard gate --v1 <candidate>`. In scratch
 # directories it creates a blank v1 database with the built binary and with
 # npm's newest opencode-ai 1.x, adds the guard that keeps a vanilla opencode
 # v2 from migrating a v1 database, runs npm's newest @opencode/cli on it, and
@@ -81,8 +81,9 @@
 # built binary without the marker is not installed. OPENCODE_ALLOW_MISSING_RETRY_CAP=1
 # skips both, loudly.
 #
-# The running opencode-serve units keep the OLD binary via still-open
-# file descriptors after this script swaps the on-disk inode (mv+cp).
+# Native installs stage and check a private copy under the destination lock,
+# back up the old inode by hard link, and publish the new inode atomically.
+# Running opencode-serve units keep executing the OLD binary.
 # New binary activates on the NEXT service restart (do that yourself;
 # this script does not restart the units - that aborts in-flight
 # sessions and is bound by the do-not-restart-AI-side rule).
@@ -237,7 +238,6 @@ if [ "$V2" = 1 ]; then
     echo "error: v2 install target aliases the v1 binary: $INSTALL" >&2
     exit 1
   fi
-  INSTALL="$(canonical_path "$INSTALL")"
 fi
 if [ -z "${OPENCODE_TAG_REMOTE-}" ] && ! git -C "$SRC" remote get-url github >/dev/null 2>&1 \
   && git -C "$SRC" remote get-url upstream >/dev/null 2>&1; then
@@ -301,6 +301,11 @@ restore_build_state() {
 }
 
 finish_native() {
+  if [ -n "${NATIVE_INSTALL_PID-}" ]; then
+    trap '' HUP INT TERM
+    kill -TERM "$NATIVE_INSTALL_PID" 2>/dev/null || true
+    wait "$NATIVE_INSTALL_PID" || true
+  fi
   restore_build_state || exit "$?"
 }
 
@@ -684,32 +689,58 @@ v2_probe_gate() {
     return 1
   fi
 }
-if [ "$V2" = 1 ]; then v2_probe_gate || exit 1; else retry_cap_gate || exit 1; v2_guard_gate || exit 1; fi
+native_candidate_check() {
+  local BUILT="$2"
+  case "$1" in
+    gate)
+      if [ "$V2" = 1 ]; then v2_probe_gate; else retry_cap_gate && v2_guard_gate; fi
+      ;;
+    version)
+      if [ "$V2" = 1 ]; then (cd "$V2_SCRATCH" && run_v2 "$BUILT" --version); else "$BUILT" --version; fi
+      ;;
+  esac
+}
 
-mkdir -p "$(dirname "$INSTALL")"
+NATIVE_HELPER="$(python3 -I -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "build-native-install.py"))' "${BASH_SOURCE[0]}")"
+NATIVE_CHECKS="$(declare -p V2 BUILD_ONLY V2_SCRATCH VERSION RETRY_CAP_MARKER GIT_COMMON
+  declare -f native_candidate_check retry_cap_gate v2_guard_gate v2_probe_gate vibeterm_tool opencode_tools_dirs run_v2
+  # Keep the callback shell waiting on its foreground gate while the gate handles TERM.
+  printf '\ntrap : TERM\nnative_candidate_check "$@"\n')"
+PROTECTED_INSTALL=""
+if [ "$V2" = 1 ]; then PROTECTED_INSTALL="$BUILD_ROOT/bin/opencode"; fi
 
-# mv + cp inode swap: the running serve unit keeps its file descriptor
-# pointing at the old inode (so it keeps working with the old binary
-# until restarted), while the new binary lands at the same path for the
-# next restart to pick up. A plain `cp` over the running file fails
-# with "Text file busy".
-if [ -f "$INSTALL" ]; then
-  ARCHIVE="$INSTALL.prev-$(date +%s)"
-  mv "$INSTALL" "$ARCHIVE"
-  echo "archived previous binary to $ARCHIVE"
-fi
-cp "$BUILT" "$INSTALL"
-chmod +x "$INSTALL"
-
-echo ""
-echo "=== installed ==="
-if [ "$V2" = 1 ]; then
-  (cd "$V2_SCRATCH" && run_v2 "$INSTALL" --version)
-  echo "path: $INSTALL"
+native_interrupt() {
+  NATIVE_SIGNAL="$1"
+  if [ -z "${NATIVE_INSTALL_PID-}" ]; then return; fi
+  trap '' HUP INT TERM
+  kill -TERM "$NATIVE_INSTALL_PID" 2>/dev/null || true
+  local status=0
+  wait "$NATIVE_INSTALL_PID" || status=$?
+  # 127: the main wait already reaped the installer before this trap ran; report its own status there.
+  if [ "$status" = 127 ]; then return; fi
+  NATIVE_INSTALL_PID=""
+  if [ "$status" = 143 ]; then exit "$NATIVE_SIGNAL"; fi
+  exit "$status"
+}
+NATIVE_SIGNAL=0
+trap finish_native EXIT
+trap 'native_interrupt 129' HUP
+trap 'native_interrupt 130' INT
+trap 'native_interrupt 143' TERM
+# wait (unlike a foreground command) lets Bash forward interruption before it restores the checkout.
+python3 -I "$NATIVE_HELPER" "$INSTALL" "$BUILT" "$PROTECTED_INSTALL" \
+  "$BASH" -peuo pipefail -c "$NATIVE_CHECKS" build-native-install <&0 &
+NATIVE_INSTALL_PID=$!
+[ "$NATIVE_SIGNAL" = 0 ] || native_interrupt "$NATIVE_SIGNAL"
+NATIVE_STATUS=0
+wait "$NATIVE_INSTALL_PID" || NATIVE_STATUS=$?
+NATIVE_INSTALL_PID=""
+[ "$NATIVE_STATUS" = 0 ] || exit "$NATIVE_STATUS"
+if [ "$NATIVE_SIGNAL" != 0 ]; then
+  echo "Installed $INSTALL, then interrupted." >&2
   exit 0
 fi
-"$INSTALL" --version
-echo "path: $INSTALL"
+[ "$V2" = 0 ] || exit 0
 echo ""
 echo "Restart the serve unit yourself when you're ready to pick this up:"
 echo "  systemctl --user restart opencode-serve-tailscale.service"
