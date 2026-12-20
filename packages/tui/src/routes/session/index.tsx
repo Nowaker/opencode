@@ -41,6 +41,8 @@ import {
   type MouseEvent,
   Renderable,
   StyledText,
+  CodeRenderable,
+  MarkdownRenderable,
   TextRenderable,
   treeSitterToTextChunks,
   type SimpleHighlight,
@@ -155,7 +157,7 @@ import {
   type NavigationScope,
   type ScrollReturn,
 } from "./navigation"
-import { collapseHeadTail, collapseToolOutput } from "../../util/collapse-tool-output"
+import { collapseToolOutput, toolOutputPreview } from "../../util/collapse-tool-output"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { resetSidebarOrder, sidebarOrderChanged } from "../../plugin/slots"
 import { DialogRetryAction } from "../../component/dialog-retry-action"
@@ -188,6 +190,13 @@ import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from 
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
+import { ChatFindBar, chatFindBarRows } from "./chat-find-bar"
+import { useSessionFind } from "./find-session"
+import { findBarStatus } from "./find-status"
+import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
+import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
+import { userBodySource } from "./find-projection"
+import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
 import type { ThinkingMode } from "./transcript-visibility"
 import { usePromptAdmission } from "../../prompt/admission"
@@ -286,6 +295,7 @@ const [keepScrollToggled, setKeepScrollToggled] = createSignal<boolean>()
 const [footerOverrides, setFooterOverrides] = createSignal<Record<string, boolean>>({})
 
 const context = createContext<{
+  find: ReturnType<typeof useSessionFind>
   width: number
   sessionID: string
   textClick: (event: MouseEvent) => boolean
@@ -308,6 +318,36 @@ function use() {
   return ctx
 }
 
+function findUserTimes(_message: UserMessage, parts: readonly Part[]) {
+  const head = vibetermHead([...parts])
+  return TranscriptFilter.userKind(parts) === "notices" || parts.some(isReceipt) || !!head && machineDelivery(head)
+}
+
+function findTextRef(messageID: string, anchorID: string, key: string, ordinal: number, eligible?: () => boolean) {
+  const ctx = use()
+  return (target: TextRenderable) => ctx.find.bindText(target, {
+    id: findBodyKey(messageID, { key }, "root"), messageID, anchorID, ordinal,
+  }, eligible)
+}
+
+function findAffixedRef(leaf: { messageID: string; anchorID: string; key: string; ordinal: number }, source: () => string, prefix: () => string) {
+  const ctx = use()
+  return (target: TextRenderable) => ctx.find.bindPreview(target, {
+    id: findBodyKey(leaf.messageID, { key: leaf.key }, "root"), ...leaf,
+  }, () => findAffixedDisplay(target, source(), prefix()))
+}
+
+function findRichRef(messageID: string, anchorID: string, key: string, ordinal: number, times?: ReturnType<typeof localizeMarkdown>, eligible?: () => boolean) {
+  const ctx = use()
+  return (target: Renderable) => {
+    times?.ref(target)
+    if (!(target instanceof MarkdownRenderable || target instanceof CodeRenderable)) return
+    ctx.find.bindRich(target, (subKey, leaf) => ({
+      id: findBodyKey(messageID, { key }, subKey), messageID, anchorID, ordinal: ordinal + leaf,
+    }), eligible)
+  }
+}
+
 export function Session(props: {
   textClicks: { readonly active: boolean; readonly run: TuiTextClickHandler }
   chatVisibility: ReturnType<typeof createSessionChatVisibility>
@@ -328,7 +368,7 @@ export function Session(props: {
   const backgroundFork = useBackgroundFork()
   const tuiConfig = useTuiConfig()
   const kv = useKV()
-  const { theme } = useTheme()
+  const { theme, syntax } = useTheme()
   const promptRef = usePromptRef()
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
@@ -379,7 +419,7 @@ export function Session(props: {
   const [columnHeight, setColumnHeight] = createSignal<number>()
   const promptSpace = createMemo(() => {
     const height = columnHeight()
-    if (height !== undefined) return TuiLayout.sessionPromptSpace(height)
+    if (height !== undefined) return TuiLayout.sessionPromptSpace(height, find.find.isOpen() ? chatFindBarRows(contentWidth()) : undefined)
   })
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -1767,6 +1807,94 @@ export function Session(props: {
       }),
   )
 
+  const [findCoverage, setFindCoverage] = createSignal<"empty" | "working" | "complete" | "partial">("empty")
+  let olderScroll: ScrollBoxRenderable | undefined
+  const bodyMessages = createMemo(() => messagesBeforeRevert().flatMap((info) => {
+    if (submitting().pending.has(info.id)) return []
+    const parts = sync.data.part[info.id] ?? []
+    if (info.role === "user" && sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: info.id, parts })) return []
+    return [{ info, parts }]
+  }))
+  const findOrder = createMemo(() => {
+    const byID = new Map(messages().map((message) => [message.id, message.time.created]))
+    return (a: { messageID: string; ordinal: number; messageTime?: number }, b: typeof a) =>
+      compareMessage(
+        { id: a.messageID, time: { created: a.messageTime ?? byID.get(a.messageID) ?? 0 } },
+        { id: b.messageID, time: { created: b.messageTime ?? byID.get(b.messageID) ?? 0 } },
+      ) || a.ordinal - b.ordinal
+  })
+  const subtleSyntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
+  const findPreparation = createMemo(() => ({ renderer, syntax: syntax(), subtleSyntax: subtleSyntax(), conceal: conceal(), format: tuiConfig.datetime_format }))
+  const findTool = (part: ToolPart): ToolBodySource[] => {
+    const display = toolDisplay(part.tool)
+    if (display === "bash") return toolBodySources(part, { kind: "shell", output: true })
+    if (display === "write") return toolBodySources(part, { kind: "write" })
+    if (display === "read" || display === "grep") return toolBodySources(part, { kind: display, output: tuiConfig.syntax?.file_output === true || !filter().tool_outputs.shown })
+    if (display === "question" && part.state.status === "completed" && !part.state.time.compacted) {
+      return [
+        ...parseQuestions(part.state.input.questions).map((row, leaf) => ({ key: `${part.id}:input.${leaf}`, kind: "tool-input", ordinal: 0, leaf, text: row.question }) as const),
+        ...(TranscriptFilter.questionAnswers(part) ?? []).flatMap((answer, leaf) => answer.length ? [{
+          key: `${part.id}:output.${leaf}`, kind: "tool-output", ordinal: 1, leaf, text: answer.join(", "),
+        } as const] : []),
+      ]
+    }
+    if (display === "todowrite" && part.state.status !== "pending" && parseTodos(part.state.metadata?.todos).length) {
+      return parseTodos(part.state.input.todos).map((row, leaf) => ({ key: `${part.id}:input.${leaf}`, kind: "tool-input", ordinal: 0, leaf, text: row.content }))
+    }
+    if (display === "task" && part.state.status !== "pending" && stringValue(part.state.input.description)) {
+      return [{ key: `${part.id}:input`, kind: "tool-input", ordinal: 0, text: String(part.state.input.description) }]
+    }
+    if (display !== "generic") return []
+    const setting = TuiConfig.toolInputSetting(tuiConfig.tool_input, part.tool, "generic")
+    const yaml = setting !== undefined || tuiConfig.syntax?.tool_input === true && !fitsInline(part.state.input ?? {})
+    return toolBodySources(part, { kind: "generic", input: yaml ? "yaml" : "inline", error: yaml ? "block" : "inline", output: true, syntax: tuiConfig.syntax?.tool_output })
+  }
+  const find = useSessionFind({
+    sessionID: () => route.sessionID,
+    available: () => !!session() && visible() && !applyingRevert() && prompt?.current.mode !== "shell",
+    prompt: () => prompt,
+    scroll: () => find.olderView() ? olderScroll : scroll,
+    order: findOrder,
+    partial: () => findCoverage() !== "complete" || !!historyError() || !!revertMessageID(),
+    older: {
+      session: sdk.client.session,
+      gap: () => {
+        const gap = hidden()
+        if (!gap || revertMessageID()) return
+        const before = messages()[gap.head]
+        const pinned = gap.head > 0 ? messages()[gap.head - 1] : undefined
+        if (before) return {
+          before: { id: before.id, time: before.time.created },
+          pinned: pinned && { id: pinned.id, time: pinned.time.created },
+          hidden: gap.count,
+        }
+      },
+      project: (record, budget) => projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool }, budget),
+    },
+    onJump: () => { scrollReturn = undefined },
+  })
+  indexLoadedFindBodies({
+    open: find.find.isOpen,
+    messages: bodyMessages,
+    localizeUser: findUserTimes,
+    tool: findTool,
+    preparation: findPreparation,
+    register: find.registerProjected,
+    projectionCoverage: setFindCoverage,
+  })
+  const findStatus = () => findBarStatus(find, findCoverage())
+  const olderAction = () => {
+    const state = find.find.state()
+    if (!hidden() || revertMessageID() || state.kind !== "ready") return
+    const kind = find.older?.status().kind
+    if (kind === "scanning") return "loading" as const
+    if (kind === "idle" || kind === "ready" || kind === "incomplete") return "ready" as const
+  }
+  const findStep = (direction: "next" | "prev") => {
+    if (find.find.state().kind === "error") return find.find.retry()
+    find.find.step(direction)
+  }
+
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
 
@@ -1774,6 +1902,7 @@ export function Session(props: {
     <LocationProvider location={location()}>
       <context.Provider
         value={{
+          find,
           get width() {
             return contentWidth()
           },
@@ -1783,7 +1912,7 @@ export function Session(props: {
           thinkingMode,
           filter,
           toolEligible: (part) => chat().toolEligible(part),
-          hydrateTaskHistory,
+          hydrateTaskHistory: (id) => { if (!find.olderView()) hydrateTaskHistory(id) },
           footer,
           showGenericToolOutput,
           diffWrapMode,
@@ -1806,6 +1935,7 @@ export function Session(props: {
           >
             <Show when={session()}>
               <scrollbox
+                visible={!find.olderView()}
                 onMouseDown={textClick.onMouseDown}
                 onMouseUp={textClick.onMouseUp}
                 ref={(r) => {
@@ -2046,7 +2176,19 @@ export function Session(props: {
                 <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
                 <Show when={nextTurnPending()}>{(profile) => <NextTurnNotice kind="pending" profile={profile()} />}</Show>
               </scrollbox>
-              <Show when={visible()}>
+              <Show when={find.olderView()}>
+                {(view) => (
+                  <scrollbox ref={(node) => (olderScroll = node)} flexGrow={1} minHeight={0} stickyScroll={false}>
+                    <text fg={theme.textMuted}>Older chat · Esc returns to recent chat</text>
+                    <For each={view().records}>{(record) =>
+                      record.info.role === "assistant"
+                        ? <AssistantMessage message={record.info} parts={[...record.parts]} busy={false} last={false} />
+                        : <UserMessage message={record.info} parts={[...record.parts]} index={0} onMouseUp={textClick.onMouseUp} />
+                    }</For>
+                  </scrollbox>
+                )}
+              </Show>
+              <Show when={visible() && !find.find.isOpen()}>
                 <ChatVisibilityStrip
                   width={contentWidth()}
                   machineShown={filter().machine_prompts.shown}
@@ -2054,6 +2196,24 @@ export function Session(props: {
                   onOpen={openChatVisibility}
                   onToggleMachine={toggleMachineMessages}
                   onCycleTools={cycleTools}
+                />
+              </Show>
+              <Show when={visible() && find.find.isOpen()}>
+                <ChatFindBar
+                  width={contentWidth()}
+                  query={find.find.query()}
+                  status={findStatus().text}
+                  error={findStatus().error}
+                  canStep={!!find.find.query().text}
+                  older={olderAction()}
+                  active={find.focus.active()}
+                  onText={find.find.setQuery}
+                  onToggle={find.find.toggleMode}
+                  onNext={() => findStep("next")}
+                  onPrev={() => findStep("prev")}
+                  onOlder={() => void find.older?.scan()}
+                  onClose={find.focus.close}
+                  inputRef={find.focus.setInput}
                 />
               </Show>
               <box flexShrink={0}>
@@ -2084,6 +2244,7 @@ export function Session(props: {
                   >
                     <Prompt
                       visible={visible()}
+                      focusSuspended={find.find.isOpen()}
                       ref={bind}
                       disabled={disabled() || applyingRevert()}
                       onSubmit={onPromptSubmit}
@@ -2290,6 +2451,8 @@ function UserMessage(props: {
     const found = head()
     return !prompt() || props.parts.some(isReceipt) || (found !== undefined && machineDelivery(found))
   })
+  const searchableBody = () => userBodySource(props.message, props.parts, written()) !== undefined
+  const findRef = findTextRef(props.message.id, props.message.id, `${props.message.id}:body`, 0, searchableBody)
 
   return (
     <>
@@ -2298,6 +2461,7 @@ function UserMessage(props: {
           compact={compact()}
           label={kind() === "machine_prompts" && !prompt() ? "Machine notice" : label[kind()]}
           id={props.message.id}
+          findReveal={ctx.find.revealed() === props.message.id}
         >
           <box
             id={compact() ? undefined : props.message.id}
@@ -2327,7 +2491,7 @@ function UserMessage(props: {
                 flexShrink={0}
               >
                 <Show when={body()}>
-                  <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} />
+                  <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} findRef={findRef} />
                 </Show>
                 <Show when={files().length}>
                   <box
@@ -2508,12 +2672,13 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       <For each={props.parts}>
         {(part, index) => {
           const last = () => index() === props.parts.length - 1
-          if (part.type === "tool") return <ToolPart part={part} />
+          if (part.type === "tool") return <ToolPart part={part} findOrdinal={index()} />
           if (part.type === "reasoning") {
             return (
               <ReasoningPart
                 part={part}
                 message={props.message}
+                findOrdinal={index()}
                 active={TranscriptFilter.activeReasoning(props.message, part, {
                   current: props.last,
                   busy: props.busy,
@@ -2534,8 +2699,9 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
                 compact={compact()}
                 label={kind() === "answers" ? "Final answer" : "Progress note"}
                 id={part.id}
+                findReveal={ctx.find.revealed() === part.id}
               >
-                <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} />
+                <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} findOrdinal={index()} />
               </TranscriptDisclosure>
             </Show>
           )
@@ -2573,8 +2739,9 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </box>
       </Show>
       <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error">
+        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error" id={`${props.message.id}:error`} findReveal={ctx.find.revealed() === `${props.message.id}:error`}>
           <box
+            id={ctx.filter().errors.shown ? `${props.message.id}:error` : undefined}
             ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
             border={["left"]}
             paddingTop={1}
@@ -2585,7 +2752,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
             customBorderChars={SplitBorder.customBorderChars}
             borderColor={theme.error}
           >
-            <text fg={theme.textMuted}>{errorMessage(props.message.error)}</text>
+            <text fg={theme.textMuted} ref={findTextRef(props.message.id, `${props.message.id}:error`, `${props.message.id}:error`, findBodyOrdinal(props.parts.length))}>{errorMessage(props.message.error)}</text>
             <Show when={ctx.footer("time", "error", props.message.id)}>
               <text fg={theme.textMuted}>
                 {Locale.todayTimeOrDateFirst(
@@ -2633,7 +2800,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
 
 const INLINE_TOOL_ICON_WIDTH = 2
 
-function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: AssistantMessage }) {
+function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: AssistantMessage; findOrdinal: number }) {
   const { theme } = useTheme()
   const ctx = use()
   // Collapsed by default in hide mode: a single line throughout, so the
@@ -2657,6 +2824,13 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
     format: () => ctx.tui.datetime_format,
     written: () => (summary().title === null ? written() : undefined),
   })
+  const findActive = () => ctx.find.revealed() === props.part.id
+  const findRef = findRichRef(props.message.id, props.part.id, `${props.part.id}:body`, findBodyOrdinal(props.findOrdinal, 1), times, () => !props.part.text.includes("[REDACTED]"))
+  const reasoningTitle = findAffixedRef({
+    messageID: props.message.id, anchorID: props.part.id, key: `${props.part.id}:title`, ordinal: findBodyOrdinal(props.findOrdinal),
+  }, () => props.part.text.includes("[REDACTED]") ? "" : summary().title ?? "", () =>
+    `${toggleable() ? (expanded() || findActive() ? "- " : "+ ") : ""}Thought: `,
+  )
 
   const toggleable = () => inMinimal() && Boolean(summary().body)
   const toggle = () => {
@@ -2671,6 +2845,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
         label={opaque() ? "Thinking unavailable" : "Thinking"}
         id={props.part.id}
         expandable={!opaque() && Boolean(content())}
+        findReveal={findActive()}
       >
         <box
           id={compact() ? undefined : props.part.id}
@@ -2683,7 +2858,7 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
           <box onMouseUp={(event) => isClick(event) && !ctx.textClick(event) && toggle()}>
             <ReasoningHeader
               toggleable={toggleable()}
-              open={!inMinimal() || expanded()}
+              open={!inMinimal() || expanded() || findActive()}
               done={!props.active}
               title={summary().title}
               time={
@@ -2698,12 +2873,13 @@ function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: A
                   : undefined
               }
               encrypted={opaque()}
+              findRef={reasoningTitle}
             />
           </box>
-          <Show when={!opaque() && (!inMinimal() || expanded()) && summary().body}>
+          <Show when={!opaque() && (!inMinimal() || expanded() || findActive()) && summary().body}>
             <box paddingLeft={inMinimal() ? 2 : 0} marginTop={1}>
               <code
-                ref={times.ref}
+                ref={findRef}
                 filetype="markdown"
                 drawUnstyledText={false}
                 streaming={true}
@@ -2728,6 +2904,7 @@ function ReasoningHeader(props: {
   time?: string
   duration?: string
   encrypted?: boolean
+  findRef?: (target: TextRenderable) => void
 }) {
   const { theme } = useTheme()
   const fg = () =>
@@ -2749,7 +2926,7 @@ function ReasoningHeader(props: {
         </box>
       </Match>
       <Match when={true}>
-        <text fg={fg()} wrapMode="none">
+        <text fg={fg()} wrapMode="none" ref={props.findRef}>
           {completed()}
         </text>
       </Match>
@@ -2757,7 +2934,7 @@ function ReasoningHeader(props: {
   )
 }
 
-function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string }) {
+function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string; findOrdinal: number }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
   const text = createMemo(() => props.part.text.trim())
@@ -2768,6 +2945,7 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
     format: () => ctx.tui.datetime_format,
     written: () => props.part.text,
   })
+  const ordinal = findBodyOrdinal(props.findOrdinal)
   return (
     <Show when={text()}>
       <box
@@ -2786,11 +2964,12 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
               source={props.part.text}
               createdAt={props.message.time.created}
               format={ctx.tui.datetime_format}
+              ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal)}
             />
           }
         >
           <markdown
-            ref={times.ref}
+            ref={findRichRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal, times)}
             syntaxStyle={syntax()}
             streaming={true}
             internalBlockMode="top-level"
@@ -2809,18 +2988,36 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
   )
 }
 
-const toolCallScope = createContext<{ readonly compact: () => boolean; readonly label: () => string }>()
+const toolCallScope = createContext<{ readonly compact: () => boolean; readonly label: () => string; readonly findOrdinal: () => number }>()
+
+function toolFindRef(part: ToolPart, output: boolean, eligible?: () => boolean) {
+  const scope = useContext(toolCallScope)
+  const ordinal = findBodyOrdinal(scope?.findOrdinal() ?? 0, output ? 1 : 0)
+  return findTextRef(part.messageID, output ? toolOutputRowID(part.id) : part.id, `${part.id}:${output ? "output" : "input"}`, ordinal, eligible)
+}
+
+function toolFindPreview(part: ToolPart, display: () => FindDisplay | undefined) {
+  const ctx = use()
+  const scope = useContext(toolCallScope)
+  return (target: TextRenderable) => ctx.find.bindPreview(target, {
+    id: findBodyKey(part.messageID, { key: `${part.id}:output` }, "root"),
+    messageID: part.messageID,
+    anchorID: toolOutputRowID(part.id),
+    ordinal: findBodyOrdinal(scope?.findOrdinal() ?? 0, 1),
+  }, display)
+}
 
 function ToolCallDisclosure(props: { part: ToolPart; children: JSX.Element }) {
   const scope = useContext(toolCallScope)
+  const ctx = use()
   return (
-    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id}>
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id} findReveal={ctx.find.revealed() === props.part.id}>
       {props.children}
     </TranscriptDisclosure>
   )
 }
 
-function ToolPart(props: { part: ToolPart }) {
+function ToolPart(props: { part: ToolPart; findOrdinal: number }) {
   const ctx = use()
   const sync = useSync()
   const display = createMemo(() => toolDisplay(props.part.tool))
@@ -2866,7 +3063,7 @@ function ToolPart(props: { part: ToolPart }) {
 
   return (
     <>
-      <toolCallScope.Provider value={{ compact, label }}>
+      <toolCallScope.Provider value={{ compact, label, findOrdinal: () => props.findOrdinal }}>
         <Switch>
           <Match when={props.part.state.status === "pending" && props.part.state.metadata?.deferred}>
             <DeferredTool part={props.part} />
@@ -2926,8 +3123,8 @@ function ToolPart(props: { part: ToolPart }) {
       </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
-          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer">
-            <QuestionAnswers answers={answers()} />
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer" id={toolOutputRowID(props.part.id)} findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}>
+            <QuestionAnswers answers={answers()} part={props.part} findOrdinal={props.findOrdinal} />
           </TranscriptDisclosure>
         )}
       </Show>
@@ -2963,7 +3160,7 @@ function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children:
       : call?.compact() === true
   return (
     <box id={toolOutputRowID(props.part.id)} flexDirection="column" flexShrink={0}>
-      <TranscriptDisclosure compact={compact()} label="Tool output">
+      <TranscriptDisclosure compact={compact()} label="Tool output" findReveal={ctx.find.revealed() === toolOutputRowID(props.part.id)}>
         {props.children}
       </TranscriptDisclosure>
     </box>
@@ -2979,11 +3176,19 @@ function GenericTool(props: ToolProps) {
   const output = createMemo(() => props.output?.trim() ?? "")
   const [inputExpanded, setInputExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
+  const findOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const findInput = () => ctx.find.revealed() === props.part.id
+  const outputRef = toolFindRef(props.part, true, () => limited() === output() || !!yamlOutput() && (!yamlOutput()?.overflow || outputExpanded() || findOutput()))
+  const inputRef = toolFindRef(props.part, false, () => !inputBlock()?.overflow || inputExpanded() || findInput())
+  const inlineInputRef = findAffixedRef({
+    messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
+    ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
+  }, () => input(props.input), () => `${props.tool} `)
   const toggleOutput = () => setOutputExpanded((value) => !value)
   const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
   const collapsed = createMemo(() =>
-    collapseOutput(
+    collapseOutputPreview(
       output(),
       limit(),
       ctx.width,
@@ -2992,7 +3197,7 @@ function GenericTool(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (outputExpanded() || !collapsed().overflow) return output()
+    if (outputExpanded() || findOutput() || !collapsed().overflow) return output()
     return collapsed().output
   })
   const showOutput = createMemo(() => Boolean(props.output && ctx.showGenericToolOutput(props.tool)))
@@ -3006,7 +3211,7 @@ function GenericTool(props: ToolProps) {
   )
   const heldOutput = () => !outputCompact() && reach().held
   const offerOutput = () => heldOutput() && !outputExpanded() && call?.compact() === true
-  const outputShown = () => reach().shown || outputCompact() || offerOutput()
+  const outputShown = () => reach().shown || outputCompact() || offerOutput() || findOutput()
   // Only output that is shown is sniffed or colored.
   const language = createMemo(() =>
     outputShown() ? outputLanguage(ctx.tui.syntax?.tool_output, props.tool, output()) : undefined,
@@ -3030,7 +3235,7 @@ function GenericTool(props: ToolProps) {
   })
   const inputBlock = createMemo(() => {
     const collapsed = inputCollapsed()
-    if (!collapsed || !inputExpanded()) return collapsed
+    if (!collapsed || (!inputExpanded() && !findInput())) return collapsed
     return { rows: formatToolInput(props.input).rows, overflow: collapsed.overflow }
   })
   // Output recognized as JSON under syntax.tool_output 'json-as-yaml' is drawn as YAML rows.
@@ -3040,7 +3245,7 @@ function GenericTool(props: ToolProps) {
     if (value === undefined) return
     const yamlLimit = TuiConfig.toolOutputYamlLimit(ctx.tui.tool_output, props.tool)
     const collapsed = yamlLimit === undefined ? formatToolInput(value) : formatToolInput(value, rowWidth(), yamlLimit)
-    if (!outputExpanded()) return collapsed
+    if (!outputExpanded() && !findOutput()) return collapsed
     return { rows: formatToolInput(value).rows, overflow: collapsed.overflow }
   })
   const outputCollapsed = () => yamlOutput()?.overflow ?? collapsed().overflow
@@ -3062,16 +3267,24 @@ function GenericTool(props: ToolProps) {
   // is judged as what it previews and an indented first line stays code. A tool records when the call
   // finished, not when its text was written, so a bare time stays as written.
   const prose = createMemo(() => (outputShown() && !genericOutputIsData(output()) ? props.output : undefined))
+  const previewRef = toolFindPreview(props.part, () => {
+    if (prose() && !language()) return
+    return { source: output(), text: limited(), preview: limited() === output() ? { kind: "full" } : collapsed().preview }
+  })
+  const textOutputRef = (target: TextRenderable) => {
+    previewRef(target)
+    if (prose() && !language()) outputRef(target)
+  }
   const outputView = () => (
     <Show
       when={yamlOutput()}
       fallback={
-        <Show when={language()} fallback={<FileOutput model={fileModel()} shown={limited()} prose={prose()} />}>
-          {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} />}
+        <Show when={language()} fallback={<FileOutput model={fileModel()} shown={limited()} prose={prose()} findRef={textOutputRef} />}>
+          {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} findRef={previewRef} />}
         </Show>
       }
     >
-      {(yaml) => <ToolInput onWidth={setInputWidth} rows={yaml().rows} colors={colors()} />}
+      {(yaml) => <ToolInput onWidth={setInputWidth} rows={yaml().rows} colors={colors()} findRef={outputRef} />}
     </Show>
   )
   const outputVisible = () => {
@@ -3092,8 +3305,9 @@ function GenericTool(props: ToolProps) {
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
               details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
+              findRef={inlineInputRef}
             >
-              {props.tool} {input(props.input)}
+              {props.tool} <span>{input(props.input)}</span>
             </InlineTool>
           }
         >
@@ -3108,7 +3322,7 @@ function GenericTool(props: ToolProps) {
               onClick={block().overflow || expandableOutput() ? toggleCall : undefined}
             >
               <Show when={block().rows.length > 0}>
-                <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} />
+                <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} findRef={inputRef} />
               </Show>
               <RunningToolProgress state={props.part.state} />
             </BlockTool>
@@ -3135,6 +3349,7 @@ export function ToolInput(props: {
   rows: ToolInputRow[]
   colors: Record<ToolInputKind, RGBA>
   onWidth?: (width: number) => void
+  findRef?: (target: TextRenderable) => void
 }) {
   return (
     <box
@@ -3142,7 +3357,7 @@ export function ToolInput(props: {
         props.onWidth?.(this.width)
       }}
     >
-      <text>
+      <text ref={props.findRef}>
         <For each={props.rows}>
           {(row, index) => (
             <>
@@ -3164,7 +3379,7 @@ export function ToolInput(props: {
 // plus an ellipsis. The whole output is highlighted, once and cached, because a preview cut through
 // the middle of a JSON value does not parse; the preview takes the highlights that fall inside the
 // part it shares with the output, and the ellipsis stays plain.
-function ToolOutputText(props: { output: string; shown: string; language: string }) {
+function ToolOutputText(props: { output: string; shown: string; language: string; findRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const [highlighted, setHighlighted] = createSignal<{
     output: string
@@ -3189,7 +3404,7 @@ function ToolOutputText(props: { output: string; shown: string; language: string
       { enabled: false },
     )
   })
-  return <StyledOutput content={props.shown} chunks={chunks()} fg={theme.text} />
+  return <StyledOutput content={props.shown} chunks={chunks()} fg={theme.text} findRef={props.findRef} />
 }
 
 // Output that shows the contents of files (`syntax.file_output`), colored by `model`: the prefixes
@@ -3197,7 +3412,7 @@ function ToolOutputText(props: { output: string; shown: string; language: string
 // lines are highlighted together, once and cached, and the colors go onto whatever part of them
 // `shown` holds: the whole output or a collapsed preview. The text itself is unchanged, so it
 // wraps exactly as it does plain.
-function FileOutputText(props: { model: FileOutputModel; shown: string }) {
+function FileOutputText(props: { model: FileOutputModel; shown: string; findRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const [highlighted, setHighlighted] = createSignal<{
     model: FileOutputModel
@@ -3234,7 +3449,7 @@ function FileOutputText(props: { model: FileOutputModel; shown: string }) {
     const lines = found?.model === props.model ? found.lines : []
     return fileOutputChunks(props.model, props.shown, lines, { text: theme.text, muted: theme.textMuted }, toolSyntax())
   })
-  return <StyledOutput content={props.shown} chunks={chunks()} fg={theme.text} />
+  return <StyledOutput content={props.shown} chunks={chunks()} fg={theme.text} findRef={props.findRef} />
 }
 
 // `shown`, a whole output or a preview of it, as chunks: each line's prefix muted, its code colored by
@@ -3280,21 +3495,21 @@ function shiftHighlights(highlights: SimpleHighlight[], start: number, end: numb
 
 // `shown` colored by `model` when there is one, else plain. Plain output given as `prose`, the whole
 // output `shown` previews, shows the times written with a date in it on the viewer's clock.
-function FileOutput(props: { model: FileOutputModel | undefined; shown: string; prose?: string }) {
+function FileOutput(props: { model: FileOutputModel | undefined; shown: string; prose?: string; findRef?: (target: TextRenderable) => void }) {
   const { theme } = useTheme()
   const ctx = use()
   return (
     <Show
       when={props.model}
       fallback={
-        <Show when={props.prose} fallback={<text fg={theme.text}>{props.shown}</text>}>
+        <Show when={props.prose} fallback={<text fg={theme.text} ref={props.findRef}>{props.shown}</text>}>
           {(prose) => (
-            <LocalizedText fg={theme.text} text={props.shown} source={prose()} format={ctx.tui.datetime_format} />
+            <LocalizedText fg={theme.text} text={props.shown} source={prose()} format={ctx.tui.datetime_format} ref={props.findRef} />
           )}
         </Show>
       }
     >
-      {(model) => <FileOutputText model={model()} shown={props.shown} />}
+      {(model) => <FileOutputText model={model()} shown={props.shown} findRef={props.findRef} />}
     </Show>
   )
 }
@@ -3303,7 +3518,7 @@ function FileOutput(props: { model: FileOutputModel | undefined; shown: string; 
 // `syntax.blocks` and plugins drawn by their formatter, in the same non-red palette as tool code.
 // The colors land on the typed characters, so the text wraps as it does plain.
 // `createdAt`, when given, converts the times in the text to the viewer's clock, dating a bare one.
-function UserText(props: { text: string; createdAt?: number }) {
+function UserText(props: { text: string; createdAt?: number; findRef?: (target: TextRenderable) => void }) {
   const ctx = use()
   const { theme, toolSyntax } = useTheme()
   const pluginRuntime = usePluginRuntime()
@@ -3348,7 +3563,7 @@ function UserText(props: { text: string; createdAt?: number }) {
     const result = localizeChunks(base, props.text, props.createdAt, ctx.tui.datetime_format)
     return result.spans.length > 0 ? result : undefined
   })
-  return <StyledOutput content={props.text} chunks={local()?.chunks ?? chunks()} times={local()} fg={theme.text} />
+  return <StyledOutput content={props.text} chunks={local()?.chunks ?? chunks()} times={local()} fg={theme.text} findRef={props.findRef} />
 }
 
 // A user message as colored chunks: each text segment by its markdown highlights, each block's
@@ -3385,6 +3600,7 @@ export function StyledOutput(props: {
   chunks?: TextChunk[]
   fg: RGBA
   times?: { text: string; spans: readonly ShownTime[] }
+  findRef?: (target: TextRenderable) => void
 }) {
   let text: TextRenderable | undefined
   // Once times were shown, a later text without any clears them, so copy never maps stale spans.
@@ -3404,6 +3620,7 @@ export function StyledOutput(props: {
       ref={(el: TextRenderable) => {
         text = el
         el.content = content()
+        props.findRef?.(el)
       }}
     />
   )
@@ -3423,6 +3640,7 @@ function InlineTool(props: {
   details?: JSX.Element
   part: ToolPart
   onClick?: () => void
+  findRef?: (target: TextRenderable) => void
 }) {
   const { theme } = useTheme()
   const ctx = use()
@@ -3449,6 +3667,8 @@ function InlineTool(props: {
   )
 
   const failed = createMemo(() => Boolean(error() && !denied()))
+  const errorKey = findBodyKey(props.part.messageID, { key: `${props.part.id}:error` }, "root")
+  const errorRef = findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => toolDisplay(props.part.tool) === "generic")
   const timestamp = createMemo(() => formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)))
   const clickable = createMemo(() => Boolean(props.onClick || failed()))
   const fg = createMemo(() => {
@@ -3470,7 +3690,8 @@ function InlineTool(props: {
       failed={failed()}
       denied={Boolean(denied())}
       error={error()}
-      errorExpanded={errorExpanded()}
+      errorExpanded={errorExpanded() || ctx.find.find.active()?.id === errorKey}
+      errorRef={errorRef}
       complete={props.complete}
       pending={props.pending}
       failure={props.failure}
@@ -3480,6 +3701,7 @@ function InlineTool(props: {
       timestamp={timestamp()}
       details={props.details}
       timestampColor={theme.textMuted}
+      findRef={props.findRef}
       onMouseOver={() => clickable() && setHover(true)}
       onMouseOut={() => setHover(false)}
       onMouseUp={(event) => {
@@ -3508,6 +3730,7 @@ export function InlineToolRow(props: {
   denied?: boolean
   error?: string
   errorExpanded?: boolean
+  errorRef?: (target: TextRenderable) => void
   complete: unknown
   pending: string
   failure?: string
@@ -3516,6 +3739,7 @@ export function InlineToolRow(props: {
   footerBelow?: boolean
   timestamp?: string
   timestampColor?: RGBA
+  findRef?: (target: TextRenderable) => void
   children: JSX.Element
   details?: JSX.Element
   onMouseOver?: () => void
@@ -3572,7 +3796,7 @@ export function InlineToolRow(props: {
                 {props.icon}
               </text>
               <text
-                ref={markOwnIds}
+                ref={(el: TextRenderable) => { markOwnIds(el); props.findRef?.(el) }}
                 flexGrow={1}
                 fg={props.failed ? props.errorColor : props.color}
                 attributes={props.denied ? TextAttributes.STRIKETHROUGH : undefined}
@@ -3596,7 +3820,7 @@ export function InlineToolRow(props: {
       {props.details}
       <Show when={props.failed && props.errorExpanded}>
         <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
-          <text fg={props.errorColor}>{props.error}</text>
+          <text fg={props.errorColor} ref={props.errorRef}>{props.error}</text>
         </box>
       </Show>
     </box>
@@ -3618,6 +3842,7 @@ function BlockTool(props: {
   const call = useContext(toolCallScope)
   const [hover, setHover] = createSignal(false)
   const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
+  const errorRef = props.part && findTextRef(props.part.messageID, props.part.id, `${props.part.id}:error`, findBodyOrdinal(call?.findOrdinal() ?? 0, 2), () => !!props.part && toolDisplay(props.part.tool) === "generic")
   const timestamp = createMemo(() =>
     props.part ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined,
   )
@@ -3666,7 +3891,7 @@ function BlockTool(props: {
         )}
       </Show>
       <Show when={error()}>
-        <text fg={theme.error}>{error()}</text>
+        <text fg={theme.error} ref={errorRef}>{error()}</text>
       </Show>
       <Show when={!props.hint && timestamp()}>
         <text ref={markOwnIds} paddingLeft={props.title ? 3 : 0} fg={theme.textMuted}>
@@ -3682,12 +3907,18 @@ function Shell(props: ToolProps) {
   const { theme } = useTheme()
   const pathFormatter = usePathFormatter()
   const ctx = use()
+  const call = useContext(toolCallScope)
   const isRunning = createMemo(() => props.part.state.status === "running")
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
   const [commandExpanded, setCommandExpanded] = createSignal(false)
   const [outputExpanded, setOutputExpanded] = createSignal(false)
+  const searchOutput = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
+  const outputRef = toolFindPreview(props.part, () => {
+    if (props.part.state.status === "completed" && props.part.state.time.compacted) return
+    return { source: output(), text: limited(), preview: limited() === output() ? { kind: "full" } : collapsed().preview }
+  })
   const collapsed = createMemo(() =>
-    collapseOutput(
+    collapseOutputPreview(
       output(),
       TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "bash"),
       ctx.width,
@@ -3696,12 +3927,19 @@ function Shell(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (outputExpanded() || !collapsed().overflow) return output()
+    if (outputExpanded() || searchOutput() || !collapsed().overflow) return output()
     return collapsed().output
   })
   // The command is cut after `tool_input.collapse` rendered rows, apart from the output's own limit;
   // one click expands both.
   const command = createMemo(() => stringValue(props.input.command) ?? "")
+  const commandLeaf = {
+    messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
+    ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
+  }
+  const shellRef = findAffixedRef(commandLeaf, command, () => "$ ")
+  const inlineRef = findAffixedRef(commandLeaf, command, () => "")
+  const searchCommand = () => ctx.find.revealed() === props.part.id
   const commandLimit = createMemo(() => TuiConfig.toolInputLimit(ctx.tui.tool_input, props.tool, "bash"))
   const [commandClipped, setCommandClipped] = createSignal(false)
   const commandOverflow = () => (commandLimit() === 0 ? command().length > 0 : commandClipped())
@@ -3737,7 +3975,7 @@ function Shell(props: ToolProps) {
         <Show
           when={stringValue(props.metadata.output) !== undefined}
           fallback={
-            <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part}>
+            <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part} findRef={inlineRef}>
               {stringValue(props.input.command)}
             </InlineTool>
           }
@@ -3749,16 +3987,16 @@ function Shell(props: ToolProps) {
             hint={expandHint(commandOverflow(), commandExpanded())}
             onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
           >
-            <ClippedRows limit={commandLimit()} expanded={commandExpanded()} onClip={setCommandClipped}>
+            <ClippedRows limit={commandLimit()} expanded={commandExpanded() || searchCommand()} onClip={setCommandClipped}>
               <Show
                 when={ctx.tui.syntax?.bash !== false}
                 fallback={
-                  <Show when={isRunning()} fallback={<text fg={theme.text}>$ {command()}</text>}>
+                  <Show when={isRunning()} fallback={<text fg={theme.text} ref={shellRef}>$ {command()}</text>}>
                     <Spinner color={theme.text}>{command()}</Spinner>
                   </Show>
                 }
               >
-                <ShellCommand command={command()} running={isRunning()} />
+                <ShellCommand command={command()} running={isRunning()} findRef={shellRef} />
               </Show>
             </ClippedRows>
           </BlockTool>
@@ -3771,7 +4009,7 @@ function Shell(props: ToolProps) {
             onClick={collapsed().overflow ? () => setOutputExpanded((value) => !value) : undefined}
           >
             <Show when={limited()}>
-              <FileOutput model={fileModel()} shown={limited()} />
+              <FileOutput model={fileModel()} shown={limited()} findRef={outputRef} />
             </Show>
           </BlockTool>
         </ToolOutputDisclosure>
@@ -3785,7 +4023,7 @@ function Shell(props: ToolProps) {
 // exactly as before, with each token a colored span. It draws plain at once and takes its colors
 // when the parser worker answers, which the shared cache makes immediate for a command already
 // seen. Colors come from toolSyntax, which never uses red: in the transcript red means failure.
-export function ShellCommand(props: { command: string; running: boolean }) {
+export function ShellCommand(props: { command: string; running: boolean; findRef?: (target: TextRenderable) => void }) {
   const { theme, toolSyntax } = useTheme()
   const ctx = use()
   const [highlighted, setHighlighted] = createSignal<{ command: string; highlights: SimpleHighlight[] }>()
@@ -3802,7 +4040,7 @@ export function ShellCommand(props: { command: string; running: boolean }) {
   })
   const spans = children(() => <CommandSpans segments={segments()} />)
   return (
-    <Show when={props.running} fallback={<text fg={theme.text}>$ {spans()}</text>}>
+    <Show when={props.running} fallback={<text fg={theme.text} ref={props.findRef}>$ {spans()}</text>}>
       <Spinner color={theme.text}>{spans()}</Spinner>
     </Show>
   )
@@ -3835,6 +4073,9 @@ async function shellHighlights(command: string, heredocs: boolean) {
 function Write(props: ToolProps) {
   const { theme, syntax } = useTheme()
   const ctx = use()
+  const scope = useContext(toolCallScope)
+  const findInput = () => ctx.find.revealed() === props.part.id
+  const codeRef = findRichRef(props.part.messageID, props.part.id, `${props.part.id}:input`, findBodyOrdinal(scope?.findOrdinal() ?? 0), undefined, () => !(props.part.state.status === "completed" && props.part.state.time.compacted))
   const pathFormatter = usePathFormatter()
   const code = createMemo(() => {
     return stringValue(props.input.content) ?? ""
@@ -3860,9 +4101,10 @@ function Write(props: ToolProps) {
               hint={collapse.hint()}
               onClick={collapse.onClick()}
             >
-              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
+              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded() || findInput()} onClip={collapse.setClipped}>
                 <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
                   <code
+                    ref={codeRef}
                     conceal={false}
                     fg={theme.text}
                     filetype={fileLanguage(ctx, stringValue(props.input.filePath), code())}
@@ -3930,6 +4172,7 @@ function Read(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   const isRunning = createMemo(() => props.part.state.status === "running")
   const found = useFoundOutput(props)
+  const outputRef = toolFindRef(props.part, true)
   const display = createMemo(() => (found.available() ? readDisplay(props.output ?? "") : ""))
   const model = createMemo(() =>
     display() && ctx.tui.syntax?.file_output === true
@@ -3967,7 +4210,7 @@ function Read(props: ToolProps) {
           </For>
           <Show when={preview()}>
             <FoundToolPreview found={found} held={loaded().length > 0 && found.held()}>
-              <FileOutput model={model()} shown={display()} />
+              <FileOutput model={model()} shown={display()} findRef={outputRef} />
             </FoundToolPreview>
           </Show>
         </ToolOutputDisclosure>
@@ -3980,6 +4223,7 @@ function Grep(props: ToolProps) {
   const ctx = use()
   const pathFormatter = usePathFormatter()
   const found = useFoundOutput(props)
+  const outputRef = toolFindRef(props.part, true)
   const matches = () => numberValue(props.metadata.matches)
   const model = createMemo(() =>
     found.available() && ctx.tui.syntax?.file_output === true
@@ -4011,7 +4255,7 @@ function Grep(props: ToolProps) {
           </Show>
           <Show when={found.outputShown()}>
             <FoundToolPreview found={found} held={Boolean(matches()) && found.held()}>
-              <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
+              <FileOutput model={model()} shown={props.output?.trim() ?? ""} findRef={outputRef} />
             </FoundToolPreview>
           </Show>
         </ToolOutputDisclosure>
@@ -4026,7 +4270,7 @@ function FoundToolPreview(props: {
   readonly children: JSX.Element
 }) {
   return (
-    <TranscriptDisclosure compact={props.held} label="File preview">
+    <TranscriptDisclosure compact={props.held} label="File preview" findReveal={props.found.findReveal()}>
       <BlockTool
         hint={props.found.expanded() ? "Click to collapse" : undefined}
         onClick={props.found.expanded() ? props.found.toggle() : undefined}
@@ -4057,10 +4301,12 @@ function useFoundOutput(props: ToolProps) {
   // Read and grep are on demand even when outputs are shown. Keep their output reachable when
   // the call row (normally the expand target) is itself compact.
   const held = () => reachable() && !expanded() && call?.compact() === true
+  const findReveal = () => ctx.find.revealed() === toolOutputRowID(props.part.id)
   return {
     available: () => compact() || reachable(),
     held,
-    outputShown: () => compact() || held() || (reachable() && expanded()),
+    outputShown: () => compact() || held() || (reachable() && (expanded() || findReveal())),
+    findReveal,
     expanded: () => reachable() && expanded(),
     toggle: () => (reachable() ? () => setExpanded((value) => !value) : undefined),
   }
@@ -4103,6 +4349,11 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
 
 function Task(props: ToolProps) {
   const ctx = use()
+  const call = useContext(toolCallScope)
+  const descriptionRef = findAffixedRef({
+    messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
+    ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
+  }, () => stringValue(props.input.description) ?? "", () => `${Locale.titlecase(stringValue(props.input.subagent_type) ?? "General")} Task${props.metadata.background === true ? " (background)" : ""} — `)
   const { theme } = useTheme()
   const { navigate } = useRoute()
   const sync = useSync()
@@ -4177,6 +4428,7 @@ function Task(props: ToolProps) {
       spinner={isRunning()}
       complete={stringValue(props.input.description)}
       pending="Delegating…"
+      findRef={descriptionRef}
       part={props.part}
       onClick={() => {
         if (sessionID()) {
@@ -4209,11 +4461,13 @@ function toolFooter(ctx: ReturnType<typeof use>, part: ToolPart) {
 
 // A tool's text output cut to `limit` lines and that many lines' worth of characters; undefined never cuts.
 export function collapseOutput(output: string, limit: number | undefined, width: number, tail = false, head = 0) {
-  if (limit === undefined) return { output, overflow: false }
-  const chars = limit * Math.max(20, width - 6)
-  const collapsed = collapseToolOutput(output, limit, chars)
-  if (!tail || limit === 0 || !collapsed.overflow) return collapsed
-  return { output: collapseHeadTail(output, head, limit, chars), overflow: true }
+  const collapsed = collapseOutputPreview(output, limit, width, tail, head)
+  return { output: collapsed.output, overflow: collapsed.overflow }
+}
+
+function collapseOutputPreview(output: string, limit: number | undefined, width: number, tail = false, head = 0) {
+  if (limit === undefined) return { output, overflow: false, preview: { kind: "full" } as const }
+  return toolOutputPreview(output, limit, limit * Math.max(20, width - 6), tail, head)
 }
 
 // Collapsing for a tool block drawn by a component (code, diff) rather than as text: shows the
@@ -4563,12 +4817,13 @@ function ApplyPatch(props: ToolProps) {
 
 function TodoWrite(props: ToolProps) {
   const todos = createMemo(() => parseTodos(props.input.todos))
+  const call = useContext(toolCallScope)
   return (
     <Switch>
       <Match when={parseTodos(props.metadata.todos).length}>
         <BlockTool title="# Todos" part={props.part}>
           <box>
-            <For each={todos()}>{(todo) => <TodoItem status={todo.status} content={todo.content} />}</For>
+            <For each={todos()}>{(todo, index) => <TodoItem status={todo.status} content={todo.content} textRef={findTextRef(props.part.messageID, props.part.id, `${props.part.id}:input.${index()}`, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, index()))} />}</For>
           </box>
         </BlockTool>
       </Match>
@@ -4583,6 +4838,7 @@ function TodoWrite(props: ToolProps) {
 
 function Question(props: ToolProps) {
   const { theme } = useTheme()
+  const call = useContext(toolCallScope)
   const questions = createMemo(() => parseQuestions(props.input.questions))
   const count = createMemo(() => questions().length)
 
@@ -4591,7 +4847,7 @@ function Question(props: ToolProps) {
       <Match when={props.part.state.status === "completed" && count()}>
         <BlockTool title="# Questions" part={props.part}>
           <box gap={1}>
-            <For each={questions()}>{(q) => <text fg={theme.textMuted}>{q.question}</text>}</For>
+            <For each={questions()}>{(q, index) => <text fg={theme.textMuted} ref={findTextRef(props.part.messageID, props.part.id, `${props.part.id}:input.${index()}`, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, index()), () => props.part.state.status === "completed" && !props.part.state.time.compacted)}>{q.question}</text>}</For>
           </box>
         </BlockTool>
       </Match>
@@ -4604,14 +4860,15 @@ function Question(props: ToolProps) {
   )
 }
 
-function QuestionAnswers(props: { readonly answers: readonly (readonly string[])[] }) {
+function QuestionAnswers(props: { readonly answers: readonly (readonly string[])[]; readonly part: ToolPart; readonly findOrdinal: number }) {
   const { theme } = useTheme()
+  const ctx = use()
   return (
-    <box paddingLeft={3} marginTop={1} flexShrink={0} ref={(el: BoxRenderable) => alwaysSeparate.add(el)}>
+    <box id={ctx.filter().question_answers.shown ? toolOutputRowID(props.part.id) : undefined} paddingLeft={3} marginTop={1} flexShrink={0} ref={(el: BoxRenderable) => alwaysSeparate.add(el)}>
       <text fg={theme.textMuted}>Question answer{props.answers.length === 1 ? "" : "s"}</text>
       <For each={props.answers}>
         {(answer, index) => (
-          <text fg={theme.text}>
+          <text fg={theme.text} ref={findAffixedRef({ messageID: props.part.messageID, anchorID: toolOutputRowID(props.part.id), key: `${props.part.id}:output.${index()}`, ordinal: findBodyOrdinal(props.findOrdinal, 1, index()) }, () => props.part.state.status === "completed" && !props.part.state.time.compacted ? answer.join(", ") : "", () => props.answers.length === 1 ? "" : `${index() + 1}. `)}>
             {props.answers.length === 1 ? "" : `${index() + 1}. `}
             {answer.length ? answer.join(", ") : "(no answer)"}
           </text>

@@ -1,8 +1,10 @@
 import { useTheme } from "../context/theme"
+import type { TextRenderable } from "@opentui/core"
 
 export interface TodoItemProps {
   status: string
   content: string
+  textRef?: (target: TextRenderable) => void
 }
 
 export function TodoItem(props: TodoItemProps) {
@@ -20,6 +22,7 @@ export function TodoItem(props: TodoItemProps) {
       </text>
       <text
         flexGrow={1}
+        ref={props.textRef}
         wrapMode="word"
         style={{
           fg: props.status === "in_progress" ? theme.warning : theme.textMuted,

@@ -178,8 +178,8 @@ export function homeLogoFits(input: { height: number; logo: number; notice: numb
 
 // Rows the session prompt may take, chrome included: the transcript column less its bottom
 // padding and the gap above the prompt. The transcript gives its rows up.
-export function sessionPromptSpace(columnHeight: number) {
-  return columnHeight - Session.paddingBottom - Session.gap
+export function sessionPromptSpace(columnHeight: number, railRows: number = Session.gap) {
+  return columnHeight - Session.paddingBottom - railRows
 }
 
 // The rows of the home column from the top: the spacer, the gap above the logo, the gap below it

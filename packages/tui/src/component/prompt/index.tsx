@@ -131,6 +131,7 @@ export type PromptProps = {
   sessionID?: string
   visible?: boolean
   disabled?: boolean
+  focusSuspended?: boolean
   onSubmit?: () => void
   ref?: (ref: PromptRef | undefined) => void
   hint?: JSX.Element
@@ -1325,7 +1326,7 @@ export function Prompt(props: PromptProps) {
 
   createEffect(() => {
     if (!input || input.isDestroyed) return
-    if (props.visible === false || dialog.stack.length > 0 || disabled()) {
+    if (props.visible === false || props.focusSuspended || dialog.stack.length > 0 || disabled()) {
       if (input.focused) input.blur()
       typingFocus()
       return
@@ -3015,6 +3016,10 @@ export function Prompt(props: PromptProps) {
               }, 0)
             }}
             onMouseDown={(r: MouseEvent) => {
+              if (props.focusSuspended) {
+                r.preventDefault()
+                return
+              }
               r.target?.focus()
               pasteClick.onMouseDown(r)
             }}

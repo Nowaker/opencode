@@ -92,6 +92,7 @@ export async function withApp(
     plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
+    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -119,7 +120,7 @@ export async function withApp(
   const calls = createFetch((url) => {
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
-    if (url.pathname === `/session/${sessionID}/message`) return json(server.messages)
+    if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
     if (url.pathname === "/global/health")
       return json({

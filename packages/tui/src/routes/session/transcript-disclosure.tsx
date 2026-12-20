@@ -12,6 +12,7 @@ export function TranscriptDisclosure(props: {
   readonly label: string
   readonly id?: string
   readonly expandable?: boolean
+  readonly findReveal?: boolean
   readonly children?: JSX.Element
 }) {
   return (
@@ -25,6 +26,7 @@ export function TranscriptDisclosure(props: {
         const [hover, setHover] = createSignal(false)
         // Full and opaque modes retire the local reveal. Label and body updates do not.
         const [expanded, setExpanded] = createSignal(false)
+        const open = () => expanded() || (mode === "disclosure" && props.findReveal)
         let plainPress = false
         const click = onClick((event: MouseEvent) => {
           if (!plainPress || !plainLeft(event)) return
@@ -70,9 +72,9 @@ export function TranscriptDisclosure(props: {
               }
               onMouseDragEnd={mode === "disclosure" ? () => (plainPress = false) : undefined}
             >
-              {`${mode === "opaque" ? "" : expanded() ? "▾ " : "▸ "}${props.label.replace(/\s+/g, " ").trim()}`}
+              {`${mode === "opaque" ? "" : open() ? "▾ " : "▸ "}${props.label.replace(/\s+/g, " ").trim()}`}
             </text>
-            <Show when={expanded()}>{props.children}</Show>
+            <Show when={open()}>{props.children}</Show>
           </box>
         )
       }}
