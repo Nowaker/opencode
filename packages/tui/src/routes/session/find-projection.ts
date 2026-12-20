@@ -1,0 +1,105 @@
+import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
+import type { AssistantMessage, Part, TextPart, UserMessage } from "@opencode-ai/sdk/v2"
+import { reasoningSummary } from "../../context/thinking"
+import { errorMessage } from "../../util/error"
+import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
+import { queuedPromptBody } from "./prompt-delivery"
+import { userKind } from "./transcript-filter"
+
+type BodySource =
+  | { readonly kind: "prompt" | "notice"; readonly mode: "literal"; readonly createdAt?: number }
+  | { readonly kind: "speech"; readonly mode: "markdown" | "literal"; readonly written: string; readonly createdAt: number }
+  | { readonly kind: "reasoning-title" | "error"; readonly mode: "literal" }
+  | { readonly kind: "reasoning-body"; readonly mode: "markdown-code"; readonly written?: string; readonly createdAt: number }
+  | { readonly kind: "tool-input" | "tool-output" | "tool-error"; readonly mode: "literal"; readonly written?: string; readonly leaf?: number }
+
+// Source text is not searchable until the mode's renderer has projected it to displayed text.
+export type FindBodySource = BodySource & {
+  readonly key: string
+  readonly ordinal: readonly [part: number, leaf: number]
+  readonly text: string
+}
+
+export function userBodySource(
+  message: Pick<UserMessage, "id" | "time">,
+  parts: readonly Part[],
+  localize: boolean,
+): FindBodySource | undefined {
+  const texts = parts.filter((part): part is TextPart => part.type === "text" && !part.synthetic)
+  const first = texts[0]
+  if (!first) return
+  const head = splitVibetermHead(first.text)
+  const body = head ? (queuedPromptBody(first.text, head) ?? head.body) : first.text
+  // An incomplete delivery envelope has no reliably separable body.
+  if (body.startsWith("[vibeterm_metadata]")) return
+  const text = [body, ...texts.slice(1).map((part) => part.text)].filter(Boolean).join("\n\n")
+  if (!text) return
+  return {
+    kind: userKind(parts) === "notices" ? "notice" : "prompt",
+    key: `${message.id}:body`,
+    ordinal: [0, 0],
+    mode: "literal",
+    text,
+    ...(localize ? { createdAt: message.time.created } : {}),
+  }
+}
+
+export function assistantBodySources(
+  message: Pick<AssistantMessage, "id" | "time" | "error">,
+  parts: readonly Part[],
+): FindBodySource[] {
+  const createdAt = message.time.created
+  const leaves = parts.flatMap((part, index): FindBodySource[] => {
+    if (part.type === "text") {
+      const text = part.text.trim()
+      return text
+        ? [{
+            kind: "speech",
+            key: `${part.id}:body`,
+            ordinal: [index, 0],
+            mode: text.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
+            text,
+            written: part.text,
+            createdAt,
+          }]
+        : []
+    }
+    if (part.type !== "reasoning") return []
+    // The route deletes the first marker and joins its neighbors. Do not index a synthetic
+    // match across that gap, or treat metadata as reasoning when no readable text remains.
+    if (part.text.includes("[REDACTED]")) return []
+    const summary = reasoningSummary(part.text)
+    const result: FindBodySource[] = []
+    if (summary.title) {
+      result.push({
+        kind: "reasoning-title",
+        key: `${part.id}:title`,
+        ordinal: [index, 0],
+        mode: "literal",
+        text: summary.title,
+      })
+    }
+    if (summary.body) {
+      result.push({
+        kind: "reasoning-body",
+        key: `${part.id}:body`,
+        ordinal: [index, 1],
+        mode: "markdown-code",
+        text: summary.body,
+        createdAt,
+        ...(summary.title === null ? { written: part.text } : {}),
+      })
+    }
+    return result
+  })
+  if (message.error && message.error.name !== "MessageAbortedError") {
+    leaves.push({
+      kind: "error",
+      key: `${message.id}:error`,
+      ordinal: [parts.length, 0],
+      mode: "literal",
+      text: errorMessage(message.error),
+    })
+  }
+  return leaves
+}

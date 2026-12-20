@@ -1,0 +1,56 @@
+import { expect, test } from "bun:test"
+import type { ReasoningPart, TextPart } from "@opencode-ai/sdk/v2"
+import { assistantBodySources, userBodySource } from "../../../src/routes/session/find-projection"
+import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../../src/util/user-markdown"
+
+const message = { id: "message", time: { created: 123 } }
+const identity = { sessionID: "session", messageID: message.id }
+
+function text(id: string, text: string): TextPart {
+  return { ...identity, id, type: "text", text }
+}
+
+function reason(id: string, text: string): ReasoningPart {
+  return { ...identity, id, type: "reasoning", text, time: { start: 123 }, metadata: { opaque: "ciphertext" } }
+}
+
+test("joins committed prompt parts but not queue metadata, provenance or synthetic parts", () => {
+  const queued = "[vibeterm_metadata]\ncall: vibeterm_api_queue_prompt\ndelivery_id: hidden\n[/vibeterm_metadata]\n\n---\n\n\n---\n original "
+  expect(userBodySource(message, [
+    { ...text("one", queued), metadata: { fullText: "revoked version" } },
+    { ...text("synthetic", "private draft"), synthetic: true },
+    text("two", "**literal**"),
+  ], false)).toEqual({
+    kind: "prompt", key: "message:body", ordinal: [0, 0], mode: "literal", text: "\n---\n original \n\n**literal**",
+  })
+  expect(userBodySource(message, [text("one", "[vibeterm_metadata]\nunfinished")], false)).toBeUndefined()
+  expect(userBodySource(message, [{ ...text("notice", "  notice  "), ignored: true }], true)).toMatchObject({
+    kind: "notice", text: "  notice  ", createdAt: 123,
+  })
+})
+
+test("keeps reasoning title, body, speech and turn error in render order without exposing redactions", () => {
+  const leaves = assistantBodySources({ ...message, error: { name: "UnknownError", data: { message: " exact error " } } }, [
+    reason("opaque", "[REDACTED]"),
+    reason("partial", "before[REDACTED]after"),
+    reason("empty", " "),
+    reason("visible", " **Title**\n\nBody  "),
+    text("speech", "   Spoken  "),
+  ])
+  expect(leaves.map((leaf) => [leaf.key, leaf.ordinal, leaf.text])).toEqual([
+    ["visible:title", [3, 0], "Title"],
+    ["visible:body", [3, 1], "Body"],
+    ["speech:body", [4, 0], "Spoken"],
+    ["message:error", [5, 0], " exact error "],
+  ])
+  expect(assistantBodySources({ ...message, error: { name: "MessageAbortedError", data: { message: "hidden" } } }, [])).toEqual([])
+})
+
+test("switches speech to literal strictly above the trimmed Markdown limit", () => {
+  const atLimit = "x".repeat(TRANSCRIPT_MARKDOWN_LIMIT)
+  const written = `  ${atLimit}\n`
+  expect(assistantBodySources(message, [text("at", written), text("over", `${atLimit}x`)])).toMatchObject([
+    { mode: "markdown", text: atLimit, written },
+    { mode: "literal", text: `${atLimit}x` },
+  ])
+})
