@@ -1,0 +1,105 @@
+import { Buffer } from "node:buffer"
+import type { OpencodeClient } from "@opencode-ai/sdk/v2"
+import { SessionV1 } from "@opencode-ai/schema/v1/session"
+import { Schema } from "effect"
+
+const pageSize = 25
+const validRecords = Schema.is(Schema.Array(SessionV1.WithParts))
+const validBoundary = Schema.is(Schema.Struct({ id: Schema.String, time: Schema.Finite }))
+
+export type FindHistoryBoundary = { readonly id: string; readonly time: number }
+
+type Options = {
+  readonly session: Pick<OpencodeClient["session"], "messages">
+  readonly sessionID: string
+  readonly before: FindHistoryBoundary | string
+  readonly signal: AbortSignal
+  readonly timeoutMs?: number
+}
+
+type Response = Awaited<ReturnType<Options["session"]["messages"]>>
+type Record = NonNullable<Response["data"]>[number]
+
+export type FindHistoryPage =
+  | { readonly type: "page"; readonly records: readonly Record[]; readonly next: string | null; readonly total?: number }
+  | { readonly type: "cancelled" }
+  | { readonly type: "failed"; readonly reason: "request" | "timeout" | "invalid-page" | "incomplete" }
+
+export async function readFindHistoryPage(options: Options): Promise<FindHistoryPage> {
+  if (options.signal.aborted) return { type: "cancelled" }
+  const anchor = typeof options.before === "string" ? decodeCursor(options.before) : options.before
+  if (!anchor || !isBoundary(anchor)) return { type: "failed", reason: "invalid-page" }
+
+  const controller = new AbortController()
+  const stopped = Promise.withResolvers<undefined>()
+  const stop = () => {
+    stopped.resolve(undefined)
+    controller.abort()
+  }
+  options.signal.addEventListener("abort", stop, { once: true })
+  const timer = setTimeout(stop, options.timeoutMs ?? 5_000)
+  try {
+    const response = await Promise.race([
+      stopped.promise,
+      options.session.messages(
+        { sessionID: options.sessionID, before: typeof options.before === "string" ? options.before : anchor.id, limit: pageSize },
+        { signal: controller.signal },
+      ),
+    ])
+    if (options.signal.aborted) return { type: "cancelled" }
+    if (controller.signal.aborted) return { type: "failed", reason: "timeout" }
+    if (!response?.response?.ok) return { type: "failed", reason: "request" }
+    return parsePage(response.data, response.response.headers, options.sessionID, anchor)
+  } catch {
+    if (options.signal.aborted) return { type: "cancelled" }
+    return { type: "failed", reason: controller.signal.aborted ? "timeout" : "request" }
+  } finally {
+    clearTimeout(timer)
+    options.signal.removeEventListener("abort", stop)
+  }
+}
+
+function parsePage(records: Response["data"], headers: Headers, sessionID: string, anchor: FindHistoryBoundary): FindHistoryPage {
+  const invalid = { type: "failed", reason: "invalid-page" } as const
+  if (!records || !validRecords(records) || records.length > pageSize) return invalid
+  const boundaries = records.map(({ info }) => ({ id: info.id, time: info.time.created }))
+  if (new Set(boundaries.map((item) => item.id)).size !== records.length) return invalid
+  if (records.some(({ info, parts }) => info.sessionID !== sessionID || info.id === anchor.id ||
+    parts.some((part) => part.sessionID !== sessionID || part.messageID !== info.id))) return invalid
+  if (boundaries.some((item, index) => !isBoundary(item) || !older(item, boundaries[index + 1] ?? anchor))) return invalid
+
+  const count = headers.get("x-total-count")
+  const total = count === null ? undefined : Number(count)
+  const next = headers.get("x-next-cursor")
+  if (count !== null && (!/^\d+$/.test(count) || !Number.isSafeInteger(total) || Number(count) < records.length + Number(next !== null))) return invalid
+  if (next !== null) {
+    const cursor = decodeCursor(next)
+    const oldest = boundaries[0]
+    if (records.length !== pageSize || !cursor || cursor.id !== oldest?.id || cursor.time !== oldest.time) return invalid
+  }
+  // The current server sets total on both branches and Link only when there is more.
+  if (next === null && (total === undefined || headers.has("link"))) {
+    return { type: "failed", reason: "incomplete" }
+  }
+  return { type: "page", records, next, ...(total === undefined ? {} : { total }) }
+}
+
+// MessageV2 pages strictly before (creation timestamp, ID), but returns rows
+// oldest first. For backward paging X-Next-Cursor encodes that first row.
+function older(left: FindHistoryBoundary, right: FindHistoryBoundary) {
+  return left.time < right.time || (left.time === right.time && left.id < right.id)
+}
+
+function isBoundary(value: FindHistoryBoundary) {
+  return value.id.startsWith("msg") && Number.isFinite(value.time) && value.time >= 0
+}
+
+function decodeCursor(value: string): FindHistoryBoundary | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return
+  try {
+    const decoded: unknown = JSON.parse(Buffer.from(value, "base64url").toString("utf8"))
+    if (validBoundary(decoded) && isBoundary(decoded)) return decoded
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+  }
+}
