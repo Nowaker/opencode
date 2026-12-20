@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `history-read-cost`
 - First local commit: `cf6e8e698a`
-- Current local commit(s): `cf6e8e698a`
+- Current local commit(s): `cf6e8e698a`, `a5b7f34568`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`)
 - Last checked against upstream: `006d837c50` (`v1.19.5`)
 - Upstream: none. Fork-only: the projection it replaces is the fork's own ([Message shape normalization](./2026-05-23-message-shape-normalization.md)).
@@ -47,6 +47,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 | `cf6e8e698a` | 2026-12-17 | Revert cleanup reads the reverted tail only | `SessionRevert.cleanup`, `newerThan` |
 | `cf6e8e698a` | 2026-12-17 | Summary reply query bounded by the prompt's creation time | `SessionSummary.summarize` (`readUserDiffs().created`) |
 | `cf6e8e698a` | 2026-12-17 | `SlowStatement.observe(observer, minimumMs)` | `packages/core/src/database/slow-statement.ts` |
+| `a5b7f34568` | 2026-12-19 | Part cache evicts the part read longest ago; parts of an older page (`before`/`after` anchor, or a full scan past its first page) fill free room only and never evict, so a history larger than 32 MB walked in a loop keeps hitting its first 32 MB instead of missing every row. Staleness rules unchanged | `createPartCache` `touch` and `Admission` in `session/message-part-cache.ts`; `hydrate(..., admission)` in `MessageV2.page` and `scanNewest`; `test/session/message-v2-part-cache.test.ts` |
 
 ## Verification
 
@@ -57,11 +58,13 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 ## Timeline
 
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - initial build; installed on the mini only.
+- 2026-12-19 [`ses_d70367787ffegwd9A0uYbb0tdu`](../sessions/2026-12-19-cache-research.md) - scan-resistant part cache (`a5b7f34568`, review branch `part-cache-review`): on m4max one process re-read 19.7 GB of part JSON from a 33 MB history walked in a loop. Gates on mini: the two new scan tests fail on the old cache, the replay test passes on both; part-cache, hydration, history-read-bound and message-v2 tests 74 pass; `packages/opencode` and `packages/tui` typechecks clean.
 
 ## Current maintenance notes
 
 - The regression test is `packages/opencode/test/session/history-read-bound.test.ts`; it counts statements through `SlowStatement.observe(..., 0)` and fails if a read starts selecting `data` (or the projection) for cached rows again.
 - A new column on `message` or `part` that a reader needs must be added to `keyColumns`/`partKeyColumns` or read with the JSON.
+- Event replay (`PartUpdated` in `core/src/session/projector.ts`) writes part rows without `MessageV2.forgetPart`; a replayed part leaves the cache only because its `time_updated` changed. A replayed write in the same millisecond as a cached read is served stale, before and after `a5b7f34568`. Forgetting replayed parts after the projection commits would close it; not done.
 
 ### Upstream integration checklist
 

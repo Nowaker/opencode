@@ -76,4 +76,16 @@ Redis or any shared store: no. If a cross-process memo is ever needed (for examp
 
 ## Build and install
 
-- Not run; no source changed.
+- Phase 1: not run; no source changed.
+
+## Phase 2
+
+The fork coordinator approved (a)-(d) on 2026-12-19 and deferred (e). Tests, typechecks and installs ran on mini and hania-arch through their heavy-run queues, never on m4max.
+
+- (b) part cache: `a5b7f34568` on review branch `part-cache-review` (from `5db68a95e0`). See [A history read fetches message and part JSON only for rows the caches lack](../features/2026-12-17-history-read-cost.md).
+- (d) opencode-tools `16b2c0c`: vibeterm-spawn reads fleet settings only for the bash tool in `tool.definition`. The agents-local-md discovery numbers went to `ses_d7036ac83ffePlAskIEMB8gLpr`.
+- (a) OMO `861894420c` (cross-client parent-wake reuse) landed and was rebuilt on hania-arch, mini and m1pro; a post-hoc review found stale-prefix reuse, fixed forward by `58fc7c8afd` + `ebb6a2c2af` (every wake decision reads fresh).
+- (c) snapshot sharing while writers run: review rejected; held as a separate lane.
+- Correction to rank 1: a no-op snapshot scan is about 100 ms of git on the `opencode-tools` worktree; the cost is the queue.
+- mini busy logs, 2026-12-20: OMO 512-row history pages rose from 38-252 per hour (00-07Z) to 4,187-5,993 (09-11Z, after the 08:29Z rebuild) and 6,319-7,191 (14-17Z, fresh reads), 22-24.5 GB of part JSON per hour, 28,002 of them for `ses_ef8235798ffejGr4sa22eXmVNv` since 13:33Z. Cause not yet located.
+- Not measured after rollout yet: nothing of (b) is installed.
