@@ -12,7 +12,7 @@ const families = [
   ["fixture-host-tool", "fixture-host-tool", "", true],
 ] as const
 const dependencies = { "@opentui/core": "catalog:", "@parcel/watcher": version, "@ff-labs/fff-bun": version }
-type RegistryPackage = { readonly fields: object; readonly native?: true }
+type RegistryPackage = { readonly fields: object; readonly version: string; readonly native?: true }
 const registryPackages = new Map(
   families.flatMap<[string, RegistryPackage]>(([name, prefix, gnuSuffix, declaresLibc]) => {
     // OpenTUI and Parcel omit libc metadata from both Linux builds; FFF declares it.
@@ -23,12 +23,36 @@ const registryPackages = new Map(
       [`${prefix}-linux-x64-musl`, { os: ["linux"], cpu: ["x64"], ...(declaresLibc ? { libc: ["musl"] } : {}) }],
       [`${prefix}-freebsd-x64`, { os: ["freebsd"], cpu: ["x64"] }],
     ] as const
-    return [
-      [name, { fields: { optionalDependencies: Object.fromEntries(artifacts.map(([artifact]) => [artifact, version])) } }],
-      ...artifacts.map<[string, RegistryPackage]>(([artifact, fields]) => [artifact, { fields, native: true }]),
-    ]
+    const leaves = artifacts.map<[string, RegistryPackage]>(([artifact, fields]) => [
+      artifact,
+      { fields, native: true, version: artifact === "@opentui/core-darwin-arm64" ? "1.0.1" : version },
+    ])
+    const optionalDependencies = Object.fromEntries(leaves.map(([artifact, leaf]) => [artifact, leaf.version]))
+    return [[name, { fields: { optionalDependencies }, version }], ...leaves]
   }),
 )
+const nativeNames = [...registryPackages].filter(([, pkg]) => pkg.native).map(([name]) => name).sort()
+const nativeProbe = `
+  import { realpathSync } from "node:fs"
+  import { createRequire } from "node:module"
+  async function nativePayloads(scope) {
+    const require = createRequire(realpathSync(scope) + "/package.json")
+    const payloads = []
+    for (const name of ${JSON.stringify(nativeNames)}) {
+      try {
+        payloads.push((await Bun.file(require.resolve(name + "/payload.txt")).text()).trim())
+      } catch (error) {
+        if (error.code !== "MODULE_NOT_FOUND") throw error
+      }
+    }
+    return payloads
+  }
+  const entries = {}
+  for (const scope of process.argv.slice(2)) {
+    if (await Bun.file(scope + "/package.json").exists()) entries[scope] = await nativePayloads(scope)
+  }
+  console.log(JSON.stringify(entries))
+`
 const credentials = { SENTRY_AUTH_TOKEN: "fixture-token", SENTRY_ORG: "fixture-org", SENTRY_PROJECT: "fixture-project" }
 
 type BuildInvocation = {
@@ -45,6 +69,7 @@ export async function targetBuildFixture() {
   const lockPath = path.join(root, "bun.lock")
   const manifestPath = path.join(cli, "package.json")
   const rootManifestPath = path.join(root, "package.json")
+  const probePath = path.join(root, "probe-native-payloads.ts")
   const integrities = new Map<string, string>()
   const downloads = new Set<string>()
   async function pack(name: string) {
@@ -74,9 +99,9 @@ export async function targetBuildFixture() {
         const tarball = new URL(`/tarball/${encodeURIComponent(name)}.tgz`, url).href
         return Response.json({
           name,
-          "dist-tags": { latest: version },
+          "dist-tags": { latest: pkg.version },
           versions: {
-            [version]: { name, version, ...pkg.fields, dist: { tarball, integrity: integrities.get(name) } },
+            [pkg.version]: { name, version: pkg.version, ...pkg.fields, dist: { tarball, integrity: integrities.get(name) } },
           },
         })
       }
@@ -92,7 +117,7 @@ export async function targetBuildFixture() {
     const registry = path.join(root, "registry")
     for (const [name, pkg] of registryPackages) {
       const dir = path.join(registry, encodeURIComponent(name))
-      await write(path.join(dir, "package/package.json"), JSON.stringify({ name, version, ...pkg.fields }))
+      await write(path.join(dir, "package/package.json"), JSON.stringify({ name, version: pkg.version, ...pkg.fields }))
       if (pkg.native) await Bun.write(path.join(dir, "package/payload.txt"), `${name}\n`)
       await pack(name)
     }
@@ -142,16 +167,24 @@ export async function targetBuildFixture() {
       await Bun.write("dist/index.html", "<main>Fixture Web UI</main>\\n")
     `,
     )
+    await Bun.write(probePath, nativeProbe)
     await write(
       path.join(root, "capture-compile.ts"),
       `
+      import { $ } from "bun"
       import { chmod } from "node:fs/promises"
+      const probe = ${JSON.stringify(probePath)}
       Bun.build = async (options) => {
         const map = options.files?.["opencode-web-ui.gen.ts"]
         if (typeof map === "string" && map.includes('"index.html":')) {
           await Bun.write("embedded-index.html", Bun.file("../app/dist/index.html"))
         }
-        if (process.env.FIXTURE_OUTCOME === "error") process.exit(43)
+        if (process.argv.some((arg) => arg.startsWith("--target="))) {
+          const scopes = [".", "../core", "node_modules/@opentui/core", "../core/node_modules/@ff-labs/fff-bun"]
+          const payloads = await $\`\${process.execPath} --no-install \${probe} \${scopes}\`.text()
+          await Bun.write("compiled-native-payloads.json", payloads)
+        }
+        if (process.env.FIXTURE_OUTCOME === "error") throw new Error("fixture compile failure")
         if (process.env.FIXTURE_OUTCOME === "TERM") process.kill(process.pid, "SIGTERM")
         await Bun.write(options.compile.outfile, "#!/bin/sh\\nprintf 'fixture-version\\n'\\n")
         await chmod(options.compile.outfile, 0o755)
@@ -183,8 +216,8 @@ export async function targetBuildFixture() {
         await rm(env.BUN_INSTALL_CACHE_DIR, { recursive: true, force: true })
         downloads.clear()
       },
-      async installHost() {
-        await $`${process.execPath} install --frozen-lockfile`.cwd(root).env(env).quiet()
+      async installHost(linker: "isolated" | "hoisted" = "isolated") {
+        await $`${process.execPath} install --frozen-lockfile --linker=${linker}`.cwd(root).env(env).quiet()
         downloads.clear()
       },
       async lockState() {
@@ -193,28 +226,18 @@ export async function targetBuildFixture() {
       },
       nativeDownloads: () => [...downloads].sort(),
       async nativePayloads(scope: string) {
-        const names = [...registryPackages].filter(([, pkg]) => pkg.native).map(([name]) => name).sort()
-        const probe = `
-          import { realpathSync } from "node:fs"
-          import { createRequire } from "node:module"
-          const [, scope, ...names] = process.argv
-          const require = createRequire(realpathSync(scope) + "/package.json")
-          for (const name of names) {
-            try {
-              process.stdout.write(await Bun.file(require.resolve(name + "/payload.txt")).text())
-            } catch (error) {
-              if (error.code !== "MODULE_NOT_FOUND") throw error
-            }
-          }
-        `
-        const output = await $`${process.execPath} --no-install -e ${probe} ${scope} ${names}`.cwd(root).env(env).text()
-        return output.trim().split("\n").filter(Boolean)
+        const output: Record<string, string[]> = await $`${process.execPath} --no-install ${probePath} ${scope}`
+          .cwd(root)
+          .env(env)
+          .json()
+        return output[scope]
       },
+      rootModules: path.join(root, "node_modules"),
+      compiledNativePayloads: (): Promise<Record<string, string[]>> =>
+        Bun.file(path.join(cli, "compiled-native-payloads.json")).json(),
       consumers: {
         cli,
         core,
-        openTui: path.join(cli, "node_modules/@opentui/core"),
-        fff: path.join(core, "node_modules/@ff-labs/fff-bun"),
         hostTool: path.join(root, "node_modules/fixture-host-tool"),
       },
       embeddedPage: () => Bun.file(path.join(cli, "embedded-index.html")).text(),
@@ -254,7 +277,7 @@ export async function targetBuildFixture() {
           new Response(child.stdout).text(),
           new Response(child.stderr).text(),
         ])
-        const expected = { success: 0, error: 43, TERM: "SIGTERM", "integrity-error": 1 }[input.outcome ?? "success"]
+        const expected = { success: 0, error: 1, TERM: "SIGTERM", "integrity-error": 1 }[input.outcome ?? "success"]
         const actual = child.signalCode ?? exit
         if (actual !== expected)
           throw new Error(`Build fixture exited ${actual} (expected ${expected}):\n${stdout}${stderr}`)
