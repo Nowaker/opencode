@@ -299,28 +299,22 @@ const layer = Layer.effect(
         reasoningMap: {},
         refusal: undefined,
       }
-      // Meridian's answer to one attempt. The stages it reports become finished spans under the wait, laid end to end
-      // up to the headers (Server-Timing carries durations only), and the rest of the wait after a 2xx is the model's.
+      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in a body comment
+      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait,
+      // each batch laid end to end up to its arrival (Server-Timing carries durations only). Once Meridian has said
+      // all it will, the rest of the wait after a 2xx is the model's.
       const observeMeridian = (
         span: Busy.Span | undefined,
         wait: Busy.Span | undefined,
         requestID: string,
         ignored: string[],
-      ): MeridianTiming.Observer => ({
-        sent: () => {
-          meridian = { sent: Date.now() }
-          if (span) span.requestID = requestID
-          Busy.describe(wait, "meridian")
-        },
-        received: (response) => {
-          const echoed = response.headers.get("x-request-id")
-          const id = echoed && MeridianTiming.REQUEST_ID.test(echoed) ? echoed : requestID
-          if (span) span.requestID = id
-          if (!ctx.assistantMessage.meridianRequestIDs?.includes(id))
-            ctx.assistantMessage.meridianRequestIDs = [...(ctx.assistantMessage.meridianRequestIDs ?? []), id]
-          if (!wait || wait.closed) return
-          const timing = MeridianTiming.parse(response.headers.get("server-timing"))
+      ): MeridianTiming.Observer => {
+        // A figure without a duration (`meridian-info.attempts;desc="2"`) would be an empty span; the wait carries it.
+        const notes: string[] = []
+        let ok = false
+        const take = (timing: MeridianTiming.Timing) => {
           ignored.push(...timing.ignored)
+          if (!wait || wait.closed) return false
           const end = Date.now()
           const total = timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
           timing.stages.reduce((start, stage) => {
@@ -329,13 +323,42 @@ const layer = Layer.effect(
           }, end - total)
           for (const info of timing.info)
             if (info.ms !== undefined) Busy.record(info.name, { parent: wait, start: end - Math.round(info.ms), end, detail: info.desc })
-          if (timing.stages.length && meridian) meridian.ms = total
-          // A figure without a duration (`meridian-info.attempts;desc="2"`) would be an empty span; the wait carries it.
-          const notes = timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : []))
+          if (timing.stages.length && meridian) meridian.ms = (meridian.ms ?? 0) + total
+          notes.push(...timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : [])))
+          return true
+        }
+        const answered = () => {
+          if (!wait || wait.closed) return
           Busy.describe(wait, ["meridian answered", ...notes].join(" · "))
-          if (response.ok) Busy.focus(wait, Busy.enter("llm.model", { parent: wait }))
-        },
-      })
+          if (ok && (!wait.cursor || wait.cursor.closed)) Busy.focus(wait, Busy.enter("llm.model", { parent: wait }))
+        }
+        return {
+          sent: () => {
+            meridian = { sent: Date.now() }
+            if (span) span.requestID = requestID
+            Busy.describe(wait, "meridian")
+          },
+          received: (response) => {
+            const echoed = response.headers.get("x-request-id")
+            const id = echoed && MeridianTiming.REQUEST_ID.test(echoed) ? echoed : requestID
+            if (span) span.requestID = id
+            if (!ctx.assistantMessage.meridianRequestIDs?.includes(id))
+              ctx.assistantMessage.meridianRequestIDs = [...(ctx.assistantMessage.meridianRequestIDs ?? []), id]
+            ok = response.ok
+            const timing = MeridianTiming.parse(response.headers.get("server-timing"))
+            if (!take(timing)) return
+            // Flushed before the model was started: Meridian's own stages go on until its comment arrives.
+            if (timing.info.some((info) => info.name === "meridian-info.flush" && info.desc === "before-upstream")) {
+              Busy.describe(wait, ["meridian", ...notes].join(" · "))
+              return
+            }
+            answered()
+          },
+          comment: (timing) => {
+            if (take(timing)) answered()
+          },
+        }
+      }
       let aborted = false
       let abort: SessionAbort.Metadata | undefined
       const abandoned = new Map<PartID, SessionV1.TextPart | SessionV1.ReasoningPart>()

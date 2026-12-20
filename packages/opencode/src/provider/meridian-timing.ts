@@ -2,6 +2,8 @@
  * Meridian reports where a request spent its time before the model answered in a `Server-Timing` response header:
  * `meridian.<stage>;dur=<ms>` entries are disjoint and listed in the order they happened, so they may be laid end to
  * end and summed; `meridian-info.<name>` entries are totals or overlapping figures that are shown, never summed.
+ * A Claude stream flushes its headers before Meridian starts the model, so the stages after the flush follow in the
+ * body as an SSE comment line, `: meridian-server-timing <entries>`, which every SSE parser skips.
  *
  * A model request's attempt watches its own `x-request-id` here; the fetch the provider sends through tells it when
  * the request left and when its response headers arrived.
@@ -32,6 +34,8 @@ export interface Observer {
   readonly sent: () => void
   /** Its response arrived; its body has not been read yet. */
   readonly received: (response: Response) => void
+  /** A `: meridian-server-timing` comment came through the body, ahead of the events after it. */
+  readonly comment: (timing: Timing) => void
 }
 
 /** The ids Meridian accepts from a caller and echoes back; anything else it replaces with its own. */
@@ -46,7 +50,10 @@ export function watch(requestID: string, observer: Observer) {
   }
 }
 
-/** Tells the attempt that owns a request's `x-request-id` when the request is sent and when its headers arrive. */
+/**
+ * Tells the attempt that owns a request's `x-request-id` when the request is sent, when its headers arrive and what
+ * timing comments its event stream carries. The body's bytes reach the caller unchanged.
+ */
 export function observe(fetch: Fetch): Fetch {
   return async (input, init) => {
     const requestID = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("x-request-id")
@@ -55,8 +62,41 @@ export function observe(fetch: Fetch): Fetch {
     observer.sent()
     const response = await fetch(input, init)
     observer.received(response)
-    return response
+    const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase()
+    if (!response.body || mime !== "text/event-stream") return response
+    return new Response(response.body.pipeThrough(comments(observer)), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    })
   }
+}
+
+const COMMENT = ": meridian-server-timing "
+// Meridian writes its comments before message_start and, optionally, before the first content delta; the scan ends at
+// the first event past those, so a long stream is not decoded twice.
+const BEFORE_CONTENT = /"type"\s*:\s*"(?:message_start|ping|content_block_start)"/
+
+function comments(observer: Observer) {
+  const decoder = new TextDecoder()
+  let pending = ""
+  let scanning = true
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk)
+      if (!scanning) return
+      const lines = (pending + decoder.decode(chunk, { stream: true })).split(/\r\n|\r|\n/)
+      pending = lines.pop() ?? ""
+      for (const line of lines) {
+        if (line.startsWith(COMMENT)) observer.comment(parse(line.slice(COMMENT.length)))
+        if (line.startsWith("data:") && !BEFORE_CONTENT.test(line)) {
+          scanning = false
+          pending = ""
+          return
+        }
+      }
+    },
+  })
 }
 
 export function parse(header: string | null): Timing {

@@ -741,3 +741,71 @@ it.live("splits the wait at Meridian's early headers: the rest is the model's", 
     )
   }),
 )
+
+projected.live("keeps a Claude stream flushed before the model on Meridian until its timing comment, then the rest is the model's", () =>
+  Effect.gen(function* () {
+    const started = Promise.withResolvers<void>()
+    const content = Promise.withResolvers<void>()
+    const ids: string[] = []
+    const header = 'meridian.admit;dur=1, meridian.account;dur=1, meridian-info.flush;desc="before-upstream"'
+    const comment = [
+      ["meridian.queue", 2], ["meridian.lock.transcript", 3], ["meridian.sdk.spawn", 4], ["meridian.upstream.headers", 5],
+    ] as const
+    const server = yield* serve((request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      ids.push(id)
+      const events = reply("streamed").split("\n\n").filter(Boolean).map((event) => `${event}\n\n`)
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+          send(": keepalive\n\n")
+          await started.promise
+          send(`: meridian-server-timing ${comment.map(([name, ms]) => `${name};dur=${ms}`).join(", ")}, meridian-info.flush;desc="message-start"\n\n`)
+          send(events[0])
+          await content.promise
+          for (const event of events.slice(1)) send(event)
+          controller.close()
+        },
+      })
+      return new Response(body, { headers: { "content-type": "text/event-stream", "server-timing": header, "x-request-id": id } })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const fiber = yield* attempt(dir, claude).pipe(Effect.forkChild)
+      const id = yield* pollWithTimeout(Effect.sync(() => {
+        const id = ids[0]
+        return id && liveStage(id)?.path.at(-1)?.detail === "meridian · meridian-info.flush=before-upstream" ? id : undefined
+      }), "the flushed headers never reached the wait")
+      expect(liveStage(id)?.path.at(-1)?.name).toBe("llm.wait")
+      started.resolve()
+      yield* pollWithTimeout(Effect.sync(() => (liveStage(id)?.path.at(-1)?.name === "llm.model" ? true : undefined)),
+        "the timing comment never handed the wait to the model")
+      expect(liveStage(id)?.path.at(-2)?.detail).toBe(
+        "meridian answered · meridian-info.flush=before-upstream · meridian-info.flush=message-start")
+      content.resolve()
+      const done = yield* Fiber.join(fiber)
+      expect(done.result).toBe("continue")
+      const sessions = yield* Session.Service
+      const parts = (yield* sessions.messages({ sessionID: done.handle.message.sessionID })).flatMap((message) => message.parts)
+      expect(parts.filter((part) => part.type === "text").map((part) => part.type === "text" && part.text)).toEqual(["streamed"])
+
+      const { wait, under } = waitOf(yield* logged(id), id)
+      const laid = under.filter((record) => record.name.startsWith("meridian."))
+      expect(laid.map((record) => record.name)).toEqual([
+        "meridian.admit", "meridian.account", ...comment.map(([name]) => name),
+      ])
+      const fromComment = laid.slice(2)
+      fromComment.forEach((record, index) => {
+        expect(Math.abs(record.end - record.start - comment[index][1])).toBeLessThanOrEqual(1)
+        if (index > 0) expect(record.start).toBe(fromComment[index - 1].end)
+      })
+      const model = under.find((record) => record.name === "llm.model")
+      const derived = under.find((record) => record.name === "llm.upstream.derived")
+      if (!model || !derived) throw new Error(`missing llm.model or llm.upstream.derived: ${JSON.stringify(under)}`)
+      expect(model.start).toBeGreaterThanOrEqual(fromComment.at(-1)!.end)
+      const sum = 2 + comment.reduce((total, [, ms]) => total + ms, 0)
+      expect(derived.end - derived.start).toBeLessThanOrEqual(wait.end - wait.start - sum + 1)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)

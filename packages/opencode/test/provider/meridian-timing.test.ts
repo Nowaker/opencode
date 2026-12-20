@@ -57,6 +57,7 @@ describe("MeridianTiming.observe", () => {
     const stop = MeridianTiming.watch("attempt-1", {
       sent: () => seen.push("sent"),
       received: (response) => seen.push(`received ${response.headers.get("server-timing")}`),
+      comment: () => seen.push("comment"),
     })
     const fetch = MeridianTiming.observe(async () => {
       seen.push("fetch")
@@ -67,5 +68,36 @@ describe("MeridianTiming.observe", () => {
     stop()
     await fetch("http://127.0.0.1:1/v1/messages", { method: "POST", headers: { "x-request-id": "attempt-1" } })
     expect(seen).toEqual(["sent", "fetch", "received meridian.admit;dur=1", "fetch", "fetch"])
+  })
+})
+
+describe("Server-Timing comments in an event stream", () => {
+  test("are read as the body passes, which reaches the caller byte for byte", async () => {
+    const body = [
+      ": keepalive\r\n\r\n",
+      ": meridian-server-timing meridian.queue;dur=2;desc=sdk, meridian.lock.transcript;dur=3,",
+      ' meridian-info.flush;desc="message-start"\n\n',
+      'event: message_start\ndata: {"type":"message_start"}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"hi"}}\n\n',
+      ": meridian-server-timing meridian.late;dur=1\n\n",
+    ]
+    const bytes = new TextEncoder().encode(body.join(""))
+    const timings: MeridianTiming.Timing[] = []
+    const stop = MeridianTiming.watch("stream-1", { sent: () => {}, received: () => {}, comment: (timing) => timings.push(timing) })
+    // Split mid-line and mid-character so the scanner has to join chunks.
+    const fetch = MeridianTiming.observe(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let at = 0; at < bytes.length; at += 7) controller.enqueue(bytes.slice(at, at + 7))
+        controller.close()
+      },
+    }), { headers: { "content-type": "text/event-stream" } }))
+    const response = await fetch("http://127.0.0.1:1/v1/messages", { method: "POST", headers: { "x-request-id": "stream-1" } })
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes)
+    stop()
+    expect(timings).toEqual([{
+      stages: [{ name: "meridian.queue", ms: 2 }, { name: "meridian.lock.transcript", ms: 3 }],
+      info: [{ name: "meridian-info.flush", desc: "message-start" }],
+      ignored: [],
+    }])
   })
 })

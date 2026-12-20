@@ -74,9 +74,10 @@ export type Listener = (sessions: ReadonlySet<string>) => void
 const RECENT = 200
 // Spans shorter than this are not kept in the recent list, which would otherwise fill with instant hooks (every
 // request runs `chat.params` once per plugin). A turn and its steps are always kept, since they mark its boundaries,
-// and so is anything that failed or was interrupted.
+// and so is anything that failed or was interrupted. So is a model request's own time beside Meridian's stages: 0 ms
+// of it still says Meridian's stages covered the whole wait.
 const RECENT_MIN_MS = 5
-const ALWAYS_RECENT = new Set(["session.turn", "session.step"])
+const ALWAYS_RECENT = new Set(["session.turn", "session.step", "llm.model", "llm.upstream.derived"])
 // The log keeps every span of at least a millisecond (quiet ones from 5 ms), so averages over time cover the work
 // itself; sub-millisecond hooks would only multiply its size.
 const LOG_MIN_MS = 1

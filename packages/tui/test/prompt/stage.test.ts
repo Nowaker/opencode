@@ -43,6 +43,8 @@ describe("formatStage", () => {
     const request = { name: "llm.request", detail: "anthropic/claude-opus-5-5", since: now - 300_000 }
     const meridian = formatStage({ path: [request, { name: "llm.wait", detail: "meridian", since: now - 285_000 }] }, now, 200)
     expect(meridian).toBe("request anthropic/claude-opus-5-5 › waiting for meridian 4m 45s")
+    const flushed = { name: "llm.wait", detail: "meridian · meridian-info.flush=before-upstream", since: now - 285_000 }
+    expect(formatStage({ path: [request, flushed] }, now, 200)).toBe(meridian)
     const model = formatStage({
       path: [
         request,

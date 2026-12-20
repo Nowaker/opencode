@@ -17,9 +17,12 @@ const LABELS: Record<string, (detail: string | undefined) => string | undefined>
   "llm.request": (detail) => `request ${detail ?? ""}`.trim(),
   "llm.language": () => "loading provider",
   "llm.prepare": (detail) => (detail ? `preparing request (${detail})` : "preparing request"),
-  // Sent to Meridian, the wait is Meridian's until its headers arrive; after them the open `llm.model` names it.
-  "llm.wait": (detail) =>
-    detail === "meridian" ? "waiting for meridian" : detail?.startsWith("meridian answered") ? undefined : "waiting for first byte",
+  // Sent to Meridian, the wait is Meridian's until it has reported its own stages; then the open `llm.model` names it.
+  "llm.wait": (detail) => {
+    if (detail?.startsWith("meridian answered")) return undefined
+    if (detail === "meridian" || detail?.startsWith("meridian · ")) return "waiting for meridian"
+    return "waiting for first byte"
+  },
   "llm.model": () => "waiting for model",
   "llm.reasoning": () => "thinking",
   "llm.text": () => "writing",
