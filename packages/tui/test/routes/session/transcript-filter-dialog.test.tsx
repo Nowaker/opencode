@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import type { Info } from "../../../src/config"
 import { tmpdir } from "../../fixture/fixture"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
-import { createEventSource, createFetch, directory, json } from "../../fixture/tui-sdk"
+import { createEventSource, createFetch, directory, json, type FetchHandler } from "../../fixture/tui-sdk"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(30_000)
@@ -115,6 +115,7 @@ async function withSession(
     kv?: Record<string, unknown>
     until?: string
     messages?: typeof transcript
+    fetch?: FetchHandler
   },
 ) {
   await using tmp = await tmpdir()
@@ -123,7 +124,9 @@ async function withSession(
   const events = createEventSource()
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
-  const calls = createFetch((url) => {
+  const calls = createFetch((url, request) => {
+    const response = options.fetch?.(url, request)
+    if (response) return response
     if (url.pathname === "/session") return json([session])
     if (url.pathname === `/session/${sessionID}`) return json(session)
     if (url.pathname === `/session/${sessionID}/message`) return json(options.messages ?? transcript)
@@ -624,6 +627,85 @@ test("unclassified streaming text stays visible until a subsequent tool identifi
   )
 })
 
+test("revealing a task again does not retry a failed child history load", async () => {
+  const childID = "ses_child_fixture"
+  let attempts = 0
+  await withSession(
+    async (rig) => {
+      await wait(() => attempts === 1)
+      await rig.press("\x18f")
+      await wait(() => rig.frame().includes("Chat visibility"))
+      await rig.click("Tools baseline")
+      await rig.click("Tools baseline")
+      await rig.press(ENTER)
+      await rig.click("▸ Subagent task")
+      expect(rig.frame()).toContain("Read the fixture")
+      expect(attempts).toBe(1)
+    },
+    {
+      width: 120,
+      height: 52,
+      fetch(url) {
+        if (url.pathname !== `/session/${childID}`) return
+        attempts++
+        return new Response("fixture child unavailable", { status: 500 })
+      },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "tool-calls"),
+          parts: [tool("msg_0002", 0, "task", { description: "Read the fixture", subagent_type: "explore" }, { sessionId: childID })],
+        },
+      ],
+    },
+  )
+})
+
+test("a step marker and a finish update do not compact the last prose before completion", async () => {
+  await withSession(
+    async (rig) => {
+      const messageID = "msg_0002"
+      const info = assistantInfo(messageID, "stop")
+      const active = { ...info, role: "assistant" as const, finish: undefined, time: { created } }
+      const text = { id: "prt_0001", sessionID, messageID, type: "text" as const, text: "Writing the final prose" }
+      const seeText = async (value: string) => {
+        rig.emit({
+          id: `evt_${value}`,
+          type: "message.part.updated",
+          properties: { sessionID, time: created, part: { ...text, text: value } },
+        })
+        await wait(() => {
+          void rig.render()
+          return rig.frame().includes(value) || /▸ (Progress note|Final answer)/.test(rig.frame())
+        })
+        expect(rig.frame()).toContain(value)
+      }
+      rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+      rig.emit({ id: "evt_active", type: "message.updated", properties: { sessionID, info: active } })
+      await seeText("Writing the final prose")
+      rig.emit({
+        id: "evt_marker",
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          time: created,
+          part: { id: "prt_0002", sessionID, messageID, type: "step-finish", reason: "stop", cost: 0, tokens: info.tokens },
+        },
+      })
+      await seeText("Prose survives the step marker")
+      rig.emit({ id: "evt_finish", type: "message.updated", properties: { sessionID, info: { ...active, finish: "stop" } } })
+      await seeText("Prose survives the finish event")
+      rig.emit({ id: "evt_completed", type: "message.updated", properties: { sessionID, info: { ...info, role: "assistant" } } })
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("▸ Final answer")
+      })
+      expect(rig.frame()).not.toContain("Prose survives the finish event")
+    },
+    { width: 120, config: { transcript: { show: { notes: false, answers: false } } }, messages: transcript.slice(0, 1) },
+  )
+})
+
 test("compact tool categories preserve a deferred call and let a settled failure disclose its details", async () => {
   await withSession(
     async (rig) => {
@@ -669,5 +751,145 @@ test("compact tool categories preserve a deferred call and let a settled failure
         },
       ],
     },
+  )
+})
+
+const visibilityAsks = [
+  {
+    kind: "permission",
+    marker: "Permission required",
+    asked: {
+      id: "evt_permission",
+      type: "permission.asked",
+      properties: { id: "per_filter", sessionID, permission: "probe", patterns: ["*"], metadata: {}, always: ["*"] },
+    },
+    answered: {
+      id: "evt_permission_reply",
+      type: "permission.replied",
+      properties: { sessionID, requestID: "per_filter", reply: "once" },
+    },
+    reply: "/permission/per_filter/reply",
+  },
+  {
+    kind: "question",
+    marker: "Continue with the visibility probe?",
+    asked: {
+      id: "evt_question",
+      type: "question.asked",
+      properties: {
+        id: "que_filter",
+        sessionID,
+        questions: [
+          {
+            header: "Probe",
+            question: "Continue with the visibility probe?",
+            options: [{ label: "Yes", description: "Continue" }],
+          },
+        ],
+      },
+    },
+    answered: {
+      id: "evt_question_reply",
+      type: "question.replied",
+      properties: { sessionID, requestID: "que_filter", answers: [["Typed answer"]] },
+    },
+    reply: "/question/que_filter/reply",
+  },
+] satisfies readonly {
+  kind: string
+  marker: string
+  asked: GlobalEvent["payload"]
+  answered: GlobalEvent["payload"]
+  reply: string
+}[]
+
+async function seeVisibilityAsk(rig: Rig, marker: string) {
+  await wait(() => {
+    void rig.render()
+    return rig.frame().includes(marker) && rig.api.prompt.snapshot().reason === "unmounted"
+  })
+}
+
+test.each(visibilityAsks)("an actionable $kind takes input from an already-open visibility dialog", async (ask) => {
+  const replies: unknown[] = []
+  await withSession(
+    async (rig) => {
+      if (rig.api.prompt.read().input) await rig.press("\x03")
+      await rig.press("draft")
+      await rig.press("\x1b[D")
+      await openFilter(rig)
+      await rig.press(ENTER)
+      await rig.press("X")
+      expect(rig.api.prompt.snapshot().focused).toBe(true)
+      expect(rig.api.prompt.read().input).toBe("drafXt")
+
+      await rig.press("\x18f")
+      expect(rig.frame()).toContain("Tools baseline")
+      rig.emit(ask.asked)
+      await seeVisibilityAsk(rig, ask.marker)
+
+      expect(rig.frame()).not.toContain("Tools baseline")
+      expect(replies).toHaveLength(0)
+      if (ask.kind === "question") {
+        await rig.press("2")
+        await rig.press("Typed answer")
+        expect(rig.frame()).toContain("Typed answer")
+      }
+      await rig.press(ENTER)
+      await wait(() => replies.length === 1)
+      expect(replies).toEqual(ask.kind === "question" ? [{ answers: [["Typed answer"]] }] : [{ reply: "once" }])
+      rig.emit(ask.answered)
+      await wait(() => rig.api.prompt.snapshot().focused)
+      await rig.press("Y")
+      expect(rig.api.prompt.read().input).toBe("drafXYt")
+    },
+    {
+      width: 160,
+      height: 60,
+      fetch(url, request) {
+        if (url.pathname !== ask.reply) return
+        return request.json().then((reply: unknown) => {
+          replies.push(reply)
+          return json(true)
+        })
+      },
+    },
+  )
+})
+
+test.each(visibilityAsks)("the active $kind blocks Chat visibility shortcuts and the palette action", async (ask) => {
+  await withSession(
+    async (rig) => {
+      if (rig.api.prompt.read().input) await rig.press("\x03")
+      rig.emit(ask.asked)
+      await seeVisibilityAsk(rig, ask.marker)
+
+      await rig.press("\x18f")
+      expect(rig.frame()).not.toContain("Tools baseline")
+      rig.api.keymap.dispatchCommand("session.transcript_filter")
+      await rig.render()
+      expect(rig.frame()).not.toContain("Tools baseline")
+
+      rig.api.keymap.dispatchCommand("command.palette.show")
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("Commands") && rig.frame().includes("Search")
+      })
+      await rig.press("Chat visibility")
+      expect(rig.frame()).toContain("No results found")
+      await rig.press("\x1b")
+      expect(rig.frame()).toContain(ask.marker)
+
+      rig.emit(ask.answered)
+      await wait(() => rig.api.prompt.snapshot().focused)
+      await rig.press("/filter")
+      await rig.press(ENTER)
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("Tools baseline")
+      })
+      await rig.press(ENTER)
+    },
+    { width: 160, height: 60 },
   )
 })

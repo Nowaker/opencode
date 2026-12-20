@@ -139,7 +139,8 @@ function init() {
   }))
 
   return {
-    clear() {
+    clear(options?: { readonly restoreFocus?: boolean }) {
+      if (options?.restoreFocus === false) focus = null
       for (const item of store.stack) {
         if (item.onClose) item.onClose()
       }
@@ -147,7 +148,7 @@ function init() {
         setStore("size", "medium")
         setStore("stack", [])
       })
-      refocus()
+      if (options?.restoreFocus !== false) refocus()
     },
     replace(input: any, onClose?: () => void) {
       if (store.stack.length === 0) {

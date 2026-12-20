@@ -9,7 +9,6 @@ import {
   Match,
   on,
   onCleanup,
-  onMount,
   Show,
   Switch,
   untrack,
@@ -294,6 +293,7 @@ const context = createContext<{
   thinkingMode: () => ThinkingMode
   filter: () => TranscriptFilter.Selection
   toolEligible: (part: ToolPart) => boolean
+  hydrateTaskHistory: (sessionID: string) => void
   footer: (element: TuiConfig.FooterElement, type: TuiConfig.TimestampType, id: string, partID?: string) => boolean
   showGenericToolOutput: (tool?: string) => boolean
   diffWrapMode: () => "word" | "none"
@@ -437,11 +437,18 @@ export function Session(props: {
     chat().patch({ tools_mode: mode === "all" ? "important" : mode === "important" ? "compact" : "all" })
   }
   const toggleMachineMessages = () => chat().toggleKind("machine_prompts")
+  let chatVisibilityOpen = false
+  createEffect(
+    on(disabled, (blocked) => {
+      if (blocked && chatVisibilityOpen) dialog.clear({ restoreFocus: false })
+    }),
+  )
   const openChatVisibility = () => {
+    if (disabled()) return
     const sessionID = route.sessionID
     const current = props.chatVisibility.session(sessionID)
     const save = props.chatVisibility.save
-    dialog.replace(() => (
+    const content = () => (
       <DialogTranscriptFilter
         sessionID={sessionID}
         controls={{
@@ -468,7 +475,11 @@ export function Session(props: {
         save={<ChatVisibilitySaveControls controller={save} />}
         saveActions={save.actions()}
       />
-    ))
+    )
+    dialog.replace(content, () => {
+      chatVisibilityOpen = false
+    })
+    chatVisibilityOpen = true
   }
   const [showScrollbar, setShowScrollbar] = kv.signal("scrollbar_visible", false)
   const [diffWrapMode] = kv.signal<"word" | "none">("diff_wrap_mode", "word")
@@ -543,6 +554,17 @@ export function Session(props: {
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
   const toast = useToast()
+  // Disclosure may remount a Task renderer, but it must not retry child history in the same view.
+  const requestedTaskHistory = new Set<string>()
+  const hydrateTaskHistory = (sessionID: string) => {
+    if (sync.data.message[sessionID] !== undefined || requestedTaskHistory.has(sessionID)) return
+    requestedTaskHistory.add(sessionID)
+    void sync.session
+      .sync(sessionID)
+      .catch((error: unknown) =>
+        toast.show({ message: `Subagent ${sessionID} not loaded: ${errorMessage(error)}`, variant: "error" }),
+      )
+  }
   const sdk = useSDK()
   const editor = useEditorContext()
 
@@ -1156,6 +1178,7 @@ export function Session(props: {
       title: "Chat visibility",
       value: "session.transcript_filter",
       category: "Session",
+      enabled: !disabled(),
       slash: {
         name: "filter",
       },
@@ -1760,6 +1783,7 @@ export function Session(props: {
           thinkingMode,
           filter,
           toolEligible: (part) => chat().toolEligible(part),
+          hydrateTaskHistory,
           footer,
           showGenericToolOutput,
           diffWrapMode,
@@ -2500,9 +2524,10 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
           }
           if (part.type !== "text") return
           const kind = createMemo(() => TranscriptFilter.proseKind(props.message, props.parts, part))
-          const unclassifiedStreamingText = () =>
-            props.last && props.busy && last() && !props.message.finish && !props.message.time.completed
-          const compact = () => !unclassifiedStreamingText() && !ctx.filter()[kind()].shown
+          const compact = () => {
+            const settled = kind()
+            return settled !== undefined && !ctx.filter()[settled].shown
+          }
           return (
             <Show when={part.text.trim()}>
               <TranscriptDisclosure
@@ -2784,7 +2809,16 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
   )
 }
 
-const compactToolCall = createContext<() => boolean>()
+const toolCallScope = createContext<{ readonly compact: () => boolean; readonly label: () => string }>()
+
+function ToolCallDisclosure(props: { part: ToolPart; children: JSX.Element }) {
+  const scope = useContext(toolCallScope)
+  return (
+    <TranscriptDisclosure compact={scope?.compact() ?? false} label={scope?.label() ?? "Tool call"} id={props.part.id}>
+      {props.children}
+    </TranscriptDisclosure>
+  )
+}
 
 function ToolPart(props: { part: ToolPart }) {
   const ctx = use()
@@ -2832,60 +2866,64 @@ function ToolPart(props: { part: ToolPart }) {
 
   return (
     <>
-      <TranscriptDisclosure compact={compact()} label={label()} id={props.part.id}>
-        <compactToolCall.Provider value={compact}>
-          <Switch>
-            <Match when={props.part.state.status === "pending" && props.part.state.metadata?.deferred}>
-              <DeferredTool part={props.part} />
-            </Match>
-            <Match when={display() === "bash"}>
-              <Shell {...toolprops} />
-            </Match>
-            <Match when={display() === "glob"}>
-              <Glob {...toolprops} />
-            </Match>
-            <Match when={display() === "read"}>
-              <Read {...toolprops} />
-            </Match>
-            <Match when={display() === "grep"}>
-              <Grep {...toolprops} />
-            </Match>
-            <Match when={display() === "webfetch"}>
-              <WebFetch {...toolprops} />
-            </Match>
-            <Match when={display() === "websearch"}>
-              <WebSearch {...toolprops} />
-            </Match>
-            <Match when={display() === "write"}>
-              <Write {...toolprops} />
-            </Match>
-            <Match when={display() === "edit"}>
-              <Edit {...toolprops} />
-            </Match>
-            <Match when={display() === "task"}>
-              <Task {...toolprops} />
-            </Match>
-            <Match when={display() === "execute"}>
-              <Execute {...toolprops} />
-            </Match>
-            <Match when={display() === "apply_patch"}>
-              <ApplyPatch {...toolprops} />
-            </Match>
-            <Match when={display() === "todowrite"}>
-              <TodoWrite {...toolprops} />
-            </Match>
-            <Match when={display() === "question"}>
-              <Question {...toolprops} />
-            </Match>
-            <Match when={display() === "skill"}>
-              <Skill {...toolprops} />
-            </Match>
-            <Match when={true}>
-              <GenericTool {...toolprops} />
-            </Match>
-          </Switch>
-        </compactToolCall.Provider>
-      </TranscriptDisclosure>
+      <toolCallScope.Provider value={{ compact, label }}>
+        <Switch>
+          <Match when={props.part.state.status === "pending" && props.part.state.metadata?.deferred}>
+            <DeferredTool part={props.part} />
+          </Match>
+          <Match when={display() === "bash"}>
+            <Shell {...toolprops} />
+          </Match>
+          <Match when={display() === "read"}>
+            <Read {...toolprops} />
+          </Match>
+          <Match when={display() === "grep"}>
+            <Grep {...toolprops} />
+          </Match>
+          <Match when={display() === "write"}>
+            <Write {...toolprops} />
+          </Match>
+          <Match when={display() === "edit"}>
+            <Edit {...toolprops} />
+          </Match>
+          <Match when={display() === "execute"}>
+            <Execute {...toolprops} />
+          </Match>
+          <Match when={display() === "apply_patch"}>
+            <ApplyPatch {...toolprops} />
+          </Match>
+          <Match when={display() === "generic"}>
+            <GenericTool {...toolprops} />
+          </Match>
+          <Match when={true}>
+            <ToolCallDisclosure part={props.part}>
+              <Switch>
+                <Match when={display() === "glob"}>
+                  <Glob {...toolprops} />
+                </Match>
+                <Match when={display() === "webfetch"}>
+                  <WebFetch {...toolprops} />
+                </Match>
+                <Match when={display() === "websearch"}>
+                  <WebSearch {...toolprops} />
+                </Match>
+                <Match when={display() === "task"}>
+                  <Task {...toolprops} />
+                </Match>
+                <Match when={display() === "todowrite"}>
+                  <TodoWrite {...toolprops} />
+                </Match>
+                <Match when={display() === "question"}>
+                  <Question {...toolprops} />
+                </Match>
+                <Match when={display() === "skill"}>
+                  <Skill {...toolprops} />
+                </Match>
+              </Switch>
+            </ToolCallDisclosure>
+          </Match>
+        </Switch>
+      </toolCallScope.Provider>
       <Show when={answers()}>
         {(answers) => (
           <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer">
@@ -2916,13 +2954,15 @@ type ToolProps = {
   part: ToolPart
 }
 
-function ToolOutputDisclosure(props: { part: ToolPart; children: JSX.Element }) {
+function ToolOutputDisclosure(props: { part: ToolPart; held?: boolean; children: JSX.Element }) {
   const ctx = use()
+  const call = useContext(toolCallScope)
+  const compact = () =>
+    props.part.state.status === "completed"
+      ? props.held === true || !ctx.filter().tool_outputs.shown
+      : call?.compact() === true
   return (
-    <TranscriptDisclosure
-      compact={props.part.state.status === "completed" && !ctx.filter().tool_outputs.shown}
-      label="Tool output"
-    >
+    <TranscriptDisclosure compact={compact()} label="Tool output">
       {props.children}
     </TranscriptDisclosure>
   )
@@ -2931,11 +2971,13 @@ function ToolOutputDisclosure(props: { part: ToolPart; children: JSX.Element }) 
 function GenericTool(props: ToolProps) {
   const { theme } = useTheme()
   const ctx = use()
+  const call = useContext(toolCallScope)
   // Never red: in the transcript red means a failed tool call.
   const colors = createMemo(() => toolInputColors(theme))
   const output = createMemo(() => props.output?.trim() ?? "")
-  const [expanded, setExpanded] = createSignal(false)
-  const toggle = () => setExpanded((prev) => !prev)
+  const [inputExpanded, setInputExpanded] = createSignal(false)
+  const [outputExpanded, setOutputExpanded] = createSignal(false)
+  const toggleOutput = () => setOutputExpanded((value) => !value)
   const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
   const collapsed = createMemo(() =>
@@ -2948,7 +2990,7 @@ function GenericTool(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (expanded() || !collapsed().overflow) return output()
+    if (outputExpanded() || !collapsed().overflow) return output()
     return collapsed().output
   })
   const showOutput = createMemo(() => Boolean(props.output && ctx.showGenericToolOutput(props.tool)))
@@ -2957,11 +2999,12 @@ function GenericTool(props: ToolProps) {
       output: Boolean(props.output),
       toggle: ctx.showGenericToolOutput(props.tool),
       toolInput: ctx.tui.syntax?.tool_input === true,
-      expanded: expanded(),
+      expanded: outputExpanded(),
     }),
   )
   const heldOutput = () => !outputCompact() && reach().held
-  const outputShown = () => reach().shown || outputCompact()
+  const offerOutput = () => heldOutput() && !outputExpanded() && call?.compact() === true
+  const outputShown = () => reach().shown || outputCompact() || offerOutput()
   // Only output that is shown is sniffed or colored.
   const language = createMemo(() =>
     outputShown() ? outputLanguage(ctx.tui.syntax?.tool_output, props.tool, output()) : undefined,
@@ -2985,7 +3028,7 @@ function GenericTool(props: ToolProps) {
   })
   const inputBlock = createMemo(() => {
     const collapsed = inputCollapsed()
-    if (!collapsed || !expanded()) return collapsed
+    if (!collapsed || !inputExpanded()) return collapsed
     return { rows: formatToolInput(props.input).rows, overflow: collapsed.overflow }
   })
   // Output recognized as JSON under syntax.tool_output 'json-as-yaml' is drawn as YAML rows.
@@ -2995,14 +3038,16 @@ function GenericTool(props: ToolProps) {
     if (value === undefined) return
     const yamlLimit = TuiConfig.toolOutputYamlLimit(ctx.tui.tool_output, props.tool)
     const collapsed = yamlLimit === undefined ? formatToolInput(value) : formatToolInput(value, rowWidth(), yamlLimit)
-    if (!expanded()) return collapsed
+    if (!outputExpanded()) return collapsed
     return { rows: formatToolInput(value).rows, overflow: collapsed.overflow }
   })
   const outputCollapsed = () => yamlOutput()?.overflow ?? collapsed().overflow
-  const overflow = createMemo(() =>
-    Boolean(inputBlock()?.overflow || (!outputCompact() && showOutput() && outputCollapsed()) || heldOutput()),
-  )
-  const outputOverflow = createMemo(() => outputCollapsed() || heldOutput())
+  const expandableOutput = () => !outputCompact() && (heldOutput() || (showOutput() && outputCollapsed()))
+  const toggleCall = () => {
+    const next = inputBlock()?.overflow ? !inputExpanded() : !outputExpanded()
+    if (inputBlock()?.overflow) setInputExpanded(next)
+    if (expandableOutput()) setOutputExpanded(next)
+  }
   // Output `syntax.tool_output` leaves plain, unless it is set to 'none' for the tool, may still show
   // files: code search snippets, docs with fenced code, `path:line:` matches.
   const fileModel = createMemo(() => {
@@ -3031,77 +3076,54 @@ function GenericTool(props: ToolProps) {
     const yaml = yamlOutput()
     return yaml ? yaml.rows.length > 0 : Boolean(limited())
   }
-  const compactOutput = () => (
-    <ToolOutputDisclosure part={props.part}>
-      <Show when={outputVisible()}>{outputView()}</Show>
-      <Show when={expandHint(outputCollapsed(), expanded())}>
-        {(hint) => (
-          <text
-            fg={theme.textMuted}
-            {...onClick((event) => {
-              if (ctx.textClick(event)) return
-              event.stopPropagation()
-              toggle()
-            })}
-          >
-            {hint()}
-          </text>
-        )}
-      </Show>
-    </ToolOutputDisclosure>
-  )
-
   return (
-    <Switch>
-      <Match when={inputBlock()}>
-        {(block) => (
-          <BlockTool
-            title={`# ${props.tool}`}
-            part={props.part}
-            hint={expandHint(overflow(), expanded())}
-            onClick={overflow() ? toggle : undefined}
-          >
-            <Show when={block().rows.length > 0}>
-              <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} />
-            </Show>
-            <RunningToolProgress state={props.part.state} />
-            <Show when={outputCompact()} fallback={<Show when={outputShown() && outputVisible()}>{outputView()}</Show>}>
-              {compactOutput()}
-            </Show>
-          </BlockTool>
-        )}
-      </Match>
-      <Match when={outputCompact() || !outputShown()}>
-        <InlineTool
-          icon="⚙"
-          pending="Writing command…"
-          complete={true}
-          part={props.part}
-          footerBelow={input(props.input).includes("\n")}
-          onClick={heldOutput() ? () => setExpanded(true) : undefined}
-          details={
-            <>
-              <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
-              <Show when={outputCompact()}>{compactOutput()}</Show>
-            </>
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <Show
+          when={inputBlock()}
+          fallback={
+            <InlineTool
+              icon="⚙"
+              pending="Writing command…"
+              complete={true}
+              part={props.part}
+              footerBelow={input(props.input).includes("\n")}
+              onClick={expandableOutput() ? toggleCall : undefined}
+              details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
+            >
+              {props.tool} {input(props.input)}
+            </InlineTool>
           }
         >
-          {props.tool} {input(props.input)}
-        </InlineTool>
-      </Match>
-      <Match when={true}>
-        <BlockTool
-          title={`# ${props.tool} ${input(props.input)}`}
-          part={props.part}
-          hint={expandHint(outputOverflow(), expanded())}
-          onClick={outputOverflow() ? toggle : undefined}
-        >
-          <Show when={!outputCollapsed() || expanded() || outputVisible()}>
-            <box gap={1}>{outputView()}</box>
-          </Show>
-        </BlockTool>
-      </Match>
-    </Switch>
+          {(block) => (
+            <BlockTool
+              title={`# ${props.tool}`}
+              part={props.part}
+              hint={expandHint(
+                block().overflow || heldOutput(),
+                block().overflow ? inputExpanded() : outputExpanded(),
+              )}
+              onClick={block().overflow || expandableOutput() ? toggleCall : undefined}
+            >
+              <Show when={block().rows.length > 0}>
+                <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} />
+              </Show>
+              <RunningToolProgress state={props.part.state} />
+            </BlockTool>
+          )}
+        </Show>
+      </ToolCallDisclosure>
+      <Show when={outputShown() && (outputVisible() || outputCollapsed())}>
+        <ToolOutputDisclosure part={props.part} held={offerOutput()}>
+          <BlockTool
+            hint={expandHint(outputCollapsed(), outputExpanded())}
+            onClick={outputCollapsed() ? toggleOutput : undefined}
+          >
+            <Show when={outputVisible()}>{outputView()}</Show>
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -3404,7 +3426,7 @@ function InlineTool(props: {
   const ctx = use()
   const sync = useSync()
   const renderer = useRenderer()
-  const compact = useContext(compactToolCall)
+  const call = useContext(toolCallScope)
   const [hover, setHover] = createSignal(false)
   const [errorExpanded, setErrorExpanded] = createSignal(false)
 
@@ -3438,7 +3460,7 @@ function InlineTool(props: {
 
   return (
     <InlineToolRow
-      id={compact?.() ? undefined : props.part.id}
+      id={call?.compact() ? undefined : props.part.id}
       icon={props.icon}
       iconColor={props.iconColor}
       color={fg()}
@@ -3581,7 +3603,7 @@ export function InlineToolRow(props: {
 
 function BlockTool(props: {
   title?: string
-  children: JSX.Element
+  children?: JSX.Element
   hint?: string
   onClick?: () => void
   part?: ToolPart
@@ -3591,7 +3613,7 @@ function BlockTool(props: {
   const { theme } = useTheme()
   const ctx = use()
   const renderer = useRenderer()
-  const compact = useContext(compactToolCall)
+  const call = useContext(toolCallScope)
   const [hover, setHover] = createSignal(false)
   const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
   const timestamp = createMemo(() =>
@@ -3599,7 +3621,7 @@ function BlockTool(props: {
   )
   return (
     <box
-      id={compact?.() ? undefined : props.part?.id}
+      id={call?.compact() ? undefined : props.part?.id}
       ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
       border={["left"]}
       paddingTop={1}
@@ -3660,7 +3682,8 @@ function Shell(props: ToolProps) {
   const ctx = use()
   const isRunning = createMemo(() => props.part.state.status === "running")
   const output = createMemo(() => stripAnsi(stringValue(props.metadata.output)?.trim() ?? ""))
-  const [expanded, setExpanded] = createSignal(false)
+  const [commandExpanded, setCommandExpanded] = createSignal(false)
+  const [outputExpanded, setOutputExpanded] = createSignal(false)
   const collapsed = createMemo(() =>
     collapseOutput(
       output(),
@@ -3671,7 +3694,7 @@ function Shell(props: ToolProps) {
     ),
   )
   const limited = createMemo(() => {
-    if (expanded() || !collapsed().overflow) return output()
+    if (outputExpanded() || !collapsed().overflow) return output()
     return collapsed().output
   })
   // The command is cut after `tool_input.collapse` rendered rows, apart from the output's own limit;
@@ -3681,7 +3704,12 @@ function Shell(props: ToolProps) {
   const [commandClipped, setCommandClipped] = createSignal(false)
   const commandOverflow = () => (commandLimit() === 0 ? command().length > 0 : commandClipped())
   const outputCompact = () => props.part.state.status === "completed" && !ctx.filter().tool_outputs.shown
-  const overflow = () => commandOverflow() || collapsed().overflow
+  const expandableOutput = () => !outputCompact() && collapsed().overflow
+  const toggleCall = () => {
+    const next = commandOverflow() ? !commandExpanded() : !outputExpanded()
+    if (commandOverflow()) setCommandExpanded(next)
+    if (expandableOutput()) setOutputExpanded(next)
+  }
   // Worked out once the call has finished, from the whole output, never per frame or while it streams.
   const fileModel = createMemo(() =>
     ctx.tui.syntax?.file_output === true && !isRunning() ? bashOutputModel(command(), output()) : undefined,
@@ -3702,17 +3730,24 @@ function Shell(props: ToolProps) {
   })
 
   return (
-    <Switch>
-      <Match when={stringValue(props.metadata.output) !== undefined}>
-        <BlockTool
-          title={title()}
-          part={props.part}
-          action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
-          hint={expandHint(commandOverflow() || (!outputCompact() && collapsed().overflow), expanded())}
-          onClick={overflow() ? () => setExpanded((prev) => !prev) : undefined}
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <Show
+          when={stringValue(props.metadata.output) !== undefined}
+          fallback={
+            <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part}>
+              {stringValue(props.input.command)}
+            </InlineTool>
+          }
         >
-          <box gap={1}>
-            <ClippedRows limit={commandLimit()} expanded={expanded()} onClip={setCommandClipped}>
+          <BlockTool
+            title={title()}
+            part={props.part}
+            action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
+            hint={expandHint(commandOverflow(), commandExpanded())}
+            onClick={commandOverflow() || expandableOutput() ? toggleCall : undefined}
+          >
+            <ClippedRows limit={commandLimit()} expanded={commandExpanded()} onClip={setCommandClipped}>
               <Show
                 when={ctx.tui.syntax?.bash !== false}
                 fallback={
@@ -3724,25 +3759,22 @@ function Shell(props: ToolProps) {
                 <ShellCommand command={command()} running={isRunning()} />
               </Show>
             </ClippedRows>
-            <Show when={output()}>
-              <ToolOutputDisclosure part={props.part}>
-                <Show when={limited()}>
-                  <FileOutput model={fileModel()} shown={limited()} />
-                </Show>
-                <Show when={outputCompact() && collapsed().overflow}>
-                  <text fg={theme.textMuted}>{expandHint(true, expanded())}</text>
-                </Show>
-              </ToolOutputDisclosure>
+          </BlockTool>
+        </Show>
+      </ToolCallDisclosure>
+      <Show when={output()}>
+        <ToolOutputDisclosure part={props.part}>
+          <BlockTool
+            hint={expandHint(collapsed().overflow, outputExpanded())}
+            onClick={collapsed().overflow ? () => setOutputExpanded((value) => !value) : undefined}
+          >
+            <Show when={limited()}>
+              <FileOutput model={fileModel()} shown={limited()} />
             </Show>
-          </box>
-        </BlockTool>
-      </Match>
-      <Match when={true}>
-        <InlineTool icon="$" pending="Writing command…" complete={stringValue(props.input.command)} part={props.part}>
-          {stringValue(props.input.command)}
-        </InlineTool>
-      </Match>
-    </Switch>
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -3806,6 +3838,7 @@ function Write(props: ToolProps) {
     return stringValue(props.input.content) ?? ""
   })
   const written = createMemo(() => props.metadata.diagnostics !== undefined)
+  const diagnostics = useToolDiagnostics(() => props.metadata.diagnostics, () => stringValue(props.input.filePath))
   // A running write already has its whole content, so it shows as code before the file is written.
   const writing = createMemo(() => props.part.state.status === "running" && code().length > 0)
   const collapse = useBlockCollapse(
@@ -3815,34 +3848,44 @@ function Write(props: ToolProps) {
   )
 
   return (
-    <Switch>
-      <Match when={written() || writing()}>
-        <BlockTool
-          title={(written() ? "# Wrote " : "# Writing ") + pathFormatter.format(stringValue(props.input.filePath))}
-          part={props.part}
-          hint={collapse.hint()}
-          onClick={collapse.onClick()}
-        >
-          <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
-            <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
-              <code
-                conceal={false}
-                fg={theme.text}
-                filetype={fileLanguage(ctx, stringValue(props.input.filePath), code())}
-                syntaxStyle={syntax()}
-                content={code()}
-              />
-            </line_number>
-          </ClippedRows>
-          <Diagnostics diagnostics={props.metadata.diagnostics} filePath={stringValue(props.input.filePath) ?? ""} />
-        </BlockTool>
-      </Match>
-      <Match when={true}>
-        <InlineTool icon="←" pending="Preparing write…" complete={stringValue(props.input.filePath)} part={props.part}>
-          Write {pathFormatter.format(stringValue(props.input.filePath))}
-        </InlineTool>
-      </Match>
-    </Switch>
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <Switch>
+          <Match when={written() || writing()}>
+            <BlockTool
+              title={(written() ? "# Wrote " : "# Writing ") + pathFormatter.format(stringValue(props.input.filePath))}
+              part={props.part}
+              hint={collapse.hint()}
+              onClick={collapse.onClick()}
+            >
+              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
+                <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
+                  <code
+                    conceal={false}
+                    fg={theme.text}
+                    filetype={fileLanguage(ctx, stringValue(props.input.filePath), code())}
+                    syntaxStyle={syntax()}
+                    content={code()}
+                  />
+                </line_number>
+              </ClippedRows>
+            </BlockTool>
+          </Match>
+          <Match when={true}>
+            <InlineTool icon="←" pending="Preparing write…" complete={stringValue(props.input.filePath)} part={props.part}>
+              Write {pathFormatter.format(stringValue(props.input.filePath))}
+            </InlineTool>
+          </Match>
+        </Switch>
+      </ToolCallDisclosure>
+      <Show when={diagnostics().length > 0}>
+        <ToolOutputDisclosure part={props.part}>
+          <BlockTool>
+            <Diagnostics errors={diagnostics()} />
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -3865,7 +3908,7 @@ function Read(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   const isRunning = createMemo(() => props.part.state.status === "running")
   const found = useFoundOutput(props)
-  const display = createMemo(() => (found.reachable() || found.compact() ? readDisplay(props.output ?? "") : ""))
+  const display = createMemo(() => (found.available() ? readDisplay(props.output ?? "") : ""))
   const model = createMemo(() =>
     display() && ctx.tui.syntax?.file_output === true
       ? readOutputModel(stringValue(props.input.filePath), display())
@@ -3881,41 +3924,41 @@ function Read(props: ToolProps) {
   const title = () =>
     `Read ${pathFormatter.format(stringValue(props.input.filePath))} ${input(props.input, ["filePath"])}`
   return (
-    <Show
-      when={!found.expanded()}
-      fallback={
-        <BlockTool title={`→ ${title()}`} part={props.part} hint="Click to collapse" onClick={found.collapse}>
-          <FileOutput model={model()} shown={display()} />
-        </BlockTool>
-      }
-    >
-      <InlineTool
-        icon="→"
-        pending="Reading file…"
-        complete={stringValue(props.input.filePath)}
-        spinner={isRunning()}
-        part={props.part}
-        onClick={found.expand()}
-        details={
-          <Show when={found.compact() && display()}>
-            <ToolOutputDisclosure part={props.part}>
-              <FileOutput model={model()} shown={display()} />
-            </ToolOutputDisclosure>
-          </Show>
-        }
-      >
-        {title()}
-      </InlineTool>
-      <For each={loaded()}>
-        {(filepath) => (
-          <box paddingLeft={3}>
-            <text paddingLeft={3} fg={theme.textMuted}>
-              ↳ Loaded {pathFormatter.format(filepath)}
-            </text>
-          </box>
-        )}
-      </For>
-    </Show>
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <InlineTool
+          icon="→"
+          pending="Reading file…"
+          complete={stringValue(props.input.filePath)}
+          spinner={isRunning()}
+          part={props.part}
+          onClick={found.toggle()}
+        >
+          {title()}
+        </InlineTool>
+        <Show when={!found.expanded()}>
+          <For each={loaded()}>
+            {(filepath) => (
+              <box paddingLeft={3}>
+                <text paddingLeft={3} fg={theme.textMuted}>
+                  ↳ Loaded {pathFormatter.format(filepath)}
+                </text>
+              </box>
+            )}
+          </For>
+        </Show>
+      </ToolCallDisclosure>
+      <Show when={found.outputShown() && display()}>
+        <ToolOutputDisclosure part={props.part} held={found.held()}>
+          <BlockTool
+            hint={found.expanded() ? "Click to collapse" : undefined}
+            onClick={found.expanded() ? found.toggle() : undefined}
+          >
+            <FileOutput model={model()} shown={display()} />
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -3924,47 +3967,38 @@ function Grep(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   const found = useFoundOutput(props)
   const model = createMemo(() =>
-    found.reachable() || (found.compact() && ctx.tui.syntax?.file_output === true)
+    found.available() && ctx.tui.syntax?.file_output === true
       ? grepToolOutputModel(props.output ?? "")
       : undefined,
   )
-  const where = () =>
-    stringValue(props.input.path) ? ` in ${pathFormatter.format(stringValue(props.input.path))}` : ""
   return (
-    <Show
-      when={!found.expanded()}
-      fallback={
-        <BlockTool
-          title={`✱ Grep "${stringValue(props.input.pattern)}"${where()}`}
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <InlineTool
+          icon="✱"
+          pending="Searching content…"
+          complete={stringValue(props.input.pattern)}
           part={props.part}
-          hint="Click to collapse"
-          onClick={found.collapse}
+          onClick={found.toggle()}
         >
-          <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
-        </BlockTool>
-      }
-    >
-      <InlineTool
-        icon="✱"
-        pending="Searching content…"
-        complete={stringValue(props.input.pattern)}
-        part={props.part}
-        onClick={found.expand()}
-        details={
-          <Show when={found.compact()}>
-            <ToolOutputDisclosure part={props.part}>
-              <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
-            </ToolOutputDisclosure>
+          Grep "{stringValue(props.input.pattern)}"{" "}
+          <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+          <Show when={numberValue(props.metadata.matches)}>
+            ({numberValue(props.metadata.matches)} {numberValue(props.metadata.matches) === 1 ? "match" : "matches"})
           </Show>
-        }
-      >
-        Grep "{stringValue(props.input.pattern)}"{" "}
-        <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
-        <Show when={numberValue(props.metadata.matches)}>
-          ({numberValue(props.metadata.matches)} {numberValue(props.metadata.matches) === 1 ? "match" : "matches"})
-        </Show>
-      </InlineTool>
-    </Show>
+        </InlineTool>
+      </ToolCallDisclosure>
+      <Show when={found.outputShown()}>
+        <ToolOutputDisclosure part={props.part} held={found.held()}>
+          <BlockTool
+            hint={found.expanded() ? "Click to collapse" : undefined}
+            onClick={found.expanded() ? found.toggle() : undefined}
+          >
+            <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -3972,6 +4006,7 @@ function Grep(props: ToolProps) {
 // found as a block, colored by file, and the block clicked to fold back into the row.
 function useFoundOutput(props: ToolProps) {
   const ctx = use()
+  const call = useContext(toolCallScope)
   const [expanded, setExpanded] = createSignal(false)
   const compact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const reachable = createMemo(() => {
@@ -3984,12 +4019,15 @@ function useFoundOutput(props: ToolProps) {
       Boolean(props.output?.trim())
     )
   })
+  // Read and grep are on demand even when outputs are shown. Keep their output reachable when
+  // the call row (normally the expand target) is itself compact.
+  const held = () => reachable() && !expanded() && call?.compact() === true
   return {
-    compact,
-    reachable,
+    available: () => compact() || reachable(),
+    held,
+    outputShown: () => compact() || held() || (reachable() && expanded()),
     expanded: () => reachable() && expanded(),
-    expand: () => (reachable() ? () => setExpanded(true) : undefined),
-    collapse: () => setExpanded(false),
+    toggle: () => (reachable() ? () => setExpanded((value) => !value) : undefined),
   }
 }
 
@@ -4019,23 +4057,15 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
 }
 
 function Task(props: ToolProps) {
+  const ctx = use()
   const { theme } = useTheme()
   const { navigate } = useRoute()
   const sync = useSync()
   const dialog = useDialog()
-  const toast = useToast()
-
-  onMount(() => {
-    const sessionID = stringValue(props.metadata.sessionId)
-    if (sessionID && !sync.data.message[sessionID]?.length)
-      void sync.session
-        .sync(sessionID)
-        .catch((error: unknown) =>
-          toast.show({ message: `Subagent ${sessionID} not loaded: ${errorMessage(error)}`, variant: "error" }),
-        )
-  })
-
   const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
+  createEffect(on(sessionID, (id) => {
+    if (id) ctx.hydrateTaskHistory(id)
+  }))
   const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
 
   const tools = createMemo(() => {
@@ -4276,27 +4306,31 @@ function Execute(props: ToolProps) {
 
   return (
     <>
-      <InlineTool
-        icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
-        color={hasRuntimeError() ? theme.error : undefined}
-        spinner={isLoading()}
-        pending="execute"
-        complete={true}
-        part={props.part}
-      >
-        {content()}
-      </InlineTool>
+      <ToolCallDisclosure part={props.part}>
+        <InlineTool
+          icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
+          color={hasRuntimeError() ? theme.error : undefined}
+          spinner={isLoading()}
+          pending="execute"
+          complete={true}
+          part={props.part}
+        >
+          {content()}
+        </InlineTool>
+      </ToolCallDisclosure>
       <Show when={showOutput()}>
-        <box paddingLeft={3}>
-          <For each={outputPreview().split("\n")}>
-            {(line, index) => (
-              <text paddingLeft={3} fg={theme.error}>
-                {index() === 0 ? "↳ " : "  "}
-                {line}
-              </text>
-            )}
-          </For>
-        </box>
+        <ToolOutputDisclosure part={props.part}>
+          <box paddingLeft={3}>
+            <For each={outputPreview().split("\n")}>
+              {(line, index) => (
+                <text paddingLeft={3} fg={theme.error}>
+                  {index() === 0 ? "↳ " : "  "}
+                  {line}
+                </text>
+              )}
+            </For>
+          </box>
+        </ToolOutputDisclosure>
       </Show>
     </>
   )
@@ -4317,6 +4351,7 @@ function Edit(props: ToolProps) {
   const ft = createMemo(() => fileLanguage(ctx, stringValue(props.input.filePath), stringValue(props.metadata.diff)))
 
   const diffContent = createMemo(() => stringValue(props.metadata.diff) ?? "")
+  const diagnostics = useToolDiagnostics(() => props.metadata.diagnostics, () => stringValue(props.input.filePath))
   const collapse = useBlockCollapse(
     () => props.tool,
     "edit",
@@ -4324,48 +4359,58 @@ function Edit(props: ToolProps) {
   )
 
   return (
-    <Switch>
-      <Match when={stringValue(props.metadata.diff) !== undefined}>
-        <BlockTool
-          title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath))}
-          part={props.part}
-          hint={collapse.hint()}
-          onClick={collapse.onClick()}
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <Show
+          when={stringValue(props.metadata.diff) !== undefined}
+          fallback={
+            <InlineTool icon="←" pending="Preparing edit…" complete={stringValue(props.input.filePath)} part={props.part}>
+              Edit {pathFormatter.format(stringValue(props.input.filePath))} {input({ replaceAll: props.input.replaceAll })}
+            </InlineTool>
+          }
         >
-          <ToolOutputDisclosure part={props.part}>
-            <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
-              <box paddingLeft={1}>
-                <diff
-                  diff={diffContent()}
-                  view={view()}
-                  filetype={ft()}
-                  syntaxStyle={syntax()}
-                  showLineNumbers={true}
-                  width="100%"
-                  wrapMode={ctx.diffWrapMode()}
-                  fg={theme.text}
-                  addedBg={theme.diffAddedBg}
-                  removedBg={theme.diffRemovedBg}
-                  contextBg={theme.diffContextBg}
-                  addedSignColor={theme.diffHighlightAdded}
-                  removedSignColor={theme.diffHighlightRemoved}
-                  lineNumberFg={theme.diffLineNumber}
-                  lineNumberBg={theme.diffContextBg}
-                  addedLineNumberBg={theme.diffAddedLineNumberBg}
-                  removedLineNumberBg={theme.diffRemovedLineNumberBg}
-                />
-              </box>
-            </ClippedRows>
-          </ToolOutputDisclosure>
-          <Diagnostics diagnostics={props.metadata.diagnostics} filePath={stringValue(props.input.filePath) ?? ""} />
-        </BlockTool>
-      </Match>
-      <Match when={true}>
-        <InlineTool icon="←" pending="Preparing edit…" complete={stringValue(props.input.filePath)} part={props.part}>
-          Edit {pathFormatter.format(stringValue(props.input.filePath))} {input({ replaceAll: props.input.replaceAll })}
-        </InlineTool>
-      </Match>
-    </Switch>
+          <BlockTool
+            title={"← Edit " + pathFormatter.format(stringValue(props.input.filePath))}
+            part={props.part}
+            onClick={
+              props.part.state.status !== "completed" || ctx.filter().tool_outputs.shown ? collapse.onClick() : undefined
+            }
+          />
+        </Show>
+      </ToolCallDisclosure>
+      <Show when={stringValue(props.metadata.diff) !== undefined && (diffContent() || diagnostics().length > 0)}>
+        <ToolOutputDisclosure part={props.part}>
+          <BlockTool hint={collapse.hint()} onClick={collapse.onClick()}>
+            <Show when={diffContent()}>
+              <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
+                <box paddingLeft={1}>
+                  <diff
+                    diff={diffContent()}
+                    view={view()}
+                    filetype={ft()}
+                    syntaxStyle={syntax()}
+                    showLineNumbers={true}
+                    width="100%"
+                    wrapMode={ctx.diffWrapMode()}
+                    fg={theme.text}
+                    addedBg={theme.diffAddedBg}
+                    removedBg={theme.diffRemovedBg}
+                    contextBg={theme.diffContextBg}
+                    addedSignColor={theme.diffHighlightAdded}
+                    removedSignColor={theme.diffHighlightRemoved}
+                    lineNumberFg={theme.diffLineNumber}
+                    lineNumberBg={theme.diffContextBg}
+                    addedLineNumberBg={theme.diffAddedLineNumberBg}
+                    removedLineNumberBg={theme.diffRemovedLineNumberBg}
+                  />
+                </box>
+              </ClippedRows>
+            </Show>
+            <Diagnostics errors={diagnostics()} />
+          </BlockTool>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -4416,44 +4461,58 @@ function ApplyPatch(props: ToolProps) {
   }
 
   return (
-    <Switch>
-      <Match when={files().length > 0}>
-        <For each={files()}>
-          {(file) => {
-            // A deleted file is one line already, so only the other files collapse.
-            const collapse = useBlockCollapse(
-              () => props.tool,
-              "apply_patch",
-              () => file.type !== "delete" && file.patch.length > 0,
-            )
-            return (
-              <BlockTool title={title(file)} part={props.part} hint={collapse.hint()} onClick={collapse.onClick()}>
-                <Show
-                  when={file.type !== "delete"}
-                  fallback={
-                    <text fg={theme.diffRemoved}>
-                      -{file.deletions} line{file.deletions !== 1 ? "s" : ""}
-                    </text>
-                  }
+    <>
+      <ToolCallDisclosure part={props.part}>
+        <Show
+          when={files().length > 0}
+          fallback={
+            <InlineTool icon="%" pending="Preparing patch…" failure="Patch failed" complete={false} part={props.part}>
+              Patch
+            </InlineTool>
+          }
+        >
+          <BlockTool title={files().map(title).join("\n")} part={props.part} />
+        </Show>
+      </ToolCallDisclosure>
+      <Show when={files().length > 0}>
+        <ToolOutputDisclosure part={props.part}>
+          <For each={files()}>
+            {(file) => {
+              const diagnostics = useToolDiagnostics(
+                () => props.metadata.diagnostics,
+                () => file.movePath ?? file.filePath,
+              )
+              const collapse = useBlockCollapse(
+                () => props.tool,
+                "apply_patch",
+                () => file.type !== "delete" && file.patch.length > 0,
+              )
+              return (
+                <BlockTool
+                  title={files().length > 1 ? file.relativePath : undefined}
+                  hint={collapse.hint()}
+                  onClick={collapse.onClick()}
                 >
-                  <ToolOutputDisclosure part={props.part}>
+                  <Show
+                    when={file.type !== "delete"}
+                    fallback={
+                      <text fg={theme.diffRemoved}>
+                        -{file.deletions} line{file.deletions !== 1 ? "s" : ""}
+                      </text>
+                    }
+                  >
                     <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
                       <Diff diff={file.patch} filePath={file.filePath} />
                     </ClippedRows>
-                  </ToolOutputDisclosure>
-                  <Diagnostics diagnostics={props.metadata.diagnostics} filePath={file.movePath ?? file.filePath} />
-                </Show>
-              </BlockTool>
-            )
-          }}
-        </For>
-      </Match>
-      <Match when={true}>
-        <InlineTool icon="%" pending="Preparing patch…" failure="Patch failed" complete={false} part={props.part}>
-          Patch
-        </InlineTool>
-      </Match>
-    </Switch>
+                    <Diagnostics errors={diagnostics()} />
+                  </Show>
+                </BlockTool>
+              )
+            }}
+          </For>
+        </ToolOutputDisclosure>
+      </Show>
+    </>
   )
 }
 
@@ -4525,21 +4584,19 @@ function Skill(props: ToolProps) {
   )
 }
 
-function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
-  const { theme } = useTheme()
+function useToolDiagnostics(diagnostics: () => unknown, filePath: () => string | undefined) {
   const terminalEnvironment = useTuiTerminalEnvironment()
-  const errors = createMemo(() => {
-    const normalized = normalizePath(
-      typeof props.filePath === "string" ? props.filePath : "",
-      terminalEnvironment.platform,
-    )
-    return parseDiagnostics(props.diagnostics, normalized)
-  })
+  return createMemo(() =>
+    parseDiagnostics(diagnostics(), normalizePath(filePath() ?? "", terminalEnvironment.platform)),
+  )
+}
 
+function Diagnostics(props: { errors: ReturnType<typeof parseDiagnostics> }) {
+  const { theme } = useTheme()
   return (
-    <Show when={errors().length}>
+    <Show when={props.errors.length}>
       <box>
-        <For each={errors()}>
+        <For each={props.errors}>
           {(diagnostic) => (
             <text fg={theme.error}>
               Error [{diagnostic.range.start.line + 1}:{diagnostic.range.start.character + 1}] {diagnostic.message}
