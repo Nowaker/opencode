@@ -1,9 +1,10 @@
 export * as TranscriptFilter from "./transcript-filter"
 
-import { createSignal } from "solid-js"
 import type { Message, Part, ToolPart } from "@opencode-ai/sdk/v2"
 import type { TuiConfig } from "../../config"
 import { bashFileAction } from "../../util/file-output"
+import { promptKind, proseKind, questionAnswers, toolOutput, userKind } from "./transcript-classifier"
+export { activeReasoning, importantTool, promptKind, proseKind, questionAnswers, toolOutput, userKind } from "./transcript-classifier"
 
 // What the session transcript shows, one entry kind per row of the transcript filter dialog, most
 // important first. Ticked shows. Two kinds have a second level used while they are unticked:
@@ -11,6 +12,9 @@ import { bashFileAction } from "../../util/file-output"
 // they do.
 export const Kinds = [
   { key: "prompts", label: "Prompts" },
+  { key: "forwarded_prompts", label: "Forwarded prompts" },
+  { key: "machine_prompts", label: "Machine prompts" },
+  { key: "question_answers", label: "Human question answers" },
   { key: "answers", label: "Final answers" },
   { key: "questions", label: "Questions" },
   { key: "errors", label: "Errors" },
@@ -20,6 +24,7 @@ export const Kinds = [
   { key: "notes", label: "Progress notes" },
   { key: "file_actions", label: "File actions" },
   { key: "tools", label: "Tool calls" },
+  { key: "tool_outputs", label: "Tool outputs" },
   { key: "thinking", label: "Thinking" },
   { key: "compaction", label: "Compaction markers" },
   { key: "footers", label: "Turn footers" },
@@ -39,7 +44,7 @@ export type Selection = Readonly<Record<Kind, Group>>
 
 export type Entry = { kind: Kind; name?: string }
 
-type KV = { get(key: string, fallback?: unknown): any; set(key: string, value: unknown): void }
+type KV = { get(key: string, fallback?: unknown): unknown; set?(key: string, value: unknown): void }
 type Config = Pick<TuiConfig.Info, "transcript">
 
 export const KVKey = "transcript_filter"
@@ -53,16 +58,15 @@ const followsToolDetails: readonly Kind[] = ["file_actions", "todos", "questions
 
 const shown: Group = { shown: true, only: {}, other: false }
 
-// A kind set in tui.json (`transcript.show`) decides on every start, and its toggle then lasts
-// until opencode exits; unset, the toggles are remembered in kv.json.
-const [overrides, setOverrides] = createSignal<Partial<Record<Kind, Group>>>({})
-
 // Every group is a fresh copy, since a store holding the selection may change it in place.
 export function resolve(config: Config, kv: KV): Selection {
-  const current = overrides()
+  const stored = record(kv.get(KVKey))
   return Object.fromEntries(
     Kinds.map((kind) => {
-      const group = current[kind.key] ?? configured(config, kind.key) ?? saved(kv, kind.key)
+      const inherited = kind.key === "forwarded_prompts" || kind.key === "machine_prompts" || kind.key === "question_answers"
+      const group = configured(config, kind.key) ??
+        (inherited && !Object.hasOwn(stored, kind.key) ? configured(config, "prompts") : undefined) ??
+        saved(kv, record(stored[kind.key] ?? (inherited ? stored.prompts : undefined)), kind.key)
       return [kind.key, { shown: group.shown, other: group.other, only: { ...group.only } }]
     }),
   ) as Record<Kind, Group>
@@ -76,7 +80,7 @@ export function shows(selection: Selection, entry: Entry) {
   const group = selection[entry.kind]
   if (group.shown) return true
   if (entry.name === undefined) return false
-  return group.only[entry.name] ?? group.other
+  return Object.hasOwn(group.only, entry.name) ? group.only[entry.name] : group.other
 }
 
 // A running call always shows, so the turn is never silent while it works, and a failed one also
@@ -105,13 +109,6 @@ function fileAction(part: ToolPart): FileAction | undefined {
   const action = typeof command === "string" ? bashFileAction(command) : undefined
   if (action === "read") return "reads"
   if (action === "search") return "searches"
-}
-
-// A user message is a notice when every text it shows is marked for the reader only, as Vibeterm's
-// user_message is; otherwise a prompt.
-export function userKind(parts: readonly Part[]): "prompts" | "notices" {
-  const texts = parts.filter((part) => part.type === "text" && !part.synthetic)
-  return texts.length > 0 && texts.every((part) => part.type === "text" && part.ignored) ? "notices" : "prompts"
 }
 
 // The prompt opencode writes after an automatic compaction to resume the turn it interrupted. It is synthetic, so
@@ -169,16 +166,22 @@ export function count(messages: readonly Message[], partsOf: (messageID: string)
   for (const message of messages) {
     const parts = partsOf(message.id)
     if (message.role === "user") {
-      if (parts.some((part) => part.type === "text" && !part.synthetic)) kinds[userKind(parts)]++
+      if (parts.some((part) => part.type === "text" && !part.synthetic)) {
+        const kind = promptKind(parts, message)
+        kinds[kind]++
+        if (kind === "machine_prompts" && userKind(parts) === "notices") kinds.notices++
+      }
       if (parts.some((part) => part.type === "compaction")) kinds.compaction++
       continue
     }
     if (message.time.completed) kinds.footers++
     if (message.error && message.error.name !== "MessageAbortedError") kinds.errors++
     for (const part of parts) {
-      if (part.type === "text" && part.text.trim()) kinds[finalAnswer(message) ? "answers" : "notes"]++
+      if (part.type === "text" && part.text.trim()) kinds[proseKind(message, parts, part)]++
       if (part.type === "reasoning" && part.text.trim()) kinds.thinking++
       if (part.type !== "tool") continue
+      if (questionAnswers(part)) kinds.question_answers++
+      if (toolOutput(part)) kinds.tool_outputs++
       if (part.state.status === "error") kinds.errors++
       const entry = toolEntry(part)
       kinds[entry.kind]++
@@ -195,81 +198,26 @@ export function count(messages: readonly Message[], partsOf: (messageID: string)
   }
 }
 
-export function toggleKind(config: Config, kv: KV, kind: Kind) {
-  return update(config, kv, kind, (group) => ({ ...group, shown: !group.shown }))
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? { ...value } : {}
 }
 
-// One second-level name, or every name without its own decision when `name` is undefined ("other").
-// Names in `pin` keep what they show as "other" changes, since the dialog lists them on their own.
-export function toggleName(
-  config: Config,
-  kv: KV,
-  kind: "tools" | "file_actions",
-  name?: string,
-  pin: readonly string[] = [],
-) {
-  return update(config, kv, kind, (group) => {
-    if (name !== undefined) return { ...group, only: { ...group.only, [name]: !(group.only[name] ?? group.other) } }
-    const pinned = pin.filter((item) => group.only[item] === undefined).map((item) => [item, group.other])
-    return { ...group, other: !group.other, only: { ...group.only, ...Object.fromEntries(pinned) } }
-  })
-}
-
-// Returns the message to show when the change lasts only until exit.
-function update(config: Config, kv: KV, kind: Kind, change: (group: Group) => Group) {
-  const current = resolve(config, kv)[kind]
-  const next = change(current)
-  const decided = configured(config, kind)
-  if (!decided) return persist(kv, kind, current, next)
-  const restored = same(next, decided)
-  setOverrides((all) => {
-    const copy = { ...all }
-    if (restored) delete copy[kind]
-    else copy[kind] = next
-    return copy
-  })
-  if (restored) return
-  const label = Kinds.find((item) => item.key === kind)!.label
-  return `${label} filter changed until opencode exits: tui.json sets transcript.show.${kind}`
-}
-
-function persist(kv: KV, kind: Kind, current: Group, next: Group) {
-  const legacy = legacyKeys[kind]
-  const stored = { ...kv.get(KVKey) }
-  // The kinds still following "Hide tool details" keep what they show when Tool calls changes.
-  if (kind === "tools" && next.shown !== current.shown)
-    for (const follower of followsToolDetails)
-      if (stored[follower]?.shown === undefined)
-        stored[follower] = { ...stored[follower], shown: saved(kv, follower).shown }
-  const entry = { ...stored[kind] }
-  if (next.shown !== current.shown && !legacy) entry.shown = next.shown
-  if (next.other !== current.other) entry.other = next.other
-  if (next.only !== current.only) entry.only = next.only
-  if (Object.keys(entry).length > 0) stored[kind] = entry
-  if (Object.keys(stored).length > 0) kv.set(KVKey, stored)
-  if (next.shown !== current.shown && legacy) kv.set(legacy, next.shown)
-}
-
-function saved(kv: KV, kind: Kind): Group {
-  const stored = kv.get(KVKey)?.[kind] ?? {}
+function saved(kv: KV, stored: Record<string, unknown>, kind: Kind): Group {
   const legacy = legacyKeys[kind]
   const fallback = followsToolDetails.includes(kind) ? kv.get("tool_details_visibility", true) : true
   return {
     shown: (legacy ? kv.get(legacy, true) : (stored.shown ?? fallback)) === true,
-    only: typeof stored.only === "object" && stored.only ? stored.only : {},
+    only: Object.fromEntries(Object.entries(record(stored.only)).filter((entry): entry is [string, boolean] =>
+      typeof entry[1] === "boolean",
+    )),
     other: stored.other === true,
   }
 }
 
 function configured(config: Config, kind: Kind): Group | undefined {
-  const value = config.transcript?.show?.[kind]
+  const values: Readonly<Partial<Record<Kind, boolean | readonly string[]>>> | undefined = config.transcript?.show
+  const value = values?.[kind]
   if (value === undefined) return
   if (typeof value === "boolean") return value ? shown : { shown: false, only: {}, other: false }
   return { shown: false, only: Object.fromEntries(value.map((name) => [name, true])), other: false }
-}
-
-export function same(a: Group, b: Group) {
-  if (a.shown !== b.shown || a.other !== b.other) return false
-  const names = new Set([...Object.keys(a.only), ...Object.keys(b.only)])
-  return [...names].every((name) => (a.only[name] ?? a.other) === (b.only[name] ?? b.other))
 }
