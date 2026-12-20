@@ -139,6 +139,54 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  test("the machine stamp the TUI footer shows never reaches the model", async () => {
+    const conversation = (stamp: (id: string) => object): SessionV1.WithParts[] => [
+      {
+        info: { ...userInfo("m-user"), ...stamp("m-user") } as SessionV1.User,
+        parts: [{ ...basePart("m-user", "u1"), type: "text", text: "run tool" }] as SessionV1.Part[],
+      },
+      {
+        info: { ...assistantInfo("m-assistant", "m-user"), ...stamp("m-assistant") } as SessionV1.Assistant,
+        parts: [
+          { ...basePart("m-assistant", "a1"), type: "text", text: "done" },
+          {
+            ...basePart("m-assistant", "a2"),
+            type: "tool",
+            callID: "call-1",
+            tool: "bash",
+            state: {
+              status: "completed",
+              input: { cmd: "ls" },
+              output: "ok",
+              title: "Bash",
+              metadata: {},
+              time: { start: 0, end: 1 },
+            },
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+    const stamped = (id: string) => ({
+      vibeterm: {
+        creator: {
+          machineId: "8b1f2c3d-machine-id",
+          machine: "stamped-machine",
+          hostname: "stamped-host.local",
+          platform: "darwin",
+          objectId: id,
+          at: 1,
+          source: "stamped",
+        },
+      },
+    })
+    const bytes = async (input: SessionV1.WithParts[]) =>
+      JSON.stringify(ProviderTransform.message(await MessageV2.toModelMessages(input, model), model, {}))
+    const plain = await bytes(conversation(() => ({})))
+    const withStamp = await bytes(conversation(stamped))
+    expect(withStamp).toBe(plain)
+    for (const value of ["stamped-machine", "stamped-host", "8b1f2c3d", "vibeterm"]) expect(withStamp).not.toContain(value)
+  })
+
   test("filters out messages with only ignored parts", async () => {
     const messageID = "m-user"
 

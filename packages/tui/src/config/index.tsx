@@ -257,6 +257,9 @@ export const Footer = Schema.Struct({
   variant: footerElement(
     "The variant a turn ran with, such as its reasoning effort ('high'), after the model; turns without a variant show nothing. Applies to: assistant. Default: none, or all with the legacy footer_variant: true.",
   ),
+  machine: footerElement(
+    "The Vibeterm machine that wrote the message, as it was named when it was written, drawn dim as '@mini' after the variant; a message that names no machine shows nothing. Shown to you only, never sent to the model. Applies to: user, assistant. Default: assistant.",
+  ),
   time: footerElement(
     [
       "When an entry happened: the time of day if today, the date and time otherwise. A running tool call shows when it started.",
@@ -362,6 +365,7 @@ export function footerSelections(
     agent: element("agent", footerSelection(true)),
     model: element("model", footerSelection(true)),
     variant: element("variant", footerSelection(config.footer_variant ?? false)),
+    machine: element("machine", pick(["assistant"])),
     time: element(
       "time",
       legacy

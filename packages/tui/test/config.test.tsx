@@ -177,7 +177,7 @@ describe("footer elements", () => {
     expect(selected("important")).toEqual({ important: true, types: [] })
     expect(selected(" user , important")).toEqual({ important: true, types: ["user"] })
     expect(selected(["tool", "assistant"])).toEqual({ important: false, types: ["assistant", "tool"] })
-    for (const key of ["agent", "model", "variant", "time", "duration", "total", "message_id"])
+    for (const key of ["agent", "model", "variant", "machine", "time", "duration", "total", "message_id"])
       expect(decodeInfo({ footer: { [key]: "important,user" } })).toEqual({ footer: { [key]: "important,user" } })
     expect(() => decodeInfo({ footer: { time: "tools" } })).toThrow()
     expect(() => decodeInfo({ footer: { time: "all,user" } })).toThrow()
@@ -185,11 +185,13 @@ describe("footer elements", () => {
     expect(() => decodeInfo({ footer: { message_id: 1 } })).toThrow()
   })
 
+  // machine shows only on a message Vibeterm stamped, which an upstream server never does.
   test("defaults keep the upstream footer", () => {
     expect(types(footerSelections({}, {}))).toEqual({
       agent: all,
       model: all,
       variant: [],
+      machine: ["assistant"],
       time: [],
       duration: ["reasoning"],
       total: all,

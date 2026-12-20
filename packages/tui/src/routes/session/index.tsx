@@ -61,6 +61,7 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
+import { messageMachine } from "../../util/message-machine"
 import { webSearchProviderLabel } from "../../util/tool-display"
 import { Dynamic, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
@@ -2159,7 +2160,10 @@ function UserMessage(props: {
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
-  const metadataVisible = createMemo(() => badge() || midTurn() || time() || messageID())
+  const machine = createMemo(() =>
+    ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
+  )
+  const metadataVisible = createMemo(() => badge() || midTurn() || time() || machine() || messageID())
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
   const continuation = createMemo(() => TranscriptFilter.compactionContinue(props.parts))
@@ -2234,7 +2238,11 @@ function UserMessage(props: {
               <Show when={metadataVisible()}>
                 <text
                   ref={markOwnIds}
-                  marginTop={body() && userFooterGap(body(), files().length, time() || midTurn() || messageID()) ? 1 : 0}
+                  marginTop={
+                    body() && userFooterGap(body(), files().length, time() || midTurn() || !!machine() || messageID())
+                      ? 1
+                      : 0
+                  }
                   fg={theme.textMuted}
                 >
                   <Show
@@ -2252,9 +2260,14 @@ function UserMessage(props: {
                   <Show when={midTurn()}>
                     <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
                   </Show>
+                  <Show when={machine()}>
+                    <span style={{ fg: theme.textMuted }}>
+                      {badge() || midTurn() || time() ? " · " : ""}@{machine()}
+                    </span>
+                  </Show>
                   <Show when={messageID()}>
                     <span style={{ fg: theme.textMuted }}>
-                      {badge() || midTurn() || time() ? " · " : ""}
+                      {badge() || midTurn() || time() || machine() ? " · " : ""}
                       {props.message.id}
                     </span>
                   </Show>
@@ -2331,6 +2344,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   })
 
   const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "assistant", props.message.id)
+  const machine = createMemo(() => messageMachine(props.message))
   // Time, duration and the message ID also give a turn's earlier messages a footer once they finish.
   const completed = createMemo(() =>
     (shows("time") || shows("duration") || shows("message_id")) && props.message.time.completed
@@ -2344,6 +2358,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       shows("agent") && { text: Locale.titlecase(props.message.mode), fg: theme.text },
       shows("model") && { text: model(), fg: theme.textMuted },
       shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
+      shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
       shows("time") && end && { text: Locale.todayTimeOrDateFirst(end, ctx.tui.datetime_format), fg: theme.textMuted },
       shows("duration") &&
         end && { text: Locale.duration(Math.max(0, end - props.message.time.created)), fg: theme.textMuted },
