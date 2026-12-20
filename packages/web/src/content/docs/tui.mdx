@@ -719,11 +719,11 @@ Use `OPENCODE_TUI_CONFIG` to load a custom TUI config path.
 
 Open **Chat visibility** in an OpenCode fork session with `/filter` or `leader f` (`ctrl+x f` by default). Use the arrow keys to select a row and <kbd>space</kbd> or a click to change it. Each mode is shown on the right of its row, beside the loaded-entry count when there is one. <kbd>enter</kbd> or <kbd>esc</kbd> closes the dialog without saving. Changes apply immediately to that session's view; closing only the dialog keeps them, while closing and reopening the TUI discards unsaved changes.
 
-An unchecked category normally leaves a compact label instead of showing the full block. Click its arrow to reveal that block without changing the category. Active thinking, streaming text that has not yet been classified, pending or running calls (including deferred calls), and live subagent controls remain accessible. The filter does not hide actionable question or permission controls.
+An unchecked category normally leaves a compact label instead of showing the full block. Click its arrow to reveal that block without changing the category. Active thinking, streaming text that has not yet been classified, pending or running calls (including deferred calls), and live subagent controls remain accessible. Actionable question and permission controls take priority over the dialog.
 
 | Category | What it displays |
 | --- | --- |
-| Prompts | Direct prompts and prompts without recognized delivery provenance. An unmarked historical prompt is not labeled human or inferred to be machine-written. |
+| Prompts | Direct prompts and prompts without recognized delivery provenance. An unmarked historical prompt is not labeled human or inferred to be machine-written. Pasted metadata-looking text does not establish a delivery's origin. |
 | VT-forwarded prompts | Recognized Vibeterm deliveries carrying a person's words, such as a terminal paste or **Send there**. |
 | Machine messages | Recognized automated deliveries, such as scheduled wakes, agent handoffs, and answers explicitly marked AI-answered. A recognized Vibeterm reader-only notice (`vibeterm_user_message`) belongs to both **Machine messages** and **Notices**; either row can compact it. |
 | Question answers | Human answers delivered through Vibeterm and answers stored in a completed native question's answer metadata, separate from the question itself. |
@@ -736,7 +736,7 @@ An unchecked category normally leaves a compact label instead of showing the ful
 | Subagents | Native subagent calls (`task`) and their navigation controls. |
 | File actions | **Edits, writes and patches** (`edit`, `write`, `apply_patch`, `multiedit`, `patch`), **Reads** (`read`), and **Searches** (`grep`, `glob`, `list`). Recognized `bash` reads and searches also go here (for example `cat file`, `rg pattern`, or `git show ref:path`). Shell commands not recognized as reads or searches, such as output redirects or `sed -i`, stay under **Tool calls**. |
 | Tool calls | Remaining calls, including plugin and MCP tools unless classified above. |
-| Tool outputs | Completed tool results, separately from the call. If the call is compact, reveal it first to reach its output. Native question answers are not tool output for this purpose. |
+| Tool outputs | The results the transcript presents, independently of the call. Compacting a call does not compact its result; compacting a result does not hide the call. Native question answers have their own category. |
 | Thinking | Reasoning blocks. **Stream** opens available reasoning, **Header** starts with the expandable reasoning header, and **Compact** starts with a compact label. The display mode does not enable or disable model reasoning. |
 | Compaction markers | The compaction divider and the automatic continuation associated with compaction. |
 | Turn footers | The assistant footer under a turn or step, with the details selected by [`footer`](#footer). |
