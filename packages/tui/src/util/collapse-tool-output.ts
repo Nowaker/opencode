@@ -1,38 +1,72 @@
 export function collapseToolOutput(output: string, maxLines: number, maxChars: number) {
-  if (maxLines === 0) return { output: "", overflow: output.length > 0 }
-  const lines = output.split("\n")
-  if (lines.length <= maxLines && Array.from(output).length <= maxChars) {
-    return { output, overflow: false }
-  }
-
-  const preview = lines.slice(0, maxLines).join("\n")
-  if (Array.from(preview).length > maxChars) {
-    return {
-      output:
-        Array.from(preview)
-          .slice(0, Math.max(0, maxChars - 1))
-          .join("") + "…",
-      overflow: true,
-    }
-  }
-
-  return { output: [...lines.slice(0, maxLines), "…"].join("\n"), overflow: true }
+  const result = toolOutputPreview(output, maxLines, maxChars)
+  return { output: result.output, overflow: result.overflow }
 }
 
-// opencode v2's tail preview (packages/tui/src/util/collapse-tool-output.ts on `dev`), kept as v2 has
-// it: a `(N earlier lines)` label and the last lines, `maxLines` rows in all.
-export function collapseTail(output: string, maxLines: number, maxChars: number) {
+type SourceSlice = { sourceStart: number; shownStart: number; length: number }
+type ToolOutputPreview = {
+  output: string
+  overflow: boolean
+  preview: { kind: "full" } | { kind: "clipped"; slices: SourceSlice[] }
+}
+
+export function toolOutputPreview(output: string, maxLines: number, maxChars: number, tail = false, head = 0) {
+  if (maxLines === 0) return clipped("", [], output.length > 0)
+  return previewOutput(output, { maxLines, maxChars, tail, head })
+}
+
+function clipped(output: string, slices: SourceSlice[], overflow = true): ToolOutputPreview {
+  return { output, overflow, preview: { kind: "clipped", slices: slices.filter((slice) => slice.length > 0) } }
+}
+
+function previewOutput(
+  output: string,
+  { maxLines, maxChars, tail, head }: { maxLines: number; maxChars: number; tail: boolean; head: number },
+): ToolOutputPreview {
   const lines = output.split("\n")
-  if (lines.length <= maxLines && Array.from(output).length <= maxChars) return output
+  if (lines.length <= maxLines && Array.from(output).length <= maxChars) {
+    return { output, overflow: false, preview: { kind: "full" } }
+  }
+
+  if (!tail) {
+    const kept = lines.slice(0, maxLines)
+    const prefix = kept.join("\n")
+    const chars = Array.from(prefix)
+    const short = chars.length > maxChars
+    const shown = short ? chars.slice(0, Math.max(0, maxChars - 1)).join("") : prefix
+    return clipped(shown + (short || kept.length === 0 ? "…" : "\n…"), [
+      { sourceStart: 0, shownStart: 0, length: shown.length },
+    ])
+  }
+
+  const first = Math.min(head, maxLines - 2)
+  const last = maxLines - first - 1
+  if (first >= 1 && lines.length > first + last) {
+    const lineChars = Math.max(1, Math.floor(maxChars / maxLines))
+    const top = Array.from(lines.slice(0, first).join("\n"))
+    const short = top.length > first * lineChars
+    const prefix = (short ? top.slice(0, first * lineChars - 1) : top).join("")
+    const hidden = lines.length - first - last
+    const beforeSuffix = `${prefix}${short ? "…" : ""}\n(${hidden} more ${hidden === 1 ? "line" : "lines"})\n`
+    const suffix = Array.from(lines.slice(-last).join("\n")).slice(-last * lineChars).join("")
+    return clipped(beforeSuffix + suffix, [
+      { sourceStart: 0, shownStart: 0, length: prefix.length },
+      { sourceStart: output.length - suffix.length, shownStart: beforeSuffix.length, length: suffix.length },
+    ])
+  }
 
   const count = Math.max(1, lines.length - Math.max(0, maxLines - 1))
   const label = `(${count} earlier ${count === 1 ? "line" : "lines"})`
-  if (maxLines <= 1) return label
-
-  const preview = Array.from(lines.slice(-(maxLines - 1)).join("\n"))
   const available = maxChars - Array.from(label).length - 1
-  if (available <= 0) return label
-  return `${label}\n${preview.slice(-available).join("")}`
+  if (maxLines <= 1 || available <= 0) return clipped(label, [])
+  const suffix = Array.from(lines.slice(-(maxLines - 1)).join("\n")).slice(-available).join("")
+  return clipped(`${label}\n${suffix}`, [
+    { sourceStart: output.length - suffix.length, shownStart: label.length + 1, length: suffix.length },
+  ])
+}
+
+export function collapseTail(output: string, maxLines: number, maxChars: number) {
+  return previewOutput(output, { maxLines, maxChars, tail: true, head: 0 }).output
 }
 
 // The fork's head-and-tail preview on top of `collapseTail`: the first `head` lines, a `(N more lines)`
@@ -40,21 +74,5 @@ export function collapseTail(output: string, maxLines: number, maxChars: number)
 // `maxChars`. At least one last line shows. Without room for a head, or with no whole line to hide
 // (only long lines), it is `collapseTail` itself.
 export function collapseHeadTail(output: string, head: number, maxLines: number, maxChars: number) {
-  const lines = output.split("\n")
-  if (lines.length <= maxLines && Array.from(output).length <= maxChars) return output
-
-  const first = Math.min(head, maxLines - 2)
-  const last = maxLines - first - 1
-  if (first < 1 || lines.length <= first + last) return collapseTail(output, maxLines, maxChars)
-
-  const lineChars = Math.max(1, Math.floor(maxChars / maxLines))
-  const top = Array.from(lines.slice(0, first).join("\n"))
-  const hidden = lines.length - first - last
-  return [
-    top.length > first * lineChars ? top.slice(0, first * lineChars - 1).join("") + "…" : top.join(""),
-    `(${hidden} more ${hidden === 1 ? "line" : "lines"})`,
-    Array.from(lines.slice(-last).join("\n"))
-      .slice(-last * lineChars)
-      .join(""),
-  ].join("\n")
+  return previewOutput(output, { maxLines, maxChars, tail: true, head }).output
 }
