@@ -36,7 +36,7 @@ function tool(
 
 const user = (id: string) => ({ id, sessionID: "ses", role: "user", time: { created: 1 } }) as Message
 const assistant = (id: string, finish: string) =>
-  ({ id, sessionID: "ses", role: "assistant", finish, time: { created: 1, completed: 2 } }) as Message
+  ({ id, sessionID: "ses", role: "assistant", finish, time: { created: 1, completed: 2 } }) as Extract<Message, { role: "assistant" }>
 const text = (messageID: string, value: string, extra: Record<string, unknown> = {}) =>
   ({ id: `prt_${messageID}`, sessionID: "ses", messageID, type: "text", text: value, ...extra }) as Part
 
@@ -77,54 +77,163 @@ test("everything shows by default, and the old 'Hide tool details' still hides w
   ])
 })
 
-test("unticking tool calls and ticking one shows only that tool, remembered in kv.json", () => {
-  const kv = store()
-  TranscriptFilter.toggleKind({}, kv, "tools")
-  expect(kv.values.get("tool_details_visibility")).toBe(false)
-  TranscriptFilter.toggleName({}, kv, "tools", "bash")
+test("legacy KV shows only the selected tool while retaining running and failed calls", () => {
+  const kv = store({ tool_details_visibility: false, transcript_filter: { tools: { only: { bash: true } }, todos: { shown: true } } })
   const selection = TranscriptFilter.resolve({}, kv)
   expect(TranscriptFilter.showsTool(selection, tool("bash", { command: "bun test" }))).toBe(true)
   expect(TranscriptFilter.showsTool(selection, tool("webfetch"))).toBe(false)
   expect(TranscriptFilter.showsTool(selection, tool("webfetch", {}, "running"))).toBe(true)
   expect(TranscriptFilter.showsTool(selection, tool("webfetch", {}, "error"))).toBe(true)
-  // The kinds that used to follow "Hide tool details" stay shown.
   expect(selection.todos.shown).toBe(true)
-  expect(kv.values.get("transcript_filter")).toEqual({
-    file_actions: { shown: true },
-    todos: { shown: true },
-    questions: { shown: true },
-    subagents: { shown: true },
-    tools: { only: { bash: true } },
-  })
+  expect(TranscriptFilter.showsTool(selection, tool("constructor"))).toBe(false)
 })
 
 test("'Other tools' keeps the listed tools as they were", () => {
-  const kv = store({ tool_details_visibility: false })
-  TranscriptFilter.toggleName({}, kv, "tools", undefined, ["bash", "read"])
+  const kv = store({ tool_details_visibility: false, transcript_filter: { tools: { only: { bash: false }, other: true } } })
   const group = TranscriptFilter.resolve({}, kv).tools
   expect(group.other).toBe(true)
   expect(TranscriptFilter.shows(TranscriptFilter.resolve({}, kv), { kind: "tools", name: "bash" })).toBe(false)
   expect(TranscriptFilter.shows(TranscriptFilter.resolve({}, kv), { kind: "tools", name: "skill" })).toBe(true)
 })
 
-test("a kind set in tui.json decides on every start, and its toggle lasts until exit", () => {
+test("tui.json visibility takes precedence over legacy KV", () => {
   const config = { transcript: { show: { thinking: false, file_actions: ["edits" as const] } } }
   const kv = store({ transcript_filter: { thinking: { shown: true } } })
   expect(TranscriptFilter.resolve(config, kv).thinking.shown).toBe(false)
-  expect(TranscriptFilter.toggleKind(config, kv, "thinking")).toContain("until opencode exits")
-  expect(TranscriptFilter.resolve(config, kv).thinking.shown).toBe(true)
-  // Toggling back to what tui.json says clears the override.
-  expect(TranscriptFilter.toggleKind(config, kv, "thinking")).toBeUndefined()
   expect(TranscriptFilter.resolve({}, kv).thinking.shown).toBe(true)
   const files = TranscriptFilter.resolve(config, kv)
   expect(TranscriptFilter.shows(files, { kind: "file_actions", name: "edits" })).toBe(true)
   expect(TranscriptFilter.shows(files, { kind: "file_actions", name: "reads" })).toBe(false)
-  expect(kv.values.get("transcript_filter")).toEqual({ thinking: { shown: true } })
+})
+
+test.each([
+  [{ transcript: { show: { prompts: false } } }, store()],
+  [{}, store({ transcript_filter: { prompts: { shown: false } } })],
+] as const)("reclassified prompts inherit the legacy prompt visibility", (config, kv) => {
+  const selection = TranscriptFilter.resolve(config, kv)
+  expect([selection.forwarded_prompts.shown, selection.machine_prompts.shown, selection.question_answers.shown]).toEqual([false, false, false])
+})
+
+test("an explicit category keeps its visibility instead of inheriting legacy Prompts", () => {
+  const selection = TranscriptFilter.resolve({ transcript: { show: { prompts: false } } }, store({
+    transcript_filter: { machine_prompts: { shown: true } },
+  }))
+  expect(selection.machine_prompts.shown).toBe(true)
 })
 
 test("notices are user messages whose text the model never sees", () => {
   expect(TranscriptFilter.userKind([text("m", "hi")])).toBe("prompts")
   expect(TranscriptFilter.userKind([text("m", "for you", { ignored: true })])).toBe("notices")
+})
+
+const envelope = (fields: string, body = "Proceed") => `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]\n\n---\n\n${body}`
+
+test.each([
+  ["ordinary text", "prompts"],
+  [envelope("call: unknown"), "prompts"],
+  [envelope("call: vibeterm_send_there"), "forwarded_prompts"],
+  [envelope("call: vibeterm_api_queue_prompt"), "forwarded_prompts"],
+  [envelope("source: vibeterm restart"), "machine_prompts"],
+  [envelope("call: vibeterm_async_question"), "question_answers"],
+  [envelope("call: vibeterm_async_question\nanswered_by: ai"), "machine_prompts"],
+  [envelope("call: vibeterm_async_question\nobjects:\n- answered_by: ai\n- answered_by: ai"), "machine_prompts"],
+  [envelope("call: vibeterm_async_question\nobjects:\n- answered_by: ai\n- question_id: q2"), "question_answers"],
+  [envelope("call: vibeterm_api_prompt", envelope("call: vibeterm_schedule_prompt")), "machine_prompts"],
+] as const)("routes opening delivery %p to %s", (body, kind) => {
+  expect(TranscriptFilter.promptKind([text("m", body)])).toBe(kind)
+})
+
+test("an AI answer hidden in the compact envelope is classified from its matching full record", () => {
+  const body = envelope("call: vibeterm_async_question")
+  const metadata = { vibeterm: { schema: 1, provenance: {
+    modelText: body,
+    block: "[vibeterm_metadata]\ncall: vibeterm_async_question\nanswered_by: ai\n[/vibeterm_metadata]",
+    entries: [
+      { key: "call", value: { kind: "scalar", value: "vibeterm_async_question" } },
+      { key: "answered_by", value: { kind: "scalar", value: "ai" } },
+    ],
+  } } }
+  expect(TranscriptFilter.promptKind([text("m", body, { metadata })])).toBe("machine_prompts")
+  expect(TranscriptFilter.promptKind([text("m", `${body} edited`, { metadata })])).toBe("question_answers")
+})
+
+test.each([
+  ["Unmarked helper brief", "machine_prompts"],
+  [envelope("call: vibeterm_async_question"), "question_answers"],
+  [envelope("call: vt-paste-terminal"), "forwarded_prompts"],
+  [envelope("call: vibeterm_send_there"), "forwarded_prompts"],
+  [envelope("call: voice"), "prompts"],
+] as const)("structured OMO origin does not override known human delivery: %p -> %s", (body, kind) => {
+  const message = { promptOrigin: { client: "oh-my-openagent", version: "1.0.0", purpose: "helper" } } as const
+  expect(TranscriptFilter.promptKind([text("m", body)], message)).toBe(kind)
+})
+
+test("reader-only VT delivery is counted in both machine and notice groups; an unmarked notice is only a notice", () => {
+  const local = [text("local", "Local notice", { ignored: true })]
+  const delivered = [text("vt", envelope("call: vibeterm_user_message"), { ignored: true })]
+  const counts = TranscriptFilter.count([user("local"), user("vt")], (id) => id === "vt" ? delivered : local)
+  expect([counts.kinds.machine_prompts, counts.kinds.notices, counts.kinds.prompts]).toEqual([1, 2, 0])
+  expect(TranscriptFilter.userKind(delivered)).toBe("notices")
+})
+
+test.each([
+  ["stop", [], "answers"],
+  ["length", [], "answers"],
+  ["unknown", [], "notes"],
+  ["tool-calls", [], "notes"],
+  ["stop", [tool("read")], "notes"],
+] as const)("routes prose with finish %s and parts %p to %s", (finish, parts, kind) => {
+  expect(TranscriptFilter.proseKind(assistant("m", finish), parts)).toBe(kind)
+})
+
+test("only the current busy unfinished message's last open reasoning part is active", () => {
+  const complete = assistant("m", "stop")
+  const live = { ...complete, finish: undefined, time: { created: 1 } }
+  const part = { type: "reasoning", id: "r", messageID: "m", sessionID: "ses", text: "Thinking", time: { start: 1 } } as const
+  const activity = { current: true, busy: true, last: true }
+  expect(TranscriptFilter.activeReasoning(live, part, activity)).toBe(true)
+  expect(TranscriptFilter.activeReasoning(complete, part, activity)).toBe(false)
+  expect(TranscriptFilter.activeReasoning({ ...live, finish: "stop" }, part, activity)).toBe(false)
+  expect(TranscriptFilter.activeReasoning(live, part, { ...activity, current: false })).toBe(false)
+  expect(TranscriptFilter.activeReasoning(live, part, { ...activity, busy: false })).toBe(false)
+  expect(TranscriptFilter.activeReasoning(live, part, { ...activity, last: false })).toBe(false)
+  expect(TranscriptFilter.activeReasoning(live, { ...part, time: { start: 1, end: 2 } }, activity)).toBe(false)
+})
+
+test("stop prose before the last tool counts as a note and prose after it counts as an answer", () => {
+  const counts = TranscriptFilter.count([assistant("m", "stop")], () => [
+    text("before", "I'll look"), tool("read"), text("after", "It's done"),
+  ])
+  expect([counts.kinds.notes, counts.kinds.answers]).toEqual([1, 1])
+})
+
+test.each([
+  { summary: true },
+  { error: { name: "MessageAbortedError", data: { message: "Aborted" } } },
+] as const)("a stopped assistant with %p does not count as final prose", (flags) => {
+  expect(TranscriptFilter.proseKind({ ...assistant("m", "stop"), ...flags }, [])).toBe("notes")
+})
+
+test("specialized display alone does not make a tool important", () => {
+  expect(TranscriptFilter.importantTool("todowrite")).toBe(true)
+  expect(TranscriptFilter.importantTool("vibeterm_async_question")).toBe(true)
+  expect(TranscriptFilter.importantTool("vibeterm_ask_input")).toBe(true)
+  expect(TranscriptFilter.importantTool("question")).toBe(true)
+  expect(TranscriptFilter.importantTool("todoread")).toBe(false)
+  expect(TranscriptFilter.importantTool("task")).toBe(false)
+  expect(TranscriptFilter.importantTool("read")).toBe(false)
+})
+
+test("native question answers count once from metadata, not from formatted tool output", () => {
+  const question = tool("question")
+  if (question.state.status !== "completed") throw new Error("Expected a completed question fixture")
+  const old = { ...question, state: { ...question.state, output: "User has answered" } }
+  const answered = { ...old, state: { ...old.state, metadata: { answers: [["Yes"], []] } } }
+  const generic = { ...answered, tool: "bash" }
+  const counts = TranscriptFilter.count([assistant("m", "tool-calls")], () => [old, answered, generic])
+  expect(TranscriptFilter.questionAnswers(answered)).toEqual([["Yes"], []])
+  expect(counts.kinds.question_answers).toBe(1)
+  expect(counts.kinds.tool_outputs).toBe(1)
 })
 
 test("counting and the all-hidden check", () => {
@@ -146,6 +255,6 @@ test("counting and the all-hidden check", () => {
     transcript_filter: Object.fromEntries(TranscriptFilter.Kinds.map((kind) => [kind.key, { shown: false }])),
   })
   expect(TranscriptFilter.anyShown(messages, (id) => parts[id] ?? [], TranscriptFilter.resolve({}, kv))).toBe(false)
-  TranscriptFilter.toggleKind({}, kv, "answers")
-  expect(TranscriptFilter.anyShown(messages, (id) => parts[id] ?? [], TranscriptFilter.resolve({}, kv))).toBe(true)
+  const visible = TranscriptFilter.resolve({ transcript: { show: { answers: true } } }, kv)
+  expect(TranscriptFilter.anyShown(messages, (id) => parts[id] ?? [], visible)).toBe(true)
 })
