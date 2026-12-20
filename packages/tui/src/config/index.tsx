@@ -770,11 +770,7 @@ export const Prompt = Schema.Struct({
     ].join(" "),
   }),
   options_summary: Schema.optional(Schema.Literals(["always", "changed", "never"])).annotate({
-    description: [
-      "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
-      "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
-      "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
-    ].join(" "),
+    description: "Use 'never' to hide the glyphs beside Advanced. The Advanced label and prompt_options shortcut still work. 'changed' and 'always' both show confirmed customizations.",
   }),
 }).annotate({ description: "Prompt settings" })
 

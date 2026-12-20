@@ -171,6 +171,7 @@ describe("instant session", () => {
     expect(frame.targets.map((target) => target.command)).toEqual([
       "agent.list",
       "model.list",
+      "prompt.options",
       "agent.cycle",
       "command.palette.show",
     ])
@@ -193,28 +194,40 @@ describe("instant session", () => {
     expect(session.action).toBe("session.rename")
   })
 
-  test("prompt.options_summary always paints the advanced options summary, and a click on it opens the options", () => {
+  test("Advanced keeps its own cells on the identity row, even when the model is wider than the available space", () => {
     const init = create().init
-    const always = InstantSession.create({ ...init, config: { ...init.config, optionsSummary: "always" } })
-    const frame = always.compute(120, 40)
-    const target = frame.targets.find((item) => item.command === "prompt.options")!
-    const row = frame.grid[target.y].map((cell) => cell.ch).join("")
-    expect(row).toContain("▸ Advanced options (ctrl+o)")
-    always.input(bytes(`\x1b[<0;${target.x + 1};${target.y + 1}M\x1b[<0;${target.x + 1};${target.y + 1}m`))
-    expect(always.action).toBe("prompt.options")
+    const model = { providerID: "p", modelID: "m", label: "Extremely long model name that must be clipped", provider: "P" }
+    for (const hide of [false, true]) {
+      const session = InstantSession.create({ ...init, entry: { ...init.entry!, model }, config: { ...init.config,
+        defaultPriority: "P2", ...(hide ? { optionsSummary: "never" } : {}),
+      } })
+      const frame = session.compute(42, 24)
+      const [agent, selected, target] = frame.targets
+      expect([agent.command, selected.command, target.command]).toEqual(["agent.list", "model.list", "prompt.options"])
+      expect(agent.y).toBe(target.y)
+      expect(selected.x + selected.width).toBeLessThan(target.x)
+      expect(frame.grid[target.y].map((cell) => cell.ch).join("").trimEnd()).toEndWith(hide ? "Advanced" : "Advanced: !")
+      expect(frame.grid[target.y + 1][agent.x - 3].ch).not.toBe("┃")
+      const x = target.x + target.width
+      const y = target.y + 1
+      session.input(bytes(`my draft\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`))
+      expect(session.state()).toMatchObject({ text: "my draft", action: "prompt.options" })
+      expect(session.queued).toBeUndefined()
+    }
   })
 
-  test("an unbound prompt_options key leaves the summary without a key hint", () => {
+  test.each([{}, { prompt_options: ["<leader>o", "o", "ctrl+k"] }, { prompt_options: "none" }])("uses only supported configured Advanced chords ($prompt_options)", (keybinds) => {
     const init = create().init
-    const unbound = InstantSession.create({
-      ...init,
-      config: { ...init.config, optionsSummary: "always", keybinds: { prompt_options: "none" } },
-    })
-    const frame = unbound.compute(120, 40)
-    const target = frame.targets.find((item) => item.command === "prompt.options")!
-    const row = frame.grid[target.y].map((cell) => cell.ch).join("")
-    expect(row).toContain("▸ Advanced options")
-    expect(row).not.toContain("(")
+    const session = InstantSession.create({ ...init, config: { ...init.config, keybinds } })
+    session.input(bytes("hello"))
+    expect(session.action).toBeUndefined()
+    session.input(bytes("\x0f"))
+    const defaultKey = !keybinds.prompt_options
+    expect(session.action).toBe(defaultKey ? "prompt.options" : undefined)
+    session.input(bytes("\x0b"))
+    expect(session.action).toBe(defaultKey || Array.isArray(keybinds.prompt_options) ? "prompt.options" : undefined)
+    expect(session.editor.text).toBe("hello")
+    expect(session.queued).toBeUndefined()
   })
 
   test("a press dragged off its cell queues nothing", () => {

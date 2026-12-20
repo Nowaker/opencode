@@ -95,15 +95,13 @@ import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
 import {
   DefaultPromptPriority,
-  changedPromptOptions,
-  changedSessionOptions,
-  optionsSummary,
+  hasPromptChoice,
   promptOptionsRequest,
   readPromptOptions,
-  showsOptionsSummary,
   withEngineSessionRows,
 } from "./prompt-options"
-import { changedNextTurn, hasProfile, nextTurnFooter, type NextTurnProfile } from "./next-turn"
+import { advancedControl, advancedIndicators, type AdvancedPresentation } from "./advanced-control"
+import { hasProfile, nextTurnFooter, type NextTurnProfile } from "./next-turn"
 import { usePluginRuntime } from "../../plugin/runtime"
 import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
@@ -436,35 +434,52 @@ export function Prompt(props: PromptProps) {
   // This prompt's own priority, auto-switch and auto-return. They go with the next submit and then reset.
   const [promptOptions, setPromptOptions] = createSignal<TuiPromptOptions>({})
   const defaultPriority = () => tuiConfig.prompt?.default_priority ?? DefaultPromptPriority
-  const promptOptionsKey = useCommandShortcut("prompt.options")
   function choosePromptOption<K extends keyof TuiPromptOptions>(key: K, value: TuiPromptOptions[K]) {
     const next = { ...promptOptions(), [key]: key === "priority" && value === defaultPriority() ? undefined : value }
     setPromptOptions(readPromptOptions(next))
   }
 
-  // The session's own advanced options, from a host's options source (Vibeterm registers one). Read when the
-  // session changes, when the modal opens and after a write, never on a keypress.
+  // Both the route and the options source belong to the request. Hide the previous target's catalog
+  // even before the effect has started the next read.
   const pluginRuntime = usePluginRuntime()
-  const [sessionOptions, setSessionOptions] = createSignal<TuiSessionOptions>()
-  let optionsRead = 0
-  function readSessionOptions() {
+  const optionsTarget = createMemo(() => {
     const source = pluginRuntime.sessionOptions()
-    const read = ++optionsRead
-    if (!source) return setSessionOptions(undefined)
+    if (props.sessionID) return { source, scope: { sessionID: props.sessionID } }
     const model = local.model.current()
-    const target = props.sessionID
-      ? { sessionID: props.sessionID }
-      : {
-          agent: local.agent.current()?.name,
-          model: model ? `${model.providerID}/${model.modelID}` : undefined,
-          variant: local.model.variant.current(),
-        }
-    void source.read(target).then(
-      (options) => read === optionsRead && setSessionOptions(options),
-      () => read === optionsRead && setSessionOptions(undefined),
+    return {
+      source,
+      scope: {
+        directory: location()?.directory ?? paths.cwd,
+        agent: local.agent.current()?.name,
+        model: model ? `${model.providerID}/${model.modelID}` : undefined,
+        variant: local.model.variant.current(),
+      },
+    }
+  })
+  type OptionsTarget = ReturnType<typeof optionsTarget>
+  const [optionsResult, setOptionsResult] = createSignal<{ target: OptionsTarget; catalog: TuiSessionOptions }>()
+  const sessionOptions = () => {
+    const result = optionsResult()
+    return result?.target === optionsTarget() ? result.catalog : undefined
+  }
+  let optionsEpoch = 0
+  onCleanup(() => optionsEpoch++)
+  function readSessionOptions() {
+    const target = optionsTarget()
+    const epoch = ++optionsEpoch
+    if (!target.source) return setOptionsResult(undefined)
+    const current = () => target === optionsTarget() && epoch === optionsEpoch
+    void target.source.read(target.scope).then(
+      (catalog) => {
+        if (!current()) return
+        setOptionsResult(catalog && catalog.sessionID === (target.scope.sessionID ?? null) ? { target, catalog } : undefined)
+      },
+      () => {
+        if (current()) setOptionsResult(undefined)
+      },
     )
   }
-  createEffect(on([() => props.sessionID, () => pluginRuntime.sessionOptions()], readSessionOptions))
+  createEffect(on(optionsTarget, readSessionOptions))
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
   const modalOptions = createMemo(() => {
@@ -492,13 +507,37 @@ export function Prompt(props: PromptProps) {
       ...(agent ? { agent: { name: agent, title: Locale.titlecase(agent) } } : {}),
     }
   })
-  const changedOptions = createMemo(() => [
-    ...changedPromptOptions(promptOptions(), defaultPriority()),
-    ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
-    ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
-  ])
-  const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
-  const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  const indicators = createMemo(() => {
+    if (tuiConfig.prompt?.options_summary === "never") return {}
+    const catalog = sessionOptions()?.advanced
+    const status = autoSwitch.state.status
+    const current = status?.sessionID === props.sessionID ? status : undefined
+    const confirmed = current?.availability === "available" ? current : undefined
+    const switchAllowed = catalog?.switchAllowed !== false && current?.reason !== "pinned" && current?.reason !== "global-disabled"
+    const explicit = (preference: "on" | "off" | "inherit" | undefined) =>
+      preference === "on" ? "active" : preference === "off" ? "muted" : undefined
+    const switchTone = catalog?.customized["prompt.autoSwitch"] ?? explicit(confirmed?.preference)
+    const returnTone = catalog?.customized["prompt.autoReturn"] ?? explicit(confirmed?.returnPreference)
+    const presentation: AdvancedPresentation = {
+      ...catalog,
+      switchAllowed,
+      ...(switchAllowed ? {} : { inheritSwitch: false }),
+      customized: {
+        ...catalog?.customized,
+        ...(switchTone ? { "prompt.autoSwitch": switchAllowed ? switchTone : "muted" } : {}),
+        ...(returnTone ? { "prompt.autoReturn": returnTone } : {}),
+      },
+    }
+    return advancedIndicators({
+      defaultPriority: defaultPriority(),
+      prompt: promptOptions(),
+      session: Boolean(props.sessionID),
+      presentation,
+      nextTurn: nextTurnRow()?.changed,
+    })
+  })
+  const [identityWidth, setIdentityWidth] = createSignal(0)
+  const [rightIdentityWidth, setRightIdentityWidth] = createSignal(0)
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
     const sessionID = props.sessionID
     if (!sessionID) return
@@ -507,16 +546,22 @@ export function Prompt(props: PromptProps) {
       if (preference) autoSwitchAction(() => autoSwitch.set(row.key === "session.autoSwitch" ? "switch" : "auto-return", preference))
       return
     }
-    const write = pluginRuntime.sessionOptions()?.write
+    const target = optionsTarget()
+    const write = target.source?.write
     if (!write) return
+    const epoch = ++optionsEpoch
+    const current = () => target === optionsTarget() && epoch === optionsEpoch
     void write({ sessionID, key: row.key, value }).then(
-      (options) => {
-        if (options) setSessionOptions(options)
+      (catalog) => {
+        if (current() && catalog?.sessionID === sessionID) setOptionsResult({ target, catalog })
       },
-      (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
+      (error) => {
+        if (current()) toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
+      },
     )
   }
   function openAdvancedOptions() {
+    const target = optionsTarget()
     readSessionOptions()
     const sessionID = props.sessionID
     if (sessionID) sdk.nextTurn.refresh(sessionID)
@@ -527,7 +572,9 @@ export function Prompt(props: PromptProps) {
         session={Boolean(props.sessionID)}
         catalog={modalOptions}
         onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
-        onSession={chooseSessionOption}
+        onSession={(row, value) => {
+          if (target === optionsTarget()) chooseSessionOption(row, value)
+        }}
         nextTurn={
           sessionID
             ? {
@@ -2873,7 +2920,7 @@ export function Prompt(props: PromptProps) {
 
   // Options chosen for a handed-over draft go with a prompt; a command would drop them, so it is not run.
   function refuseStartupCommand() {
-    if (!changedPromptOptions(promptOptions(), defaultPriority()).length &&
+    if (!hasPromptChoice(promptOptions(), defaultPriority()) &&
       !Object.values(startupTurnOptions() ?? {}).some((value) => value !== undefined)) return false
     setStartupNotice({ type: "options" })
     return true
@@ -3128,7 +3175,7 @@ export function Prompt(props: PromptProps) {
   })
   // Rows the prompt takes around its text area, measured once it is laid out: the status row can
   // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1, TuiLayout.optionsSummaryRows(showSummary())))
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
   const measureChrome = () =>
     queueMicrotask(() => {
       if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
@@ -3148,6 +3195,10 @@ export function Prompt(props: PromptProps) {
     if (!disabled()) openPaste()
   })
   const moveLabelWidth = createMemo(() => Math.max(12, Math.min(44, dimensions().width - 48)))
+  const advanced = createMemo(() => {
+    const extras = archived() || hasRightContent() ? rightIdentityWidth() + 2 : 0
+    return advancedControl(indicators(), Math.max(0, identityWidth() - extras - 2), Bun.stringWidth)
+  })
 
   return (
     <>
@@ -3306,10 +3357,12 @@ export function Prompt(props: PromptProps) {
             flexDirection="row"
             flexShrink={0}
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
-            gap={TuiLayout.Prompt.metaGap}
-            justifyContent="space-between"
+            gap={2}
+            onSizeChange={function () {
+              setIdentityWidth(this.width)
+            }}
           >
-            <box flexDirection="row" gap={1}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} height={1} overflow="hidden">
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
@@ -3317,6 +3370,8 @@ export function Prompt(props: PromptProps) {
                       {(text) => (
                         <text
                           fg={fadeColor(highlight(), agentMetaAlpha())}
+                          wrapMode="none"
+                          flexShrink={0}
                           {...onClick(() => keymap.dispatchCommand("agent.list"))}
                         >
                           {text()}
@@ -3352,7 +3407,7 @@ export function Prompt(props: PromptProps) {
                         </Show>
                         <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
                           {(notice) => (
-                            <text fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
+                            <text wrapMode="none" fg={notice().kind === "stale" ? theme.warning : theme.error}>{notice().text}</text>
                           )}
                         </Show>
                       </box>
@@ -3361,24 +3416,35 @@ export function Prompt(props: PromptProps) {
                 )}
               </Show>
             </box>
-            <Show when={archived()}>
-              <text fg={theme.warning}>archived</text>
-            </Show>
-            <Show when={hasRightContent()}>
-              <box flexDirection="row" gap={1} alignItems="center">
-                {props.right}
+            <Show when={archived() || hasRightContent()}>
+              <box
+                flexDirection="row"
+                flexShrink={0}
+                gap={1}
+                alignItems="center"
+                onSizeChange={function () {
+                  setRightIdentityWidth(this.width)
+                }}
+              >
+                <Show when={archived()}>
+                  <text fg={theme.warning}>archived</text>
+                </Show>
+                <Show when={hasRightContent()}>
+                  <box flexDirection="row" gap={1} alignItems="center">
+                    {props.right}
+                  </box>
+                </Show>
               </box>
             </Show>
-          </box>
-          <Show when={store.mode === "normal" && showSummary()}>
-            <box flexDirection="row" flexShrink={0} overflow="hidden">
-              <text wrapMode="none" {...onClick(openAdvancedOptions)}>
-                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>{summary().lead}</span>
-                <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{summary().changed}</span>
-                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>{summary().hint}</span>
+            <Show when={store.mode === "normal" && advanced().label}>
+              <text wrapMode="none" flexShrink={0} fg={theme.text} {...onClick(openAdvancedOptions)}>
+                {advanced().label}
+                <For each={advanced().icons}>
+                  {(icon) => <span style={{ fg: icon.tone === "active" ? theme.success : theme.textMuted }}>{` ${icon.text}`}</span>}
+                </For>
               </text>
-            </box>
-          </Show>
+            </Show>
+          </box>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>
