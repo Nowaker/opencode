@@ -7,9 +7,9 @@
 - Agent/platform: opencode Sisyphus, `anthropic/claude-opus-5-5` / darwin
 - Repository: `~/projects/webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): none (research only, no source change)
+- Development branch(es): `cache-research-review` (review branch for the fork changes of phase 2)
 - Upstream base: `006d837c50` (upstream `v1`, `v1.19.5`)
-- Source result commit(s): none
+- Source result commit(s): `5a55052d8e`, `3ddb533070` (fork, on review branch `cache-research-review` from `4de96e43f5`); OMO `861894420c`; opencode-tools `16b2c0c`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -76,4 +76,21 @@ Redis or any shared store: no. If a cross-process memo is ever needed (for examp
 
 ## Build and install
 
-- Not run; no source changed.
+- Phase 1: not run; no source changed.
+- Phase 2: see below. Fork builds wait for the review of `cache-research-review`.
+
+## Phase 2: what was built
+
+The fork coordinator approved (a)-(d) on 2026-12-19 and deferred (e). Tests, typechecks and installs ran on mini and hania-arch through their heavy-run queues, never on m4max.
+
+| Item | Repository | Commit | Red (new tests, old code) | Green |
+|---|---|---|---|---|
+| (a) parent-wake history snapshot per session, older floors read below the snapshot, `User-Agent: oh-my-openagent` | oh-my-openagent | `861894420c` on `dev-nowaker` (landed before the review rule reached this worker; post-hoc review by the coordinator) | 4 fail, 4 pass | 8 pass |
+| (b) scan-resistant part cache | opencode | `5a55052d8e` | 2 fail, 2 pass | 19 pass, `packages/opencode` typecheck clean |
+| (c) snapshot tracks share a capture while writers run; dead `active`/`unsafe` writer state removed | opencode | `3ddb533070` | 1 fail, 6 pass | 96 pass, `packages/opencode` typecheck clean |
+| (d) vibeterm-spawn reads fleet settings for the bash tool only in `tool.definition` | opencode-tools | `16b2c0c` on `master` | 2 fail, 6 pass | 8 pass |
+
+- (d) also: the agents-local-md discovery measurements and hot path went to `ses_d7036ac83ffePlAskIEMB8gLpr`, which folds a discovery memo into its parse/render cache.
+- (a) rebuilt with `bun install --frozen-lockfile` on hania-arch, mini and m1pro: fork build marker and User-Agent constant present in `dist/index.js`. m2pro queued; m4max left to its collector.
+- Correction to rank 1: the no-op snapshot scan itself is cheap (about 100 ms of git on the `opencode-tools` worktree); the cost is the queue, which (c) removes.
+- Not yet measured after rollout: history-read miss GB, OMO 512-row walks and snapshot `queue_wait_ms` are re-measured once (a)-(c) run on m4max.

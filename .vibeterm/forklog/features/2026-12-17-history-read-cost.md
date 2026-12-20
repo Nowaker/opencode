@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `history-read-cost`
 - First local commit: `cf6e8e698a`
-- Current local commit(s): `cf6e8e698a`
+- Current local commit(s): `cf6e8e698a`, `5a55052d8e`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`)
 - Last checked against upstream: `006d837c50` (`v1.19.5`)
 - Upstream: none. Fork-only: the projection it replaces is the fork's own ([Message shape normalization](./2026-05-23-message-shape-normalization.md)).
@@ -47,6 +47,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 | `cf6e8e698a` | 2026-12-17 | Revert cleanup reads the reverted tail only | `SessionRevert.cleanup`, `newerThan` |
 | `cf6e8e698a` | 2026-12-17 | Summary reply query bounded by the prompt's creation time | `SessionSummary.summarize` (`readUserDiffs().created`) |
 | `cf6e8e698a` | 2026-12-17 | `SlowStatement.observe(observer, minimumMs)` | `packages/core/src/database/slow-statement.ts` |
+| `5a55052d8e` | 2026-12-19 | Part cache evicts the part read longest ago; parts of an older page (`before`/`after` anchor, or a full scan past its first page) fill free room only and never evict, so a client walking a history larger than 32 MB in a loop keeps hitting the first 32 MB instead of missing every row | `createPartCache` `touch` and `Admission` in `session/message-part-cache.ts`; `hydrate(..., admission)` callers `MessageV2.page`, `scanNewest`; `test/session/message-v2-part-cache.test.ts` |
 
 ## Verification
 
@@ -57,6 +58,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 ## Timeline
 
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - initial build; installed on the mini only.
+- 2026-12-19 [`ses_d70367787ffegwd9A0uYbb0tdu`](../sessions/2026-12-19-cache-research.md) - scan-resistant part cache (`5a55052d8e`): on m4max one process re-read 19.7 GB of part JSON from a 33 MB history walked in a loop; history reads re-read 204 GB in 40 h. Red: the two new part-cache tests fail on the old cache; green: part-cache, hydration and history-read-bound tests 19 pass; `bun typecheck` in `packages/opencode` clean (mini).
 
 ## Current maintenance notes
 
