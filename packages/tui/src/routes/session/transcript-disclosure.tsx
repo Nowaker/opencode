@@ -3,6 +3,10 @@ import { createSignal, Show, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { onClick } from "../../ui/click"
 
+export function toolOutputRowID(partID: string) {
+  return `transcript-tool-output:${partID}`
+}
+
 export function TranscriptDisclosure(props: {
   readonly compact: boolean
   readonly label: string

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { ScrollBoxRenderable, type Renderable } from "@opentui/core"
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import type { Message, Part, ToolPart } from "@opencode-ai/sdk/v2"
+import { toolOutputRowID } from "../../../src/routes/session/transcript-disclosure"
 import { withPrompt } from "../../fixture/prompt-app"
 import { directory, json } from "../../fixture/tui-sdk"
 
@@ -94,6 +95,96 @@ test("Chat visibility keeps the same answer at the viewport edge through full, c
       height: 40,
       fetch: (url) => {
         if (url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit")) return json(transcript)
+      },
+    },
+  )
+}, 30_000)
+
+test("Chat visibility keeps a Bash output at the viewport edge through full, compact and full", async () => {
+  const partID = "prt_bash_msg_122_b"
+  const marker = "Output msg_122_b line 0"
+  const messages = transcript.map((message) => {
+    if (message.info.role !== "assistant") return message
+    const id = `prt_bash_${message.info.id}`
+    const output = Array.from({ length: 7 }, (_, line) => `Output ${message.info.id} line ${line}`).join("\n")
+    const tool: ToolPart = {
+      id,
+      callID: `call_${id}`,
+      sessionID,
+      messageID: message.info.id,
+      type: "tool",
+      tool: "bash",
+      state: {
+        status: "completed",
+        input: { command: "printf fixture" },
+        title: "Print fixture",
+        output,
+        metadata: { output },
+        time: { start: message.info.time.created, end: message.info.time.created + 1 },
+      },
+    }
+    return { ...message, parts: [tool, ...message.parts] }
+  })
+
+  await withPrompt(
+    async (rig) => {
+      expect(await rig.settle()).toContain(`Answer ${last} line 6`)
+      rig.api.keymap.dispatchCommand("session.transcript_filter")
+      const modal = (await rig.settle()).split("\n")
+      const option = "Tool outputs"
+      const optionRow = modal.findIndex((line) => line.includes(option))
+      expect(optionRow).toBeGreaterThanOrEqual(0)
+
+      const call = rig.renderer.root.findDescendantById(partID)
+      if (!call) throw new Error(`Bash call ${partID} missing`)
+      const scroll = scrollAncestor(call)
+      const output = () => {
+        const children = scroll.getChildren()
+        const row = children[children.indexOf(call) + 1]
+        if (!row) throw new Error(`Output after ${partID} missing`)
+        return row
+      }
+      const outputID = toolOutputRowID(partID)
+      const identity = () => ({
+        id: output().id,
+        directRows: scroll.getChildren().filter((row) => row.id === outputID).length,
+        nested: output().findDescendantById(outputID) !== undefined,
+      })
+      const state = () => ({
+        outputRow: output().y - scroll.viewport.y,
+        markerRow: rig.frame().split("\n").findIndex((line) => line.includes(marker)),
+        edge: rig.frame().split("\n")[scroll.viewport.y]?.trim(),
+      })
+      scroll.scrollTo(output().getLayoutNode().getComputedLayout().top)
+      await rig.settle()
+      const before = state()
+      const beforeID = identity()
+      expect(before.outputRow).toBe(0)
+      expect(before.markerRow).toBeGreaterThanOrEqual(scroll.viewport.y)
+      expect(before.markerRow).toBeLessThan(scroll.viewport.y + output().height)
+
+      await rig.click(modal[optionRow].indexOf(option), optionRow)
+      expect(rig.frame()).toContain(`[ ] ${option}`)
+      const compact = state()
+      const compactID = identity()
+      await rig.press(" ")
+      expect(rig.frame()).toContain(`[x] ${option}`)
+      await rig.press("\r")
+      const full = state()
+
+      expect({ compact, full }).toEqual({
+        compact: { outputRow: 0, markerRow: -1, edge: "▸ Tool output" },
+        full: before,
+      })
+      const uniqueOutput = { id: outputID, directRows: 1, nested: false }
+      expect([beforeID, compactID, identity()]).toEqual([uniqueOutput, uniqueOutput, uniqueOutput])
+    },
+    {
+      width: 80,
+      height: 40,
+      config: { syntax: { bash: false, file_output: false } },
+      fetch: (url) => {
+        if (url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit")) return json(messages)
       },
     },
   )
