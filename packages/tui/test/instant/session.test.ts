@@ -75,6 +75,16 @@ describe("instant session", () => {
     expect(session.queued).toBeUndefined()
   })
 
+  test("an edit and its undo in one read cancel Enter until it is pressed again", () => {
+    const session = create()
+    session.input(bytes("fix it\r"))
+    session.input(bytes("X\x1a"))
+    expect(session.editor.text).toBe("fix it")
+    expect(session.queued).toBeUndefined()
+    session.input(bytes("\r\x1b[D"))
+    expect(session.queued).toEqual({ selection: { agent: "build", providerID: "p", modelID: "m", variant: undefined } })
+  })
+
   test("ctrl+c quits only while the prompt is empty", () => {
     const session = create()
     session.input(bytes("x"))

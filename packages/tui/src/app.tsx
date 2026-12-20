@@ -541,7 +541,11 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   // the instant prompt is dropped after a grace period instead.
   createEffect(() => {
     if (!ready()) return
-    const timer = setTimeout(() => InstantPrompt.claim(), InstantPrompt.claimGrace())
+    function expire() {
+      InstantPrompt.expireUnclaimed()
+      if (InstantPrompt.active()) timer = setTimeout(expire, InstantPrompt.claimGrace())
+    }
+    let timer = setTimeout(expire, InstantPrompt.claimGrace())
     onCleanup(() => clearTimeout(timer))
   })
 

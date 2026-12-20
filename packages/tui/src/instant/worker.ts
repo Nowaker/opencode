@@ -2,6 +2,7 @@ import fs from "fs"
 import { Clipboard } from "../clipboard"
 import { TuiLayout } from "../layout"
 import { InstantSession } from "./session"
+import { watchStartupDraft, type Transfer } from "./startup-draft"
 
 // The instant startup prompt's input loop. It runs on its own thread because
 // the main thread is busy evaluating the rest of the CLI and cannot service
@@ -12,11 +13,11 @@ import { InstantSession } from "./session"
 // thread can land after its own output.
 
 export type Message =
-  | { type: "init"; init: InstantSession.Init; size: { width: number; height: number }; flags: SharedArrayBuffer }
+  | { type: "init"; init: InstantSession.Init; size: { width: number; height: number }; flags: SharedArrayBuffer; draft?: Transfer }
   | { type: "resize"; size: { width: number; height: number } }
   | { type: "stop" }
 
-export type Reply = { type: "stopped"; state: InstantSession.State; pending: string } | { type: "quit" }
+export type Reply = { type: "stopped"; state: InstantSession.State; pending: string; draft?: Transfer } | { type: "quit" }
 
 declare const self: {
   onmessage: ((event: MessageEvent<Message>) => void) | null
@@ -29,6 +30,8 @@ let flags: Int32Array | undefined
 let spinner: ReturnType<typeof setInterval> | undefined
 let escape: ReturnType<typeof setTimeout> | undefined
 let backlog = true
+let draft: Transfer | undefined
+let closeDraft: (() => void) | undefined
 
 function write(text: string) {
   if (!flags || !text) return
@@ -61,6 +64,7 @@ function read(chunk: Buffer) {
 }
 
 function stop() {
+  closeDraft?.()
   clearInterval(spinner)
   clearTimeout(escape)
   process.stdin.off("data", read)
@@ -85,6 +89,12 @@ self.onmessage = (event) => {
     })
     process.stdin.on("data", read)
     process.stdin.resume()
+    draft = message.draft
+    const core = session
+    closeDraft = watchStartupDraft(draft, core.adopt, (request) => {
+      core.acknowledge(request)
+      paint()
+    })
     if (!session.init.screen) return
     session.compute(size.width, size.height)
     spinner = setInterval(() => session && write(session.tick()), TuiLayout.Spinner.interval)
@@ -100,5 +110,5 @@ self.onmessage = (event) => {
   let rest = ""
   for (let chunk = process.stdin.read(); chunk !== null; chunk = process.stdin.read()) rest += chunk.toString("latin1")
   if (rest) session.input(Buffer.from(rest, "latin1"))
-  self.postMessage({ type: "stopped", state: session.state(), pending: session.takePending() })
+  self.postMessage({ type: "stopped", state: session.state(), pending: session.takePending(), draft })
 }

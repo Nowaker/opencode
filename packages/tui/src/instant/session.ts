@@ -6,6 +6,7 @@ import type { InstantConfig } from "./config"
 import { InstantEditor } from "./editor"
 import { InstantFrame } from "./frame"
 import { InstantKeys } from "./keys"
+import { sameDraft, type StartupDraft } from "./startup-draft"
 
 // The instant startup prompt's state and input handling, without any process
 // I/O, so the same code runs in the worker thread that serves the prompt while
@@ -26,7 +27,8 @@ export type Init = {
 
 // Set when Enter was pressed while loading: the agent, model and variant the
 // screen showed then (undefined when it showed none).
-export type Queued = { selection?: InstantCache.Selection }
+export type Queued = { selection?: InstantCache.Selection; inherited?: true }
+export type AdoptedDraft = { readonly draft: StartupDraft; readonly revision: number }
 
 export type State = {
   text: string
@@ -35,6 +37,8 @@ export type State = {
   scroll: number
   spinner: number
   queued?: Queued
+  revision: number
+  draft?: AdoptedDraft
   // The TUI command a click on the screen asked for, run once the TUI loads.
   action?: string
 }
@@ -65,7 +69,7 @@ export const leave = () => MOUSE_OFF + KEYS_OFF + "\x1b[0 q\x1b]112\x07\x1b[?104
 // `copy` puts the text a drag selected on the clipboard; the caller owns the
 // terminal and the clipboard tools, so it decides how.
 export function create(init: Init, state?: State, host: { copy?: (text: string) => void } = {}) {
-  const editor = InstantEditor.create(
+  let editor = InstantEditor.create(
     { text: state?.text, caret: state?.caret, anchor: state?.anchor },
     { lineDiscard: init.config.lineDiscard },
   )
@@ -74,6 +78,8 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
   let scroll = state?.scroll ?? 0
   let spinner = state?.spinner ?? 0
   let queued = state?.queued
+  let revision = state?.revision ?? 0
+  let draft = state?.draft
   let clicked = state?.action
   let press: number | undefined
   let down: { x: number; y: number } | undefined
@@ -82,6 +88,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
 
   // The session's own prompt when it is cached, else the directory's.
   const selected = () => (init.session?.entry?.agent ? init.session.entry : init.entry)
+  const selection = () => InstantCache.selection(selected())
 
   const shortcuts = () => {
     if (init.cache?.shortcuts) return init.cache.shortcuts
@@ -163,11 +170,21 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     const action = InstantEditor.match(bindings, key)
     if (!action) return
     if (action === "submit") {
-      if (init.screen && editor.text.trim()) queued = { selection: InstantCache.selection(selected()) }
+      if ((init.screen || draft) && editor.text.trim()) queued = { selection: selection() }
       return
     }
     if (action === "clear") return void editor.clear()
     editor.apply(action, width)
+  }
+
+  function inputEvent(event: InstantKeys.Event, backlog: boolean) {
+    const before = editor.text
+    const result = handle(event, backlog)
+    if (editor.text !== before) {
+      revision++
+      queued = undefined
+    }
+    return result
   }
 
   // A drag inside the prompt selects its text; a drag anywhere else marks the
@@ -230,22 +247,42 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
 
   return {
     init,
-    editor,
+    get editor() { return editor },
     get queued() {
       return queued
     },
     get action() {
       return clicked
     },
+    selection,
+    adopt(request: StartupDraft) {
+      if (request.phase === "offer" ? revision !== 0 || !!editor.text : !draft || draft.revision !== revision)
+        return "conflict" as const
+      if (queued && draft && !sameDraft(draft.draft, request)) return "conflict" as const
+      const current = editor.snapshot()
+      editor = InstantEditor.create(
+        draft && current.text === request.text && (current.caret !== draft.draft.caret || current.anchor !== undefined)
+          ? current : { text: request.text, caret: request.caret },
+        { lineDiscard: init.config.lineDiscard },
+      )
+      draft = { draft: request, revision }
+      dirty = true
+      return "accepted" as const
+    },
+    acknowledge(request: StartupDraft) {
+      if (request.phase === "commit" && request.submit && editor.text.trim())
+        queued ??= { selection: selection(), inherited: true }
+      dirty = true
+    },
     // Feeds raw input; a lone Escape stays pending until flushEscape().
     input(bytes: Uint8Array, backlog = false) {
-      for (const event of parser.feed(bytes)) if (handle(event, backlog) === "quit") return "quit" as const
+      for (const event of parser.feed(bytes)) if (inputEvent(event, backlog) === "quit") return "quit" as const
     },
     escapePending() {
       return parser.pending() === "\x1b"
     },
     flushEscape() {
-      for (const event of parser.flush()) if (handle(event, false) === "quit") return "quit" as const
+      for (const event of parser.flush()) if (inputEvent(event, false) === "quit") return "quit" as const
     },
     // Input read but not yet turned into keys; the parser starts over.
     takePending() {
@@ -254,7 +291,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return pending
     },
     paste(text: string) {
-      handle({ type: "paste", text }, false)
+      inputEvent({ type: "paste", text }, false)
     },
     pointer,
     compute,
@@ -268,7 +305,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return "\x1b[?2026h" + InstantFrame.spinnerFrame(frame, spinner) + cursorTo(frame) + "\x1b[?2026l"
     },
     state(): State {
-      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, action: clicked }
+      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, revision, draft, action: clicked }
     },
   }
 }
