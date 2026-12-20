@@ -39,6 +39,20 @@ describe("formatStage", () => {
     expect(formatStage(stage, now, 0)).toBe("")
   })
 
+  test("a wait sent to Meridian is Meridian's until its headers, then the model's", () => {
+    const request = { name: "llm.request", detail: "anthropic/claude-opus-5-5", since: now - 300_000 }
+    const meridian = formatStage({ path: [request, { name: "llm.wait", detail: "meridian", since: now - 285_000 }] }, now, 200)
+    expect(meridian).toBe("request anthropic/claude-opus-5-5 › waiting for meridian 4m 45s")
+    const model = formatStage({
+      path: [
+        request,
+        { name: "llm.wait", detail: "meridian answered · meridian-info.attempts=2", since: now - 285_000 },
+        { name: "llm.model", since: now - 12_000 },
+      ],
+    }, now, 200)
+    expect(model).toBe("request anthropic/claude-opus-5-5 › waiting for model 12s")
+  })
+
   test("shows an unknown span by its engine name", () => {
     expect(formatStage({ path: [{ name: "custom.work", detail: "x", since: now }] }, now, 200)).toBe("custom.work x")
   })

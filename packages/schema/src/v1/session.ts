@@ -522,6 +522,12 @@ export const Assistant = Schema.Struct({
   structured: Schema.optional(Schema.Any),
   variant: Schema.optional(Schema.String),
   finish: Schema.optional(Schema.String),
+  meridianRequestIDs: optional(
+    Schema.Array(Schema.String).annotate({
+      description:
+        "The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.",
+    }),
+  ),
 }).annotate({ identifier: "AssistantMessage" })
 export type Assistant = Omit<Types.DeepMutable<Schema.Schema.Type<typeof Assistant>>, "error"> & {
   error?: AssistantError

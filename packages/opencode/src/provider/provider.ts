@@ -36,6 +36,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderError } from "./error"
 import { MeridianRouting } from "./meridian-routing"
 import { MeridianAttribution } from "./meridian-attribution"
+import { MeridianTiming } from "./meridian-timing"
 
 const OPENAI_HEADER_TIMEOUT_DEFAULT = 300_000
 
@@ -109,11 +110,11 @@ type ResolvedLanguageOptions = LanguageOptions<MeridianAttribution.PreservationP
 function timeoutFetch(options: Record<string, any>, request?: ResolvedLanguageOptions) {
   const customFetch = options["fetch"]
   const transport = request?.transport
-  const fetchFn = customFetch ?? MeridianRouting.dispatchFetch(fetch, {
+  const fetchFn = MeridianTiming.observe(customFetch ?? MeridianRouting.dispatchFetch(fetch, {
     transport,
     attribution: request?.attribution,
     preservation: request?.cybersecPreservation,
-  })
+  }))
   const chunkTimeout = options["chunkTimeout"] ?? 300_000
   const headerTimeout = options["headerTimeout"] ?? 300_000
   const timeout = options["timeout"]

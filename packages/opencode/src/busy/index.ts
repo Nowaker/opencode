@@ -31,6 +31,8 @@ export interface Span {
   readonly id: number
   readonly name: string
   detail: string | undefined
+  /** The `x-request-id` a model request was sent with, which joins this span to the server's own telemetry. */
+  requestID: string | undefined
   readonly session: string | undefined
   readonly parent: Span | undefined
   readonly start: number
@@ -58,6 +60,7 @@ export interface Finished {
   readonly id: number
   readonly name: string
   readonly detail?: string
+  readonly requestID?: string
   readonly session?: string
   readonly parent?: number
   readonly start: number
@@ -126,6 +129,7 @@ export function enter(name: string, options: Options = {}) {
     id: ++seq,
     name,
     detail: options.detail,
+    requestID: undefined,
     session: options.session ?? parent?.session,
     parent,
     start: Date.now(),
@@ -164,6 +168,7 @@ export function record(name: string, options: Options & { readonly start: number
     id: ++seq,
     name,
     detail: options.detail,
+    requestID: undefined,
     session: options.session ?? parent?.session,
     parent,
     start: options.start,
@@ -186,6 +191,7 @@ function finish(span: Span, end: number, outcome: Outcome) {
     id: span.id,
     name: span.name,
     ...(span.detail !== undefined && { detail: span.detail }),
+    ...(span.requestID !== undefined && { requestID: span.requestID }),
     ...(span.session !== undefined && { session: span.session }),
     ...(span.parent && { parent: span.parent.id }),
     start: span.start,
@@ -388,6 +394,7 @@ export function snapshot() {
       id: span.id,
       name: span.name,
       ...(span.detail !== undefined && { detail: span.detail }),
+      ...(span.requestID !== undefined && { requestID: span.requestID }),
       ...(span.session !== undefined && { session: span.session }),
       ...(span.parent && { parent: span.parent.id }),
       since: span.start,

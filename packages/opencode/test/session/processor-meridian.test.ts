@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import { APICallError, tool } from "ai"
-import { Clock, Effect, Layer, Stream } from "effect"
+import { Clock, Effect, Fiber, Layer, Stream } from "effect"
+import { existsSync, readFileSync } from "node:fs"
 import { z } from "zod"
 import path from "node:path"
 import type { Agent } from "@/agent/agent"
@@ -10,16 +11,18 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { LLMEvent } from "@opencode-ai/llm"
+import { Busy } from "@/busy"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { Provider } from "@/provider/provider"
 import { LLM } from "@/session/llm"
 import { SessionProcessor } from "@/session/processor"
+import { MessageV2 } from "@/session/message-v2"
 import { MessageID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { provideTmpdirInstance, tmpdirScoped } from "../fixture/fixture"
-import { it as effectTest, testEffect } from "../lib/effect"
+import { it as effectTest, pollWithTimeout, testEffect } from "../lib/effect"
 
 const routes = LayerNode.group([SessionProcessor.node, Session.node, Provider.node, EventV2Bridge.node, CrossSpawnSpawner.node])
 const it = testEffect(LayerNode.compile(routes))
@@ -539,5 +542,202 @@ for (const managed of [false, true]) it.live(`uses the Claude inference mount fo
       path: managed ? "/profiles/route-availability" : "/claude/profiles/route-availability", key: "startup-probe-test-key",
       query: { provider: "claude", model: "claude-opus-5-5", variant: "high" },
     }])
+  }),
+)
+
+const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/
+const stages = [
+  ["meridian.admit", 1],
+  ["meridian.lock.session", 2.4],
+  ["meridian.account", 1],
+  ["meridian.upstream.connect", 1],
+  ["meridian.upstream.headers", 3],
+] as const
+const serverTiming = [
+  ...stages.map(([name, ms]) => `${name};dur=${ms}`),
+  "meridian-info.total;dur=8.4",
+  'meridian-info.attempts;desc="2"',
+  "other;dur=1",
+  "meridian.broken;dur=soon",
+].join(", ")
+
+function reply(text: string) {
+  return [
+    { type: "message_start", message: { id: "msg_timing", type: "message", role: "assistant", model: wireClaude, content: [],
+      usage: { input_tokens: 10, output_tokens: 0 }, stop_reason: null } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: "message_stop" },
+  ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")
+}
+
+const sse = (id: string) => ({ "content-type": "text/event-stream", "server-timing": serverTiming, "x-request-id": id })
+
+/** The spans of the session whose model request carried `requestID`, as the process's busy log holds them. */
+function logged(requestID: string) {
+  return Effect.promise(() => new Promise<Busy.Finished[]>((resolve, reject) => {
+    const log = Busy.stateFile().log
+    const deadline = Date.now() + 5_000
+    const poll = () => {
+      const records = existsSync(log)
+        ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Busy.Finished)
+        : []
+      const request = records.find((record) => record.name === "llm.request" && record.requestID === requestID)
+      // A request finishes after everything under it, so once it is logged its children are too.
+      if (request) return resolve(records.filter((record) => record.session === request.session))
+      if (Date.now() > deadline) return reject(new Error(`the busy log never got request ${requestID}`))
+      setTimeout(poll, 50)
+    }
+    poll()
+  }))
+}
+
+function waitOf(records: Busy.Finished[], requestID: string) {
+  const request = records.find((record) => record.name === "llm.request" && record.requestID === requestID)
+  const wait = records.find((record) => record.name === "llm.wait" && record.parent === request?.id)
+  if (!wait) throw new Error(`no llm.wait under request ${requestID}`)
+  return { wait, under: records.filter((record) => record.parent === wait.id) }
+}
+
+function liveStage(requestID: string) {
+  const session = Busy.snapshot().open.find((span) => span.name === "llm.request" && span.requestID === requestID)?.session
+  return session ? Busy.stage(session) : undefined
+}
+
+// Reading the stored messages back needs them projected.
+const projected = testEffect(LayerNode.compile(LayerNode.group([routes, SessionProjector.node]), [
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })],
+]))
+
+projected.live("records Meridian's Server-Timing stages under the wait, and the request id never reaches model input", () =>
+  Effect.gen(function* () {
+    const ids: string[] = []
+    const bodies: string[] = []
+    const server = yield* serve(async (request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      ids.push(id)
+      bodies.push(await request.text())
+      expect(request.headers.get("x-meridian-route-refusal")).toBe("1")
+      return new Response(reply("timed"), { headers: sse(id) })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const first = yield* attempt(dir, claude)
+      yield* attempt(dir, claude)
+      expect(first.result).toBe("continue")
+      expect(ids).toEqual([expect.stringMatching(uuid), expect.stringMatching(uuid)])
+      expect(new Set(ids).size).toBe(2)
+      expect(bodies[0]).toBe(bodies[1])
+      for (const id of ids) expect(bodies.join("\n")).not.toContain(id)
+
+      const sessions = yield* Session.Service
+      const provider = yield* Provider.Service
+      const stored = yield* sessions.messages({ sessionID: first.handle.message.sessionID })
+      const assistant = stored.find((message) => message.info.role === "assistant")?.info
+      expect(assistant?.role === "assistant" && assistant.meridianRequestIDs).toEqual([ids[0]])
+      const model = yield* provider.getModel(claude.providerID, claude.modelID)
+      const input = yield* Effect.promise(() => MessageV2.toModelMessages(stored, model))
+      const stripped = yield* Effect.promise(() => MessageV2.toModelMessages(stored.map((message) =>
+        message.info.role === "assistant" ? { ...message, info: { ...message.info, meridianRequestIDs: undefined } } : message), model))
+      expect(JSON.stringify(input)).toBe(JSON.stringify(stripped))
+      expect(JSON.stringify(input)).not.toContain(ids[0])
+
+      const { wait, under } = waitOf(yield* logged(ids[0]), ids[0])
+      expect(wait.detail).toBe("meridian answered · meridian-info.attempts=2")
+      const laid = under.filter((record) => record.name.startsWith("meridian."))
+      expect(laid.map((record) => record.name)).toEqual(stages.map(([name]) => name))
+      laid.forEach((record, index) => {
+        expect(Math.abs(record.end - record.start - stages[index][1])).toBeLessThanOrEqual(1)
+        if (index > 0) expect(record.start).toBe(laid[index - 1].end)
+      })
+      expect(laid.at(-1)!.end).toBeLessThanOrEqual(wait.end)
+      const total = under.find((record) => record.name === "meridian-info.total")
+      expect(total && total.end - total.start).toBe(8)
+      expect(under.some((record) => record.name === "other" || record.name === "meridian.broken")).toBe(false)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)
+
+it.live("shows the wait as Meridian's while Meridian holds its headers", () =>
+  Effect.gen(function* () {
+    const arrived = Promise.withResolvers<string>()
+    const release = Promise.withResolvers<void>()
+    const server = yield* serve(async (request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      arrived.resolve(id)
+      await release.promise
+      return new Response(reply("held"), { headers: sse(id) })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const fiber = yield* attempt(dir, claude).pipe(Effect.forkChild)
+      const id = yield* Effect.promise(() => arrived.promise)
+      expect(id).toMatch(uuid)
+      const held = Date.now()
+      expect(liveStage(id)?.path.slice(-2).map((node) => [node.name, node.detail])).toEqual([
+        ["llm.request", `${claude.providerID}/${claude.modelID}`],
+        ["llm.wait", "meridian"],
+      ])
+      const released = Date.now()
+      release.resolve()
+      expect((yield* Fiber.join(fiber)).result).toBe("continue")
+      const { wait, under } = waitOf(yield* logged(id), id)
+      expect(wait.end - wait.start).toBeGreaterThanOrEqual(released - held)
+      const laid = under.filter((record) => record.name.startsWith("meridian."))
+      expect(laid.map((record) => record.name)).toEqual(stages.map(([name]) => name))
+      expect(laid.at(-1)!.end).toBeGreaterThanOrEqual(released)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)
+
+it.live("splits the wait at Meridian's early headers: the rest is the model's", () =>
+  Effect.gen(function* () {
+    const release = Promise.withResolvers<void>()
+    const ids: string[] = []
+    const server = yield* serve((request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      ids.push(id)
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          // A comment line flushes the headers; it is no content event.
+          controller.enqueue(new TextEncoder().encode(": headers\n\n"))
+          await release.promise
+          controller.enqueue(new TextEncoder().encode(reply("late")))
+          controller.close()
+        },
+      })
+      return new Response(body, { headers: sse(id) })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const fiber = yield* attempt(dir, claude).pipe(Effect.forkChild)
+      const id = yield* pollWithTimeout(Effect.sync(() => {
+        const id = ids[0]
+        return id && liveStage(id)?.path.at(-1)?.name === "llm.model" ? id : undefined
+      }), "the wait never split at the headers")
+      const split = Date.now()
+      expect(liveStage(id)?.path.slice(-3).map((node) => [node.name, node.detail])).toEqual([
+        ["llm.request", `${claude.providerID}/${claude.modelID}`],
+        ["llm.wait", "meridian answered · meridian-info.attempts=2"],
+        ["llm.model", undefined],
+      ])
+      const released = Date.now()
+      release.resolve()
+      expect((yield* Fiber.join(fiber)).result).toBe("continue")
+      const { wait, under } = waitOf(yield* logged(id), id)
+      const model = under.find((record) => record.name === "llm.model")
+      const derived = under.find((record) => record.name === "llm.upstream.derived")
+      if (!model || !derived) throw new Error(`missing llm.model or llm.upstream.derived: ${JSON.stringify(under)}`)
+      expect(model.end - model.start).toBeGreaterThanOrEqual(released - split)
+      expect(model.end).toBeLessThanOrEqual(wait.end)
+      const sum = stages.reduce((total, [, ms]) => total + ms, 0)
+      expect(derived.end - derived.start).toBeGreaterThanOrEqual(model.end - model.start - Math.ceil(sum) - 1)
+      expect(derived.end - derived.start).toBeLessThanOrEqual(wait.end - wait.start)
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
   }),
 )

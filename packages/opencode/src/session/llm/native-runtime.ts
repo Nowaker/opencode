@@ -2,6 +2,7 @@ import type { Auth } from "@/auth"
 import { isSecretReference } from "@opencode-ai/core/config/secret"
 import type { Provider } from "@/provider/provider"
 import { MeridianAttribution } from "@/provider/meridian-attribution"
+import { MeridianTiming } from "@/provider/meridian-timing"
 import { ProviderTransform } from "@/provider/transform"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
@@ -156,7 +157,7 @@ export function stream(input: StreamInput): StreamResult {
         if (currentFetch !== globalThis.fetch) return stream
         const cybersecPreservation = input.cybersecPreservation ? yield* input.cybersecPreservation : undefined
         const taggedFetch = Object.assign(
-          MeridianAttribution.wrapFetch(currentFetch, input.attribution, cybersecPreservation),
+          MeridianTiming.observe(MeridianAttribution.wrapFetch(currentFetch, input.attribution, cybersecPreservation)),
           currentFetch,
         )
         return stream.pipe(Stream.provideService(FetchHttpClient.Fetch, taggedFetch))

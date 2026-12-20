@@ -430,6 +430,10 @@ export type AssistantMessage = {
   structured?: unknown
   variant?: string
   finish?: string
+  /**
+   * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
+   */
+  meridianRequestIDs?: Array<string>
 }
 
 export type Message = UserMessage | AssistantMessage

@@ -68,6 +68,8 @@ export type StreamInput = {
   readonly beforeDispatch?: () => Effect.Effect<boolean>
   readonly preferredReturn?: true
   readonly autoSwitch?: AutoSwitchContext
+  /** Sent as `x-request-id` when the request goes to Meridian, so the caller can match Meridian's answer to it. */
+  readonly requestID?: string
 }
 
 export type StreamRequest = StreamInput & {
@@ -206,6 +208,12 @@ const live: Layer.Layer<
       if (!language || (beforeDispatch && !fenced) || (!fenced && validateRequest && !(yield* validate()))) {
         return yield* Effect.fail(new MeridianRouting.DispatchBlocked())
       }
+      const base = item.options.baseURL ?? input.model.api.url
+      const meridian = source || fenced || MeridianAttribution.matchesBase(base, input.model.api.npm) ||
+        MeridianAttribution.matchesPreservationBase(base, input.model.api.npm)
+      const headers = meridian && !Object.keys(prepared.headers).some((key) => key.toLowerCase() === "x-request-id")
+        ? { ...prepared.headers, "x-request-id": input.requestID ?? crypto.randomUUID() }
+        : prepared.headers
       if (language instanceof GitLabWorkflowLanguageModel) {
         const workflowModel = language as GitLabWorkflowLanguageModel & {
           sessionID?: string
@@ -329,7 +337,7 @@ const live: Layer.Layer<
           providerOptions: prepared.params.options,
           attribution,
           cybersecPreservation,
-          headers: prepared.headers,
+          headers,
           abort: input.abort,
         })
         if (native.type === "supported") {
@@ -412,7 +420,7 @@ const live: Layer.Layer<
           toolChoice: input.toolChoice,
           maxOutputTokens: prepared.params.maxOutputTokens,
           abortSignal: input.abort,
-          headers: prepared.headers,
+          headers,
           maxRetries: input.retries ?? 0,
           messages: prepared.messages,
           model: wrapLanguageModel({

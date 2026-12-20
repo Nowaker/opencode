@@ -233,19 +233,18 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
       init?.signal?.throwIfAborted()
       requests++
       if (!matches) return fetch(input, init)
+      // Every request to Meridian carries an id, the caller's when it set one: it joins opencode's busy log to
+      // Meridian's telemetry, and a refusal must name it.
+      const requestID = headers.get("x-request-id") ?? crypto.randomUUID()
+      headers.set("x-request-id", requestID)
       if (!directIngress(transport.endpoint, init)) {
         if (fence) throw new DispatchBlocked()
-        return fetch(input, init)
+        return fetch(input, { ...init, headers })
       }
       if (canPreserve()) MeridianAttribution.setPreservation(headers, preservation)
       else if (requiresPreservation) throw new DispatchBlocked()
-      const requestID = !pinned && (transport.type === "claude" || (effort && body?.model === transport.wireModel))
-        ? crypto.randomUUID()
-        : undefined
-      if (requestID) {
-        headers.set("x-request-id", requestID)
-        headers.set(MeridianRefusal.header, "1")
-      }
+      const refusable = !pinned && (transport.type === "claude" || (effort && body?.model === transport.wireModel))
+      if (refusable) headers.set(MeridianRefusal.header, "1")
       const response = await fetch(input, { ...init, headers, redirect: "manual" })
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel()
@@ -257,7 +256,7 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
           isRetryable: false,
         })
       }
-      if (!requestID || requests !== 1 || body?.model !== transport.wireModel || !isJSONResponse(response, transport.endpoint, 429)) {
+      if (!refusable || requests !== 1 || body?.model !== transport.wireModel || !isJSONResponse(response, transport.endpoint, 429)) {
         return response
       }
 

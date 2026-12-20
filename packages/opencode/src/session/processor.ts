@@ -24,6 +24,7 @@ import { SessionAbort } from "./abort"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MeridianTiming } from "@/provider/meridian-timing"
 import { Question } from "@/question"
 import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, type ResultOwner } from "@/tool/shell/foreground"
 import { ShellID } from "@/tool/shell/id"
@@ -256,8 +257,20 @@ const layer = Layer.effect(
       let request: Busy.Span | undefined
       let phase: Busy.Span | undefined
       let retryWait: Busy.Span | undefined
+      // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
+      let meridian: { sent: number; ms?: number } | undefined
       const setPhase = (name: string | undefined, detail?: string) => {
         if (!request || request.closed) return
+        if (phase?.name === "llm.wait" && !phase.closed && meridian?.ms !== undefined) {
+          // From the request leaving to its first content, what Meridian's stages do not cover was the network's and
+          // the model's: opencode's own derivation, not a Meridian stage.
+          const end = Date.now()
+          Busy.record("llm.upstream.derived", {
+            parent: phase,
+            start: end - Math.max(0, Math.round(end - meridian.sent - meridian.ms)),
+            end,
+          })
+        }
         phase = name ? Busy.swap(phase, name, { parent: request, detail }) : (Busy.exit(phase), undefined)
         Busy.focus(request, phase)
       }
@@ -286,6 +299,43 @@ const layer = Layer.effect(
         reasoningMap: {},
         refusal: undefined,
       }
+      // Meridian's answer to one attempt. The stages it reports become finished spans under the wait, laid end to end
+      // up to the headers (Server-Timing carries durations only), and the rest of the wait after a 2xx is the model's.
+      const observeMeridian = (
+        span: Busy.Span | undefined,
+        wait: Busy.Span | undefined,
+        requestID: string,
+        ignored: string[],
+      ): MeridianTiming.Observer => ({
+        sent: () => {
+          meridian = { sent: Date.now() }
+          if (span) span.requestID = requestID
+          Busy.describe(wait, "meridian")
+        },
+        received: (response) => {
+          const echoed = response.headers.get("x-request-id")
+          const id = echoed && MeridianTiming.REQUEST_ID.test(echoed) ? echoed : requestID
+          if (span) span.requestID = id
+          if (!ctx.assistantMessage.meridianRequestIDs?.includes(id))
+            ctx.assistantMessage.meridianRequestIDs = [...(ctx.assistantMessage.meridianRequestIDs ?? []), id]
+          if (!wait || wait.closed) return
+          const timing = MeridianTiming.parse(response.headers.get("server-timing"))
+          ignored.push(...timing.ignored)
+          const end = Date.now()
+          const total = timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
+          timing.stages.reduce((start, stage) => {
+            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
+            return start + stage.ms
+          }, end - total)
+          for (const info of timing.info)
+            if (info.ms !== undefined) Busy.record(info.name, { parent: wait, start: end - Math.round(info.ms), end, detail: info.desc })
+          if (timing.stages.length && meridian) meridian.ms = total
+          // A figure without a duration (`meridian-info.attempts;desc="2"`) would be an empty span; the wait carries it.
+          const notes = timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : []))
+          Busy.describe(wait, ["meridian answered", ...notes].join(" · "))
+          if (response.ok) Busy.focus(wait, Busy.enter("llm.model", { parent: wait }))
+        },
+      })
       let aborted = false
       let abort: SessionAbort.Metadata | undefined
       const abandoned = new Map<PartID, SessionV1.TextPart | SessionV1.ReasoningPart>()
@@ -1339,7 +1389,18 @@ const layer = Layer.effect(
             attempts++
             Busy.exit(retryWait)
             request = yield* Busy.Current
+            meridian = undefined
             setPhase("llm.wait")
+            const requestID = crypto.randomUUID()
+            const ignored: string[] = []
+            yield* Effect.acquireRelease(
+              Effect.sync(() => MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored))),
+              (unwatch) => Effect.sync(unwatch).pipe(
+                Effect.andThen(() => ignored.length
+                  ? Effect.logWarning("ignored Server-Timing entries", { requestID, entries: ignored.join(", ") })
+                  : Effect.void),
+              ),
+            )
             const attempt = {}
             yield* mutateTool(
               Effect.sync(() => {
@@ -1361,6 +1422,7 @@ const layer = Layer.effect(
             const execute = bash?.execute
             const stream = llm.stream({
               ...streamInput,
+              requestID,
               tools: execute
                 ? {
                     ...tools,
@@ -1391,6 +1453,7 @@ const layer = Layer.effect(
               Effect.scoped,
             )
           }).pipe(
+            Effect.scoped,
             Busy.track("llm.request", { session: ctx.sessionID, detail: `${input.model.providerID}/${input.model.id}` }),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
