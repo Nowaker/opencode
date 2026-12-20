@@ -150,6 +150,7 @@ export const CommandMap = {
   agent_cycle_reverse: "agent.cycle.reverse",
   variant_cycle: "variant.cycle",
   variant_list: "variant.list",
+  session_find: "session.find",
   messages_page_up: "session.page.up",
   messages_page_down: "session.page.down",
   messages_line_up: "session.line.up",
