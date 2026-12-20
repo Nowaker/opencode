@@ -219,16 +219,6 @@ Vibeterm's command for the machine default. One picker sets both the value every
 
 ---
 
-### details
-
-Show or hide tool calls: the **Tool calls** row of the [transcript filter](#transcript-filter).
-
-```bash frame="none"
-/details
-```
-
----
-
 ### editor
 
 Open external editor for composing messages. Uses the editor set in your `EDITOR` environment variable. [Learn more](#editor-setup).
@@ -267,7 +257,7 @@ Export current conversation to Markdown and open in your default editor. Uses th
 
 ### filter
 
-Open the [transcript filter](#transcript-filter), to choose which kinds of entries the session transcript shows.
+Open [Chat visibility](#transcript-filter) to choose how the session transcript displays each kind of entry.
 
 ```bash frame="none"
 /filter
@@ -429,7 +419,7 @@ List available themes.
 
 ### thinking
 
-Toggle the visibility of thinking/reasoning blocks in the conversation. When enabled, you can see the model's reasoning process for models that support extended thinking.
+Cycle the thinking display modes in [Chat visibility](#transcript-filter): **Stream**, **Header**, and **Compact**.
 
 :::note
 This command only controls whether thinking blocks are **displayed** - it does not enable or disable the model's reasoning capabilities. To toggle actual reasoning capabilities, use `ctrl+t` to cycle through model variants.
@@ -693,7 +683,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `sidebar.session_id` - Show the session ID on the line below the session title in the sidebar, in the muted text color (default: shown only in development builds). The `/session-id` command toggles it. See [Settings with a toggle](#settings-with-a-toggle).
 - `transcript.max_messages` - How many of a session's most recent messages the TUI keeps loaded (default: `100`). Older messages are hidden behind a divider: a rule with the hidden count and `load all`, `load 50 above` and `load 100 above` above it, and `load 50 below` and `load 100 below` under it. "Above" fills the gap from its older edge, "below" from its newer edge; a page as big as the gap is left out, since `load all` does the same. Loading every message costs about 10 ms and 0.5 MB of memory per message, so `load all` reads `load all (slow)` from 300 hidden messages and `load all (slow / memory heavy)` from 500. The same actions are in the command palette, `/load-hidden` loads all of them, and the `messages_hidden_*` keybinds are unbound by default.
 - `transcript.keep_first_prompt` - Keep the session's first prompt at the top, above the divider, when older messages are hidden (default: `true`).
-- `transcript.show` - Which kinds of entries the session transcript shows, the same choices as the [transcript filter](#transcript-filter) dialog. See [Settings with a toggle](#settings-with-a-toggle).
+- `transcript.show` - Legacy display defaults for the [Chat visibility](#transcript-filter) categories it supports. Chat visibility reads these defaults but does not write them.
 - `attention` - Configures TUI desktop notifications and sounds. Disabled by default.
 - `syntax` - Controls syntax highlighting in tool calls. [Learn more](#syntax-highlighting).
 - `sidebar.order` - Session sidebar sections in display order, for example `["todo", "context"]`. Built-in sections are `context`, `mcp`, `lsp`, `todo`, and `files`; plugin sections use their plugin id. Sections you do not list follow in their default order. The session title always stays first.
@@ -720,7 +710,6 @@ Several settings can also be flipped while OpenCode runs, from the command palet
 | `keep_scroll_on_submit` | `/keep-scroll` |
 | `footer.time`, `footer.duration`, `timestamps`, `turn_timing` | `/timestamps`, `/turn-times`, `/turn-durations` |
 | `tool_output.collapse.generic` | **Show generic tool output** / **Hide generic tool output** |
-| `transcript.show` | `/filter`, one kind at a time; **Show tool calls** / **Hide tool calls** for `transcript.show.tools` |
 
 A toggle remembered on one run never overrides a value you set in tui.json later.
 
@@ -728,29 +717,43 @@ Use `OPENCODE_TUI_CONFIG` to load a custom TUI config path.
 
 ### Transcript filter
 
-`/filter`, `ctrl+x f` or **Filter transcript** in the command palette lists every kind of entry the session transcript draws, most important first, with how many of each are loaded. A ticked kind shows. Up and down move, space or a click toggles, the wheel scrolls, and enter or esc closes. The transcript changes as you toggle, behind the dialog.
+Open **Chat visibility** in an OpenCode fork session with `/filter` or `leader f` (`ctrl+x f` by default). Use the arrow keys to select a row and <kbd>space</kbd> or a click to change it. Each mode is shown on the right of its row, beside the loaded-entry count when there is one. <kbd>enter</kbd> or <kbd>esc</kbd> closes the dialog without saving. Changes apply immediately to that session's view; closing only the dialog keeps them, while closing and reopening the TUI discards unsaved changes.
 
-| Kind | What it is | `transcript.show` key |
-| --- | --- | --- |
-| Prompts | What you sent | `prompts` |
-| Final answers | Each turn's final response | `answers` |
-| Questions | Questions the agent asked, with your answers | `questions` |
-| Errors | A failed turn's error box, and every failed tool call, whatever its own kind says | `errors` |
-| Notices | Messages left for you that the model never sees, such as Vibeterm's `user_message` | `notices` |
-| Todos | Todo list updates | `todos` |
-| Subagents | Subagent tasks and the hint to view them | `subagents` |
-| Progress notes | Text the agent writes between tool calls, before its final response | `notes` |
-| File actions | The `read`, `edit`, `write`, `apply_patch`, `grep`, `glob` and `list` tools, and bash commands that only read or search files: `cat`, `head`, `tail`, `sed` without `-i`, `grep`, `rg` and `git show <ref>:<path>`, with no redirect | `file_actions` |
-| Tool calls | Every other tool call, plugin and MCP tools included | `tools` |
-| Thinking | Thinking blocks; `/thinking` still expands or collapses them | `thinking` |
-| Compaction markers | The divider where the session was compacted | `compaction` |
-| Turn footers | The line under each turn: agent, model and what [`footer`](#footer) selects | `footers` |
+An unchecked category normally leaves a compact label instead of showing the full block. Click its arrow to reveal that block without changing the category. Active thinking, streaming text that has not yet been classified, pending or running calls (including deferred calls), and live subagent controls remain accessible. The filter does not hide actionable question or permission controls.
 
-Unticking **Tool calls** opens a second level below it: this session's ten most used tools and **Other tools**, all unticked, so ticking some shows only those. **File actions** works the same way over **Edits, writes and patches**, **Reads** and **Searches**. The counts and the ten tools are worked out once, when the dialog opens.
+| Category | What it displays |
+| --- | --- |
+| Prompts | Direct prompts and prompts without recognized delivery provenance. An unmarked historical prompt is not labeled human or inferred to be machine-written. |
+| VT-forwarded prompts | Recognized Vibeterm deliveries carrying a person's words, such as a terminal paste or **Send there**. |
+| Machine messages | Recognized automated deliveries, such as scheduled wakes, agent handoffs, and answers explicitly marked AI-answered. A recognized Vibeterm reader-only notice (`vibeterm_user_message`) belongs to both **Machine messages** and **Notices**; either row can compact it. |
+| Question answers | Human answers delivered through Vibeterm and answers stored in a completed native question's answer metadata, separate from the question itself. |
+| Final answers | The assistant's finished reply after its last tool call, or its finished reply without tool calls. |
+| Progress notes | Assistant text along the way, including text before or between tool calls. |
+| Questions | Native question calls, independently of their answers. |
+| Errors | Turn errors and failed tool calls. With **Errors** on, a failed call can still show in full when its own category is compact. |
+| Notices | Reader-only messages that do not go to the model. |
+| Todos | Native todo calls (`todowrite` and `todoread`). |
+| Subagents | Native subagent calls (`task`) and their navigation controls. |
+| File actions | **Edits, writes and patches** (`edit`, `write`, `apply_patch`, `multiedit`, `patch`), **Reads** (`read`), and **Searches** (`grep`, `glob`, `list`). Recognized `bash` reads and searches also go here (for example `cat file`, `rg pattern`, or `git show ref:path`). Shell commands not recognized as reads or searches, such as output redirects or `sed -i`, stay under **Tool calls**. |
+| Tool calls | Remaining calls, including plugin and MCP tools unless classified above. |
+| Tool outputs | Completed tool results, separately from the call. If the call is compact, reveal it first to reach its output. Native question answers are not tool output for this purpose. |
+| Thinking | Reasoning blocks. **Stream** opens available reasoning, **Header** starts with the expandable reasoning header, and **Compact** starts with a compact label. The display mode does not enable or disable model reasoning. |
+| Compaction markers | The compaction divider and the automatic continuation associated with compaction. |
+| Turn footers | The assistant footer under a turn or step, with the details selected by [`footer`](#footer). |
 
-A hidden entry leaves no gap. A tool call still running, a thinking block still thinking and a response still being written show whatever the filter says, so a working turn is never blank. When everything loaded is hidden, the transcript says so in one line, which opens the dialog when clicked.
+Untick **Tool calls** to set individual visibility for the ten most-used remaining tool names in the loaded history and **Other tools** for unlisted names. Untick **File actions** to set its three classes individually. The list and counts are calculated when you open the dialog.
 
-In tui.json each key takes `true` or `false`; `tools` also takes a list of tool names, and `file_actions` a list of `"edits"`, `"reads"` and `"searches"`, to show only those:
+**Tools baseline** starts at **All**. **Important** keeps `question`, `todowrite`, `vibeterm_async_question`, and `vibeterm_ask_input` eligible for full display. **Compact** starts tool calls compact. The baseline does not turn an unchecked category on; live calls and the **Errors** exception still apply.
+
+Revealing a block uses the usual [tool input](#tool-input), [tool output](#tool-output), and [syntax highlighting](#syntax-highlighting) settings, including tool-specific previews, highlighting and diffs. This is view-only, not redaction: it does not change stored messages, what the model receives, or which tools run. `/export` still has its own options and may include material compacted in Chat; review the export before sharing it.
+
+#### Optional visibility shortcuts
+
+`keybinds.visibility_leader` is `"none"` by default. Set it to one unused key in `tui.json` if your terminal sends that key reliably. Press it, then `f` to open **Chat visibility**, `v` to toggle **Machine messages**, `t` to cycle **Tools baseline**, or `r` to cycle **Thinking**. This prefix is separate from your normal leader. An invalid or reserved prefix is ignored; `leader f` still works.
+
+#### Defaults and saving
+
+If a setting has no saved value, Chat visibility starts from the existing TUI defaults, including applicable `tui.json` settings and preferences in OpenCode's state. Those preferences are read-only for Chat visibility. For the legacy `transcript.show` keys, use `true` or `false`; `tools` also accepts tool names, and `file_actions` also accepts `"edits"`, `"reads"`, and `"searches"`:
 
 ```json title="tui.json"
 {
@@ -764,7 +767,11 @@ In tui.json each key takes `true` or `false`; `tools` also takes a list of tool 
 }
 ```
 
-A key set there decides on every start and the dialog's toggle for that kind lasts until OpenCode exits; unset kinds are remembered in `kv.json`. **Show tool calls** / **Hide tool calls** is the same toggle as the **Tool calls** row, and the export dialog starts from the **Thinking**, **Tool calls** and **Turn footers** rows.
+Saving is optional and separate from the local view. The version 1 Vibeterm settings bridge supports verified standalone installs with a local v1 session. It is not a fleet rollout: settings masters and companions cannot save through it, and v2 is not supported. If the bridge or a scope is unavailable, temporary changes still work.
+
+Choose **Save to Session**, **Save to Project**, **Save to Category**, or **Save to Global** from the available rows. Session is this session; Project is its verified catalog project; Category is its nearest configured workspace group; Global is the standalone install's default, not a fleet-wide change. The save writes only changed fields. Each field uses the most specific saved value: Session, then Project, then Category, then Global. A more specific value can therefore still win after a broader save.
+
+Wait for **Saved to …**: the TUI needs the bridge to confirm the save. If a save is not confirmed, **Retry … save** retries the same request rather than making a second change. If any field you tried to save changed at that scope in the meantime, none of that conflicting save was applied; the TUI keeps your edits and rereads settings so you can review and explicitly save again. If the reread fails, choose **Refresh settings** first.
 
 ### Footer
 
