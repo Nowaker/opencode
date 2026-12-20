@@ -4,7 +4,7 @@ import type { KeyEvent, Renderable } from "@opentui/core"
 import type { Binding } from "@opentui/keymap"
 import type { BindingCommandMap, BindingConfig, BindingDefaults } from "@opentui/keymap/extras"
 import { Schema } from "effect"
-import { Definitions, LeaderDefault } from "./keybind-definitions"
+import { Definitions, LeaderDefault, VisibilityToken } from "./keybind-definitions"
 
 const KeyStroke = Schema.Struct({
   name: Schema.String,
@@ -39,7 +39,7 @@ type Definition = {
   description: string
 }
 
-export { Definitions, LeaderDefault }
+export { Definitions, LeaderDefault, VisibilityToken }
 // Every default must stay a valid binding value.
 Definitions satisfies Record<string, Definition>
 
@@ -178,6 +178,7 @@ export const CommandMap = {
   messages_toggle_conceal: "session.toggle.conceal",
   tool_details: "session.toggle.actions",
   display_thinking: "session.toggle.thinking",
+  session_toggle_machine_messages: "session.toggle.machine_messages",
   session_toggle_provenance: "session.toggle.provenance",
   prompt_submit: "prompt.submit",
   prompt_editor_context_clear: "prompt.editor_context.clear",

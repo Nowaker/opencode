@@ -15,11 +15,13 @@ export type KeybindDefinition = {
 }
 
 export const LeaderDefault = "ctrl+x"
+export const VisibilityToken = "visibility"
 
 const keybind = (value: KeybindDefault, description: string): KeybindDefinition => ({ default: value, description })
 
 export const Definitions = {
   leader: keybind(LeaderDefault, "Leader key for keybind combinations"),
+  visibility_leader: keybind("none", "Optional prefix for transcript visibility shortcuts; choose one unused key"),
 
   app_exit: keybind("ctrl+c,ctrl+d,<leader>q", "Exit the application"),
   app_debug: keybind("none", "Toggle debug panel"),
@@ -82,7 +84,7 @@ export const Definitions = {
   session_toggle_turn_time: keybind("none", "Toggle assistant turn completion times"),
   session_toggle_turn_duration: keybind("none", "Toggle assistant turn durations"),
   session_toggle_generic_tool_output: keybind("none", "Toggle generic tool output"),
-  session_transcript_filter: keybind("<leader>f", "Choose what the session transcript shows"),
+  session_transcript_filter: keybind("<leader>f,<visibility>f", "Choose what the session transcript shows"),
   session_queued_prompts: keybind("<leader>q", "Manage queued prompts"),
   session_child_first: keybind("<leader>down", "Go to first child session"),
   session_child_cycle: keybind("right", "Go to next child session"),
@@ -155,8 +157,9 @@ export const Definitions = {
   messages_undo_with_files: keybind("none", "Undo message and its file changes"),
   messages_redo: keybind("<leader>r", "Redo message"),
   messages_toggle_conceal: keybind("<leader>h", "Toggle code block concealment in messages"),
-  tool_details: keybind("none", "Show or hide tool calls"),
-  display_thinking: keybind("none", "Toggle thinking blocks visibility"),
+  tool_details: keybind("<visibility>t", "Cycle tool call visibility"),
+  display_thinking: keybind("<visibility>r", "Cycle thinking visibility"),
+  session_toggle_machine_messages: keybind("<visibility>v", "Show or hide machine messages"),
   session_toggle_provenance: keybind("<leader>p", "Expand or collapse every message's delivery provenance"),
 
   prompt_submit: keybind("none", "Submit prompt"),

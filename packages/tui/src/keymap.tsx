@@ -248,10 +248,7 @@ function leaderKey(config: FormatConfig) {
 }
 
 function formatOptions(config: FormatConfig) {
-  return {
-    tokenDisplay: {
-      [LEADER_TOKEN]: leaderDisplay(config),
-    },
+  const strokeOptions = {
     keyNameAliases: {
       pageup: "pgup",
       pagedown: "pgdn",
@@ -261,6 +258,15 @@ function formatOptions(config: FormatConfig) {
       meta: "alt",
     },
   } as const
+  return {
+    ...strokeOptions,
+    tokenDisplay(name, part) {
+      if (name === LEADER_TOKEN) return leaderDisplay(config)
+      if (name === TuiKeybind.VisibilityToken) {
+        return formatKeySequenceExtra([{ ...part, tokenName: undefined }], strokeOptions)
+      }
+    },
+  } satisfies NonNullable<Parameters<typeof formatKeySequenceExtra>[1]>
 }
 
 export function formatKeySequence(parts: Parameters<typeof formatKeySequenceExtra>[0], config: FormatConfig) {
@@ -269,6 +275,41 @@ export function formatKeySequence(parts: Parameters<typeof formatKeySequenceExtr
 
 export function formatKeyBindings(bindings: Parameters<typeof formatCommandBindingsExtra>[0], config: FormatConfig) {
   return formatCommandBindingsExtra(bindings, formatOptions(config))
+}
+
+function visibilityLeaderKey(keymap: OpenTuiKeymap, config: ResolvedKeymapConfig) {
+  const trigger = config.keybinds.get("visibility_leader")[0]?.key
+  if (!trigger) return
+  const key = typeof trigger === "string" ? (expandKeyAliases(trigger) ?? trigger) : trigger
+  try {
+    const parts = keymap.parseKeySequence(key)
+    const [part] = parts
+    if (parts.length !== 1 || !part || part.patternName) return
+    const leader = leaderKey(config)
+    const reserved = ["ctrl+g", "ctrl+v", "ctrl+i", "tab", "ctrl+o", "ctrl+d", ...(leader ? [leader] : [])]
+    if (reserved.some((key) => keymap.parseKeySequence(key)[0]?.match === part.match)) return
+    return part.stroke
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+  }
+}
+
+function registerVisibilityLeader(keymap: OpenTuiKeymap, config: ResolvedKeymapConfig) {
+  const name = TuiKeybind.VisibilityToken
+  const trigger = visibilityLeaderKey(keymap, config)
+  if (trigger) return registerTimedLeader(keymap, { name, trigger, timeoutMs: config.leader_timeout })
+
+  // An absent token warns during compilation. Omit only its alternatives so direct remaps still work.
+  const token = `<${name}>`
+  return keymap.appendLayerBindingsTransformer((bindings) =>
+    bindings.flatMap((binding) => {
+      const key = binding.key
+      if (typeof key !== "string" || !key.toLowerCase().includes(token)) return [binding]
+      return key
+        .split(",")
+        .flatMap((key) => (key.toLowerCase().includes(token) ? [] : [{ ...binding, key: key.trim() }]))
+    }),
+  )
 }
 
 export function registerOpencodeKeymap(keymap: OpenTuiKeymap, renderer: CliRenderer, config: ResolvedKeymapConfig) {
@@ -285,6 +326,7 @@ export function registerOpencodeKeymap(keymap: OpenTuiKeymap, renderer: CliRende
         timeoutMs: config.leader_timeout,
       })
     : () => {}
+  const offVisibilityLeader = registerVisibilityLeader(keymap, config)
   const offEscape = registerEscapeClearsPendingSequence(keymap)
   const offBackspace = registerBackspacePopsPendingSequence(keymap)
   const offInputBindings = registerManagedTextareaLayer(keymap, renderer, {
@@ -300,6 +342,7 @@ export function registerOpencodeKeymap(keymap: OpenTuiKeymap, renderer: CliRende
     offInputBindings()
     offBackspace()
     offEscape()
+    offVisibilityLeader()
     offLeader()
     offAliasExpander()
     offEscapeBursts()
