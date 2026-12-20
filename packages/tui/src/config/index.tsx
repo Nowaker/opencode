@@ -599,9 +599,9 @@ export function toolOutputLimit(config: ToolOutput | undefined, tool: string, gr
 const showKind = (description: string) =>
   Schema.optional(Schema.Boolean).annotate({ description: `${description} (default: true)` })
 export const TranscriptShow = Schema.Struct({
-  prompts: showKind("Your prompts"),
+  prompts: showKind("Legacy baseline for prompts before opening Chat visibility"),
   answers: showKind("Each turn's final response"),
-  questions: showKind("Questions the agent asked, with your answers"),
+  questions: showKind("Questions the agent asked"),
   errors: showKind("A failed turn's error box, and failed tool calls whatever their own kind says"),
   notices: showKind("Messages left for you that the model never sees, such as Vibeterm's user_message"),
   todos: showKind("Todo list updates"),
@@ -613,24 +613,23 @@ export const TranscriptShow = Schema.Struct({
     description: [
       "File reads, edits and searches: the read, edit, write, apply_patch, grep, glob and list tools, and bash",
       "commands that only read or search files (cat, head, tail, sed -n, grep, rg, git show <ref>:<path>).",
-      "true shows them all, false none, or a list of 'edits', 'reads' and 'searches' shows only those (default: true)",
+      "true shows them all, false compacts them, or a list of 'edits', 'reads' and 'searches' shows only those in full (default: true)",
     ].join(" "),
   }),
   tools: Schema.optional(Schema.Union([Schema.Boolean, Schema.Array(Schema.String)])).annotate({
     description: [
-      "Every other tool call, plugin and MCP tools included: true shows them all, false none, or a list of",
-      "tool names such as ['bash', 'webfetch'] shows only those. Replaces 'Show/Hide tool details' (default: true)",
+      "Every other tool call, plugin and MCP tools included: true shows them all, false compacts them, or a list of",
+      "tool names such as ['bash', 'webfetch'] shows only those in full (default: true)",
     ].join(" "),
   }),
-  thinking: showKind("Thinking blocks; /thinking still decides whether they are expanded"),
+  thinking: showKind("Thinking blocks; false starts in Compact mode"),
   compaction: showKind("The divider where the session was compacted"),
   footers: showKind("The footer under each turn: agent, model and whatever `footer` selects"),
 }).annotate({
   description: [
-    "What the session transcript shows, by kind of entry, the same choices as the transcript filter dialog",
-    "(ctrl+x f). A finished entry of a hidden kind is left out with no gap; a running tool call or thinking block",
-    "and a response still being written always show. A kind set here decides on every start and its",
-    "dialog toggle lasts until the TUI exits; unset, the dialog's choices are remembered",
+    "Legacy defaults for Chat visibility (ctrl+x f). A compact finished entry remains expandable.",
+    "Live tool calls and thinking stay visible. Changes in the dialog last until the TUI exits unless",
+    "explicitly saved through a supported Vibeterm settings bridge",
   ].join(" "),
 })
 

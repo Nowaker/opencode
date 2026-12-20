@@ -63,7 +63,7 @@ import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
 import { messageMachine } from "../../util/message-machine"
 import { webSearchProviderLabel } from "../../util/tool-display"
-import { Dynamic, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
 import { openEditor } from "../../editor"
@@ -145,7 +145,7 @@ import { sessionEpilogue } from "../../util/presentation"
 import { setPreLayoutSiblingMargin } from "../../util/layout"
 import { TuiConfig, useTuiConfig } from "../../config"
 import { useClipboard } from "../../context/clipboard"
-import { nextThinkingMode, reasoningSummary, useThinkingMode, type ThinkingMode } from "../../context/thinking"
+import { reasoningSummary } from "../../context/thinking"
 import { getScrollAcceleration, keepScrollAnchor } from "../../util/scroll"
 import {
   isLandmark,
@@ -184,8 +184,13 @@ import { RunningToolProgress } from "./tool-live-progress"
 import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
+import { TranscriptDisclosure } from "./transcript-disclosure"
 import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
+import { ChatVisibilitySaveControls } from "./chat-visibility-save"
+import { ChatVisibilityStrip } from "./chat-visibility-strip"
+import type { createSessionChatVisibility } from "./session-chat-visibility"
+import type { ThinkingMode } from "./transcript-visibility"
 import { usePromptAdmission } from "../../prompt/admission"
 
 addDefaultParsers(parsers.parsers)
@@ -237,6 +242,7 @@ const sessionBindingCommands = [
   "session.toggle.thinking",
   "session.toggle.provenance",
   "session.toggle.actions",
+  "session.toggle.machine_messages",
   "session.toggle.scrollbar",
   "session.toggle.generic_tool_output",
   "session.transcript_filter",
@@ -277,8 +283,6 @@ const sessionGlobalUnfocusedBindingCommands = ["session.first", "session.last"] 
 // keep_scroll_on_submit set in tui.json decides on every start and /keep-scroll then lasts until
 // opencode exits, across sessions; unset, /keep-scroll is remembered in kv.json.
 const [keepScrollToggled, setKeepScrollToggled] = createSignal<boolean>()
-// "Show/Hide generic tool output" while tui.json's tool_output.collapse decides; lasts until exit.
-const [genericOutputToggled, setGenericOutputToggled] = createSignal<boolean>()
 // Footer toggles over elements tui.json decides, by "element.type"; they last until opencode exits.
 const [footerOverrides, setFooterOverrides] = createSignal<Record<string, boolean>>({})
 
@@ -289,6 +293,7 @@ const context = createContext<{
   conceal: () => boolean
   thinkingMode: () => ThinkingMode
   filter: () => TranscriptFilter.Selection
+  toolEligible: (part: ToolPart) => boolean
   footer: (element: TuiConfig.FooterElement, type: TuiConfig.TimestampType, id: string, partID?: string) => boolean
   showGenericToolOutput: (tool?: string) => boolean
   diffWrapMode: () => "word" | "none"
@@ -303,7 +308,10 @@ function use() {
   return ctx
 }
 
-export function Session(props: { textClicks: { readonly active: boolean; readonly run: TuiTextClickHandler } }) {
+export function Session(props: {
+  textClicks: { readonly active: boolean; readonly run: TuiTextClickHandler }
+  chatVisibility: ReturnType<typeof createSessionChatVisibility>
+}) {
   const setEpilogue = useEpilogue()
   const clipboard = useClipboard()
   const writeExport = async (file: string, content: string) => {
@@ -414,26 +422,63 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
   const [sidebar, setSidebar] = kv.signal<"auto" | "hide">("sidebar", "auto")
   const [sidebarOpen, setSidebarOpen] = createSignal(false)
   const [conceal, setConceal] = createSignal(true)
-  const thinking = useThinkingMode()
-  const thinkingMode = thinking.mode
-  // "Show/Hide tool details" and the export's defaults read the transcript filter's own rows. A store
-  // so a toggle reaches only the entries of the kind it changes.
-  const [filterStore, setFilterStore] = createStore(TranscriptFilter.resolve(tuiConfig, kv))
-  createEffect(() => setFilterStore(reconcile(TranscriptFilter.resolve(tuiConfig, kv))))
+  const chat = () => props.chatVisibility.session(route.sessionID)
+  const thinkingMode = () => chat().thinkingMode()
+  const [filterStore, setFilterStore] = createStore(chat().selection())
+  createEffect(() => setFilterStore(reconcile(chat().selection())))
   const filter = (): TranscriptFilter.Selection => filterStore
-  const showThinking = () => filter().thinking.shown
-  const showDetails = () => filter().tools.shown
-  const showAssistantMetadata = () => filter().footers.shown
+  const exportDefaults = createMemo(() => TranscriptFilter.resolve(tuiConfig, kv))
+  const cycleThinking = () => {
+    const mode = thinkingMode()
+    chat().patch({ thinking: mode === "stream" ? "header" : mode === "header" ? "compact" : "stream" })
+  }
+  const cycleTools = () => {
+    const mode = chat().toolsMode()
+    chat().patch({ tools_mode: mode === "all" ? "important" : mode === "important" ? "compact" : "all" })
+  }
+  const toggleMachineMessages = () => chat().toggleKind("machine_prompts")
+  const openChatVisibility = () => {
+    const sessionID = route.sessionID
+    const current = props.chatVisibility.session(sessionID)
+    const save = props.chatVisibility.save
+    dialog.replace(() => (
+      <DialogTranscriptFilter
+        sessionID={sessionID}
+        controls={{
+          selection: current.selection,
+          thinking: current.thinkingMode,
+          toolsMode: current.toolsMode,
+          toggleKind: current.toggleKind,
+          toggleName(kind, name, pin = []) {
+            if (kind === "tools") {
+              if (name !== undefined) return current.toggleName({ kind, name })
+              return current.toggleOther({ kind, pin })
+            }
+            const action = TranscriptFilter.FileActions.find((item) => item.key === name)
+            if (action) current.toggleName({ kind, name: action.key })
+          },
+          source(field) {
+            if (Object.hasOwn(current.snapshot().fields, field)) return
+            const settings = props.chatVisibility.read(sessionID)
+            if (settings?.status === "ok") return settings.fields[field]?.source
+          },
+          cycleThinking,
+          cycleTools,
+        }}
+        save={<ChatVisibilitySaveControls controller={save} />}
+        saveActions={save.actions()}
+      />
+    ))
+  }
   const [showScrollbar, setShowScrollbar] = kv.signal("scrollbar_visible", false)
   const [diffWrapMode] = kv.signal<"word" | "none">("diff_wrap_mode", "word")
   const [_animationsEnabled, _setAnimationsEnabled] = kv.signal("animations_enabled", true)
-  const [savedGenericToolOutput, setSavedGenericToolOutput] = kv.signal("generic_tool_output_visibility", false)
   const showGenericToolOutput = (tool?: string) =>
     TuiConfig.genericToolOutputShown({
       config: tuiConfig.tool_output,
       tool,
-      saved: savedGenericToolOutput(),
-      toggled: genericOutputToggled(),
+      saved: kv.get("generic_tool_output_visibility", false),
+      toggled: chat().genericOutputOverride(),
     })
 
   const wide = createMemo(() => dimensions().width > TuiLayout.Session.wideWidth)
@@ -866,13 +911,18 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
           })
           return
         }
-        void sdk.client.session.summarize({
-          sessionID: route.sessionID,
-          modelID: selectedModel.modelID,
-          providerID: selectedModel.providerID,
-        }, { throwOnError: true }).catch((error: unknown) => {
-          toast.show({ title: "Failed to summarize session", message: errorMessage(error), variant: "error" })
-        })
+        void sdk.client.session
+          .summarize(
+            {
+              sessionID: route.sessionID,
+              modelID: selectedModel.modelID,
+              providerID: selectedModel.providerID,
+            },
+            { throwOnError: true },
+          )
+          .catch((error: unknown) => {
+            toast.show({ title: "Failed to summarize session", message: errorMessage(error), variant: "error" })
+          })
         dialog.clear()
       },
     },
@@ -1060,11 +1110,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       },
     },
     {
-      title: (() => {
-        const next = nextThinkingMode(thinkingMode())
-        if (next === "hide") return "Collapse thinking"
-        return "Expand thinking"
-      })(),
+      title: `Cycle thinking (${thinkingMode()})`,
       value: "session.toggle.thinking",
       category: "Session",
       slash: {
@@ -1072,7 +1118,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
         aliases: ["toggle-thinking"],
       },
       run: () => {
-        thinking.set(nextThinkingMode(thinkingMode()))
+        cycleThinking()
         dialog.clear()
       },
     },
@@ -1089,25 +1135,31 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       },
     },
     {
-      title: showDetails() ? "Hide tool calls" : "Show tool calls",
+      title: `Cycle tool visibility (${chat().toolsMode()})`,
       value: "session.toggle.actions",
       category: "Session",
       run: () => {
-        const message = TranscriptFilter.toggleKind(tuiConfig, kv, "tools")
-        if (message) toast.show({ message, variant: "info" })
+        cycleTools()
         dialog.clear()
       },
     },
     {
-      title: "Filter transcript",
+      title: filter().machine_prompts.shown ? "Compact machine messages" : "Show machine messages",
+      value: "session.toggle.machine_messages",
+      category: "Session",
+      run: () => {
+        toggleMachineMessages()
+        dialog.clear()
+      },
+    },
+    {
+      title: "Chat visibility",
       value: "session.transcript_filter",
       category: "Session",
       slash: {
         name: "filter",
       },
-      run: () => {
-        dialog.replace(() => <DialogTranscriptFilter sessionID={route.sessionID} />)
-      },
+      run: openChatVisibility,
     },
     {
       title: "Toggle session scrollbar",
@@ -1124,14 +1176,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
       category: "Session",
       run: () => {
         dialog.clear()
-        const next = !showGenericToolOutput()
-        if (tuiConfig.tool_output?.collapse?.generic === undefined) return setSavedGenericToolOutput(() => next)
-        setGenericOutputToggled(next ? undefined : false)
-        if (!next)
-          toast.show({
-            message: "Generic tool output hidden until opencode exits: tui.json sets tool_output.collapse.generic",
-            variant: "info",
-          })
+        chat().setGenericOutputOverride(!showGenericToolOutput())
       },
     },
     {
@@ -1404,9 +1449,9 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
             sessionData,
             sessionMessages.map((msg) => ({ info: msg, parts: sync.data.part[msg.id] ?? [] })),
             {
-              thinking: showThinking(),
-              toolDetails: showDetails(),
-              assistantMetadata: showAssistantMetadata(),
+              thinking: exportDefaults().thinking.shown,
+              toolDetails: exportDefaults().tools.shown,
+              assistantMetadata: exportDefaults().footers.shown,
               providers: sync.data.provider,
             },
           )
@@ -1436,9 +1481,9 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
           const options = await DialogExportOptions.show(
             dialog,
             defaultFilename,
-            showThinking(),
-            showDetails(),
-            showAssistantMetadata(),
+            exportDefaults().thinking.shown,
+            exportDefaults().tools.shown,
+            exportDefaults().footers.shown,
             false,
           )
 
@@ -1672,7 +1717,31 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
     () =>
       TranscriptFilter.filtering(filter()) &&
       messages().length > 0 &&
-      !TranscriptFilter.anyShown(messagesBeforeRevert(), (messageID) => sync.data.part[messageID] ?? [], filter()),
+      !messagesBeforeRevert().some((message) => {
+        const parts = sync.data.part[message.id] ?? []
+        if (message.role === "user") {
+          return (
+            parts.some(
+              (part) =>
+                part.type === "file" ||
+                part.type === "compaction" ||
+                (part.type === "text" && !part.synthetic && part.text),
+            ) || Boolean(TranscriptFilter.compactionContinue(parts))
+          )
+        }
+        if (message.id === lastAssistant()?.id || TranscriptFilter.finalAnswer(message) || message.error) return true
+        if (
+          message.time.completed &&
+          (["time", "duration", "message_id"] as const).some((kind) => footer(kind, "assistant", message.id))
+        )
+          return true
+        return parts.some(
+          (part) =>
+            part.type === "tool" ||
+            (part.type === "text" && part.text.trim()) ||
+            (part.type === "reasoning" && (part.text.trim() || part.metadata)),
+        )
+      }),
   )
 
   // snap to bottom when session changes
@@ -1690,6 +1759,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
           conceal,
           thinkingMode,
           filter,
+          toolEligible: (part) => chat().toolEligible(part),
           footer,
           showGenericToolOutput,
           diffWrapMode,
@@ -1705,7 +1775,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
             paddingBottom={TuiLayout.Session.paddingBottom}
             paddingLeft={TuiLayout.Session.paddingX}
             paddingRight={TuiLayout.Session.paddingX}
-            gap={TuiLayout.Session.gap}
+            gap={visible() ? 0 : TuiLayout.Session.gap}
             onSizeChange={function () {
               setColumnHeight(this.height)
             }}
@@ -1737,9 +1807,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
               >
                 <box height={TuiLayout.Session.logPaddingTop} />
                 <Show when={historyError()}>
-                  {(error) => (
-                    <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />
-                  )}
+                  {(error) => <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />}
                 </Show>
                 <For each={messages()}>
                   {(message, index) => (
@@ -1757,7 +1825,9 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                       <Show when={index() === approvedAnchor() ? approvedActivity() : undefined}>
                         {(activity) => <ApprovedActionRow activity={activity()} />}
                       </Show>
-                      <For each={submitting().positions.get(message.id)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
+                      <For each={submitting().positions.get(message.id)}>
+                        {(entry) => <SubmittingPrompt entry={entry} />}
+                      </For>
                       <Switch>
                         <Match when={message.id === revert()?.messageID}>
                           {(function () {
@@ -1858,10 +1928,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                                           <Spinner color={theme.textMuted}>Applying revert</Spinner>
                                         </Match>
                                         <Match when={true}>
-                                          <text
-                                            attributes={TextAttributes.BOLD}
-                                            fg={applyColor()}
-                                          >
+                                          <text attributes={TextAttributes.BOLD} fg={applyColor()}>
                                             {revertApplyFailed() ? "Retry apply revert" : "Apply revert"}
                                           </text>
                                         </Match>
@@ -1937,6 +2004,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                         <Match when={message.role === "assistant"}>
                           <AssistantMessage
                             last={lastAssistant()?.id === message.id}
+                            busy={(sync.data.session_status?.[route.sessionID]?.type ?? "idle") !== "idle"}
                             message={message as AssistantMessage}
                             parts={sync.data.part[message.id] ?? []}
                           />
@@ -1946,10 +2014,7 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                   )}
                 </For>
                 <Show when={everythingHidden()}>
-                  <FilteredNotice
-                    selection={filter()}
-                    onOpen={() => dialog.replace(() => <DialogTranscriptFilter sessionID={route.sessionID} />)}
-                  />
+                  <FilteredNotice selection={filter()} onOpen={openChatVisibility} />
                 </Show>
                 <Show when={approvedAnchor() === -1 ? approvedActivity() : undefined}>
                   {(activity) => <ApprovedActionRow activity={activity()} />}
@@ -1957,6 +2022,16 @@ export function Session(props: { textClicks: { readonly active: boolean; readonl
                 <For each={submitting().positions.get(undefined)}>{(entry) => <SubmittingPrompt entry={entry} />}</For>
                 <Show when={nextTurnPending()}>{(profile) => <NextTurnNotice kind="pending" profile={profile()} />}</Show>
               </scrollbox>
+              <Show when={visible()}>
+                <ChatVisibilityStrip
+                  width={contentWidth()}
+                  machineShown={filter().machine_prompts.shown}
+                  toolsMode={chat().toolsMode()}
+                  onOpen={openChatVisibility}
+                  onToggleMachine={toggleMachineMessages}
+                  onCycleTools={cycleTools}
+                />
+              </Show>
               <box flexShrink={0}>
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
@@ -2118,7 +2193,11 @@ function SubmittingPrompt(props: { entry: SubmittingEntry }) {
               {" "}
               {props.entry.state === "readback-exhausted"
                 ? "ACCEPTED · TRANSCRIPT NOT LOADED"
-                : props.entry.state === "confirmed" ? "ACCEPTED" : props.entry.state === "unknown" ? "UNCONFIRMED" : "SUBMITTING"}{" "}
+                : props.entry.state === "confirmed"
+                  ? "ACCEPTED"
+                  : props.entry.state === "unknown"
+                    ? "UNCONFIRMED"
+                    : "SUBMITTING"}{" "}
             </span>
           </text>
         </box>
@@ -2167,7 +2246,17 @@ function UserMessage(props: {
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
   const continuation = createMemo(() => TranscriptFilter.compactionContinue(props.parts))
-  const shown = createMemo(() => ctx.filter()[TranscriptFilter.userKind(props.parts)].shown)
+  const continuationID = () => (!text() && !files().length ? props.message.id : undefined)
+  const compactionCompact = () => !ctx.filter().compaction.shown
+  const kind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
+  const compact = () => !ctx.filter()[kind()].shown || (!prompt() && !ctx.filter().notices.shown)
+  const label = {
+    prompts: "Prompt",
+    forwarded_prompts: "Forwarded prompt",
+    machine_prompts: "Machine prompt",
+    question_answers: "Question answer",
+    notices: "Notice",
+  }
   const head = createMemo(() => vibetermHead(props.parts))
   const body = createMemo(() => head()?.body ?? text())
   // Times convert only in what no person typed: a notice opencode or a plugin wrote, an approved
@@ -2180,140 +2269,148 @@ function UserMessage(props: {
 
   return (
     <>
-      <Show when={text()}>
-        <box
+      <Show when={text() || files().length > 0}>
+        <TranscriptDisclosure
+          compact={compact()}
+          label={kind() === "machine_prompts" && !prompt() ? "Machine notice" : label[kind()]}
           id={props.message.id}
-          visible={shown()}
-          ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-          marginTop={props.index === 0 ? 0 : 1}
         >
-          <Show when={head()}>
-            {(found) => (
-              <VibetermSection head={found()}>
-                <UserText text={found().full?.body ?? ""} />
-              </VibetermSection>
-            )}
-          </Show>
-          <box border={["left"]} borderColor={color()} customBorderChars={SplitBorder.customBorderChars}>
-            <box
-              onMouseOver={() => {
-                setHover(true)
-              }}
-              onMouseOut={() => {
-                setHover(false)
-              }}
-              onMouseUp={props.onMouseUp}
-              paddingTop={head() ? 0 : 1}
-              paddingBottom={1}
-              paddingLeft={2}
-              backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-              flexShrink={0}
-            >
-              <Show when={body()}>
-                <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} />
-              </Show>
-              <Show when={files().length}>
-                <box
-                  flexDirection="row"
-                  paddingBottom={metadataVisible() ? 1 : 0}
-                  paddingTop={1}
-                  gap={1}
-                  flexWrap="wrap"
-                >
-                  <For each={files()}>
-                    {(file) => {
-                      const directory = file.mime === "application/x-directory"
-                      return (
-                        <text fg={theme.text}>
-                          <span style={{ bg: theme.secondary, fg: theme.background }}>
-                            {directory ? " Directory " : " File "}
-                          </span>
-                          <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename} </span>
-                        </text>
-                      )
-                    }}
-                  </For>
-                </box>
-              </Show>
-              <Show when={metadataVisible()}>
-                <text
-                  ref={markOwnIds}
-                  marginTop={
-                    body() && userFooterGap(body(), files().length, time() || midTurn() || !!machine() || messageID())
-                      ? 1
-                      : 0
-                  }
-                  fg={theme.textMuted}
-                >
-                  <Show
-                    when={badge()}
-                    fallback={
-                      <Show when={time()}>
-                        <span style={{ fg: theme.textMuted }}>
-                          {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
-                        </span>
-                      </Show>
-                    }
+          <box
+            id={compact() ? undefined : props.message.id}
+            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+            marginTop={props.index === 0 ? 0 : 1}
+          >
+            <Show when={head()}>
+              {(found) => (
+                <VibetermSection head={found()}>
+                  <UserText text={found().full?.body ?? ""} />
+                </VibetermSection>
+              )}
+            </Show>
+            <box border={["left"]} borderColor={color()} customBorderChars={SplitBorder.customBorderChars}>
+              <box
+                onMouseOver={() => {
+                  setHover(true)
+                }}
+                onMouseOut={() => {
+                  setHover(false)
+                }}
+                onMouseUp={props.onMouseUp}
+                paddingTop={head() ? 0 : 1}
+                paddingBottom={1}
+                paddingLeft={2}
+                backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
+                flexShrink={0}
+              >
+                <Show when={body()}>
+                  <UserText text={body()} createdAt={written() ? props.message.time.created : undefined} />
+                </Show>
+                <Show when={files().length}>
+                  <box
+                    flexDirection="row"
+                    paddingBottom={metadataVisible() ? 1 : 0}
+                    paddingTop={1}
+                    gap={1}
+                    flexWrap="wrap"
                   >
-                    <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
-                  </Show>
-                  <Show when={midTurn()}>
-                    <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
-                  </Show>
-                  <Show when={machine()}>
-                    <span style={{ fg: theme.textMuted }}>
-                      {badge() || midTurn() || time() ? " · " : ""}@{machine()}
-                    </span>
-                  </Show>
-                  <Show when={messageID()}>
-                    <span style={{ fg: theme.textMuted }}>
-                      {badge() || midTurn() || time() || machine() ? " · " : ""}
-                      {props.message.id}
-                    </span>
-                  </Show>
-                </text>
-              </Show>
+                    <For each={files()}>
+                      {(file) => {
+                        const directory = file.mime === "application/x-directory"
+                        return (
+                          <text fg={theme.text}>
+                            <span style={{ bg: theme.secondary, fg: theme.background }}>
+                              {directory ? " Directory " : " File "}
+                            </span>
+                            <span style={{ bg: theme.backgroundElement, fg: theme.textMuted }}> {file.filename} </span>
+                          </text>
+                        )
+                      }}
+                    </For>
+                  </box>
+                </Show>
+                <Show when={metadataVisible()}>
+                  <text
+                    ref={markOwnIds}
+                    marginTop={
+                      body() && userFooterGap(body(), files().length, time() || midTurn() || !!machine() || messageID())
+                        ? 1
+                        : 0
+                    }
+                    fg={theme.textMuted}
+                  >
+                    <Show
+                      when={badge()}
+                      fallback={
+                        <Show when={time()}>
+                          <span style={{ fg: theme.textMuted }}>
+                            {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
+                          </span>
+                        </Show>
+                      }
+                    >
+                      <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                    </Show>
+                    <Show when={midTurn()}>
+                      <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
+                    </Show>
+                    <Show when={machine()}>
+                      <span style={{ fg: theme.textMuted }}>
+                        {badge() || midTurn() || time() ? " · " : ""}@{machine()}
+                      </span>
+                    </Show>
+                    <Show when={messageID()}>
+                      <span style={{ fg: theme.textMuted }}>
+                        {badge() || midTurn() || time() || machine() ? " · " : ""}
+                        {props.message.id}
+                      </span>
+                    </Show>
+                  </text>
+                </Show>
+              </box>
             </box>
           </box>
-        </box>
+        </TranscriptDisclosure>
       </Show>
-      <Show when={compaction()}>
-        <box
-          visible={ctx.filter().compaction.shown}
-          marginTop={1}
-          border={["top"]}
-          title={
-            ctx.footer("time", "compaction", props.message.id)
-              ? ` Compaction · ${Locale.todayTimeOrDateFirst(props.message.time.created, ctx.tui.datetime_format)} `
-              : " Compaction "
-          }
-          titleAlignment="center"
-          borderColor={theme.borderActive}
-        />
-      </Show>
-      {/* Not a prompt anyone typed and never queued behind one: it starts the next turn on the profile it names. */}
-      <Show when={continuation()}>
-        {(part) => (
-          <box id={props.message.id} visible={ctx.filter().compaction.shown} marginTop={1} paddingLeft={3}>
-            <text fg={theme.textMuted}>
-              auto-continue after compaction · {Locale.titlecase(props.message.agent)} ·{" "}
-              {Model.label(
-                ctx.providers(),
-                props.message.model.providerID,
-                props.message.model.modelID,
-                ctx.tui.model_label,
-              )}
-              {props.message.model.variant ? ` · ${props.message.model.variant}` : ""}
-            </text>
-            <text fg={theme.textMuted}>{part().text}</text>
-          </box>
-        )}
+      <Show when={compaction() || continuation()}>
+        <TranscriptDisclosure compact={compactionCompact()} label="Compaction" id={continuationID()}>
+          <Show when={compaction()}>
+            <box
+              marginTop={1}
+              border={["top"]}
+              title={
+                ctx.footer("time", "compaction", props.message.id)
+                  ? ` Compaction · ${Locale.todayTimeOrDateFirst(props.message.time.created, ctx.tui.datetime_format)} `
+                  : " Compaction "
+              }
+              titleAlignment="center"
+              borderColor={theme.borderActive}
+            />
+          </Show>
+          {/* Not a prompt anyone typed and never queued behind one: it starts the next turn on the profile it names. */}
+          <Show when={continuation()}>
+            {(part) => (
+              <box id={compactionCompact() ? undefined : continuationID()} marginTop={1} paddingLeft={3}>
+                <text fg={theme.textMuted}>
+                  auto-continue after compaction · {Locale.titlecase(props.message.agent)} ·{" "}
+                  {Model.label(
+                    ctx.providers(),
+                    props.message.model.providerID,
+                    props.message.model.modelID,
+                    ctx.tui.model_label,
+                  )}
+                  {props.message.model.variant ? ` · ${props.message.model.variant}` : ""}
+                </text>
+                <text fg={theme.textMuted}>{part().text}</text>
+              </box>
+            )}
+          </Show>
+        </TranscriptDisclosure>
       </Show>
     </>
   )
 }
 
-function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; last: boolean }) {
+function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; last: boolean; busy: boolean }) {
   const ctx = use()
   const local = useLocal()
   const renderer = useRenderer()
@@ -2326,14 +2423,6 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   )
 
   const final = createMemo(() => TranscriptFilter.finalAnswer(props.message))
-  // A response still being written and a block still thinking show whatever the filter says.
-  const visible = (part: Part, entry?: TranscriptFilter.Entry) => {
-    const selection = ctx.filter()
-    if (part.type === "tool") return TranscriptFilter.showsTool(selection, part, entry)
-    if (part.type === "reasoning") return part.time.end === undefined || selection.thinking.shown
-    if (part.type === "text") return !props.message.time.completed || selection[final() ? "answers" : "notes"].shown
-    return true
-  }
 
   const duration = createMemo(() => {
     if (!final()) return 0
@@ -2394,31 +2483,48 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
     <>
       <For each={props.parts}>
         {(part, index) => {
-          const component = createMemo(() => PART_MAPPING[part.type as keyof typeof PART_MAPPING])
-          // Worked out once per call, not on every filter change: a bash command is parsed for it.
-          const entry = createMemo(() => (part.type === "tool" ? TranscriptFilter.toolEntry(part) : undefined))
+          const last = () => index() === props.parts.length - 1
+          if (part.type === "tool") return <ToolPart part={part} />
+          if (part.type === "reasoning") {
+            return (
+              <ReasoningPart
+                part={part}
+                message={props.message}
+                active={TranscriptFilter.activeReasoning(props.message, part, {
+                  current: props.last,
+                  busy: props.busy,
+                  last: last(),
+                })}
+              />
+            )
+          }
+          if (part.type !== "text") return
+          const kind = createMemo(() => TranscriptFilter.proseKind(props.message, props.parts, part))
+          const unclassifiedStreamingText = () =>
+            props.last && props.busy && last() && !props.message.finish && !props.message.time.completed
+          const compact = () => !unclassifiedStreamingText() && !ctx.filter()[kind()].shown
           return (
-            <Show when={component()}>
-              <Filtered visible={visible(part, entry())}>
-                <Dynamic
-                  last={index() === props.parts.length - 1}
-                  component={component()}
-                  part={part as any}
-                  message={props.message}
-                />
-              </Filtered>
+            <Show when={part.text.trim()}>
+              <TranscriptDisclosure
+                compact={compact()}
+                label={kind() === "answers" ? "Final answer" : "Progress note"}
+                id={part.id}
+              >
+                <TextPart part={part} message={props.message} id={compact() ? undefined : part.id} />
+              </TranscriptDisclosure>
             </Show>
           )
         }}
       </For>
-      <Show when={props.parts.some((x) => x.type === "tool" && x.tool === "task")}>
-        <box
-          paddingTop={1}
-          paddingLeft={3}
-          visible={props.parts.some(
-            (x) => x.type === "tool" && x.tool === "task" && TranscriptFilter.showsTool(ctx.filter(), x),
-          )}
-        >
+      <Show
+        when={props.parts.some(
+          (x) =>
+            x.type === "tool" &&
+            x.tool === "task" &&
+            (taskRunning(sync, x) || (ctx.toolEligible(x) && TranscriptFilter.showsTool(ctx.filter(), x))),
+        )}
+      >
+        <box paddingTop={1} paddingLeft={3}>
           <text fg={theme.text}>
             {childShortcut()}
             <span style={{ fg: theme.textMuted }}> view subagents</span>
@@ -2442,96 +2548,78 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         </box>
       </Show>
       <Show when={props.message.error && props.message.error.name !== "MessageAbortedError"}>
-        <box
-          visible={ctx.filter().errors.shown}
-          ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-          border={["left"]}
-          paddingTop={1}
-          paddingBottom={1}
-          paddingLeft={2}
-          marginTop={1}
-          backgroundColor={theme.backgroundPanel}
-          customBorderChars={SplitBorder.customBorderChars}
-          borderColor={theme.error}
-        >
-          <text fg={theme.textMuted}>{errorMessage(props.message.error)}</text>
-          <Show when={ctx.footer("time", "error", props.message.id)}>
-            <text fg={theme.textMuted}>
-              {Locale.todayTimeOrDateFirst(
-                props.message.time.completed ?? props.message.time.created,
-                ctx.tui.datetime_format,
-              )}
-            </text>
-          </Show>
-        </box>
+        <TranscriptDisclosure compact={!ctx.filter().errors.shown} label="Turn error">
+          <box
+            ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+            border={["left"]}
+            paddingTop={1}
+            paddingBottom={1}
+            paddingLeft={2}
+            marginTop={1}
+            backgroundColor={theme.backgroundPanel}
+            customBorderChars={SplitBorder.customBorderChars}
+            borderColor={theme.error}
+          >
+            <text fg={theme.textMuted}>{errorMessage(props.message.error)}</text>
+            <Show when={ctx.footer("time", "error", props.message.id)}>
+              <text fg={theme.textMuted}>
+                {Locale.todayTimeOrDateFirst(
+                  props.message.time.completed ?? props.message.time.created,
+                  ctx.tui.datetime_format,
+                )}
+              </text>
+            </Show>
+          </box>
+        </TranscriptDisclosure>
       </Show>
       <Switch>
         <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError" || completed()}>
-          <box visible={ctx.filter().footers.shown} ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
-            <text ref={markOwnIds} marginTop={1} {...onClick(openModel)}>
-              <span
-                style={{
-                  fg:
-                    props.message.error?.name === "MessageAbortedError"
-                      ? theme.textMuted
-                      : local.agent.color(props.message.agent),
-                }}
-              >
-                ▣{" "}
-              </span>{" "}
-              <For each={details()}>
-                {(detail, index) => (
-                  <>
-                    <Show when={index() > 0}>
-                      <span style={{ fg: theme.textMuted }}> · </span>
-                    </Show>
-                    <span style={{ fg: detail.fg }}>{detail.text}</span>
-                  </>
-                )}
-              </For>
-            </text>
-          </box>
+          <TranscriptDisclosure compact={!ctx.filter().footers.shown} label="Turn footer">
+            <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
+              <text ref={markOwnIds} marginTop={1} {...onClick(openModel)}>
+                <span
+                  style={{
+                    fg:
+                      props.message.error?.name === "MessageAbortedError"
+                        ? theme.textMuted
+                        : local.agent.color(props.message.agent),
+                  }}
+                >
+                  ▣{" "}
+                </span>{" "}
+                <For each={details()}>
+                  {(detail, index) => (
+                    <>
+                      <Show when={index() > 0}>
+                        <span style={{ fg: theme.textMuted }}> · </span>
+                      </Show>
+                      <span style={{ fg: detail.fg }}>{detail.text}</span>
+                    </>
+                  )}
+                </For>
+              </text>
+            </box>
+          </TranscriptDisclosure>
         </Match>
       </Switch>
     </>
   )
 }
 
-// A part the transcript filter hides stays mounted and only leaves the layout, so showing it again
-// costs a layout pass rather than a fresh render, and it comes back as it was, expanded or not.
-function Filtered(props: { visible: boolean; children: JSX.Element }) {
-  const nodes = children(() => props.children)
-  createEffect(() => {
-    const visible = props.visible
-    for (const node of nodes.toArray()) if (node instanceof Renderable) node.visible = visible
-  })
-  return <>{nodes()}</>
-}
-
-const PART_MAPPING = {
-  text: TextPart,
-  tool: ToolPart,
-  reasoning: ReasoningPart,
-}
-
 const INLINE_TOOL_ICON_WIDTH = 2
 
-function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: AssistantMessage }) {
+function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: AssistantMessage }) {
   const { theme } = useTheme()
   const ctx = use()
-  const renderer = useRenderer()
   // Collapsed by default in hide mode: a single line throughout, so the
   // layout never shifts. Click to open the full markdown block, click to close.
   const [expanded, setExpanded] = createSignal(false)
 
-  // OpenRouter encrypts some reasoning blocks; drop the placeholder.
-  const written = createMemo(() => props.part.text.replace("[REDACTED]", ""))
+  const written = createMemo(() => props.part.text.replaceAll("[REDACTED]", ""))
   const content = createMemo(() => written().trim())
-  const opaque = createMemo(() => !content() && Boolean(props.part.metadata))
-  // Reasoning is finalized when the server sets `time.end` (see processor.ts).
-  // Flips independently of the parent message completing.
-  const isDone = createMemo(() => props.part.time.end !== undefined)
-  const inMinimal = createMemo(() => ctx.thinkingMode() === "hide")
+  const opaque = createMemo(() => !content() && Boolean(props.part.metadata || props.part.text.includes("[REDACTED]")))
+  const compact = () => !props.active && ctx.thinkingMode() === "compact"
+  const inMinimal = () => !compact() && ctx.thinkingMode() !== "stream"
   const duration = createMemo(() => {
     const end = props.part.time.end
     return end === undefined ? 0 : Math.max(0, end - props.part.time.start)
@@ -2545,55 +2633,64 @@ function ReasoningPart(props: { last: boolean; part: ReasoningPart; message: Ass
     written: () => (summary().title === null ? written() : undefined),
   })
 
+  const toggleable = () => inMinimal() && Boolean(summary().body)
   const toggle = () => {
-    if (!inMinimal() || opaque()) return
+    if (!toggleable()) return
     setExpanded((prev) => !prev)
   }
 
   return (
-    <Show when={content() || opaque()}>
-      <box
+    <Show when={content() || opaque() || props.active}>
+      <TranscriptDisclosure
+        compact={compact()}
+        label={opaque() ? "Thinking unavailable" : "Thinking"}
         id={props.part.id}
-        ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
-        paddingLeft={3}
-        marginTop={1}
-        flexDirection="column"
-        flexShrink={0}
+        expandable={!opaque() && Boolean(content())}
       >
-        <box onMouseUp={(event) => isClick(event) && !ctx.textClick(event) && toggle()}>
-          <ReasoningHeader
-            toggleable={inMinimal() && !opaque()}
-            open={!inMinimal() || expanded()}
-            done={isDone()}
-            title={summary().title}
-            time={
-              ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time.end !== undefined
-                ? Locale.todayTimeOrDateFirst(props.part.time.end, ctx.tui.datetime_format)
-                : undefined
-            }
-            duration={
-              isDone() && ctx.footer("duration", "reasoning", props.message.id, props.part.id)
-                ? Locale.duration(duration())
-                : undefined
-            }
-            encrypted={opaque()}
-          />
-        </box>
-        <Show when={!opaque() && (!inMinimal() || expanded()) && summary().body}>
-          <box paddingLeft={inMinimal() ? 2 : 0} marginTop={1}>
-            <code
-              ref={times.ref}
-              filetype="markdown"
-              drawUnstyledText={false}
-              streaming={true}
-              syntaxStyle={syntax()}
-              content={summary().body}
-              conceal={ctx.conceal()}
-              fg={theme.textMuted}
+        <box
+          id={compact() ? undefined : props.part.id}
+          ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+          paddingLeft={3}
+          marginTop={1}
+          flexDirection="column"
+          flexShrink={0}
+        >
+          <box onMouseUp={(event) => isClick(event) && !ctx.textClick(event) && toggle()}>
+            <ReasoningHeader
+              toggleable={toggleable()}
+              open={!inMinimal() || expanded()}
+              done={!props.active}
+              title={summary().title}
+              time={
+                ctx.footer("time", "reasoning", props.message.id, props.part.id) && props.part.time.end !== undefined
+                  ? Locale.todayTimeOrDateFirst(props.part.time.end, ctx.tui.datetime_format)
+                  : undefined
+              }
+              duration={
+                props.part.time.end !== undefined &&
+                ctx.footer("duration", "reasoning", props.message.id, props.part.id)
+                  ? Locale.duration(duration())
+                  : undefined
+              }
+              encrypted={opaque()}
             />
           </box>
-        </Show>
-      </box>
+          <Show when={!opaque() && (!inMinimal() || expanded()) && summary().body}>
+            <box paddingLeft={inMinimal() ? 2 : 0} marginTop={1}>
+              <code
+                ref={times.ref}
+                filetype="markdown"
+                drawUnstyledText={false}
+                streaming={true}
+                syntaxStyle={syntax()}
+                content={summary().body}
+                conceal={ctx.conceal()}
+                fg={theme.textMuted}
+              />
+            </box>
+          </Show>
+        </box>
+      </TranscriptDisclosure>
     </Show>
   )
 }
@@ -2635,7 +2732,7 @@ function ReasoningHeader(props: {
   )
 }
 
-function TextPart(props: { last: boolean; part: TextPart; message: AssistantMessage }) {
+function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
   const text = createMemo(() => props.part.text.trim())
@@ -2649,7 +2746,7 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   return (
     <Show when={text()}>
       <box
-        id={props.part.id}
+        id={props.id}
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
         paddingLeft={3}
         marginTop={1}
@@ -2687,10 +2784,33 @@ function TextPart(props: { last: boolean; part: TextPart; message: AssistantMess
   )
 }
 
-// Pending messages moved to individual tool pending functions
+const compactToolCall = createContext<() => boolean>()
 
-function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMessage }) {
+function ToolPart(props: { part: ToolPart }) {
+  const ctx = use()
+  const sync = useSync()
   const display = createMemo(() => toolDisplay(props.part.tool))
+  const entry = createMemo(() => TranscriptFilter.toolEntry(props.part))
+  const answers = createMemo(() => TranscriptFilter.questionAnswers(props.part))
+  const compact = () => {
+    const status = props.part.state.status
+    if (status === "pending" || status === "running" || (props.part.tool === "task" && taskRunning(sync, props.part)))
+      return false
+    if (status === "error" && ctx.filter().errors.shown) return false
+    return !ctx.toolEligible(props.part) || !TranscriptFilter.showsTool(ctx.filter(), props.part, entry())
+  }
+  const label = () => {
+    const name = props.part.tool
+    const safe = name.length > 0 && name.length <= 80 && !/[^A-Za-z0-9_.-]/.test(name) ? name : undefined
+    if (props.part.state.status === "error") return safe ? `Tool failed: ${safe}` : "Tool failed"
+    const kind = entry().kind
+    if (kind === "subagents") return "Subagent task"
+    if (TranscriptFilter.importantTool(name)) {
+      if (kind === "todos") return "Todo update"
+      return "Question call"
+    }
+    return safe ? `Tool call: ${safe}` : "Tool call"
+  }
 
   const toolprops = {
     get metadata() {
@@ -2711,56 +2831,69 @@ function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMess
   }
 
   return (
-    <Switch>
-      <Match when={props.part.state.status === "pending" && props.part.state.metadata?.deferred}>
-        <DeferredTool part={props.part} />
-      </Match>
-      <Match when={display() === "bash"}>
-        <Shell {...toolprops} />
-      </Match>
-      <Match when={display() === "glob"}>
-        <Glob {...toolprops} />
-      </Match>
-      <Match when={display() === "read"}>
-        <Read {...toolprops} />
-      </Match>
-      <Match when={display() === "grep"}>
-        <Grep {...toolprops} />
-      </Match>
-      <Match when={display() === "webfetch"}>
-        <WebFetch {...toolprops} />
-      </Match>
-      <Match when={display() === "websearch"}>
-        <WebSearch {...toolprops} />
-      </Match>
-      <Match when={display() === "write"}>
-        <Write {...toolprops} />
-      </Match>
-      <Match when={display() === "edit"}>
-        <Edit {...toolprops} />
-      </Match>
-      <Match when={display() === "task"}>
-        <Task {...toolprops} />
-      </Match>
-      <Match when={display() === "execute"}>
-        <Execute {...toolprops} />
-      </Match>
-      <Match when={display() === "apply_patch"}>
-        <ApplyPatch {...toolprops} />
-      </Match>
-      <Match when={display() === "todowrite"}>
-        <TodoWrite {...toolprops} />
-      </Match>
-      <Match when={display() === "question"}>
-        <Question {...toolprops} />
-      </Match>
-      <Match when={display() === "skill"}>
-        <Skill {...toolprops} />
-      </Match>
-      <Match when={true}>
-        <GenericTool {...toolprops} />
-      </Match>
-    </Switch>
+    <>
+      <TranscriptDisclosure compact={compact()} label={label()} id={props.part.id}>
+        <compactToolCall.Provider value={compact}>
+          <Switch>
+            <Match when={props.part.state.status === "pending" && props.part.state.metadata?.deferred}>
+              <DeferredTool part={props.part} />
+            </Match>
+            <Match when={display() === "bash"}>
+              <Shell {...toolprops} />
+            </Match>
+            <Match when={display() === "glob"}>
+              <Glob {...toolprops} />
+            </Match>
+            <Match when={display() === "read"}>
+              <Read {...toolprops} />
+            </Match>
+            <Match when={display() === "grep"}>
+              <Grep {...toolprops} />
+            </Match>
+            <Match when={display() === "webfetch"}>
+              <WebFetch {...toolprops} />
+            </Match>
+            <Match when={display() === "websearch"}>
+              <WebSearch {...toolprops} />
+            </Match>
+            <Match when={display() === "write"}>
+              <Write {...toolprops} />
+            </Match>
+            <Match when={display() === "edit"}>
+              <Edit {...toolprops} />
+            </Match>
+            <Match when={display() === "task"}>
+              <Task {...toolprops} />
+            </Match>
+            <Match when={display() === "execute"}>
+              <Execute {...toolprops} />
+            </Match>
+            <Match when={display() === "apply_patch"}>
+              <ApplyPatch {...toolprops} />
+            </Match>
+            <Match when={display() === "todowrite"}>
+              <TodoWrite {...toolprops} />
+            </Match>
+            <Match when={display() === "question"}>
+              <Question {...toolprops} />
+            </Match>
+            <Match when={display() === "skill"}>
+              <Skill {...toolprops} />
+            </Match>
+            <Match when={true}>
+              <GenericTool {...toolprops} />
+            </Match>
+          </Switch>
+        </compactToolCall.Provider>
+      </TranscriptDisclosure>
+      <Show when={answers()}>
+        {(answers) => (
+          <TranscriptDisclosure compact={!ctx.filter().question_answers.shown} label="Question answer">
+            <QuestionAnswers answers={answers()} />
+          </TranscriptDisclosure>
+        )}
+      </Show>
+    </>
   )
 }
 
@@ -2782,6 +2915,19 @@ type ToolProps = {
   output?: string
   part: ToolPart
 }
+
+function ToolOutputDisclosure(props: { part: ToolPart; children: JSX.Element }) {
+  const ctx = use()
+  return (
+    <TranscriptDisclosure
+      compact={props.part.state.status === "completed" && !ctx.filter().tool_outputs.shown}
+      label="Tool output"
+    >
+      {props.children}
+    </TranscriptDisclosure>
+  )
+}
+
 function GenericTool(props: ToolProps) {
   const { theme } = useTheme()
   const ctx = use()
@@ -2789,6 +2935,8 @@ function GenericTool(props: ToolProps) {
   const colors = createMemo(() => toolInputColors(theme))
   const output = createMemo(() => props.output?.trim() ?? "")
   const [expanded, setExpanded] = createSignal(false)
+  const toggle = () => setExpanded((prev) => !prev)
+  const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
   const collapsed = createMemo(() =>
     collapseOutput(
@@ -2812,8 +2960,8 @@ function GenericTool(props: ToolProps) {
       expanded: expanded(),
     }),
   )
-  const heldOutput = () => reach().held
-  const outputShown = () => reach().shown
+  const heldOutput = () => !outputCompact() && reach().held
+  const outputShown = () => reach().shown || outputCompact()
   // Only output that is shown is sniffed or colored.
   const language = createMemo(() =>
     outputShown() ? outputLanguage(ctx.tui.syntax?.tool_output, props.tool, output()) : undefined,
@@ -2852,7 +3000,7 @@ function GenericTool(props: ToolProps) {
   })
   const outputCollapsed = () => yamlOutput()?.overflow ?? collapsed().overflow
   const overflow = createMemo(() =>
-    Boolean(inputBlock()?.overflow || (showOutput() && outputCollapsed()) || heldOutput()),
+    Boolean(inputBlock()?.overflow || (!outputCompact() && showOutput() && outputCollapsed()) || heldOutput()),
   )
   const outputOverflow = createMemo(() => outputCollapsed() || heldOutput())
   // Output `syntax.tool_output` leaves plain, unless it is set to 'none' for the tool, may still show
@@ -2871,12 +3019,7 @@ function GenericTool(props: ToolProps) {
     <Show
       when={yamlOutput()}
       fallback={
-        <Show
-          when={language()}
-          fallback={
-            <FileOutput model={fileModel()} shown={limited()} prose={prose()} />
-          }
-        >
+        <Show when={language()} fallback={<FileOutput model={fileModel()} shown={limited()} prose={prose()} />}>
           {(language) => <ToolOutputText output={output()} shown={limited()} language={language()} />}
         </Show>
       }
@@ -2888,6 +3031,25 @@ function GenericTool(props: ToolProps) {
     const yaml = yamlOutput()
     return yaml ? yaml.rows.length > 0 : Boolean(limited())
   }
+  const compactOutput = () => (
+    <ToolOutputDisclosure part={props.part}>
+      <Show when={outputVisible()}>{outputView()}</Show>
+      <Show when={expandHint(outputCollapsed(), expanded())}>
+        {(hint) => (
+          <text
+            fg={theme.textMuted}
+            {...onClick((event) => {
+              if (ctx.textClick(event)) return
+              event.stopPropagation()
+              toggle()
+            })}
+          >
+            {hint()}
+          </text>
+        )}
+      </Show>
+    </ToolOutputDisclosure>
+  )
 
   return (
     <Switch>
@@ -2897,17 +3059,19 @@ function GenericTool(props: ToolProps) {
             title={`# ${props.tool}`}
             part={props.part}
             hint={expandHint(overflow(), expanded())}
-            onClick={overflow() ? () => setExpanded((prev) => !prev) : undefined}
+            onClick={overflow() ? toggle : undefined}
           >
             <Show when={block().rows.length > 0}>
               <ToolInput onWidth={setInputWidth} rows={block().rows} colors={colors()} />
             </Show>
             <RunningToolProgress state={props.part.state} />
-            <Show when={outputShown() && outputVisible()}>{outputView()}</Show>
+            <Show when={outputCompact()} fallback={<Show when={outputShown() && outputVisible()}>{outputView()}</Show>}>
+              {compactOutput()}
+            </Show>
           </BlockTool>
         )}
       </Match>
-      <Match when={!outputShown()}>
+      <Match when={outputCompact() || !outputShown()}>
         <InlineTool
           icon="⚙"
           pending="Writing command…"
@@ -2915,7 +3079,12 @@ function GenericTool(props: ToolProps) {
           part={props.part}
           footerBelow={input(props.input).includes("\n")}
           onClick={heldOutput() ? () => setExpanded(true) : undefined}
-          details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
+          details={
+            <>
+              <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
+              <Show when={outputCompact()}>{compactOutput()}</Show>
+            </>
+          }
         >
           {props.tool} {input(props.input)}
         </InlineTool>
@@ -2925,7 +3094,7 @@ function GenericTool(props: ToolProps) {
           title={`# ${props.tool} ${input(props.input)}`}
           part={props.part}
           hint={expandHint(outputOverflow(), expanded())}
-          onClick={outputOverflow() ? () => setExpanded((prev) => !prev) : undefined}
+          onClick={outputOverflow() ? toggle : undefined}
         >
           <Show when={!outputCollapsed() || expanded() || outputVisible()}>
             <box gap={1}>{outputView()}</box>
@@ -3235,6 +3404,7 @@ function InlineTool(props: {
   const ctx = use()
   const sync = useSync()
   const renderer = useRenderer()
+  const compact = useContext(compactToolCall)
   const [hover, setHover] = createSignal(false)
   const [errorExpanded, setErrorExpanded] = createSignal(false)
 
@@ -3268,7 +3438,7 @@ function InlineTool(props: {
 
   return (
     <InlineToolRow
-      id={props.part.id}
+      id={compact?.() ? undefined : props.part.id}
       icon={props.icon}
       iconColor={props.iconColor}
       color={fg()}
@@ -3421,6 +3591,7 @@ function BlockTool(props: {
   const { theme } = useTheme()
   const ctx = use()
   const renderer = useRenderer()
+  const compact = useContext(compactToolCall)
   const [hover, setHover] = createSignal(false)
   const error = createMemo(() => (props.part?.state.status === "error" ? props.part.state.error : undefined))
   const timestamp = createMemo(() =>
@@ -3428,7 +3599,7 @@ function BlockTool(props: {
   )
   return (
     <box
-      id={props.part?.id}
+      id={compact?.() ? undefined : props.part?.id}
       ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
       border={["left"]}
       paddingTop={1}
@@ -3508,9 +3679,9 @@ function Shell(props: ToolProps) {
   const command = createMemo(() => stringValue(props.input.command) ?? "")
   const commandLimit = createMemo(() => TuiConfig.toolInputLimit(ctx.tui.tool_input, props.tool, "bash"))
   const [commandClipped, setCommandClipped] = createSignal(false)
-  const overflow = createMemo(
-    () => collapsed().overflow || (commandLimit() === 0 ? command().length > 0 : commandClipped()),
-  )
+  const commandOverflow = () => (commandLimit() === 0 ? command().length > 0 : commandClipped())
+  const outputCompact = () => props.part.state.status === "completed" && !ctx.filter().tool_outputs.shown
+  const overflow = () => commandOverflow() || collapsed().overflow
   // Worked out once the call has finished, from the whole output, never per frame or while it streams.
   const fileModel = createMemo(() =>
     ctx.tui.syntax?.file_output === true && !isRunning() ? bashOutputModel(command(), output()) : undefined,
@@ -3537,7 +3708,7 @@ function Shell(props: ToolProps) {
           title={title()}
           part={props.part}
           action={<BashBackgroundAction part={props.part} sessionID={ctx.sessionID} />}
-          hint={expandHint(overflow(), expanded())}
+          hint={expandHint(commandOverflow() || (!outputCompact() && collapsed().overflow), expanded())}
           onClick={overflow() ? () => setExpanded((prev) => !prev) : undefined}
         >
           <box gap={1}>
@@ -3553,8 +3724,15 @@ function Shell(props: ToolProps) {
                 <ShellCommand command={command()} running={isRunning()} />
               </Show>
             </ClippedRows>
-            <Show when={limited()}>
-              <FileOutput model={fileModel()} shown={limited()} />
+            <Show when={output()}>
+              <ToolOutputDisclosure part={props.part}>
+                <Show when={limited()}>
+                  <FileOutput model={fileModel()} shown={limited()} />
+                </Show>
+                <Show when={outputCompact() && collapsed().overflow}>
+                  <text fg={theme.textMuted}>{expandHint(true, expanded())}</text>
+                </Show>
+              </ToolOutputDisclosure>
             </Show>
           </box>
         </BlockTool>
@@ -3683,12 +3861,15 @@ function Glob(props: ToolProps) {
 
 function Read(props: ToolProps) {
   const { theme } = useTheme()
+  const ctx = use()
   const pathFormatter = usePathFormatter()
   const isRunning = createMemo(() => props.part.state.status === "running")
   const found = useFoundOutput(props)
-  const display = createMemo(() => (found.reachable() ? readDisplay(props.output ?? "") : ""))
+  const display = createMemo(() => (found.reachable() || found.compact() ? readDisplay(props.output ?? "") : ""))
   const model = createMemo(() =>
-    display() ? readOutputModel(stringValue(props.input.filePath), display()) : undefined,
+    display() && ctx.tui.syntax?.file_output === true
+      ? readOutputModel(stringValue(props.input.filePath), display())
+      : undefined,
   )
   const loaded = createMemo(() => {
     if (props.part.state.status !== "completed") return []
@@ -3715,6 +3896,13 @@ function Read(props: ToolProps) {
         spinner={isRunning()}
         part={props.part}
         onClick={found.expand()}
+        details={
+          <Show when={found.compact() && display()}>
+            <ToolOutputDisclosure part={props.part}>
+              <FileOutput model={model()} shown={display()} />
+            </ToolOutputDisclosure>
+          </Show>
+        }
       >
         {title()}
       </InlineTool>
@@ -3732,9 +3920,14 @@ function Read(props: ToolProps) {
 }
 
 function Grep(props: ToolProps) {
+  const ctx = use()
   const pathFormatter = usePathFormatter()
   const found = useFoundOutput(props)
-  const model = createMemo(() => (found.reachable() ? grepToolOutputModel(props.output ?? "") : undefined))
+  const model = createMemo(() =>
+    found.reachable() || (found.compact() && ctx.tui.syntax?.file_output === true)
+      ? grepToolOutputModel(props.output ?? "")
+      : undefined,
+  )
   const where = () =>
     stringValue(props.input.path) ? ` in ${pathFormatter.format(stringValue(props.input.path))}` : ""
   return (
@@ -3757,6 +3950,13 @@ function Grep(props: ToolProps) {
         complete={stringValue(props.input.pattern)}
         part={props.part}
         onClick={found.expand()}
+        details={
+          <Show when={found.compact()}>
+            <ToolOutputDisclosure part={props.part}>
+              <FileOutput model={model()} shown={props.output?.trim() ?? ""} />
+            </ToolOutputDisclosure>
+          </Show>
+        }
       >
         Grep "{stringValue(props.input.pattern)}"{" "}
         <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
@@ -3773,9 +3973,11 @@ function Grep(props: ToolProps) {
 function useFoundOutput(props: ToolProps) {
   const ctx = use()
   const [expanded, setExpanded] = createSignal(false)
+  const compact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const reachable = createMemo(() => {
     const state = props.part.state
     return (
+      !compact() &&
       ctx.tui.syntax?.file_output === true &&
       state.status === "completed" &&
       !state.time.compacted &&
@@ -3783,6 +3985,7 @@ function useFoundOutput(props: ToolProps) {
     )
   })
   return {
+    compact,
     reachable,
     expanded: () => reachable() && expanded(),
     expand: () => (reachable() ? () => setExpanded(true) : undefined),
@@ -3805,6 +4008,14 @@ function WebSearch(props: ToolProps) {
       <Show when={numberValue(props.metadata.numResults)}>({numberValue(props.metadata.numResults)} results)</Show>
     </InlineTool>
   )
+}
+
+function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
+  const state = part.state
+  if (state.status === "running") return true
+  if (state.status !== "completed" || state.metadata.background !== true) return false
+  const child = stringValue(state.metadata.sessionId)
+  return child !== undefined && (sync.data.session_status[child]?.type ?? "idle") !== "idle"
 }
 
 function Task(props: ToolProps) {
@@ -3840,13 +4051,7 @@ function Task(props: ToolProps) {
   )
 
   const status = createMemo(() => sync.data.session_status[sessionID() ?? ""])
-  const isRunning = createMemo(() => {
-    const value = status()
-    return (
-      props.part.state.status === "running" ||
-      (props.metadata.background === true && value !== undefined && value.type !== "idle")
-    )
-  })
+  const isRunning = createMemo(() => taskRunning(sync, props.part))
   const retry = createMemo(() => {
     const value = status()
     if (value?.type !== "retry") return
@@ -4127,29 +4332,31 @@ function Edit(props: ToolProps) {
           hint={collapse.hint()}
           onClick={collapse.onClick()}
         >
-          <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
-            <box paddingLeft={1}>
-              <diff
-                diff={diffContent()}
-                view={view()}
-                filetype={ft()}
-                syntaxStyle={syntax()}
-                showLineNumbers={true}
-                width="100%"
-                wrapMode={ctx.diffWrapMode()}
-                fg={theme.text}
-                addedBg={theme.diffAddedBg}
-                removedBg={theme.diffRemovedBg}
-                contextBg={theme.diffContextBg}
-                addedSignColor={theme.diffHighlightAdded}
-                removedSignColor={theme.diffHighlightRemoved}
-                lineNumberFg={theme.diffLineNumber}
-                lineNumberBg={theme.diffContextBg}
-                addedLineNumberBg={theme.diffAddedLineNumberBg}
-                removedLineNumberBg={theme.diffRemovedLineNumberBg}
-              />
-            </box>
-          </ClippedRows>
+          <ToolOutputDisclosure part={props.part}>
+            <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
+              <box paddingLeft={1}>
+                <diff
+                  diff={diffContent()}
+                  view={view()}
+                  filetype={ft()}
+                  syntaxStyle={syntax()}
+                  showLineNumbers={true}
+                  width="100%"
+                  wrapMode={ctx.diffWrapMode()}
+                  fg={theme.text}
+                  addedBg={theme.diffAddedBg}
+                  removedBg={theme.diffRemovedBg}
+                  contextBg={theme.diffContextBg}
+                  addedSignColor={theme.diffHighlightAdded}
+                  removedSignColor={theme.diffHighlightRemoved}
+                  lineNumberFg={theme.diffLineNumber}
+                  lineNumberBg={theme.diffContextBg}
+                  addedLineNumberBg={theme.diffAddedLineNumberBg}
+                  removedLineNumberBg={theme.diffRemovedLineNumberBg}
+                />
+              </box>
+            </ClippedRows>
+          </ToolOutputDisclosure>
           <Diagnostics diagnostics={props.metadata.diagnostics} filePath={stringValue(props.input.filePath) ?? ""} />
         </BlockTool>
       </Match>
@@ -4229,9 +4436,11 @@ function ApplyPatch(props: ToolProps) {
                     </text>
                   }
                 >
-                  <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
-                    <Diff diff={file.patch} filePath={file.filePath} />
-                  </ClippedRows>
+                  <ToolOutputDisclosure part={props.part}>
+                    <ClippedRows limit={collapse.limit()} expanded={collapse.expanded()} onClip={collapse.setClipped}>
+                      <Diff diff={file.patch} filePath={file.filePath} />
+                    </ClippedRows>
+                  </ToolOutputDisclosure>
                   <Diagnostics diagnostics={props.metadata.diagnostics} filePath={file.movePath ?? file.filePath} />
                 </Show>
               </BlockTool>
@@ -4271,27 +4480,14 @@ function TodoWrite(props: ToolProps) {
 function Question(props: ToolProps) {
   const { theme } = useTheme()
   const questions = createMemo(() => parseQuestions(props.input.questions))
-  const answers = createMemo(() => parseQuestionAnswers(props.metadata.answers))
   const count = createMemo(() => questions().length)
-
-  function format(answer?: ReadonlyArray<string>) {
-    if (!answer?.length) return "(no answer)"
-    return answer.join(", ")
-  }
 
   return (
     <Switch>
-      <Match when={answers()}>
+      <Match when={props.part.state.status === "completed" && count()}>
         <BlockTool title="# Questions" part={props.part}>
           <box gap={1}>
-            <For each={questions()}>
-              {(q, i) => (
-                <box flexDirection="column">
-                  <text fg={theme.textMuted}>{q.question}</text>
-                  <text fg={theme.text}>{format(answers()?.[i()])}</text>
-                </box>
-              )}
-            </For>
+            <For each={questions()}>{(q) => <text fg={theme.textMuted}>{q.question}</text>}</For>
           </box>
         </BlockTool>
       </Match>
@@ -4301,6 +4497,23 @@ function Question(props: ToolProps) {
         </InlineTool>
       </Match>
     </Switch>
+  )
+}
+
+function QuestionAnswers(props: { readonly answers: readonly (readonly string[])[] }) {
+  const { theme } = useTheme()
+  return (
+    <box paddingLeft={3} marginTop={1} flexShrink={0} ref={(el: BoxRenderable) => alwaysSeparate.add(el)}>
+      <text fg={theme.textMuted}>Question answer{props.answers.length === 1 ? "" : "s"}</text>
+      <For each={props.answers}>
+        {(answer, index) => (
+          <text fg={theme.text}>
+            {props.answers.length === 1 ? "" : `${index() + 1}. `}
+            {answer.length ? answer.join(", ") : "(no answer)"}
+          </text>
+        )}
+      </For>
+    </box>
   )
 }
 

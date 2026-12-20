@@ -1,5 +1,6 @@
 import { expect, mock, setDefaultTimeout, test } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
+import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -98,6 +99,7 @@ async function wait(fn: () => boolean, timeout = 10_000) {
 
 type Rig = {
   api: TuiPluginApi
+  emit(payload: GlobalEvent["payload"]): void
   frame(): string
   press(bytes: string): Promise<void>
   click(label: string): Promise<void>
@@ -118,6 +120,7 @@ async function withSession(
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.kv ?? {}))
   const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false })
+  const events = createEventSource()
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const calls = createFetch((url) => {
@@ -157,7 +160,7 @@ async function withSession(
         directory,
         config: createTuiResolvedConfig({ plugin_enabled: {}, ...options.config }),
         fetch: calls.fetch,
-        events: createEventSource().source,
+        events: events.source,
         args: { continue: true },
         pluginHost: {
           async start(input) {
@@ -192,6 +195,7 @@ async function withSession(
     await render()
     await body({
       api,
+      emit: (payload) => events.emit({ directory, project: session.projectID, payload }),
       frame,
       render,
       async press(bytes) {
@@ -236,11 +240,13 @@ test("resumes with oversized assistant Markdown shown literally and the composer
   )
 })
 
-const SPACE = " "
-const DOWN = "\x1b[B"
 const ENTER = "\r"
+const SPACE = " "
 const kindsInOrder = [
   "Prompts",
+  "VT-forwarded prompts",
+  "Machine messages",
+  "Question answers",
   "Final answers",
   "Questions",
   "Errors",
@@ -250,7 +256,7 @@ const kindsInOrder = [
   "Progress notes",
   "File actions",
   "Tool calls",
-  "Thinking",
+  "Tool outputs",
   "Compaction markers",
   "Turn footers",
 ]
@@ -259,7 +265,7 @@ async function openFilter(rig: Rig) {
   rig.api.keymap.dispatchCommand("session.transcript_filter")
   await wait(() => {
     void rig.render()
-    return rig.frame().includes("Transcript filter")
+    return rig.frame().includes("Chat visibility")
   })
 }
 
@@ -273,8 +279,10 @@ for (const width of [40, 80, 160]) {
         const rows = kindsInOrder.map((label) => frame.indexOf(`[x] ${label}`))
         expect(rows.every((row) => row >= 0)).toBe(true)
         expect(rows).toEqual(rows.toSorted((a, b) => a - b))
+        expect(frame.indexOf("Thinking")).toBeLessThan(rows[0])
+        expect(frame.indexOf("Tools baseline")).toBeLessThan(rows[0])
         expect(frame.split("\n").every((line) => line.length <= width)).toBe(true)
-        expect(frame).toContain("space show/hide")
+        expect(frame).toContain("space change")
       },
       { width, height: 60 },
     )
@@ -285,7 +293,6 @@ test("unticking thinking, keeping only bash and hiding file actions update the t
   await withSession(
     async (rig) => {
       await openFilter(rig)
-      for (let step = 0; step < 10; step++) await rig.press(DOWN)
       await rig.press(SPACE)
       // At 160 columns the transcript's left edge stays visible beside the dialog.
       expect(rig.frame()).not.toContain("Thought: Planning")
@@ -297,12 +304,15 @@ test("unticking thinking, keeping only bash and hiding file actions update the t
       await rig.click("[x] File actions")
       expect(rig.frame()).toContain("[ ] Reads")
       await rig.press(ENTER)
-      await wait(() => !rig.frame().includes("Transcript filter"))
+      await wait(() => !rig.frame().includes("Chat visibility"))
       const frame = rig.frame()
       expect(frame).toContain("bun test")
       expect(frame).not.toContain("example.com/fetched")
+      expect(frame).toContain("▸ Tool call: webfetch")
       expect(frame).not.toContain("alpha.ts")
+      expect(frame).toContain("▸ Tool call: read")
       expect(frame).not.toContain("Thought: Planning")
+      expect(frame).toContain("▸ Thinking")
       expect(frame).toContain("first todo")
       expect(frame).toContain("All done final answer")
     },
@@ -313,8 +323,8 @@ test("unticking thinking, keeping only bash and hiding file actions update the t
 test("a long tool name is cut in the middle, so tools sharing a prefix stay apart", async () => {
   await withSession(
     async (rig) => {
-      rig.api.keymap.dispatchCommand("session.toggle.actions")
       await openFilter(rig)
+      await rig.click("[x] Tool calls")
       const row = rig
         .frame()
         .split("\n")
@@ -326,26 +336,32 @@ test("a long tool name is cut in the middle, so tools sharing a prefix stay apar
   )
 })
 
-test("transcript.show in tui.json hides a kind from the start", async () => {
+test("transcript.show in tui.json compacts progress and thinking from the start", async () => {
   await withSession(
     async (rig) => {
       expect(rig.frame()).not.toContain("Thought: Planning")
       expect(rig.frame()).not.toContain("Looking around first")
+      expect(rig.frame()).toContain("▸ Thinking")
+      expect(rig.frame()).toContain("▸ Progress note")
       expect(rig.frame()).toContain("All done final answer")
     },
     { width: 80, config: { transcript: { show: { thinking: false, notes: false } } } },
   )
 })
 
-test("a session the filter hides entirely says so in one line", async () => {
+test("a transcript with every applicable kind compacted shows stubs, not the empty fallback", async () => {
   await withSession(
     async (rig) => {
-      expect(rig.frame()).toContain("Everything here is hidden by the transcript filter")
+      expect(rig.frame()).not.toContain("Everything here is hidden by the transcript filter")
       expect(rig.frame()).not.toContain("inspect the repo")
+      expect(rig.frame()).not.toContain("All done final answer")
+      expect(rig.frame()).toContain("▸ Prompt")
+      expect(rig.frame()).toContain("▸ Final answer")
+      expect(rig.frame()).toContain("▸ Turn footer")
     },
     {
       width: 160,
-      until: "Everything here is hidden",
+      until: "▸ Final answer",
       config: {
         transcript: {
           show: {
@@ -365,6 +381,293 @@ test("a session the filter hides entirely says so in one line", async () => {
           },
         },
       },
+    },
+  )
+})
+
+test("clicking a compact prompt restores its message and keeps the draft caret", async () => {
+  await withSession(
+    async (rig) => {
+      await rig.press("draft")
+      await rig.press("\x1b[D")
+      await rig.click("▸ Prompt")
+      expect(rig.frame()).toContain("inspect the repo")
+      expect(rig.frame()).not.toContain("Chat visibility")
+      await rig.click("▾ Prompt")
+      expect(rig.frame()).not.toContain("inspect the repo")
+      await rig.press("X")
+      expect(rig.frame()).toContain("drafXt")
+      await rig.click("▸ Prompt")
+      await rig.click("inspect the repo")
+      expect(rig.frame()).toContain("Copy")
+    },
+    { width: 120, height: 60, until: "▸ Prompt", config: { transcript: { show: { prompts: false } } } },
+  )
+})
+
+test("a compact native question call and its human answer disclose independently", async () => {
+  await withSession(
+    async (rig) => {
+      expect(rig.frame()).toContain("▸ Question call")
+      expect(rig.frame()).not.toContain("Continue with review?")
+      expect(rig.frame()).toContain("Human chose review")
+      await rig.click("▸ Question call")
+      expect(rig.frame()).toContain("Continue with review?")
+      expect(rig.frame().match(/Human chose review/g)).toHaveLength(1)
+    },
+    {
+      width: 120,
+      height: 60,
+      config: { transcript: { show: { questions: false } } },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "tool-calls"),
+          parts: [
+            tool(
+              "msg_0002",
+              0,
+              "question",
+              { questions: [{ question: "Continue with review?" }] },
+              { answers: [["Human chose review"]] },
+            ),
+          ],
+        },
+      ],
+    },
+  )
+})
+
+test("compacting shell output keeps its command and clicking reveals only the output", async () => {
+  await withSession(
+    async (rig) => {
+      expect(rig.frame()).toContain("bun test")
+      expect(rig.frame()).toContain("▸ Tool output")
+      expect(rig.frame()).not.toContain("3 pass")
+      await rig.click("▸ Tool output")
+      expect(rig.frame()).toContain("3 pass")
+      await rig.click("▾ Tool output")
+      expect(rig.frame()).not.toContain("3 pass")
+      expect(rig.frame()).toContain("bun test")
+    },
+    {
+      width: 120,
+      height: 60,
+      kv: { transcript_filter: { tool_outputs: { shown: false } } },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "tool-calls"),
+          parts: [tool("msg_0002", 0, "bash", { command: "bun test" }, { output: "3 pass" })],
+        },
+      ],
+    },
+  )
+})
+
+test("a stale open reasoning part is settled and opaque thinking has no reveal", async () => {
+  await withSession(
+    async (rig) => {
+      expect(rig.frame()).toContain("▸ Thinking")
+      expect(rig.frame()).toMatch(/^\s*Thinking unavailable\s*$/m)
+      expect(rig.frame()).not.toContain("Stale title")
+      await rig.click("▸ Thinking")
+      expect(rig.frame()).toContain("Thought: Stale title")
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("Readable reasoning")
+      })
+      expect(rig.frame()).not.toContain("Thinking: Stale title")
+    },
+    {
+      width: 120,
+      config: { transcript: { show: { thinking: false } } },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "stop"),
+          parts: [
+            part("msg_0002", 0, {
+              type: "reasoning",
+              text: "**Stale title**\n\nReadable reasoning",
+              time: { start: created },
+            }),
+            part("msg_0002", 1, { type: "reasoning", text: "[REDACTED]", time: { start: created } }),
+          ],
+        },
+      ],
+    },
+  )
+})
+
+test("compact thinking shows a live header until the reasoning settles", async () => {
+  await withSession(
+    async (rig) => {
+      const messageID = "msg_0002"
+      const reasoning = {
+        id: "prt_live_reasoning",
+        sessionID,
+        messageID,
+        type: "reasoning" as const,
+        text: "**Live title**\n\nLive thinking body",
+      }
+      rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+      rig.emit({
+        id: "evt_assistant",
+        type: "message.updated",
+        properties: {
+          sessionID,
+          info: { ...assistantInfo(messageID, "stop"), role: "assistant", finish: undefined, time: { created } },
+        },
+      })
+      rig.emit({
+        id: "evt_active_reasoning",
+        type: "message.part.updated",
+        properties: { sessionID, time: created, part: { ...reasoning, time: { start: created } } },
+      })
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("Thinking: Live title")
+      })
+      expect(rig.frame()).not.toContain("Live thinking body")
+      rig.emit({
+        id: "evt_settled_reasoning",
+        type: "message.part.updated",
+        properties: { sessionID, time: created, part: { ...reasoning, time: { start: created, end: created + 1 } } },
+      })
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("▸ Thinking")
+      })
+      expect(rig.frame()).not.toContain("Live title")
+      await rig.click("▸ Thinking")
+      expect(rig.frame()).toContain("Thought: Live title")
+    },
+    { width: 120, config: { transcript: { show: { thinking: false } } }, messages: transcript.slice(0, 1) },
+  )
+})
+
+test("prose before a tool stays a progress note even when later prose is final", async () => {
+  await withSession(
+    async (rig) => {
+      expect(rig.frame()).toContain("▸ Progress note")
+      expect(rig.frame()).not.toContain("Looking around first")
+      expect(rig.frame()).toContain("All done final answer")
+      await rig.click("▸ Progress note")
+      expect(rig.frame()).toContain("Looking around first")
+    },
+    {
+      width: 120,
+      height: 60,
+      config: { transcript: { show: { notes: false } } },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "stop"),
+          parts: [...transcript[1].parts, part("msg_0002", 8, { type: "text", text: "All done final answer" })],
+        },
+      ],
+    },
+  )
+})
+
+test("unclassified streaming text stays visible until a subsequent tool identifies it as an interim note", async () => {
+  await withSession(
+    async (rig) => {
+      const messageID = "msg_0002"
+      rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+      rig.emit({
+        id: "evt_assistant",
+        type: "message.updated",
+        properties: {
+          sessionID,
+          info: { ...assistantInfo(messageID, "stop"), role: "assistant", finish: undefined, time: { created } },
+        },
+      })
+      rig.emit({
+        id: "evt_text",
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          time: created,
+          part: { id: "prt_0001", sessionID, messageID, type: "text", text: "Streaming plan text" },
+        },
+      })
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("Streaming plan text")
+      })
+      rig.emit({
+        id: "evt_tool",
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          time: created,
+          part: {
+            id: "prt_0002",
+            sessionID,
+            messageID,
+            type: "tool",
+            tool: "webfetch",
+            callID: "call_live",
+            state: { status: "pending", input: {}, raw: "" },
+          },
+        },
+      })
+      await wait(() => {
+        void rig.render()
+        return rig.frame().includes("▸ Progress note") && rig.frame().includes("Fetching from the web")
+      })
+      expect(rig.frame()).not.toContain("Streaming plan text")
+    },
+    { width: 120, config: { transcript: { show: { notes: false } } }, messages: transcript.slice(0, 1) },
+  )
+})
+
+test("compact tool categories preserve a deferred call and let a settled failure disclose its details", async () => {
+  await withSession(
+    async (rig) => {
+      expect(rig.frame()).toContain("waiting for /unpause")
+      expect(rig.frame()).toContain("▸ Tool failed: plugin_check")
+      expect(rig.frame()).not.toContain("Fixture failure detail")
+      await rig.click("▸ Tool failed: plugin_check")
+      await rig.click("fixture argument")
+      expect(rig.frame()).toContain("Fixture failure detail")
+    },
+    {
+      width: 120,
+      height: 60,
+      config: { transcript: { show: { tools: false, errors: false } } },
+      messages: [
+        ...transcript.slice(0, 1),
+        {
+          info: assistantInfo("msg_0002", "tool-calls"),
+          parts: [
+            part("msg_0002", 0, {
+              type: "tool",
+              tool: "plugin_check",
+              callID: "call_deferred",
+              state: {
+                status: "pending",
+                input: { name: "deferred" },
+                raw: "",
+                metadata: { deferred: true },
+              },
+            }),
+            part("msg_0002", 1, {
+              type: "tool",
+              tool: "plugin_check",
+              callID: "call_failed",
+              state: {
+                status: "error",
+                input: { name: "fixture argument" },
+                error: "Fixture failure detail",
+                time: { start: created, end: created + 1 },
+              },
+            }),
+          ],
+        },
+      ],
     },
   )
 })
