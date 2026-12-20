@@ -81,6 +81,7 @@ type Pushed = Extract<
 
 export type Rig = {
   api: TuiPluginApi
+  input: Awaited<ReturnType<typeof createTestRenderer>>["mockInput"]
   /** Renders until the frame stops changing and returns it. */
   show(): Promise<string>
   /** Publishes the event (over the HTTP event stream with `sse`) and resolves once the app has handled it. */
@@ -273,6 +274,7 @@ export async function whileRunning(
     try {
       await body({
         api,
+        input: setup.mockInput,
         show,
         emit(payload) {
           // The app's own handlers subscribed first, so they have run when this one sees the event.
