@@ -1,0 +1,254 @@
+import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { MessageTable } from "@opencode-ai/core/session/sql"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { createHash } from "node:crypto"
+import { eq } from "drizzle-orm"
+import { Effect, Option, Schema } from "effect"
+import { OwnerQuiescence } from "@/owner/quiescence"
+import type { Agent } from "@/agent/agent"
+import { Permission } from "@/permission"
+import { MessageID, PartID, SessionID } from "./schema"
+import { ExactOwnerFence, writeExactOwner } from "./exact-owner-fence"
+import { MessageHistoryState } from "./message-history-state"
+import { MessageV2 } from "./message-v2"
+import { SessionPause } from "./pause"
+import { resolveResubmittedText, type ResubmittedText } from "./resubmitted-text"
+import { Session } from "./session"
+
+export const ParkedChildResubmissionBody = Schema.Struct({
+  expectedPauseAt: SessionPause.Info.fields.at,
+  expectedPauseSource: SessionPause.Info.fields.source,
+  retryUserID: MessageID,
+  refusedAssistantID: MessageID,
+  operationID: Schema.NonEmptyString.check(Schema.isMaxLength(512)),
+  messageID: MessageID,
+  selection: Schema.Struct({
+    agent: Schema.NonEmptyString,
+    model: Schema.Struct({ providerID: ProviderV2.ID, modelID: ModelV2.ID, variant: Schema.optional(Schema.String) }),
+  }),
+  fence: ExactOwnerFence,
+})
+
+export type ParkedChildResubmissionInput = typeof ParkedChildResubmissionBody.Type & { readonly sessionID: SessionID }
+export type ParkedChildResubmissionResult =
+  | { readonly kind: "accepted"; readonly messageID: MessageID; readonly dispatch: "pending" | "claimed" }
+  | { readonly kind: "refused"; readonly code: "stale" | "unsafe" | "competing-input" | "unsupported-route" | "conflict" | "wrong-home" | "expired" | "unverified" }
+
+const Receipt = Schema.Struct({
+  operationID: Schema.String,
+  fingerprint: Schema.String,
+  messageID: MessageID,
+  retryUserID: MessageID,
+  sourceID: MessageID,
+  selection: ParkedChildResubmissionBody.fields.selection,
+  sourceDigest: Schema.String,
+  constraintsDigest: Schema.String,
+  waiterID: Schema.String,
+  fence: ExactOwnerFence,
+  state: Schema.Literals(["pending", "claimed", "settled"]),
+})
+export type Receipt = typeof Receipt.Type
+const Journal = Schema.Struct({ sessionID: SessionID, receipts: Schema.Array(Receipt) })
+const decode = Schema.decodeUnknownOption(Journal)
+
+export function receipts(session: Session.Info): readonly Receipt[] | undefined {
+  const raw = session.metadata?.parkedChildResubmissions
+  if (raw === undefined) return []
+  const journal = Option.getOrUndefined(decode(raw))
+  if (journal?.sessionID !== session.id || new Set(journal.receipts.map(({ operationID }) => operationID)).size !== journal.receipts.length ||
+      new Set(journal.receipts.map(({ messageID }) => messageID)).size !== journal.receipts.length) return undefined
+  return journal.receipts
+}
+
+const accepted = (receipt: Receipt): ParkedChildResubmissionResult => ({
+  kind: "accepted", messageID: receipt.messageID, dispatch: receipt.state === "pending" ? "pending" : "claimed",
+})
+export function refused(code: Extract<ParkedChildResubmissionResult, { readonly kind: "refused" }>["code"]): ParkedChildResubmissionResult {
+  return { kind: "refused", code }
+}
+
+function fingerprint(input: ParkedChildResubmissionInput) {
+  const source = input.expectedPauseSource
+  return JSON.stringify([
+    input.sessionID, input.expectedPauseAt, source.kind, source.sessionID, source.sessionTitle, source.machine, source.tool,
+    source.client, input.retryUserID, input.refusedAssistantID, input.messageID, input.selection.agent,
+    input.selection.model.providerID, input.selection.model.modelID, input.selection.model.variant,
+    input.fence.machineId, input.fence.authority.kind, input.fence.authority.epoch,
+    input.fence.authority.kind === "transfer" ? input.fence.authority.jobId : null,
+  ])
+}
+
+const sourceDigest = (parts: readonly ResubmittedText[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
+
+function constraints({ tools, system, format }: SessionV1.User) {
+  return { tools, system, format }
+}
+
+const constraintsDigest = (user: SessionV1.User) => createHash("sha256").update(JSON.stringify(constraints(user))).digest("hex")
+const decodeFormat = Schema.decodeUnknownOption(SessionV1.Format)
+
+function newer(left: { readonly id: MessageID; readonly time: { readonly created: number } }, right: typeof left) {
+  return left.time.created > right.time.created || (left.time.created === right.time.created && left.id > right.id)
+}
+
+type Waiter = {
+  readonly id: string
+  readonly current: (pause: SessionPause.Info) => boolean
+  readonly wake: Effect.Effect<void>
+}
+
+export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmissionInput, deps: {
+  readonly sessions: Session.Interface
+  readonly pauses: SessionPause.Interface
+  readonly waiter: Waiter | undefined
+  readonly supportedAgent: Effect.Effect<Agent.Info | undefined>
+}) {
+  const database = yield* Database.Service
+  const { db } = database
+  const bound = fingerprint(input)
+  const agent = yield* deps.supportedAgent
+  const result = yield* writeExactOwner(db, input.sessionID, input.fence, (currentDeadline) =>
+    Effect.gen(function* () {
+      const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
+      const journal = receipts(session)
+      if (!journal) return refused("unverified")
+      const prior = journal.find((entry) => entry.operationID === input.operationID)
+      if (prior) return prior.fingerprint === bound ? accepted(prior) : refused("conflict")
+      if (!agent) return refused("unsupported-route")
+      if (!session.parentID || session.revert || Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)))
+        return refused("unsafe")
+      const pause = yield* deps.pauses.get(input.sessionID)
+      const evidence = pause?.error?.resubmissionEvidence
+      if (!pause || pause.at !== input.expectedPauseAt || pause.root !== undefined || !deps.waiter?.current(pause) ||
+          (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const)
+            .some((field) => pause.source[field] !== input.expectedPauseSource[field]))
+        return refused("stale")
+      if (!evidence || evidence.retryUserID !== input.retryUserID || evidence.refusedAssistantID !== input.refusedAssistantID)
+        return refused("unsafe")
+      if (pause.held?.length || journal.some((entry) => entry.state !== "settled" && entry.messageID !== input.retryUserID))
+        return refused("competing-input")
+      if (!pause.error?.model || (pause.error.model.providerID === input.selection.model.providerID &&
+          pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
+
+      const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
+      const retry = history.find(({ info }) => info.id === input.retryUserID)?.info
+      if (retry?.role !== "user" ||
+          history.some(({ info, parts }) => info.id === input.refusedAssistantID ||
+            (info.role === "assistant" && info.parentID === retry.id) ||
+            parts.some((part) => part.type === "tool" && (part.state.status === "pending" || part.state.status === "running"))))
+        return refused("unsafe")
+      const sourceID = retry.resubmittedFrom ?? retry.id
+      const original = history.find(({ info }) => info.id === sourceID)?.info
+      if (original?.role !== "user") return refused("unsafe")
+      const originalConstraints = constraintsDigest(original)
+      if (retry.id !== sourceID && originalConstraints !== constraintsDigest(retry)) return refused("unsafe")
+      const format = Option.getOrUndefined(decodeFormat(original.format))
+      if (original.format !== undefined && !format) return refused("unsafe")
+      if (format?.type === "json_schema" && (original.tools?.StructuredOutput === false ||
+          Permission.disabled(["StructuredOutput"], Permission.merge(agent.permission, session.permission ?? [])).has("StructuredOutput")))
+        return refused("unsafe")
+      const answered = new Set(history.flatMap(({ info }) => info.role === "assistant" && info.finish === "stop" && !info.error ? [info.parentID] : []))
+      if (history.some((entry) => entry.info.role === "user" && entry.info.id !== retry.id &&
+          entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID &&
+          !MessageV2.isNotice(entry) && !answered.has(entry.info.id))) return refused("competing-input")
+      const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: sourceID }).pipe(Effect.option)
+      if (Option.isNone(text)) return refused("unsafe")
+      const existing = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
+      if (existing || journal.some((entry) => entry.messageID === input.messageID)) return refused("conflict")
+      if (!currentDeadline()) return refused("expired")
+      const current = yield* deps.pauses.get(input.sessionID)
+      if (!current || !deps.waiter.current(current) || JSON.stringify(current) !== JSON.stringify(pause)) return refused("stale")
+      const time = { created: Math.max(Date.now(), retry.time.created + 1) }
+      if (history.some((entry) => entry.info.role === "user" && !MessageV2.isNotice(entry) && newer(entry.info, { id: input.messageID, time })))
+        return refused("competing-input")
+      const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
+        retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: sourceDigest(text.value),
+        constraintsDigest: originalConstraints, waiterID: deps.waiter.id, fence: input.fence, state: "pending" }
+      yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
+        ...input.selection, tools: original.tools, system: original.system, format,
+        resubmittedFrom: sourceID, promptOrigin: MessageV2.storedPromptOrigin(retry) })
+      yield* write(deps.sessions, session, [
+        ...journal.map((entry) => entry.messageID === retry.id ? { ...entry, state: "settled" as const } : entry), receipt,
+      ])
+      yield* deps.pauses.write(session.id, undefined)
+      yield* DatabaseTransaction.afterCommit(deps.waiter.wake)
+      return accepted(receipt)
+    }),
+  ).pipe(Effect.provideService(Database.Service, database))
+  return result.kind === "claimed" ? result.value : refused(result.kind)
+}, (work) => OwnerQuiescence.activity(work))
+
+export function write(sessions: Session.Interface, session: Session.Info, updated: readonly Receipt[]) {
+  return sessions.setMetadata({ sessionID: session.id, metadata: {
+    ...session.metadata,
+    parkedChildResubmissions: { sessionID: session.id, receipts: updated },
+  } })
+}
+
+export const transition = Effect.fnUntraced(function* (input: {
+  readonly sessions: Session.Interface
+  readonly sessionID: SessionID
+  readonly receipt: Receipt
+  readonly to: "claimed" | "settled"
+  readonly current: () => boolean
+}) {
+  const { db } = yield* Database.Service
+  const result = yield* writeExactOwner(db, input.sessionID, { ...input.receipt.fence, deadlineMs: Date.now() + 10_000 }, (deadline) =>
+    Effect.gen(function* () {
+      const session = yield* input.sessions.requireExecutionHome(input.sessionID)
+      if (!input.current() || !deadline() || session.revert ||
+          Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return false
+      if (input.to === "claimed" && SessionPause.read(session.metadata)) return false
+      const journal = receipts(session)
+      const current = journal?.find((entry) => entry.waiterID === input.receipt.waiterID && entry.messageID === input.receipt.messageID)
+      if (!journal || current?.fingerprint !== input.receipt.fingerprint ||
+          current.state !== (input.to === "claimed" ? "pending" : "claimed")) return false
+      if (input.to === "claimed") {
+        const user = Option.getOrUndefined(yield* MessageV2.get({ sessionID: session.id, messageID: current.messageID }).pipe(Effect.option))
+        const original = Option.getOrUndefined(yield* MessageV2.get({ sessionID: session.id, messageID: current.sourceID }).pipe(Effect.option))
+        const source = yield* resolveResubmittedText({ sessionID: session.id, messageID: current.sourceID }).pipe(Effect.option)
+        if (user?.info.role !== "user" || user.parts.length || user.info.resubmittedFrom !== current.sourceID ||
+            user.info.agent !== current.selection.agent || user.info.model.providerID !== current.selection.model.providerID ||
+            user.info.model.modelID !== current.selection.model.modelID || user.info.model.variant !== current.selection.model.variant ||
+            original?.info.role !== "user" || constraintsDigest(original.info) !== current.constraintsDigest ||
+            constraintsDigest(user.info) !== current.constraintsDigest ||
+            Option.isNone(source) || sourceDigest(source.value) !== current.sourceDigest) return false
+      }
+      if (!input.current() || !deadline()) return false
+      yield* write(input.sessions, session, journal.map((entry) => entry === current ? { ...entry, state: input.to } : entry))
+      return true
+    }),
+  )
+  return result.kind === "claimed" && result.value
+})
+
+export const modelHistory = Effect.fnUntraced(function* (input: {
+  readonly sessionID: SessionID
+  readonly messages: readonly SessionV1.WithParts[]
+  readonly handoff: Receipt | undefined
+}) {
+  const linked = new Map<MessageID, readonly ResubmittedText[]>()
+  const paired = new Set(input.messages.flatMap(({ info }) => info.role === "assistant" ? [info.parentID] : []))
+  const latest = MessageV2.latest([...input.messages]).user?.id
+  const current = input.handoff
+  for (const { info } of input.messages) {
+    if (info.role !== "user" || !info.resubmittedFrom || linked.has(info.resubmittedFrom)) continue
+    const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: info.resubmittedFrom })
+    if (current?.sourceID === info.resubmittedFrom && current.sourceDigest !== sourceDigest(text))
+      return yield* Effect.die(new Error(`Original input of parked child handoff ${current.messageID} changed after admission`))
+    linked.set(info.resubmittedFrom, text)
+  }
+  return input.messages.flatMap((entry): SessionV1.WithParts[] => {
+    if (entry.info.role !== "user") return [entry]
+    if (entry.info.id !== (current?.messageID ?? latest) && !paired.has(entry.info.id) &&
+        (linked.has(entry.info.id) || entry.info.resubmittedFrom !== undefined)) return []
+    const text = entry.info.resubmittedFrom && linked.get(entry.info.resubmittedFrom)
+    if (!text) return [entry]
+    return [{ ...entry, parts: text.map((part) => ({ ...part, id: PartID.ascending(), sessionID: input.sessionID, messageID: entry.info.id })) }]
+  })
+})
+
+export * as ParkedChildResubmission from "./parked-child-resubmission"

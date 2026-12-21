@@ -1,0 +1,256 @@
+import { expect } from "bun:test"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { Ripgrep } from "@opencode-ai/core/ripgrep"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
+import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { Context, Deferred, Effect, Fiber, Latch } from "effect"
+import { Config } from "@/config/config"
+import { RuntimeFlags } from "@/effect/runtime-flags"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { MeridianRouting } from "@/provider/meridian-routing"
+import { SessionPause } from "@/session/pause"
+import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
+import { MessageID } from "@/session/schema"
+import { Session } from "@/session/session"
+import { TestConfig } from "../fixture/config"
+import { createProviderFixture } from "../fixture/phase2-provider-fixture"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
+
+const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
+const it = testEffect(AppNodeBuilder.build(
+  LayerNode.group([SessionPrompt.node, SessionPause.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node]),
+  [
+    [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
+    [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
+  ],
+))
+const source = { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.make("gpt-6.2-sol"), variant: "xhigh" } as const
+const target = { providerID: ProviderV2.ID.make("anthropic"), modelID: ModelV2.ID.make("claude-opus-5-5"), variant: "high" } as const
+const machineId = "parked-child-fixture"
+
+const withFixture = <A, E, R>(scenario: (fixture: ReturnType<typeof createProviderFixture>) => Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    yield* Effect.acquireRelease(Effect.sync(() => {
+      const previous = process.env.VIBETERM_MACHINE_ID
+      process.env.VIBETERM_MACHINE_ID = machineId
+      return previous
+    }), (previous) => Effect.sync(() => {
+      if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+      else process.env.VIBETERM_MACHINE_ID = previous
+    }))
+    const fixture = yield* Effect.acquireRelease(Effect.sync(() => createProviderFixture(source.modelID)),
+      (server) => Effect.promise(() => server.close()))
+    const options = { apiKey: "fixture-only", baseURL: new URL("/v1", fixture.url).href }
+    const model = { tool_call: true, reasoning: true, limit: { context: 100_000, output: 4096 } }
+    const config = {
+      snapshot: false,
+      compaction: { auto: false },
+      enabled_providers: [source.providerID, target.providerID],
+      provider: {
+        [source.providerID]: { npm: "@ai-sdk/openai", options, models: {
+          [source.modelID]: { ...model, options: { store: false }, variants: { xhigh: { reasoningEffort: "xhigh" } } },
+        } },
+        [target.providerID]: { npm: "@ai-sdk/anthropic", options, models: {
+          [target.modelID]: { ...model, variants: { high: { effort: "high" } } },
+        } },
+      },
+    } satisfies ConfigV1.Info
+
+    return yield* scenario(fixture).pipe(
+      Effect.provideService(FixtureConfig, config),
+      Effect.provideService(MeridianRouting.Trust, {
+        claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
+        chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
+      }),
+    )
+  })
+
+const request = (sessionID: ParkedChildResubmissionInput["sessionID"], retryUserID: MessageID,
+  choice: { readonly model: ParkedChildResubmissionInput["selection"]["model"]; readonly operationID: string; readonly agent?: string }) =>
+  Effect.gen(function* () {
+    const pauses = yield* SessionPause.Service
+    return yield* pollWithTimeout(pauses.get(sessionID).pipe(Effect.map((pause): ParkedChildResubmissionInput | undefined => {
+      const evidence = pause?.error?.resubmissionEvidence
+      if (pause?.state !== "paused" || !pause.waiter || evidence?.retryUserID !== retryUserID) return undefined
+      return {
+        sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+        retryUserID, refusedAssistantID: evidence.refusedAssistantID, operationID: choice.operationID, messageID: MessageID.ascending(),
+        selection: { agent: choice.agent ?? "general", model: choice.model },
+        fence: { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Date.now() + 30_000 },
+      }
+    })), "child never parked on the exact input", "10 seconds")
+  })
+
+it.instance("resubmits a parked child twice through its original waiter and replays the receipt without another send", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const interveningText = "Preserve this independently answered input."
+      fixture.enqueue("openai", "Prior answer", { refusal: "quota_exhausted" }, "Answer from the final explicit route")
+      fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
+      const earlier = MessageID.ascending()
+      yield* prompts.prompt({ sessionID: child.id, messageID: earlier, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: interveningText }] })
+      const content = "The original child input is served through the link."
+      const originalID = MessageID.ascending()
+      const firstPrompt = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+        variant: source.variant, agent: "general", parts: [{ type: "text", text: content }] }).pipe(Effect.forkChild)
+
+      const first = yield* request(child.id, originalID, { model: target, operationID: "first" })
+      expect(yield* prompts.resubmitParkedChild({ ...first, expectedPauseAt: first.expectedPauseAt - 1 }))
+        .toEqual({ kind: "refused", code: "stale" })
+      expect(yield* prompts.resubmitParkedChild({ ...first, refusedAssistantID: MessageID.ascending() }))
+        .toEqual({ kind: "refused", code: "unsafe" })
+      expect(yield* prompts.resubmitParkedChild({ ...first, fence: { ...first.fence, machineId: "not-the-owner" } }))
+        .toEqual({ kind: "refused", code: "wrong-home" })
+      const competing = MessageID.ascending()
+      yield* prompts.prompt({ sessionID: child.id, noReply: true, messageID: competing, model: source, agent: "general",
+        parts: [{ type: "text", text: "A different input must not ride this handoff." }] })
+      expect(yield* prompts.resubmitParkedChild(first)).toEqual({ kind: "refused", code: "competing-input" })
+      yield* sessions.removeMessage({ sessionID: child.id, messageID: competing })
+      expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
+      const second = yield* request(child.id, first.messageID, { model: source, operationID: "second" })
+      expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      expect(yield* prompts.resubmitParkedChild(second)).toMatchObject({ kind: "accepted", messageID: second.messageID })
+
+      const result = yield* awaitWithTimeout(Fiber.join(firstPrompt), "the original child waiter did not receive the result", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", sessionID: child.id, parentID: second.messageID,
+        providerID: source.providerID, modelID: source.modelID })
+      expect(yield* prompts.resubmitParkedChild({ ...second, fence: { ...second.fence, deadlineMs: Date.now() + 31_000 } }))
+        .toEqual({ kind: "accepted", messageID: second.messageID, dispatch: "claimed" })
+      expect(yield* prompts.resubmitParkedChild({ ...second, messageID: MessageID.ascending() }))
+        .toEqual({ kind: "refused", code: "conflict" })
+
+      const messages = yield* sessions.messages({ sessionID: child.id })
+      expect(messages.filter(({ info }) => info.role === "user" && info.resubmittedFrom !== undefined)).toEqual([
+        { info: expect.objectContaining({ id: first.messageID, resubmittedFrom: originalID, model: target }), parts: [] },
+        { info: expect.objectContaining({ id: second.messageID, resubmittedFrom: originalID, model: source }), parts: [] },
+      ])
+      expect(messages.find(({ info }) => info.id === originalID)).toMatchObject({ info: { model: source }, parts: [{ text: content }] })
+      const posts = fixture.captured.filter(({ method }) => method === "POST")
+      expect(posts.map(({ wire }) => wire)).toEqual(["openai", "openai", "anthropic", "openai"])
+      for (const post of posts.slice(2)) {
+        expect(JSON.stringify(post.body)).toContain(content)
+        expect(JSON.stringify(post.body)).toContain(interveningText)
+      }
+      fixture.enqueue("openai", "Later answer")
+      const later = "A later input should see the settled linked answer in history."
+      yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: later }] })
+      const last = fixture.captured.filter(({ method }) => method === "POST").at(-1)
+      expect(JSON.stringify(last?.body)).toContain("Answer from the final explicit route")
+      expect(JSON.stringify(last?.body).split(content)).toHaveLength(2)
+      expect(JSON.stringify(last?.body)).toContain(later)
+      expect((yield* sessions.children(parent.id)).map(({ id }) => id)).toEqual([child.id])
+    })),
+)
+
+for (const mode of ["text", "json_schema", "json_schema without permission"] as const) {
+it.instance(`keeps an OMO explore input's constraints on the selected route (${mode})`, () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Explore" })
+    const originalID = MessageID.ascending()
+    const tools = { bash: false, glob: false, grep: false, list: false, webfetch: false, websearch: false,
+      read: true, ...(mode === "json_schema" && { StructuredOutput: true }) }
+    const system = "Only report findings from the allowed read tool."
+    const schema = { type: "object", properties: { finding: { type: "string" } }, required: ["finding"] }
+    const format = mode === "text" ? new SessionV1.OutputFormatText({ type: "text" }) :
+      new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema, retryCount: 0 })
+    const output = { finding: "Read-only result" }
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", mode === "text" ? output.finding : { tool: { name: "StructuredOutput", input: output } })
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+      variant: source.variant, agent: "explore", tools, system, format,
+      promptOrigin: { client: "oh-my-openagent", version: "1.2.3", purpose: "subagent" },
+      parts: [{ type: "text", text: "Inspect the fixture without edits." }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "explore", agent: "explore" })
+    const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
+    const permission = (yield* sessions.get(child.id)).permission
+    expect(permission).toEqual(Object.entries(tools).map(([permission, enabled]) => ({
+      permission, pattern: "*", action: enabled ? "allow" : "deny",
+    })))
+
+    const admission = yield* prompts.resubmitParkedChild(handoff)
+    if (mode === "json_schema without permission") {
+      expect(admission).toEqual({ kind: "refused", code: "unsafe" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+      return
+    }
+    expect(admission).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked explore turn never returned", "10 seconds")
+    expect(result.info).toMatchObject({ parentID: handoff.messageID, ...(mode === "json_schema" && { structured: output }) })
+    const messages = yield* sessions.messages({ sessionID: child.id })
+    expect(messages.find(({ info }) => info.id === originalID)).toEqual(original)
+    expect(messages.find(({ info }) => info.id === handoff.messageID)).toMatchObject({
+      info: { resubmittedFrom: originalID, model: target, tools, system,
+        format: mode === "text" ? { type: "text" } : { type: "json_schema", schema, retryCount: 0 } }, parts: [],
+    })
+    expect((yield* sessions.get(child.id)).permission).toEqual(permission)
+    const posts = fixture.captured.filter(({ method }) => method === "POST")
+    expect(posts.map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+    const body = posts[1]?.body
+    expect(JSON.stringify(body?.system)).toContain(system)
+    expect(Array.isArray(body?.tools) && body.tools.map((tool) => tool.name).sort())
+      .toEqual(mode === "text" ? ["read"] : ["StructuredOutput", "read"])
+    if (mode === "json_schema") {
+      expect(body?.tool_choice).toMatchObject({ type: "any" })
+      expect(body?.tools).toContainEqual(expect.objectContaining({ name: "StructuredOutput", input_schema: expect.objectContaining(schema) }))
+    }
+  })),
+)
+}
+
+for (const outcome of ["owner interruption", "late input"] as const) {
+  it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Later queued result")
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), text: "Original waiter result" })
+      const originalWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+        variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
+
+      if (outcome === "owner interruption") {
+        yield* prompts.cancel(child.id)
+        yield* Fiber.await(originalWaiter)
+        yield* boundary.open
+        expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+        return
+      }
+      const later = MessageID.ascending()
+      const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      yield* prompts.prompt({ sessionID: child.id, messageID: later, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "Late competing explicit input" }] }, admitted).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(admitted), "late input was not admitted", "10 seconds")
+      yield* boundary.open
+      const result = yield* awaitWithTimeout(Fiber.join(originalWaiter), "the existing waiter was stranded", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+      const laterCall = yield* pollWithTimeout(Effect.sync(() => fixture.captured.filter(({ wire }) => wire === "openai")[1]),
+        "later input did not run separately", "10 seconds")
+      expect(JSON.stringify(laterCall.body)).toContain("Late competing explicit input")
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+    })),
+  )
+}

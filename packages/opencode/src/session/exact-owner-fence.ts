@@ -1,5 +1,6 @@
 import type { Database } from "@opencode-ai/core/database/database"
 import { SessionMaintenance } from "@opencode-ai/core/database/session-maintenance"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { LastExecution } from "@opencode-ai/schema/machine-provenance"
 import { and, eq, isNull, sql } from "drizzle-orm"
@@ -64,11 +65,33 @@ const authorityColumns = {
  * A returned refusal made no claim; a SQL failure is not a refusal (COMMIT can fail
  * after the CAS), and must not be retried as though no claim occurred.
  */
-export const claimExactOwner = Effect.fnUntraced(function* <A, E, R>(
+export function claimExactOwner<A, E, R>(
   db: Database.Interface["db"],
   sessionID: SessionID,
   fence: ExactOwnerFence,
   claim: (checkDeadline: () => boolean) => Effect.Effect<Claim<A>, E, R>,
+) {
+  return exactOwner(db, sessionID, fence, { claim, durable: false })
+}
+
+/** Durable exact-owner mutations defer projection observers until the outer commit. */
+export function writeExactOwner<A, E, R>(
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+  fence: ExactOwnerFence,
+  write: (checkDeadline: () => boolean) => Effect.Effect<A, E, R>,
+) {
+  return exactOwner(db, sessionID, fence, {
+    durable: true,
+    claim: (check) => write(check).pipe(Effect.map((value) => ({ kind: "claimed", value } as const))),
+  })
+}
+
+const exactOwner = Effect.fnUntraced(function* <A, E, R>(
+  db: Database.Interface["db"],
+  sessionID: SessionID,
+  fence: ExactOwnerFence,
+  operation: { readonly durable: boolean; readonly claim: (checkDeadline: () => boolean) => Effect.Effect<Claim<A>, E, R> },
 ) {
   const clock = yield* Clock.Clock
   const checkDeadline = () => clock.currentTimeMillisUnsafe() < fence.deadlineMs
@@ -76,26 +99,24 @@ export const claimExactOwner = Effect.fnUntraced(function* <A, E, R>(
   // A savepoint in an outer transaction may read a stale snapshot without reserving the writer.
   if (Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))) return wrongHome
 
-  return yield* db.transaction(
-    (tx) =>
-      Effect.gen(function* () {
-        const row = yield* tx
-          .select(authorityColumns)
-          .from(SessionTable)
-          .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.workspace_id)))
-          .get()
-        const machineId = process.env.VIBETERM_MACHINE_ID
-        if (!machineId?.trim() || machineId !== fence.machineId) return wrongHome
-        if (!row || row.archivedAt !== null || row.ambiguousAuthority || row.ambiguousProof || row.migratedOrAmbiguous)
-          return wrongHome
-        if (!matchesAuthority(row.metadata?.vibeterm, row.lastExecutionBound, sessionID, fence)) return wrongHome
-        // The transaction context pins db to the writer connection and its runtime generation snapshot.
-        yield* SessionMaintenance.assertCurrent(db, sessionID)
-        if (!checkDeadline()) return expired
-        return yield* claim(checkDeadline)
-      }),
-    { behavior: "immediate" },
-  )
+  const work = Effect.gen(function* () {
+    const row = yield* db
+      .select(authorityColumns)
+      .from(SessionTable)
+      .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.workspace_id)))
+      .get()
+    const machineId = process.env.VIBETERM_MACHINE_ID
+    if (!machineId?.trim() || machineId !== fence.machineId) return wrongHome
+    if (!row || row.archivedAt !== null || row.ambiguousAuthority || row.ambiguousProof || row.migratedOrAmbiguous)
+      return wrongHome
+    if (!matchesAuthority(row.metadata?.vibeterm, row.lastExecutionBound, sessionID, fence)) return wrongHome
+    // The transaction context pins db to the writer connection and its runtime generation snapshot.
+    yield* SessionMaintenance.assertCurrent(db, sessionID)
+    if (!checkDeadline()) return expired
+    return yield* operation.claim(checkDeadline)
+  })
+  return yield* operation.durable ? DatabaseTransaction.boundedBatch(db, work) :
+    db.transaction(() => work, { behavior: "immediate" })
 })
 
 function matchesAuthority(

@@ -29,6 +29,9 @@ type ExactClaim = { readonly kind: "claimed"; readonly value: ClaimedRun | null 
 interface InputSelection {
   readonly advance: (reset?: boolean) => Effect.Effect<void>
   readonly select: (messageID: MessageID, reset?: boolean) => void
+  readonly selecting: () => boolean
+  readonly selected: (messageID: MessageID) => boolean
+  readonly finishBeforeRerun: () => void
 }
 
 export const CurrentInput = Context.Reference<InputSelection | undefined>("~opencode/Runner/CurrentInput", {
@@ -45,7 +48,7 @@ type Selection =
 // A fiber may serve several successive inputs. Selection and exact claim update this per-fiber cell synchronously;
 // the claim must not wait on the runner lock (which can span effects) while holding SQLite's writer reservation.
 function makeInputSelection() {
-  const cell: { value: Selection } = { value: { kind: "selecting" } }
+  const cell: { value: Selection; finishBeforeRerun: boolean } = { value: { kind: "selecting" }, finishBeforeRerun: false }
   const advance = (reset = false): Effect.Effect<void> =>
     Effect.suspend(() => {
       const current = cell.value
@@ -72,7 +75,10 @@ function makeInputSelection() {
         : { ownerGeneration, admissionID: crypto.randomUUID(), messageID }
     cell.value = { kind: "selected", target }
   }
-  return { cell, advance, select }
+  const selecting = () => cell.value.kind === "selecting"
+  const selected = (messageID: MessageID) => cell.value.kind === "selected" && cell.value.target.messageID === messageID
+  const finishBeforeRerun = () => { cell.finishBeforeRerun = true }
+  return { cell, advance, select, selecting, selected, finishBeforeRerun }
 }
 
 const ownerGeneration = crypto.randomUUID()
@@ -165,8 +171,10 @@ export const make = <A, E = never>(
         Effect.fnUntraced(function* (st) {
           const current = st._tag === "Running" && st.run.id === id
           if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
-            const run = yield* startRun(work, done)
-            return [Effect.void, { _tag: "Running", run } as State<A, E>] as const
+            const next = selection.finishBeforeRerun ? yield* Deferred.make<A, E | Cancelled>() : done
+            const run = yield* startRun(work, next)
+            const settled = selection.finishBeforeRerun ? complete(done, exit) : Effect.void
+            return [settled, { _tag: "Running", run } as State<A, E>] as const
           }
           return [
             Effect.gen(function* () {

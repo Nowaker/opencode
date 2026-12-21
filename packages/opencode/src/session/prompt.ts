@@ -14,6 +14,7 @@ import { Session } from "./session"
 import { Agent } from "../agent/agent"
 import { Provider } from "@/provider/provider"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { routeURLs } from "@/provider/meridian-endpoints"
 import { AutoSwitch } from "./auto-switch"
 import { NextTurn } from "./next-turn"
 import { AutoSwitchAdmission } from "./auto-switch-admission"
@@ -84,6 +85,7 @@ import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Runner } from "@/effect/runner"
+import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -93,6 +95,8 @@ import { Question } from "@/question"
 import { isRecord } from "@/util/record"
 import { errorMessage } from "@/util/error"
 import { Busy } from "@/busy"
+
+export { ParkedChildResubmissionBody, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -501,6 +505,7 @@ export interface Interface {
   readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, MessageHistoryState.Error>
   readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
+  readonly resubmitParkedChild: (input: ParkedChildResubmissionInput) => Effect.Effect<ParkedChildResubmissionResult>
   readonly discard: (
     input: DiscardInput,
   ) => Effect.Effect<DiscardResult, Session.BusyError | SessionPause.ChangedError | MessageHistoryState.Error>
@@ -1845,7 +1850,37 @@ const layer = Layer.effect(
     const releasing = new Map<SessionID, SessionPause.Held[]>()
     const releasedInput = new Map<SessionID, MessageID>()
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
-    const waiting = new Map<SessionID, Deferred.Deferred<void>>()
+    const waiting = new Map<SessionID, {
+      readonly id: string
+      readonly signal: Deferred.Deferred<void>
+      readonly current: (pause: SessionPause.Info) => boolean
+    }>()
+
+    const resubmitParkedChild: Interface["resubmitParkedChild"] = Effect.fn("SessionPrompt.resubmitParkedChild")(
+      function* (input) {
+        const waiter = waiting.get(input.sessionID)
+        const supportedAgent = Effect.gen(function* () {
+          const agent = yield* agents.get(input.selection.agent)
+          if (!agent || agent.hidden) return undefined
+          const selected = input.selection.model
+          const model = Option.getOrUndefined(yield* provider.getModel(selected.providerID, selected.modelID).pipe(Effect.option))
+          const route = model && MeridianRouting.routeProvider(model.providerID)
+          if (!model || !route || !MeridianRouting.supports({ provider: route, model, variant: selected.variant ?? null })) return undefined
+          const item = yield* provider.getProvider(model.providerID)
+          const endpoints = routeURLs(yield* MeridianRouting.resolvedTrust(), route, { model, configuredBase: item.options.baseURL })
+          if (item.options.fetch == null && endpoints?.inference && endpoints.availability &&
+              (model.providerID !== "anthropic-restricted" || endpoints.restricted === true)) return agent
+        })
+        return yield* ParkedChildResubmission.admit(input, { sessions, pauses, supportedAgent, waiter: waiter && {
+          id: waiter.id,
+          current: waiter.current,
+          wake: Deferred.succeed(waiter.signal, undefined).pipe(Effect.asVoid),
+        } }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.orDie,
+        )
+      },
+    )
 
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -2041,6 +2076,12 @@ const layer = Layer.effect(
     const hasPauseExpectation = (input: SessionPause.Expected) =>
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
+    const claimedRetry = (session: Session.Info, current: SessionPause.Info | undefined) => {
+      const retry = current?.error?.retryMessageID
+      return retry !== undefined && ParkedChildResubmission.receipts(session)?.some((entry) =>
+        entry.messageID === retry && entry.state !== "settled") === true
+    }
+
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
       input: UnpauseInput,
@@ -2055,8 +2096,9 @@ const layer = Layer.effect(
     ) {
       return yield* pauses.mutate(input, (current) =>
         Effect.gen(function* () {
-          yield* sessions.requireExecutionHome(input.sessionID)
+          const session = yield* sessions.requireExecutionHome(input.sessionID)
           if (!current) return undefined
+          if (claimedRetry(session, current)) return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           const selection = input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
@@ -2149,7 +2191,7 @@ const layer = Layer.effect(
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
-        const signal = waiting.get(sessionID)
+        const signal = waiting.get(sessionID)?.signal
         if (signal) yield* Deferred.succeed(signal, undefined)
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
       }
@@ -2313,7 +2355,7 @@ const layer = Layer.effect(
           const session = yield* sessions.requireExecutionHome(sessionID)
           const run = runs.get(sessionID)
           const handoff = resume && run && !run.drained ? run : undefined
-          if (!current || session.time.archived !== undefined || JSON.stringify(current) !== JSON.stringify(observed) ||
+          if (!current || claimedRetry(session, current) || session.time.archived !== undefined || JSON.stringify(current) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
             (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))))
             return yield* new SessionPause.ChangedError({ sessionID })
@@ -2447,10 +2489,23 @@ const layer = Layer.effect(
       refusal: SessionPause.Refusal
       route: Route
       preserveAttempt?: boolean
+      firstStepWithoutEffects?: boolean
       blockedReason?: AutoSwitchTranscript.BlockReason
     }) {
       const sessionID = input.session.id
       yield* processor.settle(sessionID)
+      // Inspect the unprojected transcript before deleting the refused row. An earlier assistant for this input
+      // can survive a loop restart, and unresolved tools can be outside the current model's projected history.
+      const conflicts = input.firstStepWithoutEffects && !input.preserveAttempt
+        ? yield* sessions.findMessage(sessionID, ({ info, parts }) =>
+            (info.role === "assistant" && info.id !== input.messageID && info.parentID === input.parentID) ||
+            parts.some((part) => part.type === "tool" && (part.state.status === "pending" || part.state.status === "running")),
+          ).pipe(Effect.option)
+        : undefined
+      const resubmissionEvidence: SessionPause.Refusal["resubmissionEvidence"] =
+        conflicts && Option.isSome(conflicts) && Option.isNone(conflicts.value)
+          ? { kind: "first-step-no-effects", refusedAssistantID: input.messageID, retryUserID: input.parentID }
+          : undefined
       if (!input.preserveAttempt) yield* sessions.removeMessage({ sessionID, messageID: input.messageID })
       yield* Effect.logWarning("step parked: no routable account", {
         "session.id": sessionID,
@@ -2467,10 +2522,11 @@ const layer = Layer.effect(
           ...input.refusal,
           model: { providerID: input.route.providerID, modelID: input.route.modelID },
           retryMessageID: input.parentID,
+          ...(resubmissionEvidence && { resubmissionEvidence }),
         },
         input.preserveAttempt,
       )
-      if (input.session.parentID) yield* waitForUnpause(sessionID, result.pause)
+      if (input.session.parentID) return yield* waitForUnpause(sessionID, result.pause)
     })
 
     /*
@@ -2538,27 +2594,44 @@ const layer = Layer.effect(
       yield* input?.advance(true) ?? Effect.void
       if (!(yield* stopForPause(sessionID, pause))) return
       const signal = yield* Deferred.make<void>()
-      waiting.set(sessionID, signal)
-      yield* claimWaiter(sessionID, pause)
+      const run = runs.get(sessionID)
+      const localOwner = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+      const registered = {
+        id: crypto.randomUUID(),
+        signal,
+        current: (current: SessionPause.Info) => input?.selecting() === true && run !== undefined && !run.drained &&
+          runs.get(sessionID) === run && waiting.get(sessionID) === registered &&
+          current.at === pause.at && current.state === "paused" && current.stoppedAt !== undefined &&
+          JSON.stringify(current.source) === JSON.stringify(pause.source) &&
+          current.error?.resubmissionEvidence?.retryUserID === pause.error?.resubmissionEvidence?.retryUserID &&
+          current.error?.resubmissionEvidence?.refusedAssistantID === pause.error?.resubmissionEvidence?.refusedAssistantID &&
+          current.waiter?.owner === localOwner.owner && current.waiter.pid === localOwner.pid && current.waiter.host === localOwner.host &&
+          !OwnerQuiescence.status().sealed,
+      }
+      waiting.set(sessionID, registered)
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
       const cleared = Effect.gen(function* () {
         while (yield* pauses.get(sessionID)) yield* Effect.sleep("2 seconds")
       })
       // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
-      yield* OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared)).pipe(
+      return yield* claimWaiter(sessionID, pause, localOwner).pipe(
+        Effect.andThen(OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared))),
+        Effect.andThen(Effect.gen(function* () {
+          const session = yield* sessions.requireExecutionHome(sessionID)
+          return ParkedChildResubmission.receipts(session)?.find((receipt) => receipt.waiterID === registered.id && receipt.state === "pending")
+        })),
         Busy.track("pause.wait", { session: sessionID }),
         Effect.ensuring(
           Effect.sync(() => {
-            if (waiting.get(sessionID) === signal) waiting.delete(sessionID)
+            if (waiting.get(sessionID) === registered) waiting.delete(sessionID)
           }),
         ),
       )
     })
 
     // Names this engine in the pause as the one whose loop waits in it.
-    const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
-      const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+    const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, waiter: NonNullable<SessionPause.Info["waiter"]>) {
       yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
           current && current.waiter?.owner !== waiter.owner
@@ -2884,8 +2957,12 @@ const layer = Layer.effect(
         const input = yield* Runner.CurrentInput
         let structured: unknown
         let step = 0
+        let ranDeferredTools = false
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
+        let childHandoff: ParkedChildResubmission.Receipt | undefined
+        let handoffSent = false
+        let handoffResult: SessionV1.WithParts | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -2901,7 +2978,8 @@ const layer = Layer.effect(
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
           Busy.focus(turnSpan, stepSpan)
           yield* input?.advance() ?? Effect.void
-          const chosen = chosenProfile(yield* sessions.requireExecutionHome(sessionID))
+          const currentSession = yield* sessions.requireExecutionHome(sessionID)
+          const chosen = chosenProfile(currentSession)
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -2915,7 +2993,14 @@ const layer = Layer.effect(
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const unwithdrawn = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const history = MessageV2.withoutSettledCompactions(unwithdrawn)
-          const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
+          const handoff = childHandoff
+          const handoffTarget = handoff && history.find(({ info }) => info.id === handoff.messageID)?.info
+          if (handoff && (handoffTarget?.role !== "user" || !handoffTarget.resubmittedFrom))
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff lost its exact input" }))
+          const journal = ParkedChildResubmission.receipts(currentSession)
+          if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
+          const msgs = projectTurnHistory(history, holding, handoff?.messageID ?? released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
@@ -2927,8 +3012,16 @@ const layer = Layer.effect(
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
+          if ((handoff && handoff.messageID !== lastUser.id) || (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished))
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
 
           if (turn.finished) {
+            if (handoff && lastAssistantMsg) {
+              yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: handoff, to: "settled",
+                current: () => runs.get(sessionID) === run }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+              handoffResult = lastAssistantMsg
+              break
+            }
             if (released) releasedInput.delete(sessionID)
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
@@ -2951,7 +3044,7 @@ const layer = Layer.effect(
               yield* Effect.logInfo("loop paused at step boundary", { "session.id": sessionID })
               break
             }
-            yield* waitForUnpause(sessionID, paused)
+            childHandoff = (yield* waitForUnpause(sessionID, paused)) ?? childHandoff
             continue
           }
 
@@ -2992,6 +3085,7 @@ const layer = Layer.effect(
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
+            ranDeferredTools = true
             if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
             if (outcome === "stop") break
@@ -3010,10 +3104,10 @@ const layer = Layer.effect(
 
           const preferredRoute = {
             ...lastUser.model,
-            agent: yield* effectivePrimaryAgent(lastUser),
+            agent: handoff ? lastUser.agent : yield* effectivePrimaryAgent(lastUser),
             variant: lastUser.model.variant ?? null,
           }
-          const inspectSwitch = () => AutoSwitch.inspect(sessions, sessionID, lastUser.promptOptions)
+          const inspectSwitch = () => handoff ? Effect.succeed(undefined) : AutoSwitch.inspect(sessions, sessionID, lastUser.promptOptions)
           let switchState = yield* inspectSwitch()
           let episode = switchState?.episode
           const plannedAlternate = !!switchState?.policy?.enabled && AutoSwitch.same(switchState.source, preferredRoute) &&
@@ -3114,6 +3208,7 @@ const layer = Layer.effect(
           }
           const model = resolved.value
           const task = tasks.pop()
+          if (handoff && task) return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff encountered queued tool work" }))
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
@@ -3245,7 +3340,7 @@ const layer = Layer.effect(
             })
           }
 
-          if (lastFinished && lastFinished.summary !== true && overflowDecision) {
+          if (!handoff && lastFinished && lastFinished.summary !== true && overflowDecision) {
             yield* compactionDebug({
               event: "compaction_create_auto",
               sessionID,
@@ -3286,7 +3381,10 @@ const layer = Layer.effect(
           }
           const switchingAgent = effectiveRoute.agent !== preferredRoute.agent
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
-          const stepMessages = msgs
+          const stepMessages = msgs.some(({ info }) => info.role === "user" && info.resubmittedFrom) ?
+            yield* ParkedChildResubmission.modelHistory({ sessionID, messages: msgs, handoff }).pipe(
+              Effect.provideService(Database.Service, database), Effect.orDie,
+            ) : msgs
 
           const runAttempt = Effect.fnUntraced(function* (input: {
             readonly model: Provider.Model
@@ -3412,7 +3510,7 @@ const layer = Layer.effect(
                 })
               }
 
-              if (step === 1 && !input.replacement)
+              if (step === 1 && !input.replacement && !handoff)
                 yield* summary
                   .summarize({ sessionID, messageID: lastUser.id })
                   .pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
@@ -3497,7 +3595,7 @@ const layer = Layer.effect(
                 beforeDispatch: input.beforeDispatch,
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
-                retries: input.replacement || input.preferredReturn ? 0 : undefined,
+                retries: input.replacement || input.preferredReturn || (handoff && !handoffSent) ? 0 : undefined,
                 validateRequest: input.projectHistory
                   ? (request) =>
                       Effect.gen(function* () {
@@ -3597,7 +3695,14 @@ const layer = Layer.effect(
             route: effectiveRoute,
             projectHistory: !!episode && AutoSwitch.same(episode.source, preferredRoute),
             preferredReturn: !!returning,
-            beforeDispatch: returning ? () => Effect.gen(function* () {
+            beforeDispatch: handoff && !handoffSent ? () => ParkedChildResubmission.transition({
+              sessions, sessionID, receipt: handoff, to: "claimed",
+              current: () => runs.get(sessionID) === run && childHandoff === handoff && !handoffSent && input?.selected(handoff.messageID) === true,
+            }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.tap((claimed) => Effect.sync(() => { if (claimed) handoffSent = true })),
+              Effect.catch(() => Effect.succeed(false)),
+            ) : returning ? () => Effect.gen(function* () {
               if (!(yield* latestInputIsCurrent())) return false
               const fresh = yield* inspectSwitch()
               if (!fresh?.policy?.enabled || !AutoSwitch.returnEnabled(fresh) ||
@@ -3648,6 +3753,10 @@ const layer = Layer.effect(
             sticky = undefined
           }
           if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky, lastUser.promptOptions)
+          if (handoff && outcome === "blocked") {
+            yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff could not dispatch the selected route" }))
+          }
           if (outcome === "blocked") {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "route-ineligible")
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
@@ -3668,9 +3777,19 @@ const layer = Layer.effect(
             }
             break
           }
-          if (outcome === "break") break
+          if (outcome === "break") {
+            if (handoff) {
+              if (handle.message.time.completed) yield* ParkedChildResubmission.transition({
+                sessions, sessionID, receipt: handoff, to: "settled", current: () => runs.get(sessionID) === run,
+              }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+              handoffResult = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
+                Effect.provideService(Database.Service, database), Effect.orDie,
+              )
+            }
+            break
+          }
           if (outcome === "park" && handle.refusal) {
-            const newer = yield* promptOnAnotherRoute(sessionID, lastUser)
+            const newer = handoff ? undefined : yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {
               yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
               // The refused turn ends here; holding prompts for its end would hide the one to answer.
@@ -3839,7 +3958,7 @@ const layer = Layer.effect(
                       lastUser.promptOptions,
                     )
                     if (attempt.handle.refusal) {
-                      yield* park({
+                      childHandoff = yield* park({
                         session,
                         messageID: attempt.handle.message.id,
                         parentID: attempt.handle.message.parentID,
@@ -3847,6 +3966,10 @@ const layer = Layer.effect(
                         route: { providerID: target.value.providerID, modelID: target.value.id },
                         preserveAttempt: attempt.handle.hasEffects,
                       })
+                      if (childHandoff) {
+                        handoffSent = false
+                        step = 0
+                      }
                       if (session.parentID) nextInput = lastUser.id
                     }
                     if (attempt.outcome === "break") break turnLoop
@@ -3877,15 +4000,22 @@ const layer = Layer.effect(
                 sessionID, step, gate, reason: blockedReason, fencePredicate, projectionReason: alternateProjectionReason,
               })
             }
-            yield* park({
+            childHandoff = yield* park({
               session,
               messageID: handle.message.id,
               parentID: handle.message.parentID,
               refusal: handle.refusal,
               route: { providerID: model.providerID, modelID: model.id },
               preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
+              firstStepWithoutEffects:
+                step === 1 && !ranDeferredTools && !sourceRequestChanged &&
+                handle.message.parentID === lastUser.id && !!handle.routeRefusal,
               blockedReason: alternateProjectionReason,
             })
+            if (childHandoff) {
+              handoffSent = false
+              step = 0
+            }
             if (session.parentID) nextInput = lastUser.id
           }
           continue
@@ -3901,7 +4031,8 @@ const layer = Layer.effect(
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         yield* processor.settle(sessionID)
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
-    const result = yield* lastAssistant(sessionID)
+        if (handoffResult) input?.finishBeforeRerun()
+        const result = handoffResult ?? (yield* lastAssistant(sessionID))
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
           const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
             Effect.provideService(Database.Service, database),
@@ -4321,6 +4452,7 @@ const layer = Layer.effect(
       sendNow: (sessionID) => withWritableHistory(sessionID, sendNow(sessionID)),
       pause: (input) => withWritableHistory(input.sessionID, pause(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
+      resubmitParkedChild,
       discard: (input) => withWritableHistory(input.sessionID, discard(input)),
     })
   }),

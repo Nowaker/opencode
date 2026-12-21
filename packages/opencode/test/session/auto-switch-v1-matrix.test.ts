@@ -562,7 +562,8 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
     const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true })
     ctx.fixture.enqueue("openai", refusal)
 
-    yield* ctx.submit(submission(ctx.sessionID, source, "Use only approved effort."))
+    const input = submission(ctx.sessionID, source, "Use only approved effort.")
+    yield* ctx.submit(input)
 
     expectPosts(ctx.fixture, ["/v1/responses"])
     expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
@@ -570,7 +571,37 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
     const pause = yield* pauses.get(ctx.sessionID)
     expect(pause?.error).toMatchObject({ code: "no_routable_account", model: {
       providerID: source.providerID, modelID: source.modelID,
+    }, retryMessageID: input.messageID, resubmissionEvidence: {
+      kind: "first-step-no-effects",
+      refusedAssistantID: expect.stringMatching(/^msg_/),
+      retryUserID: input.messageID,
     } })
+    const mismatched = SessionPause.read({ pause: {
+      ...pause,
+      error: {
+        ...pause?.error,
+        resubmissionEvidence: { ...pause?.error?.resubmissionEvidence, retryUserID: MessageID.ascending() },
+      },
+    } })
+    expect(mismatched?.error?.retryMessageID).toBe(input.messageID)
+    expect(mismatched?.error?.resubmissionEvidence).toBeUndefined()
+  }),
+)
+
+it.instance("does not attest a parked continuation after a tool step", () =>
+  Effect.gen(function* () {
+    const source = { ...gpt, modelID: ModelV2.ID.make("gpt-6-luna"), variant: "low" }
+    const target = { ...claude, modelID: ModelV2.ID.make("claude-haiku-5-5"), variant: "low" }
+    const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true })
+    ctx.fixture.enqueue("openai", { tool: gptTool }, refusal)
+
+    yield* ctx.submit(submission(ctx.sessionID, source, "Write the fixture todo and report its result."))
+
+    expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
+    const pauses = yield* SessionPause.Service
+    const pause = yield* pauses.get(ctx.sessionID)
+    expect(pause?.error?.code).toBe("no_routable_account")
+    expect(pause?.error?.resubmissionEvidence).toBeUndefined()
   }),
 )
 
@@ -603,6 +634,7 @@ for (const cause of ["unsupported-output", "context-budget", "missing response m
         expect(source?.headers["x-request-id"]).toBe(pause?.error?.request_id)
       }
       if (cause === "missing response marker" || pinnedProfile) {
+        expect(pause?.error?.resubmissionEvidence).toBeUndefined()
         expect(ctx.fixture.captured.filter((request) => request.wire === "availability")).toEqual([])
         expect(pause?.reason).not.toContain("Claude")
         return

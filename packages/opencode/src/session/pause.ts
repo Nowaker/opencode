@@ -60,7 +60,18 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const pause = Option.getOrUndefined(decode(value))
   if (!pause?.error || !isRecord(value.error)) return pause
   const retryMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.retryMessageID))
-  return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
+  if (!retryMessageID) return pause
+  const evidence = Option.getOrUndefined(decodeResubmissionEvidence(value.error.resubmissionEvidence))
+  return {
+    ...pause,
+    error: {
+      ...pause.error,
+      retryMessageID,
+      ...(evidence && evidence.retryUserID === retryMessageID && evidence.refusedAssistantID !== retryMessageID && {
+        resubmissionEvidence: evidence,
+      }),
+    },
+  }
 }
 
 /** A tool part the model asked for while its session was paused; it was never started. */
@@ -88,8 +99,17 @@ export function deferredOf(metadata: Record<string, unknown>) {
 }
 
 export const Refusal = SessionPauseEvent.Refusal
+const resubmissionEvidence = Schema.Struct({
+  kind: Schema.Literal("first-step-no-effects"),
+  refusedAssistantID: MessageID,
+  retryUserID: MessageID,
+})
+const decodeResubmissionEvidence = Schema.decodeUnknownOption(resubmissionEvidence)
 // Engine-only binding to the exact user input after a refused assistant row is dropped.
-export type Refusal = SessionPauseEvent.Refusal & { readonly retryMessageID?: MessageID }
+export type Refusal = SessionPauseEvent.Refusal & {
+  readonly retryMessageID?: MessageID
+  readonly resubmissionEvidence?: typeof resubmissionEvidence.Type
+}
 
 export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "

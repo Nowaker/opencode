@@ -11,6 +11,7 @@ export type Reply = string | boolean | {
   readonly available?: boolean
   readonly routableAllotment?: number
   readonly observedAt?: number
+  readonly wait?: Promise<void>
 }
 export type Captured = {
   readonly wire: Wire
@@ -163,6 +164,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
         const queued = queues[wire].shift()
         if (queued === undefined) return Response.json({ error: `No ${wire} fixture reply queued` }, { status: 409 })
         const reply = normalize(queued)
+        if (reply.wait) await reply.wait
         id++
         if (wire === "anthropic" && reply.claudeFailure === "retryable") {
           return Response.json({ type: "error", error: { type: "api_error", message: "Inference outcome unknown" } }, { status: 500 })
