@@ -62,6 +62,9 @@ export namespace PluginLoader {
     retry: boolean
   }
 
+  type Progress = (stage: "Resolve" | "Import", candidate: number, retry: boolean) =>
+    ((outcome: "ok" | "error") => void) | undefined
+
   function errorMessage(error: unknown) {
     if (!error || typeof error !== "object") return ""
     const message = "message" in error && typeof error.message === "string" ? error.message : ""
@@ -152,7 +155,8 @@ export namespace PluginLoader {
     retry: boolean,
     finish: ((load: Loaded, origin: ConfigPlugin.Origin, retry: boolean) => Promise<R | undefined>) | undefined,
     missing: ((value: Missing, origin: ConfigPlugin.Origin, retry: boolean) => Promise<R | undefined>) | undefined,
-    report: Report | undefined,
+    input: Input<R>,
+    number: number,
   ): Promise<AttemptResult<R>> {
     const plan = candidate.plan
     const filePlugin = pluginSource(plan.spec) === "file"
@@ -160,9 +164,16 @@ export namespace PluginLoader {
     // Deprecated plugin packages are silently ignored because they are now built in.
     if (plan.deprecated) return { retry: false }
 
+    const { report, progress } = input
     report?.start?.(candidate, retry)
 
-    const resolved = await resolve(plan, kind)
+    const resolveEnd = progress?.("Resolve", number, retry)
+    let resolved: Awaited<ReturnType<typeof resolve>> | undefined
+    try {
+      resolved = await resolve(plan, kind)
+    } finally {
+      resolveEnd?.(resolved?.ok ? "ok" : "error")
+    }
     if (!resolved.ok) {
       if (resolved.stage === "missing") {
         // Missing entrypoints are handled separately so callers can still inspect package metadata,
@@ -178,7 +189,13 @@ export namespace PluginLoader {
       return { retry: filePlugin && isRetryableResolveError(resolved.stage, resolved.error) }
     }
 
-    const loaded = await load(resolved.value)
+    const importEnd = progress?.("Import", number, retry)
+    let loaded: Awaited<ReturnType<typeof load>> | undefined
+    try {
+      loaded = await load(resolved.value)
+    } finally {
+      importEnd?.(loaded?.ok ? "ok" : "error")
+    }
     if (!loaded.ok) {
       report?.error?.(candidate, retry, "load", loaded.error, resolved.value)
       return { retry: false }
@@ -198,6 +215,7 @@ export namespace PluginLoader {
     finish?: (load: Loaded, origin: ConfigPlugin.Origin, retry: boolean) => Promise<R | undefined>
     missing?: (value: Missing, origin: ConfigPlugin.Origin, retry: boolean) => Promise<R | undefined>
     report?: Report
+    progress?: Progress
   }
 
   // Resolve and load all configured plugins in parallel.
@@ -209,7 +227,7 @@ export namespace PluginLoader {
     const candidates = input.items.map((origin) => ({ origin, plan: plan(origin.spec) }))
     const list: Array<Promise<AttemptResult<R>>> = []
     for (const candidate of candidates) {
-      list.push(attempt(candidate, input.kind, false, input.finish, input.missing, input.report))
+      list.push(attempt(candidate, input.kind, false, input.finish, input.missing, input, list.length + 1))
     }
     const out = await Promise.all(list)
     if (input.wait) {
@@ -225,7 +243,7 @@ export namespace PluginLoader {
         if (!candidate || pluginSource(candidate.plan.spec) !== "file") continue
         deps ??= input.wait()
         await deps
-        out[i] = await attempt(candidate, input.kind, true, input.finish, input.missing, input.report)
+        out[i] = await attempt(candidate, input.kind, true, input.finish, input.missing, input, i + 1)
       }
     }
 

@@ -27,6 +27,7 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { ShellHandoff } from "@/tool/shell/handoff"
 import { InstanceStore } from "@/project/instance-store"
 import { WorkerApprovedAction } from "@/owner/approved-action-worker"
+import { StartupProgress } from "@/project/startup-progress"
 
 Heap.start()
 
@@ -218,4 +219,6 @@ export const rpc = {
   },
 }
 
+if (process.env.OPENCODE_STARTUP_PROGRESS === "1")
+  StartupProgress.configure(FSUtil.resolve(process.cwd()), (event) => Rpc.emit("startup.progress", event))
 Rpc.listen(rpc)

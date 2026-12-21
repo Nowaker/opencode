@@ -46,6 +46,7 @@ import { fileURLToPath } from "node:url"
 import { Filesystem } from "@/util/filesystem"
 import { isRecord } from "@/util/record"
 import { Busy } from "@/busy"
+import { StartupProgress } from "@/project/startup-progress"
 
 type State = {
   hooks: Hooks[]
@@ -208,6 +209,8 @@ const layer = Layer.effect(
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("Plugin.state")(function* (ctx) {
+        const trace = yield* StartupProgress.Current
+        const progress = trace?.directory === ctx.directory ? trace : undefined
         const hooks: Hooks[] = []
         let initialized = false
         let trustworthyLoad = true
@@ -326,11 +329,13 @@ const layer = Layer.effect(
           return result
         }
 
+        let builtInNumber = 0
         for (const plugin of flags.disableDefaultPlugins ? [] : internalPlugins(flags)) {
           const init = yield* Effect.tryPromise({
             try: () => OwnerQuiescence.runPromise(() => plugin(input)),
             catch: errorMessage,
           }).pipe(
+            StartupProgress.track(progress, `Initialize built-in plugin ${++builtInNumber}`),
             Effect.tapError((error) => Effect.logError("failed to load internal plugin", { name: plugin.name, error })),
             Effect.option,
           )
@@ -343,12 +348,16 @@ const layer = Layer.effect(
         const plugins = flags.pure ? [] : (cfg.plugin_origins ?? [])
         if (flags.pure && cfg.plugin_origins?.length) {
         }
-        if (plugins.length) yield* config.waitForDependencies()
+        if (plugins.length)
+          yield* config.waitForDependencies().pipe(StartupProgress.track(progress, "Wait for plugin dependencies"))
 
         const loaded = yield* OwnerQuiescence.promise(() =>
           PluginLoader.loadExternal({
             items: plugins,
             kind: "server",
+            progress:
+              progress &&
+              ((stage, number, retry) => progress.start(`${stage} external plugin ${number}${retry ? " (retry)" : ""}`)),
             report: {
               start(candidate) {},
               missing(candidate, _retry, message) {},
@@ -378,7 +387,8 @@ const layer = Layer.effect(
               },
             },
           }),
-        )
+        ).pipe(StartupProgress.track(plugins.length ? progress : undefined, "Load external plugins"))
+        let applyNumber = 0
         for (const load of loaded) {
           if (!load) continue
 
@@ -392,6 +402,7 @@ const layer = Layer.effect(
               return message
             },
           }).pipe(
+            StartupProgress.track(progress, `Apply external plugin ${++applyNumber}`),
             Effect.tapError((error) => Effect.logError("failed to load plugin", { path: load.spec, error })),
             Effect.catch(() => {
               // TODO: make proper events for this
@@ -406,9 +417,29 @@ const layer = Layer.effect(
         }
 
         // Notify plugins of current config
+        let configNumber = 0
         for (const hook of hooks) {
+          const number = ++configNumber
           yield* Effect.tryPromise({
-            try: () => OwnerQuiescence.runPromise(() => Promise.resolve((hook as any).config?.(cfg))),
+            try: () =>
+              OwnerQuiescence.runPromise(() => {
+                const callback = hook.config
+                if (callback == null) return Promise.resolve()
+                const end = progress?.start(`Configure plugin ${number}`)
+                if (!end) return Promise.resolve(Reflect.apply(callback, hook, [cfg]))
+                try {
+                  return Promise.resolve(Reflect.apply(callback, hook, [cfg])).then(
+                    () => end("ok"),
+                    (error: unknown) => {
+                      end("error")
+                      throw error
+                    },
+                  )
+                } catch (error) {
+                  end("error")
+                  throw error
+                }
+              }),
             catch: errorMessage,
           }).pipe(
             Effect.tapError((error) => Effect.logError("plugin config hook failed", { error })),

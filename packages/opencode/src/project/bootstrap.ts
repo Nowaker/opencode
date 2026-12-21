@@ -9,6 +9,7 @@ import { InstanceState } from "@/effect/instance-state"
 import { Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { Service } from "./bootstrap-service"
+import { StartupProgress } from "./startup-progress"
 
 export { Service } from "./bootstrap-service"
 export type { Interface } from "./bootstrap-service"
@@ -30,10 +31,16 @@ const layer = Layer.effect(
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
       yield* Effect.logInfo("bootstrapping", { directory: ctx.directory })
-      // everything depends on config so eager load it for nice traces
-      yield* config.get()
-      // Plugin can mutate config so it has to be initialized before anything else.
-      yield* plugin.init()
+      const trace = StartupProgress.forDirectory(ctx.directory)
+      const initialize = Effect.gen(function* () {
+        // everything depends on config so eager load it for nice traces
+        yield* config.get().pipe(StartupProgress.track(trace, "Read configuration"))
+        // Plugin can mutate config so it has to be initialized before anything else.
+        yield* plugin.init().pipe(StartupProgress.track(trace, "Initialize plugins"))
+      })
+      yield* (trace
+        ? initialize.pipe(Effect.provideService(StartupProgress.Current, trace), Effect.ensuring(Effect.sync(trace.close)))
+        : initialize)
       // Each service self-manages its own slow work via Effect.forkScoped against
       // its per-instance state scope. We just await materialization here.
       yield* Effect.forEach(

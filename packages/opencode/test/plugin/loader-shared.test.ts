@@ -1149,6 +1149,8 @@ export default {
         Effect.gen(function* () {
           let wait = 0
           const calls: Array<[string, boolean]> = []
+          const starts: Array<[string, number, boolean]> = []
+          const ends: Array<[string, number, boolean, string]> = []
 
           const loaded = yield* Effect.promise(() =>
             PluginLoader.loadExternal({
@@ -1158,8 +1160,20 @@ export default {
                 source: tmp.path,
               })),
               kind: "tui",
+              progress(stage, candidate, retry) {
+                starts.push([stage, candidate, retry])
+                return (outcome) => ends.push([stage, candidate, retry, outcome])
+              },
               wait: async () => {
                 wait += 1
+                expect(starts).toEqual([
+                  ["Resolve", 1, false],
+                  ["Resolve", 2, false],
+                ])
+                expect(ends.toSorted((a, b) => a[1] - b[1])).toEqual([
+                  ["Resolve", 1, false, "error"],
+                  ["Resolve", 2, false, "error"],
+                ])
                 await Bun.write(path.join(tmp.extra.a, "index.ts"), "export default {}\n")
                 await Bun.write(path.join(tmp.extra.b, "index.ts"), "export default {}\n")
               },
@@ -1179,6 +1193,12 @@ export default {
             [tmp.extra.bSpec, true],
           ])
           expect(loaded.map((item) => item.spec)).toEqual([tmp.extra.aSpec, tmp.extra.bSpec])
+          expect(ends.slice(2)).toEqual([
+            ["Resolve", 1, true, "ok"],
+            ["Import", 1, true, "ok"],
+            ["Resolve", 2, true, "ok"],
+            ["Import", 2, true, "ok"],
+          ])
         }),
     ),
   )
