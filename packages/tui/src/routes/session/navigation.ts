@@ -33,6 +33,7 @@ export function navigationTargets(
       if (final) targets.add(final)
       final = undefined
       if (
+        message.resubmittedFrom ||
         parts(message.id).some((part) => part.type === "text" && !part.synthetic && !part.ignored && part.text.trim())
       )
         targets.add(message.id)

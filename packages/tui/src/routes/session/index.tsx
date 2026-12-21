@@ -35,6 +35,7 @@ import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
 import {
   BoxRenderable,
+  CliRenderEvents,
   ScrollBoxRenderable,
   addDefaultParsers,
   TextAttributes,
@@ -79,6 +80,7 @@ import { mergeFailedPrompt } from "../../prompt/merge"
 import type { PromptInfo } from "../../component/prompt/history"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { DialogTimeline } from "./dialog-timeline"
+import { ResubmittedMessage } from "./resubmitted-message"
 import { DialogForkFromTimeline } from "./dialog-fork-from-timeline"
 import { useBackgroundFork } from "./fork-background"
 import { takeDraft } from "../../component/prompt/draft-stash"
@@ -872,8 +874,63 @@ export function Session(props: {
     })
   }
 
+  function moveToMessage(messageID: string, view: ScrollBoxRenderable | undefined = scroll) {
+    const target = view?.getChildren().find((child) => child.visible && child.id === messageID)
+    if (!target || !view) return false
+    scrollReturn = undefined
+    view.scrollBy(target.y - view.y - 1)
+    return true
+  }
+
+  let bottomSnap: ReturnType<typeof setTimeout> | undefined
+  let originalJump: AbortController | undefined
+  createEffect(on(() => route.sessionID, () => originalJump?.abort(), { defer: true }))
+  onCleanup(() => {
+    clearTimeout(bottomSnap)
+    originalJump?.abort()
+  })
+
+  async function jumpToOriginal(messageID: string) {
+    if (originalJump && !originalJump.signal.aborted) return
+    clearTimeout(bottomSnap)
+    if (find.olderView() ? olderScroll && moveToMessage(messageID, olderScroll) : moveToMessage(messageID)) return
+
+    const sessionID = route.sessionID
+    const attempt = new AbortController()
+    const signal = AbortSignal.any([attempt.signal, AbortSignal.timeout(30_000)])
+    const current = () => !attempt.signal.aborted && route.sessionID === sessionID && !scroll.isDestroyed
+    const known = () => messages().some((message) => message.id === messageID)
+    const showError = (message: string) => {
+      if (current()) toast.show({ message, variant: "warning" })
+    }
+    originalJump = attempt
+    try {
+      while (current() && !known() && hidden()) {
+        if (hidden()?.loading) return showError("History is already loading. Try again when it finishes.")
+        const before = messages().length
+        await sync.session.load(sessionID, "below", undefined, signal)
+        if (!known() && hidden() && messages().length === before)
+          return showError("Could not load older history. Try again.")
+      }
+      if (!current()) return
+      if (!known()) return showError("The original message is no longer available in this session.")
+
+      if (find.olderView()) find.focus.close()
+      // The page is in sync now, but its rows and the scroll anchor settle on the next frame.
+      renderer.once(CliRenderEvents.FRAME, () => {
+        if (current() && !moveToMessage(messageID)) showError("The original message is not visible in this transcript.")
+      })
+      renderer.requestRender()
+    } catch (error) {
+      showError(`Could not load the original message: ${errorMessage(error)}`)
+    } finally {
+      if (originalJump === attempt) originalJump = undefined
+    }
+  }
+
   function toBottom() {
-    setTimeout(() => {
+    clearTimeout(bottomSnap)
+    bottomSnap = setTimeout(() => {
       if (!scroll || scroll.isDestroyed) return
       scroll.scrollTo(scroll.scrollHeight)
     }, 50)
@@ -941,12 +998,8 @@ export function Session(props: {
       run: () => {
         dialog.replace(() => (
           <DialogTimeline
-            onMove={(messageID) => {
-              const child = scroll.getChildren().find((child) => {
-                return child.id === messageID
-              })
-              if (child) scroll.scrollBy(child.y - scroll.y - 1)
-            }}
+            onMove={moveToMessage}
+            onOriginal={jumpToOriginal}
             sessionID={route.sessionID}
             setPrompt={(promptInfo) => prompt?.set(promptInfo)}
           />
@@ -1816,6 +1869,7 @@ export function Session(props: {
         const parts = sync.data.part[message.id] ?? []
         if (message.role === "user") {
           return (
+            Boolean(message.resubmittedFrom) ||
             parts.some(
               (part) =>
                 part.type === "file" ||
@@ -1977,6 +2031,17 @@ export function Session(props: {
       />
     ))
   }
+
+  const linkedFooter = (message: UserMessage, first: boolean) => (
+    <ResubmittedMessage
+      message={message}
+      first={first}
+      format={tuiConfig.datetime_format}
+      machine={footer("machine", "user", message.id) ? messageMachine(message) : undefined}
+      showID={footer("message_id", "user", message.id)}
+      onOriginal={jumpToOriginal}
+    />
+  )
 
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
@@ -2194,6 +2259,11 @@ export function Session(props: {
                           <></>
                         </Match>
                         <Match
+                          when={message.role === "user" && !!message.resubmittedFrom && !submitting().pending.has(message.id) && message}
+                        >
+                          {(linked) => linkedFooter(linked(), index() === 0)}
+                        </Match>
+                        <Match
                           when={
                             message.role === "user" &&
                             !submitting().pending.has(message.id) &&
@@ -2251,9 +2321,11 @@ export function Session(props: {
                 {(view) => (
                   <scrollbox ref={(node) => (olderScroll = node)} flexGrow={1} minHeight={0} stickyScroll={false}>
                     <text fg={theme.textMuted}>Older chat · Esc returns to recent chat</text>
-                    <For each={view().records}>{(record) =>
-                      findReceipt(record.info, record.parts) ? undefined : record.info.role === "assistant"
+                    <For each={view().records}>{(record, index) =>
+                      record.info.role === "assistant"
                         ? <AssistantMessage message={record.info} parts={[...record.parts]} busy={false} last={false} />
+                        : record.info.resubmittedFrom ? linkedFooter(record.info, index() === 0)
+                        : findReceipt(record.info, record.parts) ? undefined
                         : <UserMessage message={record.info} parts={[...record.parts]} index={0} onMouseUp={textClick.onMouseUp} />
                     }</For>
                   </scrollbox>

@@ -7,10 +7,12 @@ import { useTuiConfig } from "../../config"
 import { DialogMessage } from "./dialog-message"
 import { useDialog } from "../../ui/dialog"
 import type { PromptInfo } from "../../component/prompt/history"
+import { resubmissionDetails } from "./resubmitted-message"
 
 export function DialogTimeline(props: {
   sessionID: string
   onMove: (messageID: string) => void
+  onOriginal: (messageID: string) => void
   setPrompt?: (prompt: PromptInfo) => void
 }) {
   const sync = useSync()
@@ -26,6 +28,19 @@ export function DialogTimeline(props: {
     const result = [] as DialogSelectOption<string>[]
     for (const message of messages) {
       if (message.role !== "user") continue
+      const original = message.resubmittedFrom
+      if (original) {
+        result.push({
+          title: ["resubmitted", ...resubmissionDetails(message, tuiConfig.datetime_format)].join(" · "),
+          footer: "Jump to original",
+          value: message.id,
+          onSelect: (dialog) => {
+            dialog.clear()
+            props.onOriginal(original)
+          },
+        })
+        continue
+      }
       const part = (sync.data.part[message.id] ?? []).find(
         (x) => x.type === "text" && !x.synthetic && !x.ignored,
       ) as TextPart
