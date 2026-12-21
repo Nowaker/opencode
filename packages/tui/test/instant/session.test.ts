@@ -59,6 +59,22 @@ describe("instant session", () => {
     expect(screen()).toBe(before)
   })
 
+  test.each([80, 120, 160])("home startup progress at %i columns leaves the footer directory and version whole", (columns) => {
+    const session = InstantSession.create({
+      ...create().init,
+      cwd: "/work/a-long-project-directory-name/nested/deeper",
+      home: "/home/user",
+    })
+    session.setStartupProgress("Initialize plugins (12.3s) · Configure plugin 1 (12.2s) · Load terminal data (4.1s) · +2 more")
+    const footer = session
+      .compute(columns, 30)
+      .grid.map((row) => row.map((cell) => cell.ch).join(""))
+      .find((row) => row.includes("/work/a-long"))
+    expect(footer).toContain("/work/a-long-project-directory-name/nested/deeper ")
+    expect(footer?.trimEnd().endsWith(" 1.0.0")).toBe(true)
+    expect(footer).toContain("Loading…")
+  })
+
   test("every terminal size paints and animates, home and session, idle and queued", () => {
     for (const make of [() => create(), createSession]) {
       for (const queued of [false, true]) {

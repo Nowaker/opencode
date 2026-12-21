@@ -398,12 +398,17 @@ function paintHome(c: Canvas, input: Input) {
   const loading = TuiLayout.StartupLoading
   const notice = TuiLayout.StartupNotice
   const overhead = 2 * loading.paddingX + 1 + notice.gap
-  const label = input.startupProgress
-    ? fitStartupProgress(`${notice.loading} ${input.startupProgress}`, input.width - overhead)
-    : notice.loading
-  const loadingWidth = overhead + width(label)
-  const loadingX = Math.round((input.width - loadingWidth) / 2)
   const loadingY = input.height - 1 - loading.bottom
+  // A progress label is wider than the notice it replaces: keep it between the footer's directory and version.
+  const footerLine = box.footer.lines[loadingY - box.footer.y]
+  const left = footerLine ? H.footerPaddingX + width(lineText(box.footer.label, footerLine)) + H.footerGap : 0
+  const right = footerLine && loadingY === box.footer.y ? box.version.x - H.footerGap : input.width
+  const room = right - left - overhead
+  const progress = input.startupProgress && room >= width(notice.loading) ? input.startupProgress : undefined
+  const label = progress ? fitStartupProgress(`${notice.loading} ${progress}`, room) : notice.loading
+  const loadingWidth = overhead + width(label)
+  const centered = Math.round((input.width - loadingWidth) / 2)
+  const loadingX = progress ? Math.min(Math.max(centered, left), right - loadingWidth) : centered
   c.fill(loadingX, loadingY, loadingWidth, panel)
   c.spin(loadingX + loading.paddingX, loadingY, label, muted, panel ?? background)
   return result
