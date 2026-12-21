@@ -1,9 +1,9 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Effect, Layer, Context, Option, Schema } from "effect"
 import { Database } from "@opencode-ai/core/database/database"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { eq } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
@@ -220,8 +220,21 @@ const layer = Layer.effect(
         ),
       )
       const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
-      for (const msg of remove) {
-        yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
+      const removedIDs = new Set(remove.map(({ info }) => info.id))
+      const removedUsers = remove.flatMap(({ info }) => info.role === "user" ? [info.id] : [])
+      if (removedUsers.length) {
+        const links = database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+          eq(MessageTable.session_id, sessionID),
+          sql`json_extract(${MessageTable.data}, '$.resubmittedFrom') IN (SELECT value FROM json_each(${JSON.stringify(removedUsers)}))`,
+        ))
+        const dependents = yield* database.db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+          eq(MessageTable.session_id, sessionID),
+          sql`(${MessageTable.id} IN (${links}) OR json_extract(${MessageTable.data}, '$.parentID') IN (${links}))`,
+        )).all().pipe(Effect.orDie)
+        for (const { id } of dependents) removedIDs.add(id)
+      }
+      for (const id of removedIDs) {
+        yield* sessions.removeMessage({ sessionID, messageID: id })
       }
       if (session.revert.partID && target) {
         const partID = session.revert.partID

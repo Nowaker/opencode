@@ -91,6 +91,24 @@ const text = Effect.fn("test.text")(function* (sessionID: SessionID, messageID: 
   })
 })
 
+it.instance("applying a source revert removes historical links even when their recorded time predates the source", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const revert = yield* SessionRevert.Service
+    const session = yield* sessions.create({ title: "Linked history" })
+    const keep = yield* userAt(session.id, "msg_aaa", 1)
+    const source = yield* userAt(session.id, "msg_bbb", 3)
+    const link = yield* sessions.createMessage({ ...source, id: MessageID.make("msg_ccc"), time: { created: 2 }, resubmittedFrom: source.id })
+    const reply = yield* assistant(session.id, link.id, session.directory)
+    yield* sessions.updateMessage({ ...reply, time: { created: 2 } })
+
+    yield* revert.revert({ sessionID: session.id, messageID: source.id, files: false })
+    yield* revert.apply({ sessionID: session.id })
+
+    expect((yield* sessions.messages({ sessionID: session.id })).map(({ info }) => info.id)).toEqual([keep.id])
+  }),
+)
+
 const tool = Effect.fn("test.tool")(function* (
   sessionID: SessionID,
   messageID: MessageID,
