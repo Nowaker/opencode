@@ -598,6 +598,7 @@ function pluginApi(runtime: RuntimeState, plugin: PluginEntry, scope: PluginScop
   }
 
   const keymap = createScopedKeymap(api.keymap, scope)
+  const activity = api.activity
 
   let count = 0
 
@@ -649,6 +650,16 @@ function pluginApi(runtime: RuntimeState, plugin: PluginEntry, scope: PluginScop
     /* One composer per TUI, so every plugin addresses the same control: its
        own guards already refuse a request that lost the race to another. */
     prompt: api.prompt,
+    ...(activity
+      ? {
+          activity: {
+            observe(listener) {
+              if (scope.lifecycle.signal.aborted) return () => {}
+              return scope.track(activity.observe(listener))
+            },
+          },
+        }
+      : {}),
     route,
     ui: api.ui,
     tuiConfig: api.tuiConfig,

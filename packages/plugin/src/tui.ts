@@ -749,6 +749,17 @@ export type TuiSessionOptionsApi = {
   register: (source: TuiSessionOptionsSource) => () => void
 }
 
+export type TuiActivityEvent = {
+  readonly kind: "prompt-draft" | "transcript-scroll"
+  readonly sessionID: string | null
+  readonly atMs: number
+}
+
+export type TuiActivityApi = {
+  /** Observe live TUI activity synchronously, without replay. Listeners must only enqueue work and must not perform I/O. */
+  observe: (listener: (event: TuiActivityEvent) => void) => () => void
+}
+
 export type TuiPluginApi = {
   /**
    * Active host-registered composer, independent of slot providers. Always
@@ -758,6 +769,7 @@ export type TuiPluginApi = {
   prompt: TuiComposerApi
   app: TuiApp
   attention: TuiAttention
+  activity?: TuiActivityApi
   /**
    * Legacy `api.command` API kept so v1 plugins can initialize. Remove in v2.
    *

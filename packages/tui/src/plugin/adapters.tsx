@@ -202,6 +202,7 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
   return {
     app: appApi(input.version),
     attention: input.attention,
+    ...(promptRef ? { activity: { observe: promptRef.activity.observe } } : {}),
     prompt: {
       ...prompt,
       ...profile,

@@ -2,7 +2,7 @@ import { createSimpleContext } from "./helper"
 import type { PromptRef } from "../component/prompt"
 import type { PromptHeld } from "../plugin/prompt-control"
 import { createTypingObservers } from "../component/prompt/typing"
-import type { TuiComposerAdmissionGuard, TuiComposerExecutionHomeRefusal, TuiComposerSnapshot } from "@opencode-ai/plugin/tui"
+import type { TuiActivityApi, TuiActivityEvent, TuiComposerAdmissionGuard, TuiComposerExecutionHomeRefusal, TuiComposerSnapshot } from "@opencode-ai/plugin/tui"
 
 export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleContext({
   name: "PromptRef",
@@ -10,6 +10,7 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
     let current: PromptRef | undefined
     let held: (() => PromptHeld | undefined) | undefined
     let guard: TuiComposerAdmissionGuard | undefined
+    const activityObservers = new Set<Parameters<TuiActivityApi["observe"]>[0]>()
     const refusalObservers = new Set<{
       listener: (event: TuiComposerExecutionHomeRefusal) => void
       snapshot: () => TuiComposerSnapshot
@@ -17,6 +18,27 @@ export const { use: usePromptRef, provider: PromptRefProvider } = createSimpleCo
 
     return {
       typing: createTypingObservers(),
+      activity: {
+        get observed() {
+          return activityObservers.size > 0
+        },
+        observe(listener: (event: TuiActivityEvent) => void) {
+          const notify = (event: TuiActivityEvent) => listener(event)
+          activityObservers.add(notify)
+          return () => { activityObservers.delete(notify) }
+        },
+        emit(kind: TuiActivityEvent["kind"], sessionID: string | null) {
+          if (!activityObservers.size) return
+          const atMs = Date.now()
+          for (const notify of [...activityObservers]) {
+            try {
+              notify({ kind, sessionID, atMs })
+            } catch {
+              console.error("TUI activity observer failed")
+            }
+          }
+        },
+      },
       executionHomeRefusals: {
         get observed() {
           return refusalObservers.size > 0
