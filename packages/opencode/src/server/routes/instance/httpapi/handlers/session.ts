@@ -63,6 +63,7 @@ import {
   PromptNotQueuedError,
   SendNowRefusedError,
   ServiceUnavailableError,
+  SessionModelMovedError,
 } from "../errors"
 import * as SessionError from "./session-errors"
 import { makePartHandlers } from "./session-parts"
@@ -280,6 +281,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof UpdatePayload.Type
     }) {
+      const expected = ctx.payload.expected
+      // Checked before the session is read, so a caller can learn this engine guards switches without touching any row.
+      if (expected !== undefined) yield* expectedOnlyWithModel(ctx.payload)
       const current = yield* requireSession(ctx.params.sessionID)
       const agent = ctx.payload.agent === undefined ? undefined : yield* explicitAgent(ctx.payload.agent, ctx.payload.model)
       if (ctx.payload.title !== undefined) {
@@ -299,10 +303,21 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         yield* session.setArchived({ sessionID: ctx.params.sessionID, time: archived === 0 ? undefined : archived })
       }
       if (ctx.payload.model !== undefined) {
-        if (agent === undefined) yield* session.setModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model })
-        else yield* session.setAgentModel({ sessionID: ctx.params.sessionID, agent, model: ctx.payload.model })
-        // Receipts tell a caller this engine applied the field; an older engine ignores `agent` and sends only the model one.
-        const receipts = agent === undefined ? ["x-vibeterm-session-model"] : ["x-vibeterm-session-model", "x-vibeterm-session-agent"]
+        const model = expected && ctx.payload.model.variant === undefined && expected.model.variant !== undefined
+          ? { ...ctx.payload.model, variant: expected.model.variant }
+          : ctx.payload.model
+        const outcome = agent === undefined
+          ? yield* session.setModel({ sessionID: ctx.params.sessionID, model, expected })
+          : yield* session.setAgentModel({ sessionID: ctx.params.sessionID, agent, model, expected })
+        if (!outcome.applied) {
+          return yield* new SessionModelMovedError({ name: "SessionModelMoved", data: outcome.observed })
+        }
+        // Receipts tell a caller this engine applied the field; an older engine ignores `agent` or `expected` and sends only the model one.
+        const receipts = [
+          "x-vibeterm-session-model",
+          ...(agent === undefined ? [] : ["x-vibeterm-session-agent"]),
+          ...(expected === undefined ? [] : ["x-vibeterm-session-expected"]),
+        ]
         yield* HttpEffect.appendPreResponseHandler((_request, response) =>
           Effect.succeed(
             response.status >= 400
@@ -315,6 +330,23 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         )
       }
       return yield* requireSession(ctx.params.sessionID)
+    })
+
+    // A guarded switch is the model (and agent) alone, so a refusal never leaves another field written.
+    const expectedOnlyWithModel = Effect.fnUntraced(function* (payload: typeof UpdatePayload.Type) {
+      if (payload.model === undefined)
+        return yield* new InvalidRequestError({
+          message: "expected must be given together with model",
+          kind: "expected-without-model",
+          field: "expected",
+        })
+      const mixed = (["title", "metadata", "permission", "time"] as const).filter((field) => payload[field] !== undefined)
+      if (mixed.length > 0)
+        return yield* new InvalidRequestError({
+          message: `expected switches the model and agent alone; remove ${mixed.join(", ")}`,
+          kind: "expected-with-other-fields",
+          field: "expected",
+        })
     })
 
     // The agent an explicit agent-and-model choice runs as, by the rules a prompt naming both follows.

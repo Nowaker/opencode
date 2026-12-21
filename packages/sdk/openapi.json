@@ -6994,6 +6994,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "SessionModelMovedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionModelMovedError"
+                }
+              }
+            }
           }
         },
         "description": "Update properties of an existing session, such as title or other metadata. Set time.archived to 0 to unarchive it.",
@@ -7025,6 +7035,32 @@
                   },
                   "agent": {
                     "type": "string"
+                  },
+                  "expected": {
+                    "type": "object",
+                    "properties": {
+                      "agent": {
+                        "type": "string"
+                      },
+                      "model": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "providerID": {
+                            "type": "string"
+                          },
+                          "variant": {
+                            "type": "string"
+                          }
+                        },
+                        "required": ["id", "providerID"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["agent", "model"],
+                    "additionalProperties": false
                   },
                   "metadata": {
                     "type": "object",
@@ -27920,6 +27956,43 @@
           }
         },
         "required": ["_tag", "sessionID", "message"],
+        "additionalProperties": false
+      },
+      "SessionModelMovedError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["SessionModelMoved"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "model": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "providerID": {
+                    "type": "string"
+                  },
+                  "variant": {
+                    "type": "string"
+                  }
+                },
+                "required": ["id", "providerID"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["agent", "model"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
         "additionalProperties": false
       },
       "ExactAbortPayload": {

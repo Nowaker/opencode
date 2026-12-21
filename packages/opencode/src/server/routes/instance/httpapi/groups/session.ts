@@ -42,6 +42,7 @@ import {
   PauseChangedError,
   SessionBusyError,
   SessionArchivedError,
+  SessionModelMovedError,
   SessionTransferPendingError,
   OwnerSealedError,
   ServiceUnavailableError,
@@ -113,6 +114,13 @@ export const UpdatePayload = Schema.Struct({
   agent: Schema.optional(Schema.String).annotate({
     description:
       "Set the next-turn agent together with model, as an explicit choice: the same route rules as a prompt naming both apply, activity is not recorded, and the response carries x-vibeterm-session-agent: 1. An agent without model, or one the registry does not have, is refused with InvalidRequestError and changes nothing.",
+  }),
+  expected: Schema.optional(Schema.Struct({ agent: Schema.String, model: Session.Model })).annotate({
+    description:
+      "Apply model (and agent) only while the session still holds this agent and model, checked under the session write lock; " +
+      "no variant and `default` are the same. Given with model alone: anything else is refused with InvalidRequestError and " +
+      "changes nothing. A model without variant keeps the expected one. A session that moved returns SessionModelMoved (409) " +
+      "with the agent and model it holds; an applied switch carries x-vibeterm-session-expected: 1.",
   }),
   metadata: Schema.optional(Session.Metadata),
   permission: Schema.optional(PermissionV1.Ruleset),
@@ -389,7 +397,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: UpdatePayload,
           success: described(Session.Info, "Successfully updated session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError, InvalidRequestError],
+          error: [HttpApiError.BadRequest, ApiNotFoundError, InvalidRequestError, SessionModelMovedError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.update",

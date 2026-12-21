@@ -4109,6 +4109,14 @@ export class Session2 extends HeyApiClient {
         variant?: string
       }
       agent?: string
+      expected?: {
+        agent: string
+        model: {
+          id: string
+          providerID: string
+          variant?: string
+        }
+      }
       metadata?: {
         [key: string]: unknown
       }
@@ -4130,6 +4138,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "title" },
             { in: "body", key: "model" },
             { in: "body", key: "agent" },
+            { in: "body", key: "expected" },
             { in: "body", key: "metadata" },
             { in: "body", key: "permission" },
             { in: "body", key: "time" },

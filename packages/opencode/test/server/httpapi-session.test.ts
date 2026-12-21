@@ -584,6 +584,149 @@ describe("session HttpApi", () => {
     }),
   )
 
+  const claude = { id: ModelV2.ID.make("claude-opus-5-5"), providerID: ProviderV2.ID.make("anthropic"), variant: "high" }
+  const sol = { id: ModelV2.ID.make("gpt-6.2-sol"), providerID: ProviderV2.ID.make("openai"), variant: "xhigh" }
+  const solMedium = { ...sol, variant: "medium" }
+
+  it.instance(
+    "expected PATCH switches a session that still holds the expected agent and model, keeping the expected variant",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus, model: sol })
+        const { db } = yield* Database.Service
+        yield* db.update(SessionTable).set({ time_updated: 1234 }).where(eq(SessionTable.id, session.id)).run()
+        const before = yield* Session.use.get(session.id)
+        const target = { id: ModelV2.ID.make("gpt-6.3-sol"), providerID: ProviderV2.ID.make("openai") }
+
+        const response = yield* patchSession(session.id, { model: target, expected: { agent: hephaestus, model: sol } })
+
+        expect(response.status).toBe(200)
+        expect(response.headers["x-vibeterm-session-model"]).toBe("1")
+        expect(response.headers["x-vibeterm-session-expected"]).toBe("1")
+        expect(response.headers["x-vibeterm-session-agent"]).toBeUndefined()
+        expect(response.headers["access-control-expose-headers"]).toContain("x-vibeterm-session-expected")
+        expect(yield* Session.use.get(session.id)).toEqual({ ...before, model: { ...target, variant: "xhigh" } })
+      }),
+    routeAgents,
+  )
+
+  it.instance(
+    "expected PATCH with an agent switches both and treats no variant and default as the same",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus, model: { ...sol, variant: "default" } })
+
+        const response = yield* patchSession(session.id, {
+          agent: sisyphus,
+          model: claude,
+          expected: { agent: hephaestus, model: { id: sol.id, providerID: sol.providerID } },
+        })
+
+        expect(response.status).toBe(200)
+        expect(response.headers["x-vibeterm-session-agent"]).toBe("1")
+        expect(response.headers["x-vibeterm-session-expected"]).toBe("1")
+        expect(yield* Session.use.get(session.id)).toMatchObject({ agent: sisyphus, model: claude })
+      }),
+    routeAgents,
+  )
+
+  it.instance(
+    "expected PATCH refuses a session switched between the caller's read and its write, returning what it holds",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus, model: sol })
+        // The caller read Hephaestus on Sol xhigh; another writer moves the session before its PATCH arrives.
+        yield* Session.use.setAgentModel({ sessionID: session.id, agent: sisyphus, model: claude })
+        const moved = yield* Session.use.get(session.id)
+
+        const response = yield* patchSession(session.id, {
+          agent: hephaestus,
+          model: solMedium,
+          expected: { agent: hephaestus, model: sol },
+        })
+
+        expect(response.status).toBe(409)
+        expect(yield* responseJson(response)).toMatchObject({
+          name: "SessionModelMoved",
+          data: { agent: sisyphus, model: claude },
+        })
+        expect(response.headers["x-vibeterm-session-model"]).toBeUndefined()
+        expect(response.headers["x-vibeterm-session-expected"]).toBeUndefined()
+        expect(yield* Session.use.get(session.id)).toEqual(moved)
+      }),
+    routeAgents,
+  )
+
+  it.instance(
+    "expected PATCH refuses a different variant of the expected model",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus, model: solMedium })
+
+        const response = yield* patchSession(session.id, { model: claude, expected: { agent: hephaestus, model: sol } })
+
+        expect(response.status).toBe(409)
+        expect(yield* responseJson(response)).toMatchObject({ data: { agent: hephaestus, model: solMedium } })
+        expect(yield* Session.use.get(session.id)).toEqual(session)
+      }),
+    routeAgents,
+  )
+
+  it.instance(
+    "two guarded switches from the same expectation race and exactly one applies",
+    () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({ agent: hephaestus, model: sol })
+        const expected = { agent: hephaestus, model: sol }
+
+        const outcomes = yield* Effect.all(
+          [
+            Session.use.setModel({ sessionID: session.id, model: solMedium, expected }),
+            Session.use.setAgentModel({ sessionID: session.id, agent: sisyphus, model: claude, expected }),
+          ],
+          { concurrency: "unbounded" },
+        )
+
+        expect(outcomes.filter((outcome) => outcome.applied)).toHaveLength(1)
+        const stored = yield* Session.use.get(session.id)
+        const loser = outcomes.find((outcome) => !outcome.applied)
+        expect(loser).toEqual({ applied: false, observed: { agent: stored.agent ?? null, model: stored.model ?? null } })
+      }),
+    routeAgents,
+  )
+
+  for (const [name, body, kind] of [
+    ["expected without a model", { expected: { agent: "build", model: { id: "next", providerID: "test" } } }, "expected-without-model"],
+    ["expected with a title", {
+      title: "not applied",
+      model: { id: "next", providerID: "test" },
+      expected: { agent: "build", model: { id: "old", providerID: "test" } },
+    }, "expected-with-other-fields"],
+    ["expected with permission", {
+      permission: [],
+      model: { id: "next", providerID: "test" },
+      expected: { agent: "build", model: { id: "old", providerID: "test" } },
+    }, "expected-with-other-fields"],
+  ] as const) {
+    it.instance(`expected PATCH refuses ${name} without acknowledgement or mutation`, () =>
+      Effect.gen(function* () {
+        const session = yield* createSession({
+          title: "preserved",
+          agent: "build",
+          model: { id: ModelV2.ID.make("old"), providerID: ProviderV2.ID.make("test") },
+        })
+
+        const response = yield* patchSession(session.id, body)
+
+        expect(response.status).toBe(400)
+        expect(yield* responseJson(response)).toMatchObject({ _tag: "InvalidRequestError", kind, field: "expected" })
+        expect(response.headers["x-vibeterm-session-model"]).toBeUndefined()
+        expect(response.headers["x-vibeterm-session-expected"]).toBeUndefined()
+        expect(yield* Session.use.get(session.id)).toEqual(session)
+      }),
+    )
+  }
+
   for (const client of ["tui", "api"] as const) {
     it.instance(`unarchive records the ${client} actor and retains archive announcement history`, () =>
       Effect.gen(function* () {

@@ -3068,6 +3068,18 @@ export type SessionTransferPendingError = {
   message: string
 }
 
+export type SessionModelMovedError = {
+  name: "SessionModelMoved"
+  data: {
+    agent: string
+    model: {
+      id: string
+      providerID: string
+      variant?: string
+    }
+  }
+}
+
 export type ExactAbortPayload = {
   version: 1
   ownerGeneration: string
@@ -10762,6 +10774,14 @@ export type SessionUpdateData = {
       variant?: string
     }
     agent?: string
+    expected?: {
+      agent: string
+      model: {
+        id: string
+        providerID: string
+        variant?: string
+      }
+    }
     /**
      * Session metadata; vibeterm.lastExecution is the latest actual same-session runner admission, ordered by at, executionId, machineId.
      */
@@ -10792,6 +10812,10 @@ export type SessionUpdateErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * SessionModelMovedError
+   */
+  409: SessionModelMovedError
 }
 
 export type SessionUpdateError = SessionUpdateErrors[keyof SessionUpdateErrors]

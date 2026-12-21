@@ -2,6 +2,7 @@ import { Schema } from "effect"
 import { Details } from "@opencode-ai/schema/session-archive"
 import { AutoSwitchSchema } from "@/session/auto-switch-schema"
 import { NextTurn } from "@/session/next-turn"
+import { Session } from "@/session/session"
 
 export class AutoSwitchConflict extends Schema.ErrorClass<AutoSwitchConflict>("AutoSwitchConflict")(
   AutoSwitchSchema.Status.fields,
@@ -24,6 +25,15 @@ export class NextTurnUnsupported extends Schema.ErrorClass<NextTurnUnsupported>(
 
 export class SessionArchivedError extends Schema.ErrorClass<SessionArchivedError>("SessionArchivedError")(
   { name: Schema.Literal("SessionArchivedError"), data: Details },
+  { httpApiStatus: 409 },
+) {}
+
+/** A guarded model switch found the session no longer holding `expected`; `data` is what the locked read saw. */
+export class SessionModelMovedError extends Schema.ErrorClass<SessionModelMovedError>("SessionModelMovedError")(
+  {
+    name: Schema.Literal("SessionModelMoved"),
+    data: Schema.Struct({ agent: Schema.NullOr(Schema.String), model: Schema.NullOr(Session.Model) }),
+  },
   { httpApiStatus: 409 },
 ) {}
 

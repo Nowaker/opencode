@@ -565,14 +565,20 @@ export interface Interface {
     readonly pending: NextTurn.Pending | null
     readonly current: (session: Info) => Effect.Effect<boolean>
   }) => Effect.Effect<boolean>
-  readonly setModel: (input: { sessionID: SessionID; model: NonNullable<Info["model"]> }) => Effect.Effect<void>
+  /** With `expected`, writes only while the session still holds it, decided under the session write lock. */
+  readonly setModel: (input: {
+    sessionID: SessionID
+    model: NonNullable<Info["model"]>
+    expected?: ExpectedModel
+  }) => Effect.Effect<ModelSwitch>
   /** Without `time`, the choice is not activity: timestamps stay as they are, as with setModel. */
   readonly setAgentModel: (input: {
     sessionID: SessionID
     agent: string
     model: NonNullable<Info["model"]>
     time?: number
-  }) => Effect.Effect<void>
+    expected?: ExpectedModel
+  }) => Effect.Effect<ModelSwitch>
   readonly setPermission: (input: { sessionID: SessionID; permission: PermissionV1.Ruleset }) => Effect.Effect<void>
   readonly setRevert: (input: {
     sessionID: SessionID
@@ -624,6 +630,23 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/Session") {}
 
 export const use = serviceUse(Service)
+
+/** The agent and model a guarded switch requires the session to still hold; no variant and `default` are the same. */
+export type ExpectedModel = { readonly agent: string; readonly model: NonNullable<Info["model"]> }
+/** A guarded switch's outcome; when it did not apply, the agent and model its locked read saw. */
+export type ModelSwitch =
+  | { readonly applied: true }
+  | { readonly applied: false; readonly observed: { readonly agent: string | null; readonly model: NonNullable<Info["model"]> | null } }
+
+const sameVariant = (a: string | undefined, b: string | undefined) =>
+  (a === "default" ? undefined : a) === (b === "default" ? undefined : b)
+
+/** Whether `current` still holds `expected`'s agent, provider, model and variant. */
+export const holdsExpected = (current: Info, expected: ExpectedModel) =>
+  current.agent === expected.agent &&
+  current.model?.providerID === expected.model.providerID &&
+  current.model.id === expected.model.id &&
+  sameVariant(current.model.variant, expected.model.variant)
 
 export type Patch = Omit<Partial<Info>, "time" | "share" | "summary" | "revert" | "permission"> & {
   time?: Partial<Info["time"]>
@@ -1041,7 +1064,7 @@ const layer: Layer.Layer<
       Effect.gen(function* () {
         // The full-row projector must use a snapshot read under the same write lock.
         const current = yield* get(sessionID)
-        if (when && !when(current)) return
+        if (when && !when(current)) return false
         const next: Info = {
           ...current,
           ...info,
@@ -1052,6 +1075,7 @@ const layer: Layer.Layer<
           permission: info.permission === null ? undefined : (info.permission ?? current.permission),
         }
         yield* events.publish(SessionV1.Event.Updated, { sessionID, info: next })
+        return true
       })
 
     const patch = (sessionID: SessionID, info: Patch, when?: (current: Info) => boolean) =>
@@ -1076,11 +1100,27 @@ const layer: Layer.Layer<
       )
     })
 
+    // The expectation is checked by the same locked read the write projects from, so no switch lands in between.
+    const guardedPatch = Effect.fnUntraced(function* (sessionID: SessionID, info: Patch, expected?: ExpectedModel) {
+      if (!expected) {
+        yield* patch(sessionID, info)
+        return { applied: true } as const
+      }
+      let observed: Info | undefined
+      const applied = yield* patch(sessionID, info, (current) => {
+        observed = current
+        return holdsExpected(current, expected)
+      })
+      if (applied) return { applied: true } as const
+      return { applied: false, observed: { agent: observed?.agent ?? null, model: observed?.model ?? null } } as const
+    })
+
     const setModel = Effect.fn("Session.setModel")(function* (input: {
       sessionID: SessionID
       model: NonNullable<Info["model"]>
+      expected?: ExpectedModel
     }) {
-      yield* patch(input.sessionID, { model: input.model })
+      return yield* guardedPatch(input.sessionID, { model: input.model }, input.expected)
     })
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
@@ -1238,12 +1278,17 @@ const layer: Layer.Layer<
       agent: string
       model: NonNullable<Info["model"]>
       time?: number
+      expected?: ExpectedModel
     }) {
-      yield* patch(input.sessionID, {
-        agent: input.agent,
-        model: input.model,
-        ...(input.time !== undefined && { time: { updated: input.time } }),
-      }).pipe(Effect.orDie)
+      return yield* guardedPatch(
+        input.sessionID,
+        {
+          agent: input.agent,
+          model: input.model,
+          ...(input.time !== undefined && { time: { updated: input.time } }),
+        },
+        input.expected,
+      ).pipe(Effect.orDie)
     })
 
     const setPermission = Effect.fn("Session.setPermission")(function* (input: {
