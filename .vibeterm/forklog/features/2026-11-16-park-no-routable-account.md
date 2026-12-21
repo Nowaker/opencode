@@ -58,6 +58,8 @@ rg --no-heading -F 'auto-switch stopped before alternate' "${XDG_DATA_HOME:-$HOM
 
 The record carries `sessionID`, `step`, `gate`, and public `reason`, not request contents, credentials, or account IDs. `source-admission` also covers a pending request for permission or stale run/pause/input state; it is not proof a newer message arrived. `target-catalog-or-agent` includes an empty original candidate snapshot, missing model/variant, or unqualified agent. For an isolated reproduction, retain separately the actual outbound effort/model, initial candidate count, latest visible message ID, pending-permission boolean, and owner epoch/revision. Avoid capturing prompt text, credentials, and full wire bodies.
 
+When the stop reaches `target-request-fence`, `fencePredicate` identifies the first refusal and is also kept in the engine's bounded in-memory blocked record. It distinguishes history/request projection from the dispatch guard, latest-input checks at each stage, agent authorization, owner/session availability, revision drift, disabled policy, route removal, and a refusal inside the durable claim (invalid input, expired readiness, or rejected state/revision). The public reason and durable claim are unchanged.
+
 ## Native v1 cross-provider switching (Phase 2)
 
 - GPT-origin refusals can now continue on a policy-approved Claude route when trusted pre-inference refusal evidence and fresh exact allowance agree. The same step continues once without rerunning completed tools or changing the saved preference. When enabled, return waits for a fresh submission after clean idle and restores the exact preferred route. See the [Phase 2 session record](../sessions/2026-11-25-cross-provider-switch-phase-two.md) for stable seams, tests and deployment evidence.

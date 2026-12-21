@@ -3624,6 +3624,7 @@ const layer = Layer.effect(
               ? "unsafe-step"
               : !handle.routeRefusal ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
+            let fencePredicate: AutoSwitch.FencePredicate | undefined
             const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
             const exactSource = !!handle.routeRefusal && handle.routeRefusal.type === preferredProvider &&
               handle.routeRefusal.wireModel === model.api.id && model.id === model.api.id &&
@@ -3699,6 +3700,10 @@ const layer = Layer.effect(
                     returnCooldown: episode?.autoReturnedTurnID === lastUser.id,
                   }
                   let claimed = false
+                  const refuse = (predicate: AutoSwitch.FencePredicate) => {
+                    fencePredicate = predicate
+                    return false
+                  }
                   const attempt = yield* runAttempt({
                     agent: targetAgent,
                     model: target.value,
@@ -3707,7 +3712,7 @@ const layer = Layer.effect(
                     replacement: true,
                     beforeDispatch: () =>
                       Effect.gen(function* () {
-                        if (!(yield* latestInputIsCurrent())) return false
+                        if (!(yield* latestInputIsCurrent())) return refuse("latest-input-before-authorization")
                         if (
                           !(yield* AutoSwitch.authorizeAgent({
                             sessionID,
@@ -3718,26 +3723,30 @@ const layer = Layer.effect(
                             plugin,
                           }))
                         )
-                          return false
+                          return refuse("agent-authorization")
                         const current = yield* inspectSwitch()
-                        if (
-                          !current ||
-                          current.revision !== switchState.revision ||
-                          current.policy?.policyRevision !== switchState.policy?.policyRevision ||
-                          (plainClaude && CybersecPreservation.stored(current.session).revision !== preservation.revision) ||
-                          !current.policy?.enabled ||
-                          !current.policy.alternates.some((item) => AutoSwitch.sameCandidate(item, route)) ||
-                          !(yield* latestInputIsCurrent())
-                        )
-                          return false
+                        if (!current) return refuse("owner-or-session-unavailable")
+                        if (current.revision !== switchState.revision) return refuse("current-revision")
+                        if (current.policy?.policyRevision !== switchState.policy?.policyRevision) return refuse("policy-revision")
+                        if (plainClaude && CybersecPreservation.stored(current.session).revision !== preservation.revision)
+                          return refuse("preservation-revision")
+                        if (!current.policy?.enabled) return refuse("policy-disabled")
+                        if (!current.policy.alternates.some((item) => AutoSwitch.sameCandidate(item, route)))
+                          return refuse("route-removed")
+                        if (!(yield* latestInputIsCurrent())) return refuse("latest-input-before-claim")
                         const saved = yield* AutoSwitch.save(sessions, current, {
                           episode: claim,
                           valid: () =>
-                            latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= freshUntil)),
+                            latestInputIsCurrent().pipe(Effect.map((valid) => {
+                              if (!valid) return refuse("latest-input-at-claim")
+                              return Date.now() <= freshUntil || refuse("readiness-expired-at-claim")
+                            })),
                         })
                         if (saved) {
                           claimed = true
                           AutoSwitch.markServing(claim)
+                        } else {
+                          fencePredicate ??= "claim-state-or-revision"
                         }
                         return saved
                       }),
@@ -3745,6 +3754,7 @@ const layer = Layer.effect(
                   if (!claimed || attempt.outcome === "blocked") {
                     alternateProjectionReason = attempt.projectionReason
                     blockedReason = Date.now() > freshUntil ? "stale-evidence" : "route-ineligible"
+                    fencePredicate ??= alternateProjectionReason ? "history-or-request-projection" : "dispatch-guard"
                     yield* sessions.removeMessage({ sessionID, messageID: attempt.handle.message.id })
                     break
                   } else {
@@ -3789,8 +3799,10 @@ const layer = Layer.effect(
               continue
             }
             if (switchState?.policy?.enabled && (plannedAlternate || handle.routeRefusal)) {
-              AutoSwitch.noteBlocked(sessionID, switchState.revision, blockedReason)
-              yield* Effect.logInfo("auto-switch stopped before alternate", { sessionID, step, gate, reason: blockedReason })
+              AutoSwitch.noteBlocked(sessionID, switchState.revision, blockedReason, fencePredicate)
+              yield* Effect.logInfo("auto-switch stopped before alternate", {
+                sessionID, step, gate, reason: blockedReason, fencePredicate, projectionReason: alternateProjectionReason,
+              })
             }
             yield* park({
               session,

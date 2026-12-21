@@ -9,7 +9,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { ConfigProviderV1 } from "@opencode-ai/core/v1/config/provider"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Context, Effect, Schema } from "effect"
+import { Context, Effect, Logger, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -68,6 +68,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly restrictedClaude?: boolean
   readonly port?: number
   readonly observePreference?: (preference: string, returnPreference: string) => void
+  readonly afterAvailability?: "policy-revision" | "route-removed"
 } = {}) {
   const openai = fixtureOptions.routes?.source ?? gpt
   const anthropic = fixtureOptions.routes?.target ?? claude
@@ -118,11 +119,13 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
     Effect.provideService(AutoSwitch.Owner, () => session.id),
     Effect.provideService(AutoSwitch.Policy, ({ source, preference, returnPreference }) => {
       fixtureOptions.observePreference?.(preference, returnPreference)
+      const afterAvailability = fixture.captured.some((request) => request.wire === "availability")
       return {
         enabled: true,
         reason: "default-on",
-        policyRevision: "matrix",
-        alternates: source?.providerID === anthropic.providerID ? [openai] : [anthropic],
+        policyRevision: afterAvailability && fixtureOptions.afterAvailability === "policy-revision" ? "changed" : "matrix",
+        alternates: afterAvailability && fixtureOptions.afterAvailability === "route-removed" ? [] :
+          source?.providerID === anthropic.providerID ? [openai] : [anthropic],
         returnEnabled: true,
       }
     }),
@@ -291,6 +294,47 @@ for (const source of ["unmarked Claude", "marked restricted Claude", "marked GPT
     expectPosts(ctx.fixture, source === "Claude after an ambiguous failure" ? [path, path] : [path])
   }))
 }
+
+for (const reason of ["policy-revision", "route-removed"] as const) {
+  it.instance(`records target request fence refusal: ${reason}`, () => Effect.gen(function* () {
+    const ctx = yield* setup({ afterAvailability: reason })
+    ctx.fixture.enqueue("anthropic", refusal)
+    ctx.fixture.enqueue("openai", "Unexpected backup")
+
+    yield* ctx.submit(submission(ctx.sessionID, claude, "Check the alternate request fence."))
+
+    expect(ctx.fixture.captured.some((request) => request.wire === "availability")).toBe(true)
+    expectPosts(ctx.fixture, ["/v1/messages"])
+    expect(AutoSwitch).toHaveProperty("blockedFencePredicate", expect.any(Function))
+    expect(AutoSwitch.blockedFencePredicate(ctx.sessionID)).toBe(reason)
+  }))
+}
+
+it.instance("classifies unsafe history before dispatching the GPT alternate", () => Effect.gen(function* () {
+  const ctx = yield* setup()
+  ctx.fixture.enqueue("anthropic", "Prior answer", refusal)
+  const first = yield* ctx.submit(submission(ctx.sessionID, claude, "Establish prior history."))
+  const text = first.parts.find((part) => part.type === "text")
+  if (!text) throw new Error("Expected the fixture's prior text part")
+  yield* ctx.sessions.updatePart({ ...text, metadata: { anthropic: { citations: [{ title: "Fixture citation" }] } } })
+  const before = yield* ctx.sessions.get(ctx.sessionID)
+  const logs: unknown[] = []
+
+  yield* ctx.submit(submission(ctx.sessionID, claude, "Continue with that history.")).pipe(
+    Effect.provide(Logger.layer([Logger.make<unknown, void>((options) => { logs.push(options.message) })])),
+  )
+
+  expect(ctx.fixture.captured.some((request) => request.wire === "availability")).toBe(true)
+  expectPosts(ctx.fixture, ["/v1/messages", "/v1/messages"])
+  const after = yield* ctx.sessions.get(ctx.sessionID)
+  expect(AutoSwitch.preferred(after)).toEqual(claude)
+  expect(AutoSwitch.stored(after)).toEqual(AutoSwitch.stored(before))
+  expect(AutoSwitch.blockedFencePredicate(ctx.sessionID)).toBe("history-or-request-projection")
+  const fenceLog = logs.find((entry) => Array.isArray(entry) && entry[0] === "auto-switch stopped before alternate")
+  expect(fenceLog).toMatchObject(["auto-switch stopped before alternate", {
+    gate: "target-request-fence", fencePredicate: "history-or-request-projection", projectionReason: "unsafe-history",
+  }])
+}))
 
 function expectAnswer(result: SessionV1.WithParts, model: Route, parentID: MessageID, answer: string) {
   expect(result.info).toMatchObject({ role: "assistant", parentID, ...model })

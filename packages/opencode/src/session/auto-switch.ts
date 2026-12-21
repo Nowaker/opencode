@@ -75,14 +75,33 @@ export function begin(sessionID: SessionID) {
   return previous
 }
 export type BlockedReason = Extract<AutoSwitchSchema.Reason, "unsafe-step" | "stale-evidence" | "route-ineligible" | "attempted">
-const blocked = new Map<SessionID, { readonly revision: number; readonly reason: BlockedReason }>()
+export type FencePredicate =
+  | "history-or-request-projection"
+  | "dispatch-guard"
+  | "latest-input-before-authorization"
+  | "agent-authorization"
+  | "owner-or-session-unavailable"
+  | "current-revision"
+  | "policy-revision"
+  | "preservation-revision"
+  | "policy-disabled"
+  | "route-removed"
+  | "latest-input-before-claim"
+  | "latest-input-at-claim"
+  | "readiness-expired-at-claim"
+  | "claim-state-or-revision"
+const blocked = new Map<SessionID, { readonly revision: number; readonly reason: BlockedReason; readonly fencePredicate?: FencePredicate }>()
 
-export function noteBlocked(sessionID: SessionID, revision: number, reason: BlockedReason) {
+export function noteBlocked(sessionID: SessionID, revision: number, reason: BlockedReason, fencePredicate?: FencePredicate) {
   blocked.delete(sessionID)
-  blocked.set(sessionID, { revision, reason })
+  blocked.set(sessionID, { revision, reason, fencePredicate })
   if (blocked.size <= 128) return
   const oldest = blocked.keys().next()
   if (!oldest.done) blocked.delete(oldest.value)
+}
+
+export function blockedFencePredicate(sessionID: SessionID) {
+  return blocked.get(sessionID)?.fencePredicate
 }
 
 export function clearBlocked(sessionID: SessionID) {
