@@ -90,6 +90,8 @@ export async function withApp(
     nextTurn?: NextTurnSource
     /** Built-in plugins to load, such as sidebar sections; the rig loads none by default. */
     plugins?: BuiltinTuiPlugin[]
+    /** kv.json values the scenario starts with, such as `scrollbar_visible`. */
+    kv?: Record<string, unknown>
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
@@ -97,7 +99,10 @@ export async function withApp(
   body: (rig: Rig) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
-  await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
+  await Bun.write(
+    `${tmp.path}/kv.json`,
+    JSON.stringify({ ...(options.mode ? { theme_mode_lock: options.mode } : {}), ...options.kv }),
+  )
   const setup = await createTestRenderer({ width: options.width, height: 40, useThread: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({

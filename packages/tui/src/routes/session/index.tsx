@@ -2608,6 +2608,10 @@ function UserMessage(props: {
   )
 }
 
+// An assistant footer's row: its padding, then the "▣  " mark, then the details.
+const FOOTER_PADDING = 3
+const FOOTER_LEAD = FOOTER_PADDING + Bun.stringWidth("▣  ")
+
 function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; last: boolean; busy: boolean }) {
   const ctx = use()
   const local = useLocal()
@@ -2632,6 +2636,9 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
 
   const shows = (element: TuiConfig.FooterElement) => ctx.footer(element, "assistant", props.message.id)
   const machine = createMemo(() => messageMachine(props.message))
+  // The cells the footer's details have on its row, from the row as laid out, so the transcript's
+  // scrollbar and padding count; reported on layout and on resize only, and estimated until then.
+  const [footerRoom, setFooterRoom] = createSignal<number>()
   // Time, duration and the message ID also give a turn's earlier messages a footer once they finish.
   const completed = createMemo(() =>
     (shows("time") || shows("duration") || shows("message_id")) && props.message.time.completed
@@ -2657,8 +2664,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       aborted && { text: "interrupted", fg: theme.textMuted },
       shows("message_id") && { text: props.message.id, fg: theme.textMuted },
     ].flatMap((detail) => (detail ? [detail] : []))
-    // The footer's row holds its padding and the "▣  " mark, 6 cells, before the details.
-    return fitFooterDetails(list, ctx.width - 6)
+    return fitFooterDetails(list, footerRoom() ?? ctx.width - FOOTER_LEAD)
   })
 
   // A click on the footer's model opens the model picker on the model this
@@ -2779,7 +2785,13 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       <Switch>
         <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError" || completed()}>
           <TranscriptDisclosure compact={!ctx.filter().footers.shown} label="Turn footer">
-            <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
+            <box
+              ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
+              paddingLeft={FOOTER_PADDING}
+              onSizeChange={function () {
+                setFooterRoom(this.width - FOOTER_LEAD)
+              }}
+            >
               <text ref={markOwnIds} marginTop={1} {...onClick(openModel)}>
                 <span
                   style={{

@@ -119,3 +119,25 @@ test("a footer too narrow for the machine leaves it out and keeps the timing on 
     expect(row?.trim()).toBe("▣  Build · Model · high · @m4max · 2ms")
   })
 })
+
+// The room is the footer row as laid out, not the terminal: at 45 columns "Build · Model · high · @m4max · 2ms"
+// (35 cells) fits that row exactly, and the scrollbar takes cells from it, so with the scrollbar shown the label
+// goes and the timing stays on the row. Either way a click on the model opens the model picker on it.
+for (const scrollbar of [false, true])
+  test(`at the exact boundary the footer fits its row with the scrollbar ${scrollbar ? "shown" : "hidden"}`, async () => {
+    await withApp(
+      { width: 45, kv: { scrollbar_visible: scrollbar }, config: { footer: { variant: "all" } } },
+      async (rig) => {
+        await rig.ready("second answer")
+        stampAnswer(rig, creator("m4max"), "high")
+        await rig.until("the stamped answer", () => rig.frame().includes("Build · Model · high"))
+        const footer = () => rig.frame().split("\n").filter((line) => line.includes("▣") && line.includes("high"))
+        expect(footer().map((line) => line.replace(/[│┃▐█▌ ]+$/, "").trim())).toEqual([
+          scrollbar ? "▣  Build · Model · high · 2ms" : "▣  Build · Model · high · @m4max · 2ms",
+        ])
+        await rig.evidence(`machine-footer-boundary-scrollbar-${scrollbar ? "on" : "off"}`)
+        await rig.click("Model", "high")
+        await rig.until("the model picker", () => rig.frame().includes("Select model"))
+      },
+    )
+  })
