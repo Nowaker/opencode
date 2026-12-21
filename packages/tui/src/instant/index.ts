@@ -8,6 +8,7 @@ import { InstallationChannel, InstallationVersion } from "@opencode-ai/core/inst
 import { Clipboard } from "../clipboard"
 import { TuiLayout } from "../layout"
 import { InstantCache } from "./cache"
+import { open, type Target } from "./checkpoint"
 import { InstantConfig } from "./config"
 import { InstantSession } from "./session"
 import { transfer, watchStartupDraft, type Transfer } from "./startup-draft"
@@ -61,6 +62,7 @@ type Session = {
   phase: Phase
   worker?: Worker
   flags: Int32Array
+  checkpoint?: Target
   host?: Host
   closeDraft?: () => void
   backlog: boolean
@@ -168,6 +170,9 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
 
   const cache = screen ? InstantCache.read() : undefined
   const kv = screen ? readKv() : {}
+  const modulePath = env.VIBETERM_INSTANT_DRAFT_CHECKPOINT_MODULE
+  const checkpoint = modulePath && kind.sessionID && path.isAbsolute(modulePath)
+    ? { modulePath, sessionId: kind.sessionID, directory: kind.directory } : undefined
   const init: InstantSession.Init = {
     screen,
     config,
@@ -197,6 +202,7 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
     core: InstantSession.create(init, undefined, host),
     phase: "worker",
     flags: new Int32Array(new SharedArrayBuffer(8)),
+    checkpoint,
     backlog: true,
     timers: {},
     listeners: {
@@ -229,6 +235,8 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
     }
     worker.onerror = () => {
       startupDraft = undefined
+      // The worker may already have persisted edits we never got back.
+      self.checkpoint = undefined
       fallback(self)
     }
     worker.postMessage({
@@ -237,6 +245,7 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
       size: size(),
       flags: self.flags.buffer as SharedArrayBuffer,
       draft: startupDraft,
+      checkpoint,
     } satisfies Message)
     self.worker = worker
   } catch {
@@ -249,6 +258,7 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
 function fallback(self: Session) {
   if (self.phase !== "worker") return
   stopWorker(self)
+  if (self.checkpoint) self.core = InstantSession.create(self.init, undefined, { ...host, saveDraft: open(self.checkpoint) })
   self.phase = "main"
   watchDraft(self)
   process.stdin.on("data", self.listeners.data)
@@ -401,7 +411,7 @@ function fromWorker(self: Session) {
         finish("")
         return quit(self)
       }
-      self.core = InstantSession.create(self.init, event.data.state, host)
+      self.core = InstantSession.create(self.init, event.data.state, { ...host, saveDraft: open(self.checkpoint) })
       startupDraft = event.data.draft
       finish(event.data.pending)
     }

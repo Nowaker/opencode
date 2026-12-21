@@ -1,6 +1,7 @@
 import fs from "fs"
 import { Clipboard } from "../clipboard"
 import { TuiLayout } from "../layout"
+import { open, type Target } from "./checkpoint"
 import { InstantSession } from "./session"
 import { watchStartupDraft, type Transfer } from "./startup-draft"
 
@@ -13,7 +14,7 @@ import { watchStartupDraft, type Transfer } from "./startup-draft"
 // thread can land after its own output.
 
 export type Message =
-  | { type: "init"; init: InstantSession.Init; size: { width: number; height: number }; flags: SharedArrayBuffer; draft?: Transfer }
+  | { type: "init"; init: InstantSession.Init; size: { width: number; height: number }; flags: SharedArrayBuffer; draft?: Transfer; checkpoint?: Target }
   | { type: "resize"; size: { width: number; height: number } }
   | { type: "stop" }
 
@@ -82,6 +83,7 @@ self.onmessage = (event) => {
     flags = new Int32Array(message.flags)
     size = message.size
     session = InstantSession.create(message.init, undefined, {
+      saveDraft: open(message.checkpoint),
       copy: (text) => {
         write(Clipboard.osc52(text))
         void Clipboard.copyNative(text)

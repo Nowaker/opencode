@@ -2,6 +2,7 @@ export * as InstantSession from "./session"
 
 import { TuiLayout } from "../layout"
 import { InstantCache } from "./cache"
+import type { Save } from "./checkpoint"
 import type { InstantConfig } from "./config"
 import { InstantEditor } from "./editor"
 import { InstantFrame } from "./frame"
@@ -68,7 +69,7 @@ export const leave = () => MOUSE_OFF + KEYS_OFF + "\x1b[0 q\x1b]112\x07\x1b[?104
 
 // `copy` puts the text a drag selected on the clipboard; the caller owns the
 // terminal and the clipboard tools, so it decides how.
-export function create(init: Init, state?: State, host: { copy?: (text: string) => void } = {}) {
+export function create(init: Init, state?: State, host: { copy?: (text: string) => void; saveDraft?: Save } = {}) {
   let editor = InstantEditor.create(
     { text: state?.text, caret: state?.caret, anchor: state?.anchor },
     { lineDiscard: init.config.lineDiscard },
@@ -179,12 +180,19 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
 
   function inputEvent(event: InstantKeys.Event, backlog: boolean) {
     const before = editor.text
+    const caret = editor.caret
+    const anchor = editor.anchor
     const result = handle(event, backlog)
     if (editor.text !== before) {
       revision++
       queued = undefined
     }
+    if (editor.text !== before || editor.caret !== caret || editor.anchor !== anchor) saveDraft()
     return result
+  }
+
+  function saveDraft() {
+    host.saveDraft?.({ text: editor.text, caret: editor.caret, selection: editor.selection(), draftId: draft?.draft.draftID })
   }
 
   // A drag inside the prompt selects its text; a drag anywhere else marks the
@@ -267,6 +275,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       )
       draft = { draft: request, revision }
       dirty = true
+      saveDraft()
       return "accepted" as const
     },
     acknowledge(request: StartupDraft) {
@@ -293,7 +302,9 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     paste(text: string) {
       inputEvent({ type: "paste", text }, false)
     },
-    pointer,
+    pointer(event: Mouse) {
+      inputEvent(event, false)
+    },
     compute,
     paint(width: number, height: number) {
       const output = compute(width, height)
