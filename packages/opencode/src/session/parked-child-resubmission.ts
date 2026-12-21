@@ -90,10 +90,6 @@ function constraints({ tools, system, format }: SessionV1.User) {
 const constraintsDigest = (user: SessionV1.User) => createHash("sha256").update(JSON.stringify(constraints(user))).digest("hex")
 const decodeFormat = Schema.decodeUnknownOption(SessionV1.Format)
 
-function newer(left: { readonly id: MessageID; readonly time: { readonly created: number } }, right: typeof left) {
-  return left.time.created > right.time.created || (left.time.created === right.time.created && left.id > right.id)
-}
-
 type Waiter = {
   readonly id: string
   readonly current: (pause: SessionPause.Info) => boolean
@@ -157,13 +153,12 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: sourceID }).pipe(Effect.option)
       if (Option.isNone(text)) return refused("unsafe")
       const existing = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
-      if (existing || journal.some((entry) => entry.messageID === input.messageID)) return refused("conflict")
+      if (existing || history.some(({ info }) => info.id >= input.messageID) ||
+          journal.some((entry) => entry.messageID === input.messageID)) return refused("conflict")
       if (!currentDeadline()) return refused("expired")
       const current = yield* deps.pauses.get(input.sessionID)
       if (!current || !deps.waiter.current(current) || JSON.stringify(current) !== JSON.stringify(pause)) return refused("stale")
-      const time = { created: Math.max(Date.now(), retry.time.created + 1) }
-      if (history.some((entry) => entry.info.role === "user" && !MessageV2.isNotice(entry) && newer(entry.info, { id: input.messageID, time })))
-        return refused("competing-input")
+      const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), Date.now()) }
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
         retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: sourceDigest(text.value),
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, fence: input.fence, state: "pending" }
