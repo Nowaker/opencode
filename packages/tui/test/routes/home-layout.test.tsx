@@ -237,6 +237,33 @@ describe("home screen layout", () => {
     }
   }, 30_000)
 
+  test.each([false, true])("home Advanced keeps its catalog with a directory-aware source: %s", async (scoped) => {
+    const resolved = scoped ? "Directory-specific spawn" : "Legacy spawn"
+    const reads: { directory?: string }[] = []
+    await withPrompt(async (rig) => {
+      await rig.press("\x0f")
+      const frame = await rig.settle()
+      expect(reads.length, "registered home source was never asked").toBeGreaterThan(0)
+      expect(reads.at(-1)?.directory).toBe(scoped ? process.cwd() : undefined)
+      expect(frame).toContain(resolved)
+    }, { home: true, height: 36, plugins: [{
+      id: "test-home-options",
+      async tui(api) {
+        api.sessionOptions.register({
+          ...(scoped ? { supportsHomeDirectory: true } : {}),
+          async read(target) {
+            reads.push(target)
+            if (scoped ? !target.directory : "directory" in target) throw new Error("Incompatible home target")
+            return { sessionID: null, rows: [{
+              key: "session.spawnModel", scope: "session", label: "Spawn model", value: null,
+              resolved, source: { kind: "agent-pin", label: "" }, summary: resolved, changed: false, editable: false,
+            }] }
+          },
+        })
+      },
+    }] })
+  }, 30_000)
+
   const cases: Options[] = [
     { width: 100, height: 30, config: { home: { tips: false } } },
     { width: 100, height: 30, lines: 40, config: { prompt: { max_height: 999 }, home: { tips: false } } },

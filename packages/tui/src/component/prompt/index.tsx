@@ -17,6 +17,7 @@ import type {
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
   TuiPromptOptions,
+  TuiSessionModelDefaultWrite,
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
@@ -449,7 +450,7 @@ export function Prompt(props: PromptProps) {
     return {
       source,
       scope: {
-        directory: location()?.directory ?? paths.cwd,
+        ...(source?.supportsHomeDirectory ? { directory: location()?.directory ?? paths.cwd } : {}),
         agent: local.agent.current()?.name,
         model: model ? `${model.providerID}/${model.modelID}` : undefined,
         variant: local.model.variant.current(),
@@ -481,18 +482,67 @@ export function Prompt(props: PromptProps) {
   }
   createEffect(on(optionsTarget, readSessionOptions))
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  type ModelDefaults = NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]
+  const [modelDefaultsResult, setModelDefaultsResult] = createSignal<{ target: OptionsTarget; value: ModelDefaults }>()
+  let modelDefaultsEpoch = 0
+  onCleanup(() => modelDefaultsEpoch++)
+  function refreshModelDefaults(target: OptionsTarget, sessionID: string) {
+    setModelDefaultsResult(undefined)
+    const read = target.source?.readModelDefaults
+    const epoch = ++modelDefaultsEpoch
+    if (!read) return
+    void read({ sessionID }).then(
+      (catalog) => {
+        if (target === optionsTarget() && epoch === modelDefaultsEpoch && catalog?.sessionID === sessionID) {
+          setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
+        }
+      },
+      () => {
+        if (target === optionsTarget() && epoch === modelDefaultsEpoch) setModelDefaultsResult(undefined)
+      },
+    )
+  }
+  async function writeModelDefault(target: OptionsTarget, input: TuiSessionModelDefaultWrite): Promise<boolean> {
+    const write = target.source?.writeModelDefault
+    if (!write || target !== optionsTarget()) return false
+    const current = () => target === optionsTarget()
+    ++modelDefaultsEpoch
+    try {
+      const reply = await write(input)
+      if (!current()) return false
+      const catalog = reply.catalog
+      if (catalog?.sessionID === input.sessionID) {
+        setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
+      } else {
+        refreshModelDefaults(target, input.sessionID)
+      }
+      if (reply.kind === "ready") return catalog?.sessionID === input.sessionID
+      toast.show({ message: reply.error === "stale_revision" ? "Model defaults changed. Open this option again to edit it." : "The session moved. Open its current owner to edit model defaults.", variant: "error", duration: 5000 })
+      return false
+    } catch (error) {
+      if (current()) {
+        refreshModelDefaults(target, input.sessionID)
+        toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
+      }
+      return false
+    }
+  }
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
   const modalOptions = createMemo(() => {
     const sessionID = props.sessionID
     if (!sessionID) return sessionOptions()
     const view = autoSwitch.view()
-    return withEngineSessionRows(sessionOptions(), {
+    const catalog = withEngineSessionRows(sessionOptions(), {
       sessionID,
       autoSwitch: view,
       autoReturn: view.autoReturn,
       preference: autoSwitch.state.status?.preference,
       returnPreference: autoSwitch.state.status?.returnPreference,
     })
+    const defaults = modelDefaultsResult()
+    return defaults?.target === optionsTarget() && defaults.value
+      ? { ...catalog, extensions: { ...catalog.extensions, modelDefaults: defaults.value } }
+      : catalog
   })
   // The session's next-turn override, as its owner reports it; an engine without one leaves all of this empty.
   createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn.watch(sessionID)))
@@ -564,7 +614,10 @@ export function Prompt(props: PromptProps) {
     const target = optionsTarget()
     readSessionOptions()
     const sessionID = props.sessionID
-    if (sessionID) sdk.nextTurn.refresh(sessionID)
+    if (sessionID) {
+      sdk.nextTurn.refresh(sessionID)
+      refreshModelDefaults(target, sessionID)
+    }
     dialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
@@ -575,6 +628,9 @@ export function Prompt(props: PromptProps) {
         onSession={(row, value) => {
           if (target === optionsTarget()) chooseSessionOption(row, value)
         }}
+        writeModelDefault={sessionID && target.source?.writeModelDefault
+          ? (input) => writeModelDefault(target, { ...input, sessionID })
+          : undefined}
         nextTurn={
           sessionID
             ? {

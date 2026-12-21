@@ -1,12 +1,13 @@
-import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import type { TuiPromptOptions, TuiSessionModelDefaultWrite, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
+import { escapeBack, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { Locale } from "../util/locale"
 import { DialogNextTurn } from "./dialog-next-turn"
+import { DialogSessionModelDefault } from "./dialog-session-model-default"
 import { advancedGlyph } from "./prompt/advanced-control"
 import type { NextTurnProfile, NextTurnState } from "./prompt/next-turn"
 import {
@@ -28,6 +29,7 @@ type Props = {
   catalog: Accessor<TuiSessionOptions | undefined>
   onChoose: (choice: Choice) => void
   onSession: (row: TuiSessionOptionRow, value: string) => void
+  writeModelDefault?: (input: Omit<TuiSessionModelDefaultWrite, "sessionID">) => Promise<boolean>
   /** The session's next-turn override; absent when its owner offers none, which leaves the row out. */
   nextTurn?: {
     state: Accessor<NextTurnState | undefined>
@@ -47,7 +49,8 @@ const rowTitle = (row: AdvancedRow) => {
 }
 
 // The prompt's advanced options: one row per option with what it is set to and why. Enter opens that
-// option's choices and comes back here; a read-only row shows what it is made of.
+// option's choices and comes back here; a read-only row shows what it is made of. Escape in a row's own screen
+// comes back here too, on that row; only Escape here closes the modal.
 export function DialogAdvancedOptions(props: Props) {
   const dialog = useDialog()
   const { theme } = useTheme()
@@ -72,8 +75,6 @@ export function DialogAdvancedOptions(props: Props) {
   })
   const reopen = (cursor: string) => dialog.replace(() => <DialogAdvancedOptions {...props} cursor={cursor} />)
 
-  // Every row's edit goes through here, so a picker for a row that is read-only today (the models) drops in as
-  // choices from the host, or as one more branch.
   function open(row: AdvancedRow) {
     const back = () => reopen(rowKey(row))
     if (row.kind === "nextTurn") {
@@ -85,15 +86,36 @@ export function DialogAdvancedOptions(props: Props) {
     if (row.kind === "prompt") {
       const choices = promptChoices(row.key, props.session)
       const current = choices.find((choice) => choice.value === props.options()[row.key])?.label
-      return pick(row.title, choices, current, (choice) => {
+      return pick(row.title, choices, current, back, (choice) => {
         props.onChoose({ key: row.key, value: choice.value } as Choice)
         back()
       })
     }
+    const defaults = () => props.catalog()?.extensions?.modelDefaults?.state
+    const state = defaults()
+    const writeDefault = props.writeModelDefault
+    if (state?.kind === "ready" && writeDefault) {
+      const selected = state.rows.find((item) => item.key === row.row.key)
+      if (selected) {
+        dialog.replace(() => (
+          <DialogSessionModelDefault
+            row={() => {
+              const owner = defaults()
+              if (owner?.kind === "ready" && owner.ownerEpoch === state.ownerEpoch) {
+                return owner.rows.find((item) => item.key === selected.key)
+              }
+            }}
+            write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
+            onBack={back}
+          />
+        ))
+        return
+      }
+    }
     const choices = row.row.editable ? (row.row.choices ?? []) : []
     if (choices.length > 0) {
       const current = choices.find((choice) => choice.value === row.row.value)?.label
-      return pick(row.title, choices, current, (choice) => {
+      return pick(row.title, choices, current, back, (choice) => {
         props.onSession(row.row, choice.value)
         back()
       })
@@ -105,17 +127,25 @@ export function DialogAdvancedOptions(props: Props) {
           { title: row.row.resolved, value: "", footer: row.row.source.label },
           ...(row.row.details ?? []).map((detail) => ({ title: detail.label, value: detail.label, footer: detail.value })),
         ]}
+        bindings={escapeBack(back)}
         onSelect={back}
       />
     ))
     dialog.setSize("large")
   }
 
-  function pick<T extends { label: string }>(title: string, choices: readonly T[], current: string | undefined, choose: (choice: T) => void) {
+  function pick<T extends { label: string }>(
+    title: string,
+    choices: readonly T[],
+    current: string | undefined,
+    back: () => void,
+    choose: (choice: T) => void,
+  ) {
     dialog.replace(() => (
       <DialogSelect<string>
         title={title}
         current={current}
+        bindings={escapeBack(back)}
         options={choices.map((choice) => ({ title: choice.label, value: choice.label }))}
         onSelect={(option) => {
           const choice = choices.find((item) => item.label === option.value)

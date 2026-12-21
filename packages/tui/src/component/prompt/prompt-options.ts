@@ -92,7 +92,7 @@ export function withEngineSessionRows(
   const missing = own.filter((item) => !rows.some((known) => known.key === item.key))
   const firstSession = rows.findIndex((item) => item.scope === "session")
   const at = firstSession === -1 ? rows.length : firstSession
-  return { sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
+  return { ...catalog, sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
 }
 
 export type NextTurnAgent = { name: string; title: string }
@@ -120,6 +120,7 @@ export function advancedRows(input: {
   const resolved = (key: string) => input.catalog?.rows.find((row) => row.key === key)
   const priority = input.options.priority ?? input.defaultPriority
   const priorityLabel = PriorityChoices.find((choice) => choice.value === priority)?.label ?? priority
+  const defaults = input.catalog?.extensions?.modelDefaults?.state
   const switchRow = (key: "autoSwitch" | "autoReturn", title: string): AdvancedRow => {
     const value = input.options[key]
     const chosen = turnChoices(input.session).find((choice) => choice.value === value)?.label ?? value ?? ""
@@ -147,6 +148,11 @@ export function advancedRows(input: {
       : []),
     ...(input.catalog?.rows ?? [])
       .filter((row) => row.scope === "session")
-      .map((row): AdvancedRow => ({ kind: "session", row, title: row.label, footer: row.summary, changed: row.changed })),
+      .map((row): AdvancedRow => {
+        const current = defaults?.kind === "ready" ? defaults.rows.find((item) => item.key === row.key) : undefined
+        return current
+          ? { kind: "session", row, title: row.label, footer: `${current.resolved.label} · ${current.resolved.source.label}`, changed: current.stored !== null }
+          : { kind: "session", row, title: row.label, footer: row.summary, changed: row.changed }
+      }),
   ]
 }

@@ -736,9 +736,39 @@ export type TuiSessionOptionRow = {
   details?: { label: string; value: string }[]
 }
 
+export type TuiSessionModelDefaultProfile = { agent: string | null; model: string; variant: string | null }
+
+export type TuiSessionModelDefaultRow = {
+  key: "session.spawnModel" | "session.subtaskModel"
+  stored: TuiSessionModelDefaultProfile | null
+  resolved: { profile: TuiSessionModelDefaultProfile | null; label: string; source: { kind: string; label: string } }
+  agents: readonly { id: string; label: string }[]
+  models: readonly { id: string; label: string; variants: readonly string[] }[]
+}
+
+export type TuiSessionModelDefaultWrite = {
+  sessionID: string
+  key: TuiSessionModelDefaultRow["key"]
+  ifOwnerEpoch: string
+  ifRevision: string
+  value: TuiSessionModelDefaultProfile | null
+}
+
+export type TuiSessionModelDefaultReply =
+  | { kind: "ready"; catalog: TuiSessionOptions }
+  | { kind: "conflict"; error: "stale_revision" | "owner_changed"; catalog?: TuiSessionOptions }
+
 export type TuiSessionOptions = {
   sessionID: string | null
   rows: TuiSessionOptionRow[]
+  extensions?: {
+    modelDefaults?: {
+      version: 1
+      state:
+        | { kind: "unsupported"; reason: string }
+        | { kind: "ready"; ownerEpoch: string; revision: string; rows: readonly TuiSessionModelDefaultRow[] }
+    }
+  }
   /** Provenance for the Advanced trigger, supplied by a local options source only. */
   advanced?: {
     readonly customized: Readonly<Partial<Record<string, "active" | "muted">>>
@@ -750,10 +780,14 @@ export type TuiSessionOptions = {
 
 /** Where the prompt's advanced options modal reads its session rows. Without one, it shows the prompt's own options only. */
 export type TuiSessionOptionsSource = {
+  /** Older sources reject a home target's directory. Send it only after they opt in. */
+  supportsHomeDirectory?: true
   /** A home prompt has no `sessionID` and names the agent and model it will start on. Undefined: nothing to show. */
   read: (target: { sessionID?: string; agent?: string; model?: string; variant?: string; directory?: string }) => Promise<TuiSessionOptions | undefined>
   /** Sets one editable session row and answers the new options; a refusal rejects with a message to show. */
   write?: (input: { sessionID: string; key: string; value: string }) => Promise<TuiSessionOptions | undefined>
+  readModelDefaults?: (input: { sessionID: string }) => Promise<TuiSessionOptions | undefined>
+  writeModelDefault?: (input: TuiSessionModelDefaultWrite) => Promise<TuiSessionModelDefaultReply>
 }
 
 export type TuiSessionOptionsApi = {
