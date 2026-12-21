@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect"
-import type { LLMRequest, ToolDefinition, ToolEntry } from "./schema/messages.js"
+import type { LLMRequest, ToolDefinition, ToolEntry } from "./schema/index.js"
+import { httpApi } from "./api-internal.js"
 import { ProviderShared } from "./protocols/shared.js"
 
 export const OpenAISearch = Schema.Struct({
@@ -33,13 +34,13 @@ export const validateToolSearch = Effect.fnUntraced(function* (request: LLMReque
   const deferred = leaves.filter((tool) => tool.deferred === true)
   const searches = leaves.filter(searchSlot)
   if (deferred.length === 0 && searches.length === 0) return
-  const protocol = request.model.route.protocol
+  const protocol = httpApi(request.model)?.protocol.id
   if (protocol !== "openai-responses" && protocol !== "anthropic-messages")
     return yield* ProviderShared.unsupportedOperation({
       operation: "tool deferral",
       provider: request.model.provider,
-      route: request.model.route.id,
-      message: `Tool deferral is not supported by ${protocol}`,
+      route: request.model.api.name,
+      message: `Tool deferral is not supported by ${protocol ?? request.model.api.name}`,
     })
   if (request.http?.body && "tools" in request.http.body)
     return yield* ProviderShared.invalidRequest("Tool deferral cannot be combined with an http.body.tools overlay")

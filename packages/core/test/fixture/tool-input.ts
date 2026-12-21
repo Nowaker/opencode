@@ -29,7 +29,7 @@ export const toolInputFixture = Effect.gen(function* () {
     assistantMessageID: SessionMessage.ID.make("msg_tool_input_test"),
     agent: Agent.defaultID,
     model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test") },
-    providerMetadataKey: "openai",
+    metadataKey: "openai",
     started: 0,
   }
   yield* database.db

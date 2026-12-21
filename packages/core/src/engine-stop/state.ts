@@ -1,5 +1,5 @@
 import { EngineStop } from "@opencode/schema/engine-stop"
-import type { Schedule } from "@opencode/schema/schedule"
+import type { Automation } from "@opencode/schema/automation"
 import { Deferred, Effect, type Fiber } from "effect"
 import { absurd } from "effect/Function"
 import { randomUUID } from "node:crypto"
@@ -24,7 +24,7 @@ export class State {
   readonly generation = EngineStop.Generation.make(randomUUID())
   readonly owners = new Map<symbol, Owner>()
   readonly receipts = new Map<EngineStop.OperationID, Receipt>()
-  readonly probes = new Map<symbol, Effect.Effect<readonly Schedule.ID[]>>()
+  readonly probes = new Map<symbol, Effect.Effect<readonly Automation.ID[]>>()
   revision = EngineStop.ActivityRevision.make(0)
   changed = Deferred.makeUnsafe<void>()
   barrier: Receipt | undefined

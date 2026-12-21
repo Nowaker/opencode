@@ -50,12 +50,12 @@ for (const switched of [false, true])
             child: { title: "Native fork", agent: Agent.ID.make("reviewer"), model: switched ? s.model : other },
           })
           if (switched) {
-            expect((yield* SessionHistory.load(s.db, fork.id, s.model)).some(SessionHistory.isNativeCompaction)).toBe(
-              true,
-            )
+            expect(
+              (yield* SessionHistory.load(s.db, fork.id, { ref: s.model })).some(SessionHistory.isNativeCompaction),
+            ).toBe(true)
             yield* s.sessions.switchModel({ sessionID: fork.id, model: other })
           }
-          const history = yield* SessionHistory.load(s.db, fork.id, other)
+          const history = yield* SessionHistory.load(s.db, fork.id, { ref: other })
           expect(history.filter((message) => message.type === "user").map((message) => message.text)).toEqual([
             earlier ? "after earlier checkpoint" : "fallback request",
           ])

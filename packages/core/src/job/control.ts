@@ -155,7 +155,8 @@ const layer = Layer.effect(
                 return yield* Shell.Service.use((shell) =>
                   Effect.gen(function* () {
                     yield* shell.get(id)
-                    return shell.stop(id)
+                    // Upstream's stop returns once the signal is sent; the Job cleanup must wait for the exit.
+                    return shell.stop(id, "killed").pipe(Effect.andThen(shell.wait(id)), Effect.asVoid)
                   }),
                 ).pipe(instances.provide(session), Effect.option)
               }).pipe(Effect.map((result) => (result?._tag === "Some" ? result.value : undefined)))

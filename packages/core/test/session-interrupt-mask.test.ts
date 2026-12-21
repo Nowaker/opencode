@@ -1,6 +1,4 @@
 import { expect } from "bun:test"
-import { Bus } from "@opencode/core/bus"
-import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -29,25 +27,25 @@ for (const guarded of [false, true]) {
           layer: Layer.effect(
             SessionExecution.Service,
             Effect.gen(function* () {
-              const database = yield* Database.Service
-              const bus = yield* Bus.Service
+              const inbox = yield* SessionInbox.Service
               return SessionExecution.Service.of({
                 identity: () => null,
                 active: Effect.succeed(new Set<Session.ID>()),
                 isActive: () => Effect.succeed(false),
                 resume: () => Effect.void,
                 wake: () => Effect.void,
+                poke: () => Effect.void,
                 awaitIdle: () => Effect.void,
                 interrupt: (sessionID) =>
                   Deferred.succeed(accepted, undefined).pipe(
                     Effect.andThen(Deferred.await(release)),
-                    Effect.andThen(SessionInbox.promote(database.db, bus, sessionID, "steer")),
+                    Effect.andThen(inbox.promote(sessionID, "steer")),
                     Effect.as(true),
                   ),
               })
             }),
           ),
-          deps: [Database.node, Bus.node],
+          deps: [SessionInbox.node],
         })
         const layer = AppNodeBuilder.build(LayerNode.group([Session.node, SessionInbox.node]), [
           SessionExecution.node.replace(execution),

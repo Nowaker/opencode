@@ -1,95 +1,153 @@
 export * as SubagentJob from "./subagent-job.js"
 
-import { Context, Effect, Layer, Scope } from "effect"
+import { Context, Effect, Layer } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
-import { Job } from "../job.js"
-import { Session } from "../session.js"
-import { SubagentCompletion } from "./subagent-completion.js"
-import { Database } from "../database/database.js"
+import { CodeModeAgents } from "../codemode/agents.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { EngineStop } from "../engine-stop.js"
+import { Job } from "../job.js"
+import { Session } from "../session.js"
+import { SessionExecution } from "./execution.js"
+import { SessionStopTree } from "./stop-tree.js"
+import type { SessionSchema } from "./schema.js"
 
 type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
+type StopTree = (sessionID: SessionSchema.ID) => Effect.Effect<void>
 
 export interface Interface {
-  admit: <A, E, R>(childSessionID: Recovery["childSessionID"], launch: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
-  start: (recovery: Recovery) => Effect.Effect<Job.Info, EngineStop.RefusedError>
-  background: (recovery: Recovery) => Effect.Effect<void, EngineStop.RefusedError>
-  notify: (recovery: Recovery, startedAt: number) => Effect.Effect<void>
+  readonly admit: <A, E, R>(id: SessionSchema.ID, launch: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly start: (recovery: Recovery) => Effect.Effect<Job.Info, EngineStop.RefusedError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SubagentJob") {}
 
-const make = Effect.gen(function* () {
-  const sessions = yield* Session.Service
-  const jobs = yield* Job.Service
-  const claims = yield* EngineStop.Service
-  const db = (yield* Database.Service).db
-  const scope = yield* Scope.Scope
-  const admissions = yield* KeyedMutex.make<Recovery["childSessionID"]>()
-  // Jobs and their completion observers outlive the plugin that launched them.
-  // Fork with the global context too, rather than retaining the caller's location.
-  const context = yield* Effect.context<never>()
-  // One observer per job generation, including continuations of the same child.
-  const notifications = new Set<string>()
-
-  const notify = Effect.fn("SubagentJob.notify")(function* (recovery: Recovery, startedAt: number) {
-    const current = yield* jobs.get(recovery.childSessionID)
-    const canonical = current?.recovery?.kind === "subagent" ? current.recovery : recovery
-    const key = current?.notificationID ?? `${recovery.childSessionID}:${startedAt}`
-    if (notifications.has(key)) return
-    notifications.add(key)
-    yield* Effect.gen(function* () {
-      const info = (yield* jobs.wait({ id: recovery.childSessionID })).info
-      if (current?.notificationID && info?.notificationID !== current.notificationID) {
-        const persisted = (yield* jobs.pendingBackground).find((job) => job.notificationID === current.notificationID)
-        if (persisted?.recovery.kind === "subagent")
-          yield* SubagentCompletion.deliver(sessions, jobs, { ...persisted, recovery: persisted.recovery, db })
-        return
-      }
-      if (info) yield* SubagentCompletion.deliver(sessions, jobs, { ...info, recovery: canonical, db })
-    }).pipe(
-      Effect.provideService(EngineStop.Service, claims),
-      Effect.catchTag("EngineStop.RefusedError", () => Effect.void),
-      Effect.ensuring(Effect.sync(() => notifications.delete(key))),
-      // The global context drops the caller's span annotations; delivery is the parent session's work.
-      Effect.annotateSpans("session.id", recovery.parentSessionID),
-      Effect.forkIn(scope, { startImmediately: true }),
-      Effect.setContext(context),
+const interruptOnCancel =
+  (jobs: Job.Interface, execution: SessionExecution.Interface, id: SessionSchema.ID) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    effect.pipe(
+      Effect.onInterrupt(() =>
+        jobs.isCancelled(id).pipe(Effect.flatMap((cancelled) => (cancelled ? execution.interrupt(id) : Effect.void))),
+      ),
     )
+
+// Cancelling an idle held subagent stops its tree and settles the cancelled report (caller cancels only;
+// quiet and teardown cancels leave no report). An active run is cancelled through its interruption path.
+const cancelHook = (
+  jobs: Job.Interface,
+  execution: SessionExecution.Interface,
+  id: SessionSchema.ID,
+  stopTree?: StopTree,
+) =>
+  Effect.gen(function* () {
+    if (yield* execution.isActive(id)) return
+    // Only the real coordinator knows held idle subagents; a lightweight test double without the hook
+    // leaves active cancellation to the run's interrupt handler.
+    if (!execution.cancelIdleSubagent) return
+    const info = yield* jobs.get(id)
+    const quiet = info?.quiet === true
+    const caller = !quiet && (yield* jobs.isCancelled(id))
+    const stopping = CodeModeAgents.isStopping(id)
+    const stop = stopping
+      ? Effect.void
+      : stopTree
+        ? stopTree(id)
+        : jobs.cancelSession(id, { quiet: true }).pipe(Effect.asVoid)
+    yield* execution.cancelIdleSubagent(id, stop, { report: caller })
   })
 
+export function start(
+  jobs: Job.Interface,
+  execution: SessionExecution.Interface,
+  recovery: Recovery,
+  options?: {
+    readonly notificationID?: Job.Background["notificationID"]
+    /** Restart recovery continues the child's interrupted turn. */
+    readonly continued?: boolean
+    readonly stopTree?: StopTree
+    readonly claim?: EngineStop.Reservation
+  },
+) {
+  const id = recovery.childSessionID
+  return jobs.start({
+    id,
+    type: "subagent",
+    title: recovery.description,
+    metadata: options?.notificationID === undefined ? {} : undefined,
+    recovery,
+    notificationID: options?.notificationID ?? recovery.group?.generation,
+    background: true,
+    claim: options?.claim,
+    run: interruptOnCancel(
+      jobs,
+      execution,
+      id,
+    )(
+      Effect.gen(function* () {
+        yield* execution.resume(id, { continued: options?.continued })
+        // Held work keeps the job running across idle turns until its report is acknowledged or it is cancelled.
+        yield* jobs.awaitHeld(id)
+        return ""
+      }).pipe(Effect.interruptible),
+    ),
+    cancel: cancelHook(jobs, execution, id, options?.stopTree),
+  })
+}
+
+/** Restores an unclaimed running subagent row after restart as a held job with its existing notification id. */
+export function rehydrate(
+  jobs: Job.Interface,
+  execution: SessionExecution.Interface,
+  recovery: Recovery,
+  options: {
+    readonly notificationID: Job.Background["notificationID"]
+    readonly stopTree?: StopTree
+    readonly claim?: EngineStop.Reservation
+  },
+) {
+  const id = recovery.childSessionID
+  return jobs.rehydrate({
+    id,
+    type: "subagent",
+    title: recovery.description,
+    recovery,
+    notificationID: options.notificationID,
+    background: true,
+    held: true,
+    claim: options.claim,
+    run: interruptOnCancel(jobs, execution, id)(jobs.awaitHeld(id).pipe(Effect.as(""))),
+    cancel: cancelHook(jobs, execution, id, options.stopTree),
+  })
+}
+
+const make = Effect.gen(function* () {
+  const execution = yield* SessionExecution.Service
+  const jobs = yield* Job.Service
+  const sessions = yield* Session.Service
+  const claims = yield* EngineStop.Service
+  const admissions = yield* KeyedMutex.make<SessionSchema.ID>()
+  const { stopTree } = SessionStopTree.make(sessions, jobs)
+  // Jobs outlive the plugin that launched them. Fork with the global context too, rather
+  // than retaining the caller's location.
+  const context = yield* Effect.context<never>()
+
   return Service.of({
-    admit: (childSessionID, launch) => admissions.withLock(childSessionID)(launch),
+    admit: (id, launch) => admissions.withLock(id)(launch),
     start: Effect.fn("SubagentJob.start")(function* (recovery: Recovery) {
-      return yield* Effect.scoped(Effect.gen(function* () {
-        const claim = yield* claims.retain().pipe(Effect.catchTag("EngineStop.OwnershipError", Effect.die))
-        return yield* jobs.start({
-          id: recovery.childSessionID,
-          type: "subagent",
-          title: recovery.description,
-          metadata: {},
-          recovery,
-          claim,
-          ...(recovery.group ? { notificationID: recovery.group.generation } : {}),
-          run: Effect.gen(function* () {
-            yield* sessions.resume(recovery.childSessionID)
-            return yield* SubagentCompletion.read(db, recovery)
-          }),
-        }).pipe(Effect.setContext(context))
-      }))
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          const claim = yield* claims.retain().pipe(Effect.catchTag("EngineStop.OwnershipError", Effect.die))
+          return yield* start(jobs, execution, recovery, { stopTree, claim }).pipe(Effect.setContext(context))
+        }),
+      )
     }, claims.within),
-    background: Effect.fn("SubagentJob.background")(function* (recovery: Recovery) {
-      const info = yield* jobs.background(recovery.childSessionID)
-      if (info) yield* notify(recovery, info.started_at)
-    }, claims.within),
-    notify,
   })
 })
 
+export const layer = Layer.effect(Service, make)
+
 export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = Node.makeGlobalNode({
   service: Service,
-  layer: Layer.effect(Service, make),
-  deps: [Session.node, Job.node, Database.node, EngineStop.node],
+  layer,
+  deps: [SessionExecution.node, Job.node, Session.node, EngineStop.node],
 })

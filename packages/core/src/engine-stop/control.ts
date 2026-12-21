@@ -1,5 +1,5 @@
 import { EngineStop } from "@opencode/schema/engine-stop"
-import type { Schedule } from "@opencode/schema/schedule"
+import type { Automation } from "@opencode/schema/automation"
 import { Deferred, Effect, Exit, Scope } from "effect"
 import { absurd } from "effect/Function"
 import { randomUUID } from "node:crypto"
@@ -170,7 +170,7 @@ export const control = (state: State, claims: Claims) =>
         )
       })
 
-    const registerSchedulerProbe = <R>(probe: Effect.Effect<readonly Schedule.ID[], never, R>) =>
+    const registerSchedulerProbe = <R>(probe: Effect.Effect<readonly Automation.ID[], never, R>) =>
       Effect.gen(function* () {
         const context = yield* Effect.context<R>()
         const key = Symbol()

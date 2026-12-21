@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
-import { AIClient, LLMClient, Message } from "@opencode/ai/effect"
-import { OpenAI } from "@opencode/ai/providers"
+import { AI, ai, Message } from "@opencode/ai/effect"
+import { openai } from "@opencode/ai/providers/openai"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Location } from "@opencode/core/location"
@@ -112,17 +112,17 @@ for (const entry of kinds) {
           )
         }
         const requests = yield* SessionModelRequest.Service
+        const selected = openai({
+          apiKey: false,
+          baseURL: server.url.href,
+          headers: { "x-agent-source": "provider" },
+          body: { metadata: { shared: "provider", provider: "kept" } },
+        }).model("gpt-4.1", { api: "chat-completions" })
         const prepared = yield* requests[entry.kind]({
           session,
           agent: agentID,
           model: SessionRunnerModel.resolved(
-            OpenAI.configure({
-              apiKey: false,
-              baseURL: server.url.href,
-              temperature: 1,
-              headers: { "x-agent-source": "provider" },
-              http: { body: { metadata: { shared: "provider", provider: "kept" } } },
-            }).chat("gpt-4.1"),
+            { ...selected, options: { ...selected.options, temperature: 1 } },
             {
               capabilities: { tools: true, input: ["text"], output: ["text"] },
               cost: [],
@@ -132,10 +132,10 @@ for (const entry of kinds) {
           system: [],
           messages: [Message.user("Hello")],
         })
-        const response = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
-          Effect.provide(AIClient.layer),
+        const response = yield* ai.generate(prepared.request, prepared.options).pipe(
+          Effect.provide(AI.layerFetch),
         )
-        expect(response.text).toBe("done")
+        expect(Message.text(response.message)).toBe("done")
         expect(received).toEqual([
           {
             body: {
@@ -160,7 +160,7 @@ for (const entry of kinds) {
             temperature: mode === "hook" ? 0.29 : 0.73,
             stop: mode === "hook" ? ["stop-agent", "hook-stop"] : settings.stop,
           })
-          expect(prepared.request.providerOptions).toEqual({ reasoningEffort })
+          expect(prepared.request.native).toEqual({ reasoningEffort })
         }
         expect((yield* agents.get(agentID))?.request.settings).toEqual(mode === "absent" ? {} : settings)
       }),

@@ -32,6 +32,6 @@ export const make = Effect.gen(function* () {
           ...(selected.variant === undefined ? {} : { variant: selected.variant }),
         }),
       })
-    }).pipe(Effect.provide(locations.get(session.location)))
+    }).pipe(Effect.provideService(SessionStore.Service, store), Effect.provide(locations.get(session.location)))
   })
 })

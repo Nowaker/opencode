@@ -1,5 +1,5 @@
 import { Schema } from "effect"
-import type { ProviderMetadata, ToolResultPart } from "../../schema/index.js"
+import type { NativeMetadata, ToolResultPart } from "../../schema/index.js"
 import type { ProviderAdapter } from "../open-responses.js"
 import { JsonObject, optionalNull, optionalNullish } from "../shared.js"
 import { OpenAISearchItem } from "./tool-search-items.js"
@@ -79,7 +79,7 @@ export type StreamItem = Schema.Schema.Type<typeof StreamItem>
 export type OutputItem = StreamItem & { readonly id: string }
 
 // Item prefixes are provider-defined, so only require a nonempty prefix and suffix.
-export const itemID = (providerMetadata: ProviderMetadata | undefined, providerMetadataKey: string) => {
+export const itemID = (providerMetadata: NativeMetadata | undefined, providerMetadataKey: string) => {
   const metadata = providerMetadata?.[providerMetadataKey]
   if (!metadata || typeof metadata.itemId !== "string") return undefined
   const separator = metadata.itemId.indexOf("_")
@@ -91,8 +91,8 @@ export const restoreHostedTool = (
   providerMetadataKey: string,
   restore: ProviderAdapter["restoreHostedToolItem"],
 ) => {
-  const id = itemID(part.providerMetadata, providerMetadataKey)
-  const saved = restore?.(part.providerMetadata?.[providerMetadataKey]?.item)
+  const id = itemID(part.native, providerMetadataKey)
+  const saved = restore?.(part.native?.[providerMetadataKey]?.item)
   const hosted =
     saved ??
     (part.result.type !== "json"

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { EngineStop } from "@opencode/core/engine-stop"
-import { Schedule } from "@opencode/schema/schedule"
+import { Automation } from "@opencode/schema/automation"
 import { Deferred, Effect, Fiber } from "effect"
 import { forceInput, idleInput, it, reopen, seal } from "./fixture/engine-stop"
 
@@ -99,7 +99,7 @@ it.effect("rejects conflicting operation IDs and reports unknown waits as contro
 it.effect("uses scoped scheduler probes to veto only their reported active IDs", () =>
   Effect.gen(function* () {
     const service = yield* EngineStop.Service
-    const id = Schedule.ID.make("sch_owned")
+    const id = Automation.ID.make("aut_owned")
     const refused = yield* Effect.scoped(
       Effect.gen(function* () {
         yield* service.registerSchedulerProbe(Effect.succeed([id]))
@@ -118,7 +118,7 @@ it.effect("installs the admission barrier before awaiting a scheduler probe", ()
   Effect.gen(function* () {
     const service = yield* EngineStop.Service
     const entered = yield* Deferred.make<void>()
-    const finish = yield* Deferred.make<readonly Schedule.ID[]>()
+    const finish = yield* Deferred.make<readonly Automation.ID[]>()
     yield* service.registerSchedulerProbe(
       Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(finish))),
     )

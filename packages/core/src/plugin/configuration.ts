@@ -7,7 +7,18 @@ import { Context, Effect, Exit, Schema, Scope } from "effect"
 import { State } from "../state.js"
 import { ConfigDraftResolve } from "../config/draft-resolve.js"
 
-export const make = Effect.fn("PluginConfiguration.make")(function* (request: Effect.Effect<void>) {
+// Annotated because the inferred type references the plugin Draft, whose cyclic shape declaration emit cannot serialize.
+export interface Interface {
+  readonly configure: ConfigDomain["configure"]
+  readonly seal: () => void
+  readonly registered: () => boolean
+  readonly close: () => Effect.Effect<void>
+  readonly run: (draft: Draft, validate: () => void) => Effect.Effect<void, never, Scope.Scope>
+}
+
+export const make = Effect.fn("PluginConfiguration.make")(function* (
+  request: Effect.Effect<void>,
+): Effect.fn.Return<Interface, never, Scope.Scope> {
   const registrations = new Set<(draft: Draft) => Effect.Effect<void, never, Scope.Scope>>()
   let admitting = true
   let current: Scope.Closeable | undefined
@@ -64,5 +75,3 @@ export const make = Effect.fn("PluginConfiguration.make")(function* (request: Ef
     }),
   }
 })
-
-export type Interface = Effect.Success<ReturnType<typeof make>>

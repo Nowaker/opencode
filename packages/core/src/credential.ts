@@ -30,8 +30,8 @@ export type Value = Credential.Value
 export const Event = Credential.Event
 
 /** Whether an access token is due for a refresh. `expires` 0 means the issuer gave no lifetime. */
-export const expiring = (value: OAuth, now: number) =>
-  value.expires !== 0 && value.expires <= now + Duration.toMillis(Duration.minutes(5))
+export const expiring = (value: OAuth, now: number, margin: Duration.Input = Duration.minutes(5)) =>
+  value.expires !== 0 && value.expires <= now + Duration.toMillis(margin)
 
 export class Info extends Schema.Class<Info>("Credential.Info")({
   id: ID,
@@ -178,6 +178,14 @@ const layer = Layer.effect(
               return latest.value
             }
             yield* service.update(id, { value })
+            // A routine renewal changes nothing clients show, but one that leaves no token, such as a refresh the
+            // issuer refused, turns the connection into one that needs a new sign-in.
+            if (!value.access && !value.refresh && (current.value.access || current.value.refresh))
+              yield* bus.publish(
+                Event.Updated,
+                { integrationID: current.integrationID, credentialID: id },
+                { global: true },
+              )
             return value
           }),
         ),

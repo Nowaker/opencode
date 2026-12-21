@@ -1,7 +1,6 @@
 import { describe, expect } from "bun:test"
 import { and, eq } from "drizzle-orm"
 import { Deferred, Effect, Fiber } from "effect"
-import { TestClock } from "effect/testing"
 import { TestLLM } from "@opencode/ai/testing"
 import { Money } from "@opencode/schema/money"
 import { Agent } from "@opencode/core/agent"
@@ -28,12 +27,16 @@ describe("native subagent options", () => {
         agent: "build",
         fork: { sessionID: s.parent.id },
       })
+      yield* s.sessions.wait(id)
+      yield* s.sessions.wait(s.parent.id)
       yield* s.llm.always(TestLLM.text("continued fork", "followup"))
+      const notice = yield* s.notice
       const resumed = yield* s.call({ agent: "build", sessionID: id, prompt: "continue" })
-      expect(resumed.metadata).toEqual({ sessionID: id, status: "completed" })
-      expect(resumed.content).toEqual([
-        { type: "text", text: `<subagent sessionID="${id}" state="completed">\ncontinued fork\n</subagent>` },
-      ])
+      expect(resumed.metadata).toEqual({ sessionID: id, status: "running" })
+      expect(Array.from(yield* Fiber.join(notice))[0]?.data.item).toMatchObject({
+        type: "synthetic",
+        payload: { text: expect.stringContaining("\ncontinued fork\n</background-result>") },
+      })
       const ordinary = yield* s.sessions.create({
         parentID: s.parent.id,
         agent: Agent.ID.make("build"),
@@ -43,7 +46,7 @@ describe("native subagent options", () => {
     }),
   )
 
-  it.live("forks only settled current context, awaits progress before prompting, and returns only child output", () =>
+  it.live("forks only settled current context, awaits progress before prompting, and reports only child output", () =>
     Effect.gen(function* () {
       const s = yield* setup
       yield* s.llm.always(TestLLM.text("parent history", "parent"))
@@ -69,6 +72,7 @@ describe("native subagent options", () => {
         text: "unsettled parent tail",
       })
       yield* s.llm.always(TestLLM.text("fork response", "fork"))
+      const notice = yield* s.notice
       const result = yield* s.call({ fork: true }, (update) =>
         Effect.gen(function* () {
           const id = childID(update)
@@ -84,13 +88,15 @@ describe("native subagent options", () => {
         model: { id: "child" },
         fork: { sessionID: s.parent.id },
       })
-      expect(result.content).toEqual([
-        { type: "text", text: `<subagent sessionID="${child.id}" state="completed">\nfork response\n</subagent>` },
-      ])
+      const report = Array.from(yield* Fiber.join(notice))[0]?.data.item
+      expect(report).toMatchObject({
+        type: "synthetic",
+        payload: { text: expect.stringContaining("\nfork response\n</background-result>") },
+      })
+      expect(JSON.stringify(report)).not.toContain("parent history")
       const text = JSON.stringify(yield* s.sessions.context(child.id))
       expect(text).toContain("parent history")
       expect(text).not.toContain("unsettled parent tail")
-      expect((yield* s.sessions.inbox(s.parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
       expect(yield* s.call({ fork: true, sessionID: child.id })).toMatchObject({ status: "error" })
     }),
   )
@@ -102,13 +108,17 @@ describe("native subagent options", () => {
       yield* s.sessions.prompt({ sessionID: s.parent.id, text: "parent request" })
       yield* s.sessions.wait(s.parent.id)
       yield* s.llm.always(TestLLM.stop())
+      const notice = yield* s.notice
       const result = yield* s.call({ fork: true })
-      expect(result.content).toEqual([
-        {
-          type: "text",
-          text: `<subagent sessionID="${childID(result.metadata)}" state="completed">\n${SubagentCompletion.NO_TEXT}\n</subagent>`,
+      const report = Array.from(yield* Fiber.join(notice))[0]?.data.item
+      expect(report).toMatchObject({
+        type: "synthetic",
+        payload: {
+          text: expect.stringContaining(`\n${SubagentCompletion.NO_TEXT}\n</background-result>`),
+          metadata: { childID: childID(result.metadata) },
         },
-      ])
+      })
+      expect(JSON.stringify(report)).not.toContain("copied parent answer")
     }),
   )
 
@@ -142,6 +152,7 @@ describe("native subagent options", () => {
       yield* s.bus.publish(SessionEvent.Compaction.Started, { sessionID: s.parent.id, reason: "manual" })
       yield* s.llm.always(TestLLM.text("child response", "child"))
       const result = yield* s.call({ fork: true })
+      yield* s.sessions.wait(childID(result.metadata))
       const messages = yield* s.sessions.messages({ sessionID: childID(result.metadata) })
       expect(JSON.stringify(messages)).toContain("current summary")
       expect(messages.filter((m) => m.type === "user").map((m) => m.text)).toEqual([
@@ -156,15 +167,17 @@ describe("native subagent options", () => {
     Effect.gen(function* () {
       const s = yield* setup
       const gate = yield* s.llm.gate()
-      const result = yield* s.call({ background: true, notice: "none" })
+      const result = yield* s.call({ notice: "none" })
       const id = childID(result.metadata)
       yield* gate.started
-      expect((yield* s.call({ sessionID: id, background: true })).metadata).toEqual({
+      expect((yield* s.call({ sessionID: id })).metadata).toEqual({
         sessionID: id,
         status: "running",
       })
       yield* gate.release
       yield* s.jobs.wait({ id })
+      yield* s.sessions.prompt({ sessionID: id, text: "another round without a job" })
+      yield* s.sessions.wait(id)
       const restart = yield* SessionRestart.Service
       yield* restart.resumeSuspendedSessions
       yield* s.sessions.wait(s.parent.id)
@@ -173,57 +186,50 @@ describe("native subagent options", () => {
     }),
   )
 
-  for (const background of [false, true])
-    it.live(`waits for all fixed slots after a fast first child and a model rejection (background=${background})`, () =>
-      Effect.gen(function* () {
-        const s = yield* setup
-        const notice = yield* s.notice
-        const first = yield* s.call({ background, notice: { group: { id: "review", index: 0, total: 2 } } })
-        expect(first.status).toBe("completed")
-        if (background) {
-          yield* s.jobs.wait({ id: childID(first.metadata) })
-          yield* s.jobs.pendingBackground.pipe(
-            Effect.repeat({ until: (pending) => pending.length === 0 }),
-            Effect.timeout("5 seconds"),
-          )
-        }
-        expect((yield* s.sessions.inbox(s.parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
-        const store = yield* SessionStore.Service
-        const outstanding = yield* SessionBackground.outstanding(
-          { ...s.jobs, groups: SubagentGroup.pending(s.db) },
-          store,
-          s.parent.id,
-        )
-        expect(outstanding).toContainEqual({
-          kind: "subagent-group",
-          sessionID: s.parent.id,
-          id: "review",
-          total: 2,
-          pending: 1,
-        })
-        expect(
-          yield* s.call({ model: "test/missing", notice: { group: { id: "review", index: 1, total: 2 } } }),
-        ).toMatchObject({ status: "error" })
-        const events = Array.from(yield* Fiber.join(notice))
-        expect(events).toHaveLength(1)
-        expect(events[0]?.data.item).toMatchObject({
-          type: "synthetic",
-          payload: { metadata: { source: "subagent-group", groupID: "review", total: 2 } },
-        })
-        yield* s.sessions.wait(s.parent.id)
-        expect((yield* s.sessions.context(s.parent.id)).filter((m) => m.type === "synthetic")).toHaveLength(1)
-        expect(yield* s.call({ notice: { group: { id: "review", index: 1, total: 2 } } })).toMatchObject({
-          status: "error",
-        })
-      }),
-    )
+  it.live("waits for all fixed slots after a fast first child and a model rejection", () =>
+    Effect.gen(function* () {
+      const s = yield* setup
+      const notice = yield* s.notice
+      const first = yield* s.call({ notice: { group: { id: "review", index: 0, total: 2 } } })
+      expect(first.status).toBe("completed")
+      yield* s.sessions.wait(childID(first.metadata))
+      expect((yield* s.sessions.inbox(s.parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
+      const store = yield* SessionStore.Service
+      const outstanding = yield* SessionBackground.outstanding(
+        { ...s.jobs, groups: SubagentGroup.pending(s.db) },
+        store,
+        s.parent.id,
+      )
+      expect(outstanding).toContainEqual({
+        kind: "subagent-group",
+        sessionID: s.parent.id,
+        id: "review",
+        total: 2,
+        pending: 1,
+      })
+      expect(
+        yield* s.call({ model: "test/missing", notice: { group: { id: "review", index: 1, total: 2 } } }),
+      ).toMatchObject({ status: "error" })
+      const events = Array.from(yield* Fiber.join(notice))
+      expect(events).toHaveLength(1)
+      expect(events[0]?.data.item).toMatchObject({
+        type: "synthetic",
+        payload: { metadata: { source: "subagent-group", groupID: "review", total: 2 } },
+      })
+      yield* s.sessions.wait(s.parent.id)
+      expect((yield* s.sessions.context(s.parent.id)).filter((m) => m.type === "synthetic")).toHaveLength(1)
+      expect(yield* s.call({ notice: { group: { id: "review", index: 1, total: 2 } } })).toMatchObject({
+        status: "error",
+      })
+    }),
+  )
 
   it.live("settles a denied permission slot and a cancelled child in one group notice", () =>
     Effect.gen(function* () {
       const s = yield* setup
       const notice = yield* s.notice
       const gate = yield* s.llm.gate()
-      const launched = yield* s.call({ background: true, notice: { group: { id: "cancel", index: 0, total: 2 } } })
+      const launched = yield* s.call({ notice: { group: { id: "cancel", index: 0, total: 2 } } })
       yield* gate.started
       yield* s.sessions.setPermissions({
         sessionID: s.parent.id,
@@ -288,22 +294,13 @@ describe("native subagent options", () => {
     }),
   )
 
-  it.effect("hands off a foreground wait on the caller clock without interrupting the child", () =>
+  it.live("returns while the child is still running and reports its completion", () =>
     Effect.gen(function* () {
       const s = yield* setup
       const notice = yield* s.notice
       const gate = yield* s.llm.gate()
-      const progress = yield* Deferred.make<SessionMessage.ID>()
-      const call = yield* s
-        .call({ foregroundHandoffMs: 100 }, () =>
-          Deferred.succeed(progress, SessionMessage.ID.create()).pipe(Effect.asVoid),
-        )
-        .pipe(Effect.forkScoped({ startImmediately: true }))
+      const result = yield* s.call({})
       yield* gate.started
-      yield* Deferred.await(progress)
-      yield* Effect.yieldNow
-      yield* TestClock.adjust(100)
-      const result = yield* Fiber.join(call)
       const id = childID(result.metadata)
       expect(result.metadata).toEqual({ sessionID: id, status: "running" })
       expect((yield* s.jobs.get(id))?.status).toBe("running")
@@ -316,24 +313,4 @@ describe("native subagent options", () => {
       ])
     }),
   )
-
-  for (const foregroundHandoffMs of [undefined, 0])
-    it.effect(`keeps the foreground wait when handoff is ${foregroundHandoffMs}`, () =>
-      Effect.gen(function* () {
-        const s = yield* setup
-        const gate = yield* s.llm.gate()
-        const returned: string[] = []
-        const running = yield* s.call(foregroundHandoffMs === undefined ? {} : { foregroundHandoffMs }).pipe(
-          Effect.tap(() => Effect.sync(() => returned.push("returned"))),
-          Effect.forkScoped({ startImmediately: true }),
-        )
-        yield* gate.started
-        yield* TestClock.adjust(1000)
-        expect(returned).toEqual([])
-        yield* gate.release
-        const result = yield* Fiber.join(running)
-        expect(result.metadata).toEqual({ sessionID: childID(result.metadata), status: "completed" })
-        expect((yield* s.sessions.inbox(s.parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
-      }),
-    )
 })

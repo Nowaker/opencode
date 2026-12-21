@@ -1,6 +1,5 @@
 import { expect } from "bun:test"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { openai } from "@opencode/ai/providers/openai"
 import { TestLLM } from "@opencode/ai/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -20,7 +19,7 @@ import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
-const llm = TestLLM.testLayer()
+const llm = TestLLM.layer()
 const it = testEffect(
   Layer.merge(
     llm,
@@ -28,14 +27,14 @@ const it = testEffect(
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
-      LayerNodePlatform.llmClient.replace(llm),
+      LayerNodePlatform.aiClient.replace(llm),
       SessionTitle.node.replace(Layer.succeed(SessionTitle.Service, { generate: () => Effect.void })),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, {
+        Layer.mock(SessionRunnerModel.Service, {
           resolve: () =>
             Effect.succeed(
               SessionRunnerModel.resolved(
-                LanguageModel.make({ id: "browser-permission", provider: "test", route: OpenAIChat.route }),
+                openai({ apiKey: false }).model("browser-permission", { api: "chat-completions" }),
                 {
                   capabilities: { tools: true, input: ["text"], output: ["text"] },
                   cost: [],

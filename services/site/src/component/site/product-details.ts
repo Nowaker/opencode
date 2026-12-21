@@ -22,6 +22,8 @@ export const productDetails: Record<
     showcase: { title: string; body: string; clip?: string }[]
     /** False shows the showcase as text, its clips neither shown nor loaded. */
     showcaseMedia?: false
+    /** Show a compact boxed install block directly under the intro instead of the lower Download section. */
+    installBox?: true
   }
 > = {
   desktop: {
@@ -182,25 +184,6 @@ export const productDetails: Record<
       },
     ],
   },
-  ide: {
-    title: "OpenCode | Editor integrations for VS Code, Cursor and Zed",
-    description:
-      "Use OpenCode inside your editor, with the extension for VS Code, Cursor, Windsurf and VSCodium, and opencode acp for Zed, JetBrains IDEs and other ACP editors.",
-    operatingSystem: "macOS, Windows, Linux",
-    intro:
-      "Use OpenCode inside your editor. In VS Code, Cursor, Windsurf and VSCodium, run opencode in the integrated terminal and the extension installs itself. Zed, JetBrains IDEs and other editors that support the Agent Client Protocol run OpenCode with opencode acp.",
-    features: [
-      { title: "Quick launch", body: "Cmd+Esc or Ctrl+Esc opens OpenCode in a split terminal." },
-      { title: "New session", body: "Cmd+Shift+Esc or Ctrl+Shift+Esc starts another session." },
-      { title: "Context", body: "Shares your current selection or tab with OpenCode." },
-      { title: "File references", body: "Cmd+Option+K or Alt+Ctrl+K inserts @File#L37-42." },
-      { title: "Installs itself", body: "Run opencode in the integrated terminal to add it." },
-      { title: "ACP editors", body: "Zed, JetBrains IDEs, Avante.nvim and CodeCompanion.nvim." },
-      { title: "Open VSX", body: "Also on Open VSX for Cursor, Windsurf and VSCodium." },
-      { title: "Same agent", body: "The OpenCode you run in the terminal, beside your code." },
-    ],
-    showcase: [],
-  },
   mini: {
     title: "OpenCode | Mini, a minimal terminal interface for the agent",
     description:
@@ -218,6 +201,16 @@ export const productDetails: Record<
       { title: "Agents", body: "Switch agents right from the prompt." },
       { title: "Compact", body: "Shrink a long session with /compact." },
     ],
+    showcase: [],
+  },
+  ai: {
+    title: "OpenCode | One API for any AI model in TypeScript and Rust",
+    description:
+      "Use any AI model through one API, in TypeScript or Rust. Call language, tool, and media models with plain Promises, Effect, or the Rust crate.",
+    operatingSystem: "macOS, Linux, Windows",
+    intro: "Use any AI model through one API, in TypeScript or Rust.",
+    installBox: true,
+    features: [],
     showcase: [],
   },
 }

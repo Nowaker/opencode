@@ -33,8 +33,8 @@ it.live("transfers an owed command child through Job startup under force without
       execute: () => Effect.gen(function* () {
         yield* s.sessions.prompt({ sessionID: s.child.id, text: "already owed", resume: false })
         const operation = yield* claims.prepare(yield* forceInput(claims))
+        // Every subagent runs in the background, so starting it registers the owed child.
         yield* subagents.start(s.recovery)
-        yield* subagents.background(s.recovery)
         yield* Deferred.succeed(registered, operation)
       }).pipe(Effect.uninterruptible),
     }))

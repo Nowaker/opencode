@@ -86,7 +86,7 @@ export const lowerToolChoice = (
   tools: ReadonlyArray<ToolEntry>,
   custom: ReadonlyMap<string, OpenAIFreeform.Custom>,
 ) =>
-  ProviderShared.matchToolChoice(NAME, toolChoice, {
+  ProviderShared.matchToolChoice(toolChoice, {
     auto: () => "auto" as const,
     none: () => "none" as const,
     required: () => "required" as const,

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
-import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { ai, StreamEvent } from "@opencode/ai/effect"
+import { openai } from "@opencode/ai/providers/openai"
 import { TestLLM } from "@opencode/ai/testing"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStep } from "@opencode/core/session/runner/step"
@@ -11,7 +11,7 @@ import { TestClock } from "effect/testing"
 import { toolInputFixture, toolInputLayer } from "./fixture/tool-input"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(Layer.merge(toolInputLayer, TestLLM.testLayer()))
+const it = testEffect(Layer.merge(toolInputLayer, TestLLM.layer()))
 
 it.effect("flushes interrupted tool input before Step settlement and never publishes a late delta", () =>
   Effect.gen(function* () {
@@ -28,7 +28,7 @@ it.effect("flushes interrupted tool input before Step settlement and never publi
       ),
     )
     const model = SessionRunnerModel.resolved(
-      LanguageModel.make({ id: "test-model", provider: "test", route: OpenAIChat.route }),
+      openai({ apiKey: false }).model("test-model", { api: "chat-completions" }),
       {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
         limit: { context: 100_000, output: 1_000 },
@@ -37,9 +37,9 @@ it.effect("flushes interrupted tool input before Step settlement and never publi
     )
     yield* llm.push(
       Stream.fromIterable([
-        LLMEvent.toolInputStart({ id: "interrupted-call", name: "read" }),
-        LLMEvent.toolInputDelta({ id: "interrupted-call", name: "read", text: '{"path":' }),
-        LLMEvent.toolInputDelta({ id: "interrupted-call", name: "read", text: '"file' }),
+        StreamEvent.toolInputStart({ id: "interrupted-call", name: "read" }),
+        StreamEvent.toolInputDelta({ id: "interrupted-call", name: "read", text: '{"path":' }),
+        StreamEvent.toolInputDelta({ id: "interrupted-call", name: "read", text: '"file' }),
       ]).pipe(
         Stream.concat(Stream.fromEffect(Deferred.succeed(paused, undefined).pipe(Effect.andThen(Effect.never)))),
         Stream.ensuring(Deferred.succeed(finalized, undefined)),
@@ -60,6 +60,7 @@ it.effect("flushes interrupted tool input before Step settlement and never publi
         },
         retry: () => Effect.succeed({ retry: false }),
         recoverContinuation: true,
+        recoverSignature: Effect.succeed(false),
         recoverOverflow: Effect.succeed(false),
       })
       .pipe(Effect.forkScoped({ startImmediately: true }))

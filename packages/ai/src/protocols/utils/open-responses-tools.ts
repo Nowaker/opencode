@@ -56,7 +56,7 @@ export const lowerTool = Effect.fnUntraced(function* (protocolName: string, tool
 })
 
 export const lowerCustomTool = (tool: ToolDefinition, custom: OpenAIFreeform.Custom) => {
-  const grammar = OpenAIFreeform.grammar(custom.format)
+  const grammar = OpenAIFreeform.grammar(custom)
   return {
     type: "custom" as const,
     name: tool.name,
@@ -85,11 +85,11 @@ export const namedTool = (name: string, custom: ReadonlyMap<string, OpenAIFreefo
 })
 
 export const lowerToolChoice = (
-  protocolName: string,
+  _protocolName: string,
   toolChoice: NonNullable<LLMRequest["toolChoice"]>,
   custom: ReadonlyMap<string, OpenAIFreeform.Custom>,
 ) =>
-  ProviderShared.matchToolChoice(protocolName, toolChoice, {
+  ProviderShared.matchToolChoice(toolChoice, {
     auto: () => "auto" as const,
     none: () => "none" as const,
     required: () => "required" as const,

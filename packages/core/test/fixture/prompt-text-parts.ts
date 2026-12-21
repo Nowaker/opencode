@@ -7,6 +7,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { Snapshot } from "@opencode/core/snapshot"
 import { AbsolutePath } from "@opencode/schema/schema"
@@ -25,6 +26,7 @@ export const it = testEffect(
       Session.node,
       SessionExecution.node,
       SessionTransfer.node,
+      SessionInbox.node,
       LocationServiceMap.node,
       Bus.node,
     ]),

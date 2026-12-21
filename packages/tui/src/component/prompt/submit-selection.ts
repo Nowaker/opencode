@@ -82,7 +82,11 @@ export function createSubmitSelection(input: {
     const agent = captured ? agents?.find((item) => item.id === captured.agentID) : local.agent.current()
     const model = captured ?? local.model.selection()
     const usesModel = input.sessionID === undefined || input.mode() !== "shell"
-    if (!agent || !model || (usesModel && !local.model.available(model))) {
+    // A provider that uses an identity has no models while signed out; the server's answer asks for the sign-in.
+    const identity =
+      model && (data.location.provider.list(location.ref) ?? []).find((provider) => provider.id === model.providerID)
+        ?.experimental?.identity
+    if (!agent || !model || (usesModel && !identity && !local.model.available(model))) {
       if (!deferred && (agents === undefined || models === undefined)) return { type: "loading" }
       if (!agent)
         return unavailable("Agent unavailable", `${captured?.agentID ?? "No agent"} is not available in this session's location`)

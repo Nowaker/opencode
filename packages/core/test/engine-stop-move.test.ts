@@ -60,7 +60,7 @@ it.live("interrupts a move waiting for the inbox lock under force without admitt
         return span
       },
     })
-    const holder = yield* SessionInbox.serialized(
+    const holder = yield* inbox.serialized(
       s.sessionID,
       Deferred.succeed(locked, undefined).pipe(Effect.andThen(Deferred.await(held))),
     ).pipe(Effect.forkScoped)

@@ -1,8 +1,9 @@
 export * as PluginActivation from "./activation.js"
 
-import { Cause, Context, Effect, Exit, Logger, References, Scope } from "effect"
-import type { Generation, Interface } from "./service.js"
-import { PluginHost } from "./host.js"
+import type { Plugin } from "@opencode/plugin/effect"
+import type { ConfigDomain } from "@opencode/plugin/effect/config"
+import { Cause, Context, Effect, Exit, Logger, References, Scope, Tracer } from "effect"
+import type { Generation } from "./service.js"
 import { PluginConfiguration } from "./configuration.js"
 import { State } from "../state.js"
 
@@ -21,7 +22,8 @@ export const load = Effect.fn("PluginActivation.load")(function* (
   plugin: Generation,
   input: {
     readonly scope: Scope.Closeable
-    readonly list: Interface["list"]
+    /** Builds the plugin host; one factory serves every activation. */
+    readonly host: (pluginID: string, config?: ConfigDomain) => Plugin.Context
     readonly request: Effect.Effect<void>
     readonly failed: (input: {
       activation: Activation
@@ -48,7 +50,7 @@ export const load = Effect.fn("PluginActivation.load")(function* (
     configure: (draft, validate) =>
       configuration.run(draft, validate).pipe(grouped, Effect.provideService(Scope.Scope, scope)),
   }
-  const host = yield* PluginHost.make({ list: input.list }, plugin.id, configuration)
+  const host = input.host(plugin.id, configuration)
   const exit = yield* Effect.suspend(() => plugin.effect(host)).pipe(
     grouped,
     inherit,
@@ -56,6 +58,7 @@ export const load = Effect.fn("PluginActivation.load")(function* (
       Context.make(Scope.Scope, scope).pipe(
         Context.add(Logger.CurrentLoggers, Context.get(context, Logger.CurrentLoggers)),
         Context.add(References.MinimumLogLevel, Context.get(context, References.MinimumLogLevel)),
+        Context.add(Tracer.Tracer, Context.get(context, Tracer.Tracer)),
       ),
     ),
     Effect.withSpan("Plugin.load", { attributes: { "plugin.id": plugin.id } }),

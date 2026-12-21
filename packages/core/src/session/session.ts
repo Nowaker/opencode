@@ -7,6 +7,7 @@ import type { Permission } from "@opencode/schema/permission"
 import { Event } from "@opencode/schema/event"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Bus } from "../bus.js"
+import { CodeModeAgents } from "../codemode/agents.js"
 import { Database } from "../database/database.js"
 import { EngineStop } from "../engine-stop.js"
 import { Instance } from "../instance/service.js"
@@ -14,10 +15,12 @@ import { ShellResult } from "../shell/result.js"
 import type { Skill } from "../skill.js"
 import {
   BusyError,
+  ClosedError,
   CompactionConflictError,
   InboxConflictError,
   NotFoundError,
   PromptConflictError,
+  ShellStartError,
   SyntheticConflictError,
 } from "./error.js"
 import { SessionEvent } from "./event.js"
@@ -25,6 +28,7 @@ import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
 import { SessionPrompt } from "./prompt.js"
+import { CodeModeRepl } from "../codemode/repl.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
@@ -32,6 +36,12 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { SessionRecovery } from "./recovery.js"
 import { mergeMetadata } from "./metadata.js"
+import { SessionSynthetic } from "./synthetic.js"
+
+export const requireOpen = (session: SessionSchema.Info) =>
+  CodeModeAgents.isClosedWorker(session.id, session.metadata) || CodeModeAgents.isStopping(session.id)
+    ? Effect.fail(new ClosedError({ sessionID: session.id }))
+    : Effect.succeed(session)
 
 type PromptRequest = SessionPrompt.Input & {
   id?: SessionMessage.ID
@@ -46,6 +56,7 @@ type PromptRequest = SessionPrompt.Input & {
 export const make = Effect.fn("Session.make")(function* () {
   const bus = yield* Bus.Service
   const database = yield* Database.Service
+  const repl = yield* CodeModeRepl.Service
   const store = yield* SessionStore.Service
   const instances = yield* Instance.Service
   const execution = yield* SessionExecution.Service
@@ -146,6 +157,11 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { agent: Agent.ID },
   ) {
     const session = yield* get(sessionID)
+    // Without a stored agent the Session runs as its Location's default, which its last step records.
+    const current =
+      session.agent ??
+      (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
+    if (current === input.agent) return
     yield* bus.publish(SessionEvent.AgentSelected, { sessionID, agent: input.agent, previous: session.agent })
   }, claims.within)
   const switchModel = Effect.fn("Session.switchModel")(function* (
@@ -183,14 +199,17 @@ export const make = Effect.fn("Session.make")(function* () {
     return yield* admission.list(sessionID)
   })
   const cancelInbox = Effect.fn("Session.cancelInbox")(
-    (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) => mutatePending(sessionID, inboxID, admission.cancel),
+    (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) =>
+      mutatePending(sessionID, inboxID, admission.cancel).pipe(
+        Effect.tap(() => execution.recheckSubagentReports?.() ?? Effect.void),
+      ),
     Effect.uninterruptible,
     claims.within,
   )
   const steerInbox = Effect.fn("Session.steerInbox")(
     function* (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) {
       yield* mutatePending(sessionID, inboxID, admission.steer)
-      yield* execution.wake(sessionID)
+      yield* execution.poke(sessionID)
     },
     Effect.uninterruptible,
     claims.within,
@@ -201,10 +220,11 @@ export const make = Effect.fn("Session.make")(function* () {
     claims.within,
   )
   const prompt = Effect.fn("Session.prompt")(
-    (sessionID: SessionSchema.ID, input: PromptRequest) =>
+    (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const session = yield* get(sessionID)
+          yield* requireOpen(session)
           const messageID = input.id ?? SessionMessage.ID.create()
           const expected = input.experimental?.expected
           const admitted = yield* Effect.gen(function* () {
@@ -234,6 +254,7 @@ export const make = Effect.fn("Session.make")(function* () {
                         identity: () => execution.identity(sessionID),
                       })
                   : undefined,
+                wake: input.resume === false ? undefined : true,
               })
             }).pipe(
               instances.provide(session),
@@ -243,7 +264,9 @@ export const make = Effect.fn("Session.make")(function* () {
           }).pipe(
             Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
-          if (input.resume !== false) yield* execution.wake(sessionID)
+          if (input.resume !== false) yield* execution.poke(sessionID)
+          // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
+          if (onAccepted) yield* onAccepted
           return admitted
         }),
       ),
@@ -255,6 +278,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { id?: SessionMessage.ID; command: string },
   ) {
     const session = yield* get(sessionID)
+    yield* requireOpen(session)
     // The server owns completion recording even if the submitting client disconnects, so the
     // completion fiber, not the request, holds the claim.
     const running = yield* Effect.gen(function* () {
@@ -266,9 +290,12 @@ export const make = Effect.fn("Session.make")(function* () {
             description: input.command,
             metadata: { source: "shell", state: "error" },
             resume: false,
-          }),
+          }).pipe(
+            Effect.catchTag("Session.NotFoundError", () => Effect.void),
+            Effect.orDie,
+          ),
         ),
-        Effect.orDie,
+        Effect.mapError((error) => new ShellStartError({ sessionID, message: error.message })),
       )
       yield* bus.publish(
         SessionEvent.Shell.Started,
@@ -300,6 +327,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { messageID?: SessionMessage.ID; skill: Skill.ID; resume?: boolean },
   ) {
     const session = yield* get(sessionID)
+    yield* requireOpen(session)
     const skill = yield* SessionSkill.get({ session, skill: input.skill }).pipe(
       Effect.provideService(Instance.Service, instances),
     )
@@ -323,6 +351,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
     const session = yield* get(sessionID)
+    yield* requireOpen(session)
     if (session.revert) yield* SessionRevert.commit(bus, session)
     const inputID = input.id ?? SessionMessage.ID.create()
     const admitted = yield* admission
@@ -334,7 +363,7 @@ export const make = Effect.fn("Session.make")(function* () {
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new CompactionConflictError({ sessionID, inputID })),
       )
-    yield* execution.wake(sessionID)
+    yield* execution.poke(sessionID)
     return admitted
   }, claims.within)
   const wait = Effect.fn("Session.wait")(function* (sessionID: SessionSchema.ID) {
@@ -342,64 +371,15 @@ export const make = Effect.fn("Session.make")(function* () {
     yield* execution.awaitIdle(sessionID)
   })
   const resume = Effect.fn("Session.resume")(function* (sessionID: SessionSchema.ID) {
-    yield* get(sessionID)
+    const session = yield* get(sessionID)
+    yield* requireOpen(session)
     yield* execution.resume(sessionID)
   })
   const recovery = (sessionID: SessionSchema.ID) =>
     SessionRecovery.snapshot(database.db, sessionID, () => execution.identity(sessionID))
+  const admitSynthetic = SessionSynthetic.make(store, admission, execution.poke)
   const synthetic = Effect.fn("Session.synthetic")(
-    (sessionID: SessionSchema.ID, input: SessionSchema.SyntheticInput) =>
-      Effect.uninterruptible(
-        Effect.gen(function* () {
-          yield* get(sessionID)
-          const inputID = input.id ?? SessionMessage.ID.create()
-          if (input.mode === "append") {
-            const append = yield* Schema.decodeUnknownEffect(Schema.toType(SessionSchema.SyntheticAppend))(input)
-            return yield* admission
-              .append({
-                id: inputID,
-                sessionID,
-                payload: {
-                  text: append.text,
-                  description: append.description,
-                  ignored: append.ignored,
-                  metadata: append.metadata,
-                },
-              })
-              .pipe(
-                Effect.catchTag(
-                  "SessionInbox.LifecycleConflict",
-                  () => new SyntheticConflictError({ sessionID, inputID }),
-                ),
-              )
-          }
-          const admittedInput = {
-            type: "synthetic",
-            payload: SessionInbox.SyntheticPayload.make({
-              text: input.text,
-              description: input.description,
-              ignored: input.ignored,
-              metadata: input.metadata,
-            }),
-            delivery: input.delivery ?? "steer",
-          } satisfies SessionInbox.Item
-          const admitted = yield* admission
-            .admit({
-              id: inputID,
-              sessionID,
-              item: admittedInput,
-            })
-            .pipe(
-              Effect.catchTag(
-                "SessionInbox.LifecycleConflict",
-                () => new SyntheticConflictError({ sessionID, inputID }),
-              ),
-            )
-          if (!admitted.payload.ignored && input.resume !== false && !(yield* get(sessionID)).revert)
-            yield* execution.wake(sessionID)
-          return admitted
-        }),
-      ),
+    (sessionID: SessionSchema.ID, input: SessionSchema.SyntheticInput) => admitSynthetic({ ...input, sessionID }),
     claims.within,
     reconcileRefusal,
   )
@@ -409,11 +389,18 @@ export const make = Effect.fn("Session.make")(function* () {
   )
   const stage = Effect.fn("Session.revert.stage")(function* (
     sessionID: SessionSchema.ID,
-    input: { messageID: SessionMessage.ID; files?: boolean },
+    input: { messageID: SessionMessage.ID; files?: boolean; beforeRestore?: Effect.Effect<void> },
   ) {
     const session = yield* get(sessionID)
     if (yield* execution.isActive(sessionID)) return yield* new BusyError({ sessionID })
-    return yield* SessionRevert.stage({ session, messageID: input.messageID, files: input.files }).pipe(
+    return yield* SessionRevert.stage({
+      session,
+      messageID: input.messageID,
+      files: input.files,
+      beforeRestore: (input.beforeRestore ?? Effect.void).pipe(
+        Effect.andThen(Effect.sync(() => repl.forget(sessionID))),
+      ),
+    }).pipe(
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(Database.Service, database),
       Effect.provideService(Bus.Service, bus),
@@ -426,7 +413,8 @@ export const make = Effect.fn("Session.make")(function* () {
       Effect.provideService(Instance.Service, instances),
       Effect.provideService(Bus.Service, bus),
     )
-    return yield* execution.wake(sessionID)
+    // Work that arrived while reverted rang a muted doorbell; clearing the revert unmutes it.
+    return yield* execution.poke(sessionID)
   }, claims.within)
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
     const session = yield* get(sessionID)
@@ -530,7 +518,7 @@ export const make = Effect.fn("Session.make")(function* () {
       revert,
     }
   }
-  return { forSession }
+  return { forSession, operations }
 })
 
 export type Handle = ReturnType<Effect.Success<ReturnType<typeof make>>["forSession"]>

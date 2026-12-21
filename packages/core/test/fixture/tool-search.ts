@@ -1,11 +1,10 @@
-import { LLMClient, RequestExecutor } from "@opencode/ai/route"
-import { Anthropic, OpenAI } from "@opencode/ai/providers"
+import { anthropic } from "@opencode/ai/providers/anthropic"
+import { openai } from "@opencode/ai/providers/openai"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
 import { Instructions } from "@opencode/core/instructions/index"
@@ -64,8 +63,8 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
       const settings = { apiKey: false as const, baseURL: server.url.toString() }
       const model =
         protocol === "openai"
-          ? OpenAI.configure(settings).responses("deployment")
-          : Anthropic.configure(settings).model("deployment")
+          ? openai(settings).model("deployment", { api: "responses" })
+          : anthropic(settings).model("deployment")
       return {
         bodies,
         model: SessionRunnerModel.resolved(model, {
@@ -79,7 +78,6 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
   const replacements = [
     Bus.node.replace(Bus.configured({ persist: true })),
     LocationServiceMap.node.replace(promptLocationNode),
-    LayerNodePlatform.llmClient.replace(LLMClient.layer.pipe(Layer.provide(RequestExecutor.fetchLayer))),
     Permission.node.replace(permissionLayer()),
     Model.node.replace(
       Layer.mock(Model.Service, {
@@ -91,11 +89,10 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
       }),
     ),
     SessionRunnerModel.node.replace(
-      Layer.effect(
-        SessionRunnerModel.Service,
+      Layer.unwrap(
         Effect.gen(function* () {
           const state = yield* SearchFixture
-          return SessionRunnerModel.Service.of({ resolve: () => Effect.succeed(state.model) })
+          return Layer.mock(SessionRunnerModel.Service, { resolve: () => Effect.succeed(state.model) })
         }),
       ).pipe(Layer.provide(fixture)),
     ),
@@ -106,6 +103,7 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
       Layer.mock(InstructionDiscovery.Service, {
         project: true,
         global: true,
+        claude: true,
         load: () => Effect.succeed(Instructions.empty),
       }),
     ),
@@ -129,7 +127,8 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
     Effect.gen(function* () {
       const runner = yield* SessionRunner.Service
       const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
-        drain: (sessionID, force) => runner.drain({ sessionID, force }).pipe(Effect.asVoid),
+        drain: (sessionID, forced, continued) =>
+          runner.drain({ sessionID, at: continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced } }).pipe(Effect.asVoid),
       })
       return SessionExecution.Service.of({
         identity: coordinator.identity,
@@ -137,6 +136,7 @@ export const searchLayer = (protocol: "openai" | "anthropic", reply: (step: numb
         isActive: coordinator.isActive,
         resume: coordinator.run,
         wake: coordinator.wake,
+        poke: coordinator.poke,
         interrupt: (sessionID) => coordinator.interrupt(sessionID),
         awaitIdle: coordinator.awaitIdle,
       })

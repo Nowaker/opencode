@@ -1,7 +1,8 @@
 export * as SessionModelRequestTools from "./model-request-tools.js"
 
-import { JsonSchema, type LanguageModel, type ToolDefinition } from "@opencode/ai/effect"
-import { Anthropic, OpenAI } from "@opencode/ai/providers"
+import { JsonSchema, type ToolDefinition } from "@opencode/ai/effect"
+import { Anthropic } from "@opencode/ai/providers/anthropic"
+import { OpenAI } from "@opencode/ai/providers/openai"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Schema } from "effect"
 
@@ -51,14 +52,14 @@ export const prepare = (definitions: ReadonlyArray<ToolDefinition>) => {
 
 export const declarations = (
   hooked: ReadonlyMap<string, ToolDefinition>,
-  protocol: LanguageModel["route"]["protocol"],
+  apiName: string,
 ) => {
   const deferred = Array.from(hooked.values()).some((tool) => tool.deferred === true)
   const search = !deferred
     ? []
-    : protocol === "anthropic-messages"
+    : apiName === "messages"
       ? [Anthropic.toolSearch()]
-      : protocol === "openai-responses"
+      : apiName === "responses"
         ? [OpenAI.toolSearch()]
         : []
   return [...Array.from(hooked, ([name, tool]) => ({ ...tool, name })), ...search]

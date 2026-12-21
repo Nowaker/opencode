@@ -1,13 +1,14 @@
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { run } from "@opencode/tui"
 import type { StartupInput } from "@opencode/tui/startup"
 import { StartupComposer } from "@opencode/tui/startup/composer"
 import { Commands } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { Config } from "../../config"
 import { Context, Effect, FileSystem, Option, Queue, Schedule, Semaphore } from "effect"
+import { CliError } from "effect/cli"
 import { ServerConnection } from "../../services/server-connection"
+import { ServiceConfig } from "../../services/service-config"
 import { Updater } from "../../services/updater"
 import { UpdatePreflight } from "../../services/update-preflight"
 import { Npm } from "@opencode/util/npm"
@@ -28,7 +29,20 @@ const handle = (input: Runtime.Input<typeof Commands>, early: StartupInput.Handl
     const requestedServer = Option.getOrUndefined(input.server)
     const serverWait = Option.getOrUndefined(input.serverWait)
     const session = Option.getOrUndefined(input.session)
-    if (requestedDirectory !== undefined) process.chdir(requestedDirectory)
+    if (requestedDirectory !== undefined) {
+      const isDirectory = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fileSystem) => fileSystem.stat(requestedDirectory)),
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      )
+      // `opencode login` reads as a mistyped command more often than a directory, so answer with help, not ENOENT.
+      if (!isDirectory)
+        return yield* new CliError.ShowHelp({
+          commandPath: [Commands.name],
+          errors: [new CliError.ValidationError({ message: `No directory or command named "${requestedDirectory}"` })],
+        })
+      process.chdir(requestedDirectory)
+    }
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
         if (serverWait !== undefined) await early?.recover()
@@ -113,15 +127,19 @@ const handle = (input: Runtime.Input<typeof Commands>, early: StartupInput.Handl
     const runFork = Effect.runForkWith(context)
     const runPromise = Effect.runPromiseWith(context)
     const service = server.service
+    const channel = process.env.OPENCODE_TUI_CHANNEL ?? OPENCODE_CHANNEL
+    const { run } = yield* Effect.promise(() => import("@opencode/tui"))
     yield* run({
       app: {
         name: process.env.OPENCODE_CLIENT ?? OPENCODE_ARTIFACT,
         version: OPENCODE_VERSION,
-        channel: process.env.OPENCODE_TUI_CHANNEL ?? OPENCODE_CHANNEL,
+        channel,
         highlights: OPENCODE_HIGHLIGHTS,
       },
       server: {
         endpoint: server.endpoint,
+        storageKey:
+          requestedServer === undefined ? undefined : yield* ServiceConfig.storageKey(requestedServer, channel),
         // Managed and standalone servers run here; an explicit --server may be on another machine.
         local: requestedServer === undefined,
         service: service

@@ -24,6 +24,7 @@ import { HttpClient } from "effect/http"
 import { tempLocationLayer } from "../fixture/location"
 import { emptyMcpLayer } from "../fixture/mcp"
 import { offlineModels } from "../fixture/models"
+import { ProviderRefresh } from "@opencode/core/plugin/provider/refresh"
 import { testEffect } from "../lib/effect"
 import { eventually, waitUntil } from "../lib/eventually"
 
@@ -40,6 +41,7 @@ const it = testEffect(
       Skill.node,
       Tool.node,
       Flag.node,
+      ProviderRefresh.node,
       LayerNodePlatform.httpClient,
     ]),
     [
@@ -121,6 +123,7 @@ const consoleFixture = Effect.fnUntraced(function* () {
     SharedCache.Service,
     Skill.Service,
     HttpClient.HttpClient,
+    ProviderRefresh.Service,
   )(yield* Effect.context<Effect.Services<ReturnType<typeof OpencodePlugin.effect>>>())
   const generation: Plugin.Generation = {
     ...OpencodePlugin,

@@ -332,14 +332,6 @@ export const copyVariants = {
     ],
   },
   // The products after the carousel's four, on /product and their own pages.
-  "card.ide.body": {
-    label: "IDE extensions card",
-    lines: 1,
-    options: [
-      "OpenCode in VS Code and its forks, and in any ACP editor.",
-      "Run opencode in your editor's terminal and the extension installs itself.",
-    ],
-  },
   "card.mini.body": {
     label: "Mini card",
     lines: 1,
@@ -348,18 +340,25 @@ export const copyVariants = {
       "The agent in your terminal, with only a prompt and a status line.",
     ],
   },
-  "product.ide.intro": {
-    label: "IDE extensions intro",
-    lines: 1,
-    options: [
-      "OpenCode beside your code. Open it in a split terminal with Cmd+Esc, share your selection, and insert file references, in VS Code and its forks or any editor that speaks ACP.",
-    ],
-  },
   "product.mini.intro": {
     label: "Mini intro",
     lines: 1,
     options: [
       "OpenCode with nothing in the way. Replies print into your terminal's scrollback like any command's output, and a single prompt with a status line waits at the bottom.",
+    ],
+  },
+  "card.ai.body": {
+    label: "AI card",
+    lines: 1,
+    options: [
+      "One API for any AI model, in TypeScript or Rust.",
+    ],
+  },
+  "product.ai.intro": {
+    label: "AI intro",
+    lines: 1,
+    options: [
+      "Use any AI model through one API, in TypeScript or Rust.",
     ],
   },
 } satisfies Record<string, { label: string; lines: number; options: readonly string[] }>

@@ -15,7 +15,7 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
 
     return handlers.handle(
       "session.messages",
-      Effect.fn(function* (ctx) {
+      Effect.fnUntraced(function* (ctx) {
         const input = { ...ctx.query, sessionID: ctx.params.sessionID }
         if (wantsMediaRefs(ctx.request)) {
           const page = yield* SessionMessagePage.list(input, session.messagesWithRefs).pipe(

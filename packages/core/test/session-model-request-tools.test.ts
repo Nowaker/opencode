@@ -1,7 +1,8 @@
 import { expect } from "bun:test"
-import { OpenAI } from "@opencode/ai/providers"
+import { openai } from "@opencode/ai/providers/openai"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Plugin } from "@opencode/core/plugin"
+import { Permission } from "@opencode/core/permission"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginPromise } from "@opencode/core/plugin/promise"
@@ -16,7 +17,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
-import { DateTime, Effect, Schema } from "effect"
+import { Context, DateTime, Effect, Schema } from "effect"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
@@ -30,7 +31,7 @@ const session = Session.Info.make({
   location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
 })
 const transport = SessionModelTransport.Service.of({
-  bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }),
+  context: () => Context.empty(),
   close: () => Effect.void,
   closeAll: Effect.void,
 })
@@ -102,9 +103,9 @@ for (const runtime of runtimes) {
         delete event.tools.gone
         event.tools.denied = { description: "invented permission bypass", input: {}, deferred: true }
       })
-      const tools = yield* registry.snapshot([{ action: "denied", resource: "*", effect: "deny" }])
+      const tools = yield* registry.snapshot(Permission.Policy.fromRules([{ action: "denied", resource: "*", effect: "deny" }]))
       const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
-      const selected = SessionRunnerModel.resolved(OpenAI.configure({ apiKey: false }).responses("deployment"), {
+      const selected = SessionRunnerModel.resolved(openai({ apiKey: false }).model("deployment", { api: "responses" }), {
         capabilities: { tools: true, input: ["text"], output: ["text"] },
         cost: [],
         limit: { context: 200_000, output: 4096 },

@@ -1,4 +1,4 @@
-import type { HttpMiddleware } from "@opencode/ai/route"
+import type { HttpMiddleware } from "@opencode/ai/effect"
 import { NativeFetchInit } from "@opencode/util/effect/app-node-platform"
 import { Effect, Option, Schema } from "effect"
 

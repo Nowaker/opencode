@@ -1,11 +1,14 @@
 import { expect } from "bun:test"
-import { LLMEvent } from "@opencode/ai/effect"
-import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
+import { StreamEvent } from "@opencode/ai/effect"
+import { createStreamEventPublisher } from "@opencode/core/session/runner/publish-stream-event"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { toolInputFixture, toolInputLayer } from "./fixture/tool-input"
 import { testEffect } from "./lib/effect"
+
+const LLMEvent = StreamEvent
+const createLLMEventPublisher = createStreamEventPublisher
 
 const it = testEffect(toolInputLayer)
 

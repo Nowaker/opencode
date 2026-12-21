@@ -75,20 +75,20 @@ it.live("HTTP Job control advertises support and enforces the persisted owner wi
 
     yield* Effect.promise(async () => {
       expect((await api.server.info()).capabilities?.jobControl).toBe(true)
-      await expect(api.experimental.job.cancel({ parentID: child.id, jobID: "image_http" })).rejects.toMatchObject({
+      await expect(api.experimental.job.cancelOwned({ parentID: child.id, jobID: "image_http" })).rejects.toMatchObject({
         _tag: "ConflictError",
       })
-      await expect(api.experimental.job.cancel({ parentID: parent.id, jobID: "missing" })).rejects.toMatchObject({
+      await expect(api.experimental.job.cancelOwned({ parentID: parent.id, jobID: "missing" })).rejects.toMatchObject({
         _tag: "JobNotFoundError",
       })
-      expect(await api.experimental.job.cancel({ parentID: parent.id, jobID: child.id })).toEqual({
+      expect(await api.experimental.job.cancelOwned({ parentID: parent.id, jobID: child.id })).toEqual({
         status: "unsupported",
         reason: "Use session.cancelChild for subagent jobs",
       })
-      expect(await api.experimental.job.cancel({ parentID: parent.id, jobID: "image_http" })).toEqual({
+      expect(await api.experimental.job.cancelOwned({ parentID: parent.id, jobID: "image_http" })).toEqual({
         status: "cancelled",
       })
-      expect(await api.experimental.job.cancel({ parentID: parent.id, jobID: "image_http" })).toEqual({
+      expect(await api.experimental.job.cancelOwned({ parentID: parent.id, jobID: "image_http" })).toEqual({
         status: "terminal",
         state: "cancelled",
       })

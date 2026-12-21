@@ -1,9 +1,9 @@
-import { LLMClient, Message } from "@opencode/ai/effect"
-import { OpenAI } from "@opencode/ai/providers"
-import { AnthropicCompatible } from "@opencode/ai/providers/anthropic-compatible"
+import { AI, ai, Message } from "@opencode/ai/effect"
+import { openai } from "@opencode/ai/providers/openai"
+import { anthropicCompatible } from "@opencode/ai/providers/anthropic-compatible"
 import { Agent } from "@opencode/core/agent"
 import { App } from "@opencode/core/app"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { Generate } from "@opencode/core/generate"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
@@ -17,14 +17,14 @@ import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
 import { fetchLayer, httpFetch } from "@opencode/util/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Effect, Layer } from "effect"
+import { Context, DateTime, Effect, Layer } from "effect"
 
 const [origin, mode, version] = process.argv.slice(2)
 if (!origin || !version) throw new Error("Missing attribution fixture arguments")
 
 const ordinaryBase = new URL("/trusted/v1", origin).href
 const routedBase = new URL("/direct/v1", origin).href
-const proxy = OpenAI.configure({ baseURL: ordinaryBase, apiKey: false, headers: { "x-meridian-source": "legacy" } })
+const proxy = openai({ baseURL: ordinaryBase, apiKey: false, headers: { "x-meridian-source": "legacy" } })
 const session = Session.Info.make({
   id: Session.ID.make("ses_fixture"),
   projectID: Project.ID.global,
@@ -33,7 +33,7 @@ const session = Session.Info.make({
   time: { created: DateTime.makeUnsafe(0), updated: DateTime.makeUnsafe(0) },
   location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
 })
-const model = SessionRunnerModel.resolved(proxy.chat("fixture"), {
+const model = SessionRunnerModel.resolved(proxy.model("fixture", { api: "chat-completions" }), {
   capabilities: { tools: true, input: ["text"], output: ["text"] },
   cost: [],
   limit: { context: 200_000, output: 32_000 },
@@ -47,7 +47,7 @@ const customFetch = Object.assign(
   { preconnect: fetch.preconnect },
 )
 const layer = LayerNode.compile(
-  LayerNode.group([PluginHooks.node, SessionModelRequest.node, llmClient, Generate.node]),
+  LayerNode.group([PluginHooks.node, SessionModelRequest.node, aiClient, Generate.node]),
   {
     replacements: [
       App.node.replace(App.configured({ version })),
@@ -62,7 +62,7 @@ const layer = LayerNode.compile(
 await Effect.runPromise(
   Effect.gen(function* () {
     const requests = yield* SessionModelRequest.Service
-    const llm = yield* LLMClient.Service
+    const llm = yield* AI.Service
     const hooks = yield* PluginHooks.Service
     const generate = yield* Generate.Service
     const input = { session, model, agent: Agent.ID.make("build"), system: [], messages: [Message.user("Naming task")] }
@@ -103,47 +103,55 @@ await Effect.runPromise(
 
     const baseURL =
       mode === "direct" ? routedBase : mode?.endsWith("redirect") ? new URL(`/${mode}/v1`, origin).href : ordinaryBase
-    const selected = OpenAI.configure({ baseURL, apiKey: false })
+    const selected = openai({ baseURL, apiKey: false })
     if (mode === "websocket" || mode === "websocket-fallback") {
       const responses =
         mode === "websocket-fallback"
-          ? OpenAI.configure({ baseURL: new URL("/ws-fallback/v1", origin).href, apiKey: false }).responses("fixture")
-          : selected.responses("fixture")
+          ? openai({ baseURL: new URL("/ws-fallback/v1", origin).href, apiKey: false }).model("fixture", { api: "responses" })
+          : selected.model("fixture", { api: "responses" })
       const prepared = yield* requests.primary({
         ...input,
         model: { ...model, model: responses, transport: "websocket" },
         webSocket: "session",
       })
-      yield* llm.generate(prepared.request, prepared.options)
+      yield* llm.generate(prepared.request, prepared.options).pipe(Effect.provideContext(prepared.context ?? Context.empty()))
       return
     }
     if (mode === "messages" || mode === "bare-messages") {
       // A Meridian base without /v1 makes the Messages route post to a bare /messages path.
       const baseURL = mode === "bare-messages" ? new URL(origin).origin : ordinaryBase
-      const messages = AnthropicCompatible.configure({ provider: "meridian", baseURL, apiKey: false })
+      const messages = anthropicCompatible({ provider: "meridian", baseURL, apiKey: false })
       const prepared = yield* requests.primary({ ...input, model: { ...model, model: messages.model("fixture") } })
       const reply = yield* llm.generate(prepared.request, prepared.options)
-      if (reply.text !== "OK") throw new Error("Messages fixture did not complete the model call")
+      if (Message.text(reply.message) !== "OK") throw new Error("Messages fixture did not complete the model call")
       return
     }
     if (mode === "trigger" || mode === "endpoint") {
-      const responses = selected.responses("fixture")
+      const responses = selected.model("fixture", { api: "responses" })
       const prepared = yield* requests.compaction({ ...input, model: { ...model, model: responses } })
       const request = { ...prepared.request, model: responses }
-      if (mode === "trigger") yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
-      if (mode === "endpoint") yield* llm.compact(request, { mechanism: "endpoint", http: prepared.options.http })
-      return
+      if (mode === "trigger" && ai.canCompact(request, { mechanism: "trigger" })) {
+        yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
+        return
+      }
+      if (mode === "endpoint" && ai.canCompact(request)) {
+        yield* llm.compact(request, { mechanism: "endpoint", http: prepared.options.http })
+        return
+      }
+      throw new Error(`Fixture model does not support ${mode} compaction`)
     }
-    const prepared = yield* requests.primary({ ...input, model: { ...model, model: selected.chat("fixture") } })
-    const request = mode === "custom-request-fetch" ? { ...prepared.request, fetch: customFetch } : prepared.request
+    const prepared = yield* requests.primary({ ...input, model: { ...model, model: selected.model("fixture", { api: "chat-completions" }) } })
+    const request = mode === "custom-request-fetch"
+      ? { ...prepared.request, http: { ...prepared.request.http, fetch: customFetch } }
+      : prepared.request
     const result = llm.generate(request, prepared.options)
     if (mode === "trusted-redirect") {
       const error = yield* Effect.flip(result)
-      if (error.reason._tag !== "Transport") throw new Error(`Expected transport error, got ${error.reason._tag}`)
+      if (error.reason._tag !== "Network") throw new Error(`Expected network error, got ${error.reason._tag}`)
       return
     }
     const reply = yield* result
-    if (reply.text !== "OK") throw new Error("Fixture did not complete the model call")
+    if (Message.text(reply.message) !== "OK") throw new Error("Fixture did not complete the model call")
     if ((mode === "custom-request-fetch" || mode === "custom-host-fetch") && customFetchCalls !== 1)
       throw new Error(`Expected one call through the custom fetch, got ${customFetchCalls}`)
   }).pipe(Effect.scoped, Effect.provide(layer)),

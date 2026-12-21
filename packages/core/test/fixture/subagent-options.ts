@@ -1,12 +1,14 @@
 import { Effect, Layer, Schema, Stream } from "effect"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
+import { CodeModeRepl } from "@opencode/core/codemode/repl"
+import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
+import { Instance } from "@opencode/core/instance/service"
 import { EngineStop } from "@opencode/core/engine-stop"
 import { Agent } from "@opencode/core/agent"
 import { Job } from "@opencode/core/job"
@@ -21,6 +23,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { SessionEvent } from "@opencode/core/session/event"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Tool } from "@opencode/core/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -30,14 +33,19 @@ import { offlineModels } from "./models"
 import { tmpdirScoped } from "./tmpdir"
 import { testEffect } from "../lib/effect"
 import { executeTool, toolIdentity } from "../lib/tool"
+import { languageModel } from "../../../ai/test/lib/model"
 
-const llm = TestLLM.testLayer({ fallback: TestLLM.text("child response", "reply") })
+const llm = TestLLM.layer({ fallback: TestLLM.text("child response", "reply") })
 export const it = testEffect(
   Layer.merge(
     llm,
     AppNodeBuilder.build(
       LayerNode.group([
         Session.node,
+        SessionInbox.node,
+        Instance.node,
+        CodeModeRepl.node,
+        CodeModeSnapshotFile.node,
         Job.node,
         LocationServiceMap.node,
         SessionRestart.node,
@@ -52,13 +60,18 @@ export const it = testEffect(
         Global.node.replace(tempGlobalLayer),
         offlineModels,
         Watcher.node.replace(Watcher.configured({ enabled: false })),
-        LayerNodePlatform.llmClient.replace(llm),
+        LayerNodePlatform.aiClient.replace(llm),
         SessionRunnerModel.node.replace(
           Layer.succeed(SessionRunnerModel.Service, {
+            select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
             resolve: () =>
               Effect.succeed(
                 SessionRunnerModel.resolved(
-                  LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }),
+                  languageModel({
+                    id: "child",
+                    provider: "test",
+                    api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                  }),
                   {
                     capabilities: { tools: true, input: ["text"], output: ["text"] },
                     cost: [],

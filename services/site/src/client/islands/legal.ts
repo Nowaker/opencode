@@ -2,7 +2,7 @@ import { inHistory, pinnedScroll, revealTab } from "~/component/site/legal-tabs"
 import { checkPath, copyPath } from "~/component/site/icon-paths"
 import { copySelection } from "~/lib/clipboard"
 import { strip } from "~/lib/language"
-import { refreshContents } from "../contents"
+import { refreshContents } from "~/component/site/contents-spy"
 import { $, $$, on, target } from "../dom"
 
 /**
@@ -129,40 +129,37 @@ function copyMarkdown() {
   })
 }
 
-// Save as PDF prints the page with its cover. The cover's code loads once the page is idle, so File ›
-// Print from the menu bar finds it ready for `beforeprint`; ⌘P or Ctrl+P before then waits for it.
+// Save as PDF prints the page with its cover. The cover's code loads and renders it (hidden on screen)
+// once the page is idle, so File › Print from the menu bar finds it ready for `beforeprint`, its logo
+// image already decoded (Safari prints before an image added in `beforeprint` has loaded); ⌘P or
+// Ctrl+P before then waits for it.
 function print() {
   let module: typeof import("./legal-print") | undefined
   const load = () => import("./legal-print").then((loaded) => (module = loaded))
   const idle = window.requestIdleCallback ?? ((run: () => void) => setTimeout(run, 1500))
-  idle(() => void load())
+  idle(() => void load().then((loaded) => loaded.showPrint()))
   addEventListener("beforeprint", () => module?.showPrint())
   on("click", (event) => {
     if (!target(event).closest('[data-slot="print"]')) return
-    void load().then((loaded) => {
-      loaded.showPrint()
-      window.print()
-    })
+    void load()
+      .then((loaded) => loaded.showPrint())
+      .then(() => window.print())
   })
   on("keydown", (event) => {
     if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "p" || module) return
     event.preventDefault()
-    void load().then((loaded) => {
-      loaded.showPrint()
-      window.print()
-    })
+    void load()
+      .then((loaded) => loaded.showPrint())
+      .then(() => window.print())
   })
   // "Print preview" in the layout editor opens the page with ?autoprint=1 (the server renders the cover).
   if (new URLSearchParams(location.search).get("autoprint") === "1")
     void document.fonts.ready.then(() => setTimeout(() => window.print(), 800))
 }
 
-// The Privacy Policy's analytics control (analytics-choice.tsx) shows in the browser only: rendered
+// The Privacy Policy's analytics control (analytics-choice.ts) shows in the browser only: rendered
 // into its host once the page is idle, as the hydrated page does after it loads.
 function analytics() {
   const host = $('[data-slot="analytics-choice-host"]')
-  if (!host) return
-  void Promise.all([import("solid-js/web"), import("~/component/site/analytics-choice")]).then(([web, choice]) =>
-    web.render(() => web.createComponent(choice.AnalyticsChoice, {}), host),
-  )
+  if (host) void import("~/component/site/analytics-choice").then((module) => module.analyticsChoice(host))
 }

@@ -1,10 +1,11 @@
-import { LLMClient, LLMEvent, LanguageModel, type LLMRequest } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { StreamEvent, type LLMRequest } from "@opencode/ai/effect"
+import { TestAI } from "@opencode/ai/testing"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { Location } from "@opencode/core/location"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
@@ -23,6 +24,7 @@ import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Effect, Layer, Stream } from "effect"
 import { testEffect } from "../lib/effect"
+import { languageModel } from "../../../ai/test/lib/model"
 
 export const provider: {
   chunks: string[]
@@ -36,7 +38,7 @@ export const provider: {
 }
 
 export const model = SessionRunnerModel.resolved(
-  LanguageModel.make({ id: "summary-model", provider: "test", route: OpenAIChat.route }),
+  languageModel({ id: "summary-model", provider: "test", api: ChatCompletions }),
   {
     capabilities: { tools: true, input: ["text"], output: ["text"] },
     cost: [
@@ -50,17 +52,17 @@ export const model = SessionRunnerModel.resolved(
   },
 )
 
-const client = Layer.mock(LLMClient.Service)({
+const client = TestAI.layer({
   stream: (request: LLMRequest) => {
     provider.requests.push(request)
     return Stream.make(
-      ...provider.chunks.map((text) => LLMEvent.textDelta({ id: "summary", text })),
-      LLMEvent.stepFinish({
+      ...provider.chunks.map((text) => StreamEvent.textDelta({ id: "summary", text })),
+      StreamEvent.stepFinish({
         index: 0,
-        reason: { normalized: provider.finish },
+        reason: provider.finish,
         usage: { inputTokens: 15, nonCachedInputTokens: 15, outputTokens: 6 },
       }),
-      LLMEvent.finish({ reason: { normalized: provider.finish } }),
+      StreamEvent.finish({ reason: provider.finish }),
     )
   },
   generate: () => Effect.die("unused"),
@@ -80,7 +82,7 @@ export const it = testEffect(
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
-      llmClient.replace(client),
+      aiClient.replace(client),
       SessionRunnerModel.node.replace(
         Layer.mock(SessionRunnerModel.Service)({ resolve: () => Effect.succeed(provider.summaryModel ?? model) }),
       ),

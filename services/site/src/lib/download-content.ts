@@ -1,7 +1,5 @@
 import {
-  acpDocs,
   androidSoon,
-  extensions,
   installs,
   mobileStores,
   sdkDocs,
@@ -11,7 +9,7 @@ import type { Translate } from "~/i18n"
 import { v1DocsUrl } from "~/lib/docs"
 import { desktopBuilds, desktopInstall, getDownloadHref } from "~/lib/download"
 import { homeFaq } from "~/lib/faq-content"
-import { sdkInstalls } from "~/lib/install-commands"
+import { aiInstalls, sdkInstalls } from "~/lib/install-commands"
 import { blocks, codeFence, link, richToMarkdown, type MarkdownContext } from "~/lib/markdown"
 
 /** The download lists' copy (product pages and /product), for the pages and their Markdown. `route` localizes a site path. */
@@ -94,27 +92,15 @@ export function productDownloads(slug: PageSlug, route: (path: string) => string
         ? { ...none, commands: installs }
         : slug === "sdk"
           ? { ...none, commands: sdkInstalls, more: { label: "Read the SDK docs", href: route(sdkDocs) } }
-          : slug === "ide"
+          : slug === "ai"
+            ? { ...none, commands: aiInstalls }
+          : slug === "mini"
             ? {
                 ...none,
-                lead: "Run opencode in your editor's integrated terminal and the extension installs itself, or install it yourself.",
-                links: [
-                  { label: "VS Code Marketplace", href: extensions.href, external: true },
-                  {
-                    label: "Open VSX (Cursor, Windsurf, VSCodium)",
-                    href: "https://open-vsx.org/extension/sst-dev/opencode",
-                    external: true,
-                  },
-                ],
-                more: { label: "Set up Zed, JetBrains IDEs and other ACP editors", href: route(acpDocs) },
+                lead: "Mini comes with the OpenCode CLI. Install it with any of these, then run opencode mini.",
+                commands: [...installs, { id: "run", command: "opencode mini" }],
               }
-            : slug === "mini"
-              ? {
-                  ...none,
-                  lead: "Mini comes with the OpenCode CLI. Install it with any of these, then run opencode mini.",
-                  commands: [...installs, { id: "run", command: "opencode mini" }],
-                }
-              : none
+            : none
   return result
 }
 
@@ -123,7 +109,7 @@ export function productDownloadMarkdown(slug: PageSlug, context: MarkdownContext
   const content = downloadContent(context.t, context.route)
   const details = productDownloads(slug, context.route)
   return blocks(
-    slug === "terminal" ? "## Install" : "## Download",
+    slug === "terminal" || slug === "ai" ? "## Install" : "## Download",
     details.lead,
     slug === "desktop" &&
       blocks(
@@ -180,8 +166,8 @@ export function pairContent() {
       {
         title: "Get the app",
         body: androidSoon
-          ? "Install the OpenCode beta on your iPhone from TestFlight. The Android app is coming soon."
-          : "Install the OpenCode beta on your iPhone from TestFlight, or the app on your Android phone.",
+          ? "Install OpenCode on your iPhone from the App Store. The Android app is coming soon."
+          : "Install OpenCode on your iPhone from the App Store, or on your Android phone from Google Play.",
       },
       {
         title: "Run this on your computer",

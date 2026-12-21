@@ -1,7 +1,7 @@
 export * as EngineStop from "./engine-stop.js"
 
 import { Schema } from "effect"
-import { Schedule } from "./schedule.js"
+import { Automation } from "./automation.js"
 import { SessionMessage } from "./session-message.js"
 import { NonNegativeInt, optional } from "./schema.js"
 
@@ -42,7 +42,8 @@ export const Refused = Schema.Struct({
   reason: Schema.Union([
     Schema.Struct({ type: Schema.Literal("work-active"), activeClaims: NonNegativeInt }),
     Schema.Struct({ type: Schema.Literal("activity-changed"), activityRevision: ActivityRevision }),
-    Schema.Struct({ type: Schema.Literal("native-schedule-armed"), scheduleIDs: Schema.Array(Schedule.ID) }),
+    // Armed automations (schedules before v2.6); the wire names stay as Vibeterm reads them.
+    Schema.Struct({ type: Schema.Literal("native-schedule-armed"), scheduleIDs: Schema.Array(Automation.ID) }),
   ]),
 }).annotate({ identifier: "EngineStop.Refused" })
 export interface Refused extends Schema.Schema.Type<typeof Refused> {}

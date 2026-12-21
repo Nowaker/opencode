@@ -8,7 +8,6 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { AppProcess } from "@opencode/util/process"
 import { Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { childCancellationLayer, childFixture } from "./fixture/child-cancellation"
@@ -35,7 +34,7 @@ const resistant = Effect.gen(function* () {
     shell: "/bin/sh",
     command: "trap ': > term' TERM; : > ready; while :; do sleep 300; done",
   })
-  yield* Effect.addFinalizer(() => shell.stop(info.id).pipe(TestClock.withLive, Effect.ignore))
+  yield* Effect.addFinalizer(() => shell.stop(info.id, "killed").pipe(TestClock.withLive, Effect.ignore))
   yield* Deferred.await(ready).pipe(Effect.timeout("5 seconds"), TestClock.withLive)
   const pid = info.pid
   if (pid === undefined) throw new Error("The resistant shell did not expose its process ID")
@@ -146,9 +145,8 @@ if (process.platform !== "win32") {
       let attempts = 0
       const failure = Effect.sync(() => attempts++).pipe(
         Effect.andThen(
-          Effect.fail(
-            new AppProcess.AppProcessError({ command: f.info.command, cause: new Error("Native signal refused") }),
-          ),
+          // Upstream's stop records the signal uninterruptibly; the only failure left to it is a lost process.
+          Effect.fail(new Shell.NotFoundError({ id: f.info.id })),
         ),
       )
       const context = yield* Layer.build(

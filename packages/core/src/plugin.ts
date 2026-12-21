@@ -1,8 +1,6 @@
 export * as Plugin from "./plugin.js"
 export { Event, GuiBundle, ID, Info, Source, State } from "@opencode/schema/plugin"
 
-import { readFile } from "node:fs/promises"
-import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/schema/plugin"
 import { Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -58,12 +56,14 @@ const layer = Layer.effect(
     const gui = Effect.fn("Plugin.gui")(function* (id: Plugin.ID) {
       const gui = active.get(id)?.plugin.gui
       if (!gui) return undefined
-      // A plugin that resolved a `./gui-experimental` file but cannot read it now is a server fault, not a missing
-      // bundle.
-      const code = yield* Effect.promise(() => readFile(fileURLToPath(gui.file), "utf8"))
-      return { code, revision: gui.revision, options: gui.options } satisfies Plugin.GuiBundle
+      return {
+        directory: gui.directory,
+        manifest: gui.manifest,
+        revision: gui.revision,
+        options: gui.options,
+      } satisfies Plugin.GuiBundle
     })
-    const hostContext = yield* Effect.context<Effect.Services<ReturnType<typeof PluginHost.make>>>()
+    const makeHost = yield* PluginHost.makeFactory({ list })
     let configurationPending = false
     let configuredSources: readonly Entry[] | undefined
     const requestConfiguration = Effect.suspend(() => {
@@ -73,7 +73,7 @@ const layer = Layer.effect(
     const load = (plugin: Generation) =>
       PluginActivation.load(plugin, {
         scope,
-        list,
+        host: makeHost,
         request: requestConfiguration,
         failed: ({ activation, failure, refresh, ref }) => {
           configurationPending = true
@@ -86,7 +86,7 @@ const layer = Layer.effect(
             release: holdUnsafe(),
           })
         },
-      }).pipe(Effect.provideContext(hostContext))
+      })
     const configure = Effect.fn("Plugin.configure")(function* () {
       if (!config.configuration) return
       configuredSources = yield* ConfigurationStage.apply(
@@ -147,8 +147,14 @@ const layer = Layer.effect(
                     ([id, slot]) =>
                       Effect.gen(function* () {
                         active.delete(id)
-                        if (slot.activation && !slot.activation.failure)
-                          yield* Scope.close(slot.activation.scope, Exit.void)
+                        if (!slot.activation || slot.activation.failure) return
+                        // Later plugins, including the config agents and commands, are already closed. A failing
+                        // finalizer must not abort the swap, or they stay unregistered until the next reload.
+                        yield* Scope.close(slot.activation.scope, Exit.void).pipe(
+                          Effect.catchCause((cause) =>
+                            Effect.logError("failed to clean up plugin", { "plugin.id": id, cause }),
+                          ),
+                        )
                       }),
                     { discard: true },
                   )

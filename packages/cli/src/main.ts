@@ -31,6 +31,9 @@ const noProxy = [
 process.env.NO_PROXY = noProxy
 process.env.no_proxy = noProxy
 
+// The pane's OSC 7577 program resume token must not reach any child: the service, shells or session environments.
+delete process.env.OSC7577_TOKEN
+
 ensurePluginRuntime()
 
 /**
@@ -46,6 +49,13 @@ export function main(early: StartupInput.Handle | undefined) {
   process.once("SIGTERM", () => {
     terminated = true
   })
+
+  // `service set <key> <value>` and `service set env <name> <value>` carry secrets such as the password or a provider
+  // key; keep values out of the logged arguments. Flags and their values may come first, so find the pair anywhere.
+  const args = process.argv.slice(2)
+  const set = args.findIndex((arg, index) => arg === "service" && args[index + 1] === "set")
+  const kept = set === -1 ? args.length : set + (args[set + 2] === "env" ? 4 : 3)
+  const loggedArgs = args.map((arg, index) => (index < kept ? arg : "<redacted>"))
 
   const Handlers = Runtime.handlers(Commands, {
     $: async () => {
@@ -64,6 +74,7 @@ export function main(early: StartupInput.Handle | undefined) {
       import: () => import("./commands/handlers/auth/import"),
       switch: () => import("./commands/handlers/auth/switch"),
     },
+    login: () => import("./commands/handlers/auth/login"),
     debug: {
       agents: () => import("./commands/handlers/debug/agents"),
       config: () => import("./commands/handlers/debug/config"),
@@ -87,6 +98,12 @@ export function main(early: StartupInput.Handle | undefined) {
     stats: () => import("./commands/handlers/stats"),
     mini: () => import("./commands/handlers/mini"),
     run: () => import("./commands/handlers/run"),
+    machine: {
+      add: () => import("./commands/handlers/machine/add"),
+      list: () => import("./commands/handlers/machine/list"),
+      remove: () => import("./commands/handlers/machine/remove"),
+      update: () => import("./commands/handlers/machine/update"),
+    },
     pair: () => import("./commands/handlers/pair"),
     reload: () => import("./commands/handlers/reload"),
     session: {
@@ -130,14 +147,14 @@ export function main(early: StartupInput.Handle | undefined) {
       version: OPENCODE_VERSION,
       channel: OPENCODE_CHANNEL,
       local: OPENCODE_LOCAL,
-      args: process.argv.slice(2),
+      args: loggedArgs,
     })
     return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION })
   }).pipe(
     Effect.catchCause((cause) =>
       Effect.logError("cli process failed", {
         cause,
-        args: process.argv.slice(2),
+        args: loggedArgs,
       }).pipe(Effect.andThen(Effect.failCause(cause))),
     ),
     Effect.annotateLogs({ role: "cli" }),

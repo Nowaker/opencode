@@ -10,14 +10,13 @@ import { useData } from "../context/data"
 import { useLocation } from "../context/location"
 import { FormPrompt } from "./session/form"
 import { Slot } from "../plugin/render"
-import { useTerminalDimensions } from "@opentui/solid"
+import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 import { useTuiStartup } from "../context/runtime"
 
-let once = false
 const placeholder = {
   normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
   shell: ["ls -la", "git status", "pwd"],
@@ -27,12 +26,13 @@ export function Home() {
   const route = useRouteData("home")
   const promptRef = usePromptRef()
   const [ref, setRef] = createSignal<PromptRef | undefined>()
+  const [startup, setStartup] = createSignal<string>()
   const args = useArgs()
   const local = useLocal()
   const editor = useEditorContext()
   const data = useData()
   const location = useLocation()
-  const startup = useTuiStartup().composer
+  const early = useTuiStartup().composer
   const dimensions = useTerminalDimensions()
   const [logoWidth, setLogoWidth] = createSignal(0)
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
@@ -42,9 +42,10 @@ export function Home() {
 
   // Track only the route location and (when absent) the default location; location.set
   // reads other signals internally and tracking them would re-assert the route location
-  // after the user overrides it with /cd.
+  // after the user overrides it with /cd. Copy the fields: navigating Home to Home reconciles
+  // the route's location object in place, so tracking the object alone misses the change.
   createEffect(() => {
-    const target = currentLocation()
+    const target = { ...currentLocation() }
     untrack(() => location.set(target))
   })
 
@@ -55,11 +56,13 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r || route.prompt || !args.prompt) return
-    once = true
+    if (!r || route.prompt) return
+    const text = args.takePrompt()
+    if (!text) return
     // An edited startup draft takes the place of --prompt.
-    if (startup?.owns(undefined)) return
-    r.set({ text: args.prompt, files: [], agents: [], pasted: [] })
+    if (early?.owns(undefined)) return
+    r.set({ text, files: [], agents: [], pasted: [] })
+    setStartup(text)
   }
 
   createEffect(() => {
@@ -73,12 +76,13 @@ export function Home() {
   // Enter is the composer's own submission.
   createEffect(() => {
     const r = ref()
+    const text = startup()
     if (sent) return
-    if (!r || !args.prompt) return
+    if (!r || !text) return
     if (!local.model.ready || !local.model.catalogReady) return
     if (!local.agent.current() || !local.model.current()) return
-    if (startup && !startup.settled(undefined)) return
-    if (r.current.text !== args.prompt) return
+    if (early && !early.settled(undefined)) return
+    if (r.current.text !== text) return
     sent = true
     r.submit()
   })

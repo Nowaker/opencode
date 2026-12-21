@@ -105,7 +105,6 @@ it.live("F2 preserves a group launched by an idle parent awakened during restart
           agent: "reviewer",
           description: "Fresh group",
           prompt: "fresh-group-task",
-          background: true,
           notice: { group: { id: "fresh", index: 0, total: 1 } },
         })
       return TestLLM.text("parent idle", "parent")

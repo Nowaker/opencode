@@ -1,7 +1,6 @@
 import { expect } from "bun:test"
 import { Agent } from "@opencode/core/agent"
-import { LanguageModel } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -9,6 +8,7 @@ import { Bus } from "@opencode/core/bus"
 import { SessionEvent } from "@opencode/core/session/event"
 import { Deferred, Effect, Fiber, Schema, Stream } from "effect"
 import { hooks, it, loaded, manual, model, provider, seed, store, user } from "./fixture/compaction"
+import { languageModel } from "../../ai/test/lib/model"
 
 const measured = (text: string, input: number) =>
   Schema.decodeUnknownSync(SessionMessage.Assistant)({
@@ -25,7 +25,7 @@ it.effect("background adoption binds the original frozen generation to the actua
   Effect.gen(function* () {
     const session = yield* seed
     const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+    yield* compaction.transform((editor) => editor.configure({ background: true, auto: true }))
     const second = user("Second question")
     const anchor = measured("Second answer", 156_000)
     const near = [user("First question"), measured("First answer", 80_000), second, anchor]
@@ -75,9 +75,9 @@ it.effect("background adoption retains the generating model when the conversatio
   Effect.gen(function* () {
     const session = yield* seed
     const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+    yield* compaction.transform((editor) => editor.configure({ background: true, auto: true }))
     const selected = SessionRunnerModel.resolved(
-      LanguageModel.make({ id: "different-summary", provider: "test", route: OpenAIChat.route }),
+      languageModel({ id: "different-summary", provider: "test", api: ChatCompletions }),
       { capabilities: model.capabilities, cost: model.cost, limit: model.limit },
     )
     provider.summaryModel = selected
@@ -128,7 +128,7 @@ it.effect("a failed speculative preparation fails adoption instead of silently g
   Effect.gen(function* () {
     const session = yield* seed
     const compaction = yield* SessionCompaction.Service
-    yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+    yield* compaction.transform((editor) => editor.configure({ background: true, auto: true }))
     const near = [user("First"), measured("First answer", 80_000), user("Second"), measured("Second answer", 156_000)]
     const registry = yield* hooks
     yield* registry.register("session", "compaction", () => Effect.die(new Error("frozen snapshot failed")))

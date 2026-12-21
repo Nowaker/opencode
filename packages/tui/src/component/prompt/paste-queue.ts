@@ -9,7 +9,7 @@ type PasteTarget = {
 
 export function createPasteQueue(current: () => PasteTarget | undefined, onError: (error: unknown) => void) {
   let queue = Promise.resolve()
-  return (prepare: () => Promise<(() => void) | undefined>, applied?: () => void) => {
+  return (prepare: () => Promise<(() => void) | undefined>, applied?: () => void, skipped?: () => void) => {
     queue = queue
       .then(async () => {
         const before = current()
@@ -17,15 +17,15 @@ export function createPasteQueue(current: () => PasteTarget | undefined, onError
         const text = before.input.plainText
         const apply = await prepare()
         const after = current()
+        if (!apply) return
         if (
-          !apply ||
           !after ||
           after.input !== before.input ||
           after.sessionID !== before.sessionID ||
           after.mode !== before.mode ||
           after.input.plainText !== text
         )
-          return
+          return skipped?.()
         // Keep the draft and replay receipt coherent before reactive owner changes run.
         batch(() => {
           apply()

@@ -1,15 +1,18 @@
 export * as SessionRunnerModel from "./model.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { LanguageModel } from "@opencode/ai/effect"
+import type { LanguageModel } from "@opencode/ai/effect"
 import { Model } from "@opencode/schema/model"
-import { Provider } from "@opencode/schema/provider"
 import { Context, Effect, Layer, Schema } from "effect"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Agent } from "../../agent.js"
+import { Identity } from "../../identity.js"
+import { Integration } from "../../integration.js"
 import { ModelResolver } from "../../model-resolver.js"
 import { PluginHooks } from "../../plugin/hooks.js"
+import { Provider } from "../../provider.js"
 import { SessionSchema } from "../schema.js"
+import { SessionStore } from "../store.js"
 
 export class ModelNotSelectedError extends Schema.TaggedError<ModelNotSelectedError>()(
   "SessionRunnerModel.ModelNotSelectedError",
@@ -36,6 +39,13 @@ export type Error = ModelNotSelectedError | ModelUnavailableError | ModelResolve
 export type Resolved = ModelResolver.Resolved
 
 export interface Interface {
+  readonly select: (
+    session: SessionSchema.Info,
+    available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
+  ) => Effect.Effect<
+    { readonly info: Model.Info; readonly variant: Model.VariantID | undefined },
+    ModelNotSelectedError | ModelUnavailableError | Integration.AuthorizationError
+  >
   /** Availability is sampled lazily for each explicitly selected model resolution. */
   readonly resolve: (
     session: SessionSchema.Info,
@@ -52,6 +62,7 @@ export const resolved = (
   options: {
     readonly capabilities: Model.Capabilities
     readonly variant?: Model.VariantID
+    readonly credentialID?: Resolved["credentialID"]
     readonly cost: Model.Info["cost"]
     readonly limit: Model.Info["limit"]
     readonly compaction?: Provider.Compaction
@@ -64,6 +75,7 @@ export const resolved = (
     providerID: Provider.ID.make(model.provider),
     ...(options.variant === undefined ? {} : { variant: options.variant }),
   }),
+  credentialID: options.credentialID,
   capabilities: options.capabilities,
   cost: options.cost,
   limit: options.limit,
@@ -75,6 +87,7 @@ export const resolved = (
 export const makeSelection = Effect.gen(function* () {
   const resolver = yield* ModelResolver.Service
   const agents = yield* Agent.Service
+  const store = yield* SessionStore.Service
   // Location plugins populate and filter the catalog asynchronously during layer startup.
   return Effect.fn("SessionRunnerModel.select")(function* (
     session: SessionSchema.Info,
@@ -92,6 +105,9 @@ export const makeSelection = Effect.gen(function* () {
     const agent = (yield* agents.select(session.agent)).info?.model
     const preferred = agent && (yield* find(agent))
     if (preferred) return { info: preferred, variant: agent.variant }
+    const ran = yield* store.lastModel(session.id)
+    const previous = ran && (yield* find(ran))
+    if (previous) return { info: previous, variant: ran.variant }
     const info = yield* resolver.fallback()
     if (info) return { info, variant: undefined }
     return yield* new ModelNotSelectedError({ sessionID: session.id })
@@ -103,8 +119,24 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const resolver = yield* ModelResolver.Service
     const hooks = yield* PluginHooks.Service
-    const select = yield* makeSelection
+    const providers = yield* Provider.Service
+    const identities = yield* Identity.Service
+    const selectWithoutAuthorization = yield* makeSelection
+    const select = Effect.fn("SessionRunnerModel.select")(function* (
+      session: SessionSchema.Info,
+      available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
+    ) {
+      return yield* selectWithoutAuthorization(session, available).pipe(
+        Effect.catchTag("SessionRunnerModel.ModelUnavailableError", Effect.fnUntraced(function* (error) {
+          const named = (yield* providers.get(error.providerID))?.experimental?.identity
+          if (named !== undefined)
+            yield* identities.token(named).pipe(Effect.mapError((cause) => new Integration.AuthorizationError({ cause })))
+          return yield* error
+        })),
+      )
+    })
     return Service.of({
+      select,
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available, request) {
         const selected = yield* select(session, available)
         const ref = Model.Ref.make({
@@ -132,5 +164,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [ModelResolver.node, Agent.node, PluginHooks.node],
+  deps: [ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node, Provider.node, Identity.node],
 })

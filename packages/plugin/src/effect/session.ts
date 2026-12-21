@@ -1,5 +1,5 @@
 import type { ExperimentalSessionApi, MessageApi, SessionApi } from "@opencode/client/effect/api"
-import type { GenerationOptionsFields, Message, SystemPart } from "@opencode/ai/effect"
+import type { GenerationOptionsFields, SystemPart } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
 import type { Model } from "@opencode/schema/model"
 import type { TextPart } from "@opencode/schema/prompt"
@@ -10,6 +10,7 @@ import type { SessionError } from "@opencode/schema/session-error"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { TokenUsage } from "@opencode/schema/token-usage"
 import type { Effect, JsonSchema, Types } from "effect"
+import type { Message } from "../message.js"
 import type { ModelHooks } from "./registration.js"
 import type { SessionCompactionDetails, SessionCompactionSummary } from "../session-compaction.js"
 
@@ -28,6 +29,9 @@ export interface SessionPrompt {
 /** Request overrides. Typed keys are generation settings; any other key is a provider option. */
 export type SessionRequestOptions = Types.DeepMutable<GenerationOptionsFields> & Record<string, unknown>
 
+/** A request message. `metadata` is the stored Session message's metadata, for reading only; it is not sent to the model. */
+export type SessionRequestMessage = Message & { readonly metadata?: Record<string, unknown> }
+
 export interface SessionRequest {
   readonly sessionID: Session.ID
   readonly model: Model.Ref
@@ -36,7 +40,7 @@ export interface SessionRequest {
    * not updated when a hook edits `text`. Experimental.
    */
   system: Array<SystemPart>
-  messages: Array<Message>
+  messages: Array<SessionRequestMessage>
   options: SessionRequestOptions
 }
 
@@ -106,6 +110,7 @@ export interface SessionHttpRequest {
   readonly model: Model.Ref
   readonly kind: SessionRequestKind
   request: Request
+  response?: Response
 }
 
 export interface SessionHttpResponse {
@@ -171,6 +176,7 @@ export interface SessionRetry {
  * the Session that owns the job: the idle Session itself, or a descendant such as a subagent child.
  */
 export type SessionIdleBackground =
+  | { readonly kind: "codemode"; readonly sessionID: Session.ID; readonly jobID: string }
   | {
       readonly kind: "subagent-group"
       readonly sessionID: Session.ID
@@ -197,6 +203,11 @@ export type SessionIdleBackground =
       readonly path: string
       readonly model: string
     }
+  | {
+      readonly kind: "video"
+      readonly sessionID: Session.ID
+      readonly path: string
+    }
 
 /**
  * Runs when a Session finishes model work and has no pending input, just before it goes idle.
@@ -215,7 +226,22 @@ export interface SessionIdle {
   readonly background: ReadonlyArray<SessionIdleBackground>
 }
 
+/**
+ * Runs before each model step, ahead of the input that step delivers, and again right after a compaction inside a
+ * step. Experimental.
+ */
+export interface SessionStep {
+  readonly sessionID: Session.ID
+  /** The first step since new input started work after the session went idle. */
+  readonly first: boolean
+  /**
+   * Messages recorded in history before the step, sent to the model as user messages. They skip the inbox, so they
+   * never wake the Session or count as a prompt. Hidden from transcripts unless they have a `description`.
+   */
+  readonly messages: Array<{ text: string; description?: string; metadata?: Record<string, unknown> }>
+}
 export interface SessionHooks {
+  readonly fork: { readonly sessionID: Session.ID }
   readonly prompt: SessionPrompt
   readonly context: SessionContext
   readonly compaction: SessionCompaction
@@ -230,6 +256,7 @@ export interface SessionHooks {
   readonly "experimental.ws.send": SessionWebSocketSend
   readonly "experimental.ws.receive": SessionWebSocketReceive
   readonly retry: SessionRetry
+  readonly "experimental.step": SessionStep
   readonly "experimental.idle": SessionIdle
 }
 
@@ -251,6 +278,7 @@ export type SessionDomain = Pick<
   | "update"
   | "move"
   | "context"
+  | "form"
 > &
   Pick<ExperimentalSessionApi<unknown>, "wait" | "instructions" | "cancelChild" | "recovery"> & {
     readonly messages: MessageApi<unknown>["list"]

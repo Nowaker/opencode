@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect"
-import { CacheTTL, LLMEvent, type ToolCallPart, type ToolDefinition, type ToolResultPart } from "../../schema/index.js"
+import { CacheTTL, StreamEvent, type ToolCallPart, type ToolDefinition, type ToolResultPart } from "../../schema/index.js"
 import { AnthropicSearch } from "../../tool-search.js"
 import { JsonObject, ProviderShared } from "../shared.js"
 import type { AnthropicStreamBlock } from "./anthropic-stream-block.js"
@@ -83,14 +83,14 @@ const serverToolResultType = (name: string): AnthropicServerToolResultType | und
 }
 
 export const lowerServerToolResult = Effect.fnUntraced(function* (part: ToolResultPart, providerMetadataKey: string) {
-  const blockType = part.providerMetadata?.[providerMetadataKey]?.blockType
+  const blockType = part.native?.[providerMetadataKey]?.blockType
   const wireType = Schema.is(AnthropicServerToolResultType)(blockType) ? blockType : serverToolResultType(part.name)
   if (!wireType)
     return yield* ProviderShared.invalidRequest(
       `Anthropic Messages does not know how to round-trip server tool result for ${part.name}`,
     )
   // Prefer provider replay state, including when Core has converted the result to display content.
-  const payload = part.providerMetadata?.[providerMetadataKey]?.["result"] ?? part.result.value
+  const payload = part.native?.[providerMetadataKey]?.["result"] ?? part.result.value
   return {
     type: wireType,
     tool_use_id: scrubToolCallID(part.id),
@@ -112,16 +112,16 @@ export const serverToolResultEvent = (
   block: AnthropicStreamBlock,
   providerMetadataKey: string,
   serverToolNames: Readonly<Record<string, string>>,
-): LLMEvent | undefined => {
+): StreamEvent | undefined => {
   if (!block.type || !isServerToolResultType(block.type)) return undefined
   const errorPayload =
     ProviderShared.isRecord(block.content) && "type" in block.content ? String(block.content.type) : ""
   const isError = errorPayload.endsWith("_tool_result_error")
-  return LLMEvent.toolResult({
+  return StreamEvent.toolResult({
     id: block.tool_use_id ?? "",
     name: serverToolNames[block.tool_use_id ?? ""] ?? SERVER_TOOL_RESULT_NAMES[block.type],
     result: isError ? { type: "error", value: block.content } : { type: "json", value: block.content },
     providerExecuted: true,
-    providerMetadata: { [providerMetadataKey]: { blockType: block.type, result: block.content } },
+    native: { [providerMetadataKey]: { blockType: block.type, result: block.content } },
   })
 }

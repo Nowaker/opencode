@@ -19,7 +19,7 @@ const fixture = Effect.gen(function* () {
   const info = yield* shell.create({
     command: process.platform === "win32" ? "Start-Sleep -Seconds 300" : "exec sleep 300",
   })
-  yield* Effect.addFinalizer(() => shell.stop(info.id).pipe(Effect.ignore))
+  yield* Effect.addFinalizer(() => shell.stop(info.id, "killed").pipe(Effect.ignore))
   yield* f.jobs.start({
     id: info.id,
     type: "shell",
