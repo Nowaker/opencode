@@ -143,6 +143,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       const sourceID = retry.resubmittedFrom ?? retry.id
       const original = history.find(({ info }) => info.id === sourceID)?.info
       if (original?.role !== "user") return refused("unsafe")
+      if (input.selection.agent !== original.agent || input.selection.agent !== retry.agent) return refused("unsupported-route")
       const originalConstraints = constraintsDigest(original)
       if (retry.id !== sourceID && originalConstraints !== constraintsDigest(retry)) return refused("unsafe")
       const format = Option.getOrUndefined(decodeFormat(original.format))

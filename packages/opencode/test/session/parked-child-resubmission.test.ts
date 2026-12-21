@@ -103,6 +103,8 @@ it.instance("resubmits a parked child twice through its original waiter and repl
         variant: source.variant, agent: "general", parts: [{ type: "text", text: content }] }).pipe(Effect.forkChild)
 
       const first = yield* request(child.id, originalID, { model: target, operationID: "first" })
+      expect(yield* prompts.resubmitParkedChild({ ...first, selection: { ...first.selection, agent: "build" } }))
+        .toEqual({ kind: "refused", code: "unsupported-route" })
       const noticeID = MessageID.ascending()
       yield* prompts.prompt({ sessionID: child.id, noReply: true, messageID: noticeID, model: source, agent: "general",
         parts: [{ type: "text", ignored: true, text: "A notice arrived after the reserved handoff ID." }] })
