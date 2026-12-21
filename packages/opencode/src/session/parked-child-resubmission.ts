@@ -185,7 +185,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
         refusedAssistantID: evidence.refusedAssistantID, fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
-        ...input.selection, tools: original.tools, system: original.system, format, promptOptions,
+        ...input.selection, tools: original.tools, system: original.system, format,
+        ...(promptOptions !== undefined && { promptOptions }),
         resubmittedFrom: sourceID, promptOrigin: MessageV2.storedPromptOrigin(retry) })
       yield* write(deps.sessions, session, [
         ...journal.map((entry) => entry.messageID === retry.id ? { ...entry, state: "settled" as const } : entry), receipt,
