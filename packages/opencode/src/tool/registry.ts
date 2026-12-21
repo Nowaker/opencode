@@ -20,7 +20,7 @@ import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
 import * as Tool from "./tool"
 import { Config } from "@/config/config"
-import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
+import type { ToolContext as PluginToolContext, ToolDefinition } from "@opencode-ai/plugin"
 import type { JSONSchema7, JSONSchema7Definition } from "@ai-sdk/provider"
 import { Schema } from "effect"
 import { ToolJsonSchema } from "./json-schema"
@@ -125,7 +125,7 @@ const layer = Layer.effect(
       Effect.fn("ToolRegistry.state")(function* (ctx) {
         const custom: Tool.Def[] = []
 
-        function fromPlugin(id: string, def: ToolDefinition): Tool.Def {
+        function fromPlugin(id: string, def: ToolDefinition, taskModelDefault = false): Tool.Def {
           // Plugin tools still expose Zod args publicly; keep that compatibility
           // boxed at the registry boundary and give the LLM the original JSON Schema.
           // Normalize missing args to `{}` once — pre-1.14.49 the code was
@@ -157,6 +157,7 @@ const layer = Layer.effect(
                   )
                 const input = parsed ? parsed.data : args
                 const bridge = yield* EffectBridge.make()
+                const callID = toolCtx.callID
                 let acceptingMetadata = true
                 let updates = Promise.resolve()
                 const pluginCtx: PluginToolContext = {
@@ -176,6 +177,30 @@ const layer = Layer.effect(
                   },
                   directory: ctx.directory,
                   worktree: ctx.worktree,
+                }
+                if (taskModelDefault && callID !== undefined) {
+                  Object.assign(pluginCtx, {
+                    taskModelDefault: {
+                      version: 1,
+                      async resolve(target) {
+                        const result = await bridge.promise(
+                          plugin.trigger<"experimental.task.modelDefault.resolve">(
+                            "experimental.task.modelDefault.resolve",
+                            {
+                              version: 1,
+                              sessionID: toolCtx.sessionID,
+                              messageID: toolCtx.messageID,
+                              callID,
+                              agent: toolCtx.agent,
+                              target,
+                            },
+                            {},
+                          ),
+                        )
+                        return result.profile
+                      },
+                    },
+                  } satisfies Pick<PluginToolContext, "taskModelDefault">)
                 }
                 const execute = async () => {
                   try {
@@ -237,7 +262,7 @@ const layer = Layer.effect(
         const plugins = yield* plugin.list()
         for (const p of plugins) {
           for (const [id, def] of Object.entries(p.tool ?? {})) {
-            custom.push(fromPlugin(id, def))
+            custom.push(fromPlugin(id, def, id === TaskTool.id && def.taskModelDefault === 1))
           }
         }
 

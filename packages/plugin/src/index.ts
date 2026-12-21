@@ -19,7 +19,7 @@ import type {
 } from "@opencode-ai/sdk/v2"
 
 import type { BunShell } from "./shell.js"
-import { type ToolDefinition } from "./tool.js"
+import type { TaskModelDefaultProfile, TaskModelDefaultTarget, ToolDefinition } from "./tool.js"
 import type { LiveEvents } from "./live-events.js"
 import type { MessageHistory } from "./message-history.js"
 import type { ApprovedAction } from "./approved-action.js"
@@ -101,6 +101,10 @@ type OwnerQuiescenceAcquire =
 
 export type PluginInput = {
   readonly promptOrigin?: 1
+  readonly taskModelDefaults?: {
+    readonly version: 1
+    readonly supported: (directory: string) => Promise<boolean>
+  }
   readonly liveEvents?: LiveEvents
   readonly messageHistory?: MessageHistory
   readonly approvedAction?: ApprovedAction
@@ -302,6 +306,18 @@ export type AutoSwitchContext = {
 }
 
 export interface Hooks {
+  /** Resolve a category default on demand, inside an opted-in `task` call. */
+  "experimental.task.modelDefault.resolve"?: (
+    input: {
+      readonly version: 1
+      readonly sessionID: string
+      readonly messageID: string
+      readonly callID: string
+      readonly agent: string
+      readonly target: TaskModelDefaultTarget
+    },
+    output: { profile?: TaskModelDefaultProfile },
+  ) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
       readonly version: 1

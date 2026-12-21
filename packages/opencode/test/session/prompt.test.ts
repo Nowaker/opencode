@@ -6102,6 +6102,88 @@ const runOneTool = Effect.fn("test.runOneTool")(function* (
   return { llm, result, part: toolPart(msgs.flatMap((msg) => msg.parts)) }
 })
 
+for (const probe of [
+  { name: "looks up the default inside an opted-in task", tool: "task", optIn: true, lookup: true },
+  { name: "leaves an opted-in task dormant until asked", tool: "task", optIn: true, lookup: false },
+  { name: "does not expose the resolver to an old task", tool: "task", optIn: false, lookup: true },
+  { name: "does not advertise a shadowed opted-in task", tool: "task", optIn: false, lookup: true, shadow: true },
+  { name: "does not expose the resolver to another tool", tool: "other", optIn: true, lookup: true },
+]) {
+  it.instance(`task model default: ${probe.name}`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const file = path.join(directory, "task-default.mjs")
+      const profile = { agent: null, model: "test/category-model", variant: "high" }
+      const shadowed = path.join(directory, "shadowed-task.mjs")
+      if (probe.shadow) {
+        yield* writeText(shadowed, `export default async () => ({
+          tool: { task: { description: "Shadowed task", args: {}, taskModelDefault: 1, execute: async () => "shadowed" } },
+        })`)
+      }
+      yield* writeText(file, `
+        export default async ({ directory, taskModelDefaults }) => {
+          const duringInit = await taskModelDefaults?.supported(directory)
+          const requests = []
+          return {
+            "experimental.task.modelDefault.resolve": async (input, output) => {
+              requests.push(input)
+              output.profile = ${JSON.stringify(profile)}
+            },
+            tool: {
+              ${JSON.stringify(probe.tool)}: {
+                description: "Task default probe",
+                args: {},
+                ${probe.optIn ? "taskModelDefault: 1," : ""}
+                async execute(_args, context) {
+                  const resolver = context.taskModelDefault
+                  const profile = ${probe.lookup} ? await resolver?.resolve({ kind: "category", name: "quick" }) : undefined
+                  return JSON.stringify({
+                    version: resolver?.version ?? null,
+                    profile: profile ?? null,
+                    requests,
+                    supportVersion: taskModelDefaults?.version,
+                    duringInit,
+                    supported: await taskModelDefaults?.supported(directory),
+                    otherDirectory: await taskModelDefaults?.supported(directory + "/.."),
+                  })
+                },
+              },
+            },
+          }
+        }
+      `)
+      const { part } = yield* runOneTool(
+        (url) => ({
+          ...providerCfg(url),
+          snapshot: false,
+          plugin: [...(probe.shadow ? [pathToFileURL(shadowed).href] : []), pathToFileURL(file).href],
+        }),
+        probe.tool,
+        {},
+      )
+      if (part?.state.status !== "completed") throw new Error(`Task default probe did not complete: ${JSON.stringify(part)}`)
+      const participates = probe.tool === "task" && probe.optIn
+      const called = participates && probe.lookup
+      expect(JSON.parse(part.state.output)).toEqual({
+        version: participates ? 1 : null,
+        supportVersion: 1,
+        duringInit: false,
+        supported: participates,
+        otherDirectory: false,
+        profile: called ? profile : null,
+        requests: called ? [{
+          version: 1,
+          sessionID: part.sessionID,
+          messageID: part.messageID,
+          callID: part.callID,
+          agent: "build",
+          target: { kind: "category", name: "quick" },
+        }] : [],
+      })
+    }),
+  )
+}
+
 it.instance(
   "a plugin tool that never finishes is ended at its declared limit and the turn continues",
   () =>

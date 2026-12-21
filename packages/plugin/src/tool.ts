@@ -1,11 +1,18 @@
 import { z } from "zod"
 import type { AutoSwitchContext } from "./index.js"
 
+export type TaskModelDefaultProfile = { agent: string | null; model: string; variant: string | null }
+export type TaskModelDefaultTarget = { kind: "category"; name: string }
+
 export type ToolContext = {
   sessionID: string
   messageID: string
   agent: string
   readonly autoSwitch?: AutoSwitchContext
+  readonly taskModelDefault?: {
+    version: 1
+    resolve(target: TaskModelDefaultTarget): Promise<TaskModelDefaultProfile | undefined>
+  }
   /**
    * Current project directory for this session.
    * Prefer this over process.cwd() when resolving relative paths.
@@ -55,6 +62,8 @@ export function tool<Args extends z.ZodRawShape>(input: {
    * either.
    */
   timeout?: number | false
+  /** Opt in to the task model default resolver for a server plugin's `task` tool. */
+  taskModelDefault?: 1
   execute(args: z.infer<z.ZodObject<Args>>, context: ToolContext): Promise<ToolResult>
 }) {
   return input

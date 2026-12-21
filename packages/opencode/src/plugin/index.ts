@@ -213,6 +213,7 @@ const layer = Layer.effect(
         const progress = trace?.directory === ctx.directory ? trace : undefined
         const hooks: Hooks[] = []
         let initialized = false
+        let disposing = false
         let trustworthyLoad = true
         let teardownComplete = false
         let omoInvocations = 0
@@ -231,6 +232,7 @@ const layer = Layer.effect(
         let abortBeforeDispose = false
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
+            disposing = true
             const hadOmoReporter = omoIdle.hasReporter()
             omoIdle.beginClose()
             if (abortBeforeDispose) lifetime.abort()
@@ -279,6 +281,20 @@ const layer = Layer.effect(
         abortBeforeDispose = approvedAction !== undefined
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
+          taskModelDefaults: {
+            version: 1,
+            async supported(directory) {
+              if (!initialized || disposing) return false
+              try {
+                if (realpathSync(directory) !== ctx.directory) return false
+              } catch {
+                return false
+              }
+              // SessionTools takes the last registered tool with a given ID; server plugins come last.
+              const winner = hooks.findLast((hook) => hook.tool && Object.prototype.propertyIsEnumerable.call(hook.tool, "task"))
+              return winner?.tool?.task?.taskModelDefault === 1
+            },
+          },
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {
