@@ -88,8 +88,10 @@ interface RunHandle<A, E> {
   readonly id: number
   readonly done: Deferred.Deferred<A, E | Cancelled>
   readonly fiber: Fiber.Fiber<A, E>
-  // Checks from callers that joined this run. Any that holds when the run succeeds runs the work again.
-  readonly again: ReadonlyArray<() => boolean>
+  readonly again: readonly {
+    readonly unread: () => boolean
+    readonly destination: Deferred.Deferred<Deferred.Deferred<A, E | Cancelled>>
+  }[]
 }
 
 interface ShellHandle<A, E> {
@@ -170,11 +172,15 @@ export const make = <A, E = never>(
         ref,
         Effect.fnUntraced(function* (st) {
           const current = st._tag === "Running" && st.run.id === id
-          if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
-            const next = selection.finishBeforeRerun ? yield* Deferred.make<A, E | Cancelled>() : done
-            const run = yield* startRun(work, next)
-            const settled = selection.finishBeforeRerun ? complete(done, exit) : Effect.void
-            return [settled, { _tag: "Running", run } as State<A, E>] as const
+          if (current) {
+            const joined = st.run.again.map((entry) => ({ ...entry, reopen: Exit.isSuccess(exit) && entry.unread() }))
+            if (joined.some((entry) => entry.reopen)) {
+              const next = selection.finishBeforeRerun ? yield* Deferred.make<A, E | Cancelled>() : done
+              const run = yield* startRun(work, next)
+              for (const entry of joined) yield* Deferred.succeed(entry.destination, entry.reopen ? next : done)
+              return [selection.finishBeforeRerun ? complete(done, exit) : Effect.void, { _tag: "Running", run } as const] as const
+            }
+            for (const entry of joined) yield* Deferred.succeed(entry.destination, done)
           }
           return [
             Effect.gen(function* () {
@@ -229,12 +235,14 @@ export const make = <A, E = never>(
       ref,
       Effect.fnUntraced(function* (st) {
         switch (st._tag) {
-          case "Running":
+          case "Running": {
             if (!again) return [awaitDone(st.run.done), st] as const
+            const destination = yield* Deferred.make<Deferred.Deferred<A, E | Cancelled>>()
             return [
-              awaitDone(st.run.done),
-              { _tag: "Running", run: { ...st.run, again: [...st.run.again, again] } },
+              Deferred.await(destination).pipe(Effect.flatMap(awaitDone)),
+              { _tag: "Running", run: { ...st.run, again: [...st.run.again, { unread: again, destination }] } },
             ] as const
+          }
           case "ShellThenRun":
             return [awaitDone(st.run.done), st] as const
           case "Shell": {
@@ -335,6 +343,7 @@ export const make = <A, E = never>(
             Effect.gen(function* () {
               yield* Fiber.interrupt(st.run.fiber)
               yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
+              for (const entry of st.run.again) yield* Deferred.succeed(entry.destination, st.run.done)
               yield* idleIfCurrent()
             }),
             { _tag: "Idle" } as const,

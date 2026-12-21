@@ -305,12 +305,16 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
       }
       const later = MessageID.ascending()
       const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
-      yield* prompts.prompt({ sessionID: child.id, messageID: later, model: source, variant: source.variant, agent: "general",
+      const laterWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: later, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "Late competing explicit input" }] }, admitted).pipe(Effect.forkChild)
       yield* awaitWithTimeout(Deferred.await(admitted), "late input was not admitted", "10 seconds")
       yield* boundary.open
       const result = yield* awaitWithTimeout(Fiber.join(originalWaiter), "the existing waiter was stranded", "10 seconds")
       expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Original waiter result" }))
+      const laterResult = yield* awaitWithTimeout(Fiber.join(laterWaiter), "the later waiter was stranded", "10 seconds")
+      expect(laterResult.info).toMatchObject({ role: "assistant", parentID: later, providerID: source.providerID })
+      expect(laterResult.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Later queued result" }))
       const laterCall = yield* pollWithTimeout(Effect.sync(() => fixture.captured.filter(({ wire }) => wire === "openai")[1]),
         "later input did not run separately", "10 seconds")
       expect(JSON.stringify(laterCall.body)).toContain("Late competing explicit input")
