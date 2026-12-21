@@ -96,3 +96,26 @@ test("footer.machine chooses where it shows: off hides it, user adds it below th
     await rig.evidence("machine-footer-user")
   })
 })
+
+// The footer row spends 4 columns on the session padding and 6 on its own padding and "▣  ". At 36 columns
+// "Build · Model · high · 2ms" (26 cells) fits and "@m4max" would make it 35, so the label goes first and the
+// timing stays on the footer's row; at 45 columns all 35 fit.
+test("a footer too narrow for the machine leaves it out and keeps the timing on its row", async () => {
+  await withApp({ width: 36, config: { footer: { variant: "all" } } }, async (rig) => {
+    await rig.ready("second answer")
+    stampAnswer(rig, creator("m4max"), "high")
+    await rig.until("the stamped answer", () => rig.frame().includes("second answer") && rig.frame().includes("high"))
+    await rig.evidence("machine-footer-narrow")
+    const row = rig.frame().split("\n").find((line) => line.includes("▣") && line.includes("high"))
+    expect(row?.trim()).toBe("▣  Build · Model · high · 2ms")
+    expect(rig.frame()).not.toContain("@m4max")
+  })
+  await withApp({ width: 45, config: { footer: { variant: "all" } } }, async (rig) => {
+    await rig.ready("second answer")
+    stampAnswer(rig, creator("m4max"), "high")
+    await rig.until("the stamped answer", () => rig.frame().includes("@m4max"))
+    await rig.evidence("machine-footer-fits")
+    const row = rig.frame().split("\n").find((line) => line.includes("@m4max"))
+    expect(row?.trim()).toBe("▣  Build · Model · high · @m4max · 2ms")
+  })
+})

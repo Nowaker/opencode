@@ -62,7 +62,7 @@ import type {
 } from "@opencode-ai/sdk/v2"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
-import { messageMachine } from "../../util/message-machine"
+import { fitFooterDetails, messageMachine } from "../../util/message-machine"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
@@ -2641,11 +2641,11 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   const details = createMemo(() => {
     const aborted = props.message.error?.name === "MessageAbortedError"
     const end = props.message.time.completed
-    return [
+    const list = [
       shows("agent") && { text: Locale.titlecase(props.message.mode), fg: theme.text },
       shows("model") && { text: model(), fg: theme.textMuted },
       shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
-      shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
+      shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted, machine: true },
       shows("time") && end && { text: Locale.todayTimeOrDateFirst(end, ctx.tui.datetime_format), fg: theme.textMuted },
       shows("duration") &&
         end && { text: Locale.duration(Math.max(0, end - props.message.time.created)), fg: theme.textMuted },
@@ -2657,6 +2657,8 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
       aborted && { text: "interrupted", fg: theme.textMuted },
       shows("message_id") && { text: props.message.id, fg: theme.textMuted },
     ].flatMap((detail) => (detail ? [detail] : []))
+    // The footer's row holds its padding and the "▣  " mark, 6 cells, before the details.
+    return fitFooterDetails(list, ctx.width - 6)
   })
 
   // A click on the footer's model opens the model picker on the model this
