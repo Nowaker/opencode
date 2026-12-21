@@ -6108,6 +6108,7 @@ for (const probe of [
   { name: "does not expose the resolver to an old task", tool: "task", optIn: false, lookup: true },
   { name: "does not advertise a shadowed opted-in task", tool: "task", optIn: false, lookup: true, shadow: true },
   { name: "does not expose the resolver to another tool", tool: "other", optIn: true, lookup: true },
+  { name: "does not advertise a task with no loaded default source", tool: "task", optIn: true, lookup: true, noSource: true },
 ]) {
   it.instance(`task model default: ${probe.name}`, () =>
     Effect.gen(function* () {
@@ -6125,10 +6126,10 @@ for (const probe of [
           const duringInit = await taskModelDefaults?.supported(directory)
           const requests = []
           return {
-            "experimental.task.modelDefault.resolve": async (input, output) => {
+            ${probe.noSource ? "" : `"experimental.task.modelDefault.resolve": async (input, output) => {
               requests.push(input)
               output.profile = ${JSON.stringify(profile)}
-            },
+            },`}
             tool: {
               ${JSON.stringify(probe.tool)}: {
                 description: "Task default probe",
@@ -6163,12 +6164,13 @@ for (const probe of [
       )
       if (part?.state.status !== "completed") throw new Error(`Task default probe did not complete: ${JSON.stringify(part)}`)
       const participates = probe.tool === "task" && probe.optIn
-      const called = participates && probe.lookup
+      const supported = participates && !probe.noSource
+      const called = supported && probe.lookup
       expect(JSON.parse(part.state.output)).toEqual({
         version: participates ? 1 : null,
         supportVersion: 1,
         duringInit: false,
-        supported: participates,
+        supported,
         otherDirectory: false,
         profile: called ? profile : null,
         requests: called ? [{

@@ -292,7 +292,8 @@ const layer = Layer.effect(
               }
               // SessionTools takes the last registered tool with a given ID; server plugins come last.
               const winner = hooks.findLast((hook) => hook.tool && Object.prototype.propertyIsEnumerable.call(hook.tool, "task"))
-              return winner?.tool?.task?.taskModelDefault === 1
+              return winner?.tool?.task?.taskModelDefault === 1 &&
+                hooks.some((hook) => typeof hook["experimental.task.modelDefault.resolve"] === "function")
             },
           },
           ownerQuiescence,
