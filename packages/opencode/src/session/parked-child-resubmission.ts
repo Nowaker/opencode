@@ -87,12 +87,26 @@ function fingerprint(input: ParkedChildResubmissionInput) {
 
 const sourceDigest = (parts: readonly ResubmittedText[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
 
-function constraints({ tools, system, format }: SessionV1.User) {
-  return { tools, system, format }
+function constraints({ tools, system, format, promptOptions }: SessionV1.User) {
+  return { tools, system, format, priority: promptOptions?.priority, autoSwitch: promptOptions?.autoSwitch, autoReturn: promptOptions?.autoReturn }
 }
 
 const constraintsDigest = (user: SessionV1.User) => createHash("sha256").update(JSON.stringify(constraints(user))).digest("hex")
 const decodeFormat = Schema.decodeUnknownOption(SessionV1.Format)
+const decodeOptions = Schema.decodeUnknownOption(SessionV1.PromptOptions, { onExcessProperty: "error" })
+
+function linkedOptions(original: SessionV1.User, selection: ParkedChildResubmissionInput["selection"]) {
+  if (original.promptOptions === undefined) return undefined
+  const options = Option.getOrUndefined(decodeOptions(original.promptOptions))
+  if (!options || options.autoSwitch === "on" || options.autoReturn === "on") return "unsupported" as const
+  const { agent, model, variant, ...policy } = options
+  return {
+    ...policy,
+    ...(agent !== undefined && { agent: selection.agent }),
+    ...(model !== undefined && { model: { providerID: selection.model.providerID, modelID: selection.model.modelID } }),
+    ...(variant !== undefined && selection.model.variant !== undefined && { variant: selection.model.variant }),
+  }
+}
 
 type Waiter = {
   readonly id: string
@@ -147,6 +161,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       const originalConstraints = constraintsDigest(original)
       if (retry.id !== sourceID && originalConstraints !== constraintsDigest(retry)) return refused("unsafe")
       const format = Option.getOrUndefined(decodeFormat(original.format))
+      const promptOptions = linkedOptions(original, input.selection)
+      if (promptOptions === "unsupported") return refused("unsupported-route")
       if (original.format !== undefined && !format) return refused("unsafe")
       if (format?.type === "json_schema" && (original.tools?.StructuredOutput === false ||
           Permission.disabled(["StructuredOutput"], Permission.merge(agent.permission, session.permission ?? [])).has("StructuredOutput")))
@@ -169,7 +185,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
         refusedAssistantID: evidence.refusedAssistantID, fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
-        ...input.selection, tools: original.tools, system: original.system, format,
+        ...input.selection, tools: original.tools, system: original.system, format, promptOptions,
         resubmittedFrom: sourceID, promptOrigin: MessageV2.storedPromptOrigin(retry) })
       yield* write(deps.sessions, session, [
         ...journal.map((entry) => entry.messageID === retry.id ? { ...entry, state: "settled" as const } : entry), receipt,
@@ -216,6 +232,7 @@ export const transition = Effect.fnUntraced(function* (input: {
             user.info.model.modelID !== current.selection.model.modelID || user.info.model.variant !== current.selection.model.variant ||
             original?.info.role !== "user" || constraintsDigest(original.info) !== current.constraintsDigest ||
             constraintsDigest(user.info) !== current.constraintsDigest ||
+            JSON.stringify(user.info.promptOptions) !== JSON.stringify(linkedOptions(original.info, current.selection)) ||
             Option.isNone(source) || sourceDigest(source.value) !== current.sourceDigest) return false
       }
       if (!input.current() || !deadline()) return false

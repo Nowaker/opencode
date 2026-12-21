@@ -99,8 +99,11 @@ it.instance("resubmits a parked child twice through its original waiter and repl
         agent: "general", parts: [{ type: "text", text: interveningText }] })
       const content = "The original child input is served through the link."
       const originalID = MessageID.ascending()
+      const options = { model: { providerID: source.providerID, modelID: source.modelID }, variant: source.variant,
+        priority: "P1", autoSwitch: "off", autoReturn: "off" } as const
       const firstPrompt = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
-        variant: source.variant, agent: "general", parts: [{ type: "text", text: content }] }).pipe(Effect.forkChild)
+        variant: source.variant, agent: "general", promptOptions: options,
+        parts: [{ type: "text", text: content }] }).pipe(Effect.forkChild)
 
       const first = yield* request(child.id, originalID, { model: target, operationID: "first" })
       expect(yield* prompts.resubmitParkedChild({ ...first, selection: { ...first.selection, agent: "build" } }))
@@ -136,7 +139,8 @@ it.instance("resubmits a parked child twice through its original waiter and repl
 
       const messages = yield* sessions.messages({ sessionID: child.id })
       expect(messages.filter(({ info }) => info.role === "user" && info.resubmittedFrom !== undefined)).toEqual([
-        { info: expect.objectContaining({ id: first.messageID, resubmittedFrom: originalID, model: target }), parts: [] },
+        { info: expect.objectContaining({ id: first.messageID, resubmittedFrom: originalID, model: target,
+          promptOptions: { ...options, model: { providerID: target.providerID, modelID: target.modelID }, variant: target.variant } }), parts: [] },
         { info: expect.objectContaining({ id: second.messageID, resubmittedFrom: originalID, model: source }), parts: [] },
       ])
       expect(messages.find(({ info }) => info.id === originalID)).toMatchObject({ info: { model: source }, parts: [{ text: content }] })
@@ -217,7 +221,7 @@ it.instance(`keeps an OMO explore input's constraints on the selected route (${m
 )
 }
 
-for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission"] as const) {
+for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission", "unsupported turn options"] as const) {
   it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -230,8 +234,15 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
       fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Later queued result")
       fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), text: "Original waiter result" })
       const originalWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
-        variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+        variant: source.variant, agent: "general",
+        ...(outcome === "unsupported turn options" && { promptOptions: { autoSwitch: "off", autoReturn: "on" } }),
+        parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      if (outcome === "unsupported turn options") {
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "unsupported-route" })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        return
+      }
       if (outcome === "source edit after admission") {
         const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
         const part = original?.parts.find((entry) => entry.type === "text")
