@@ -2995,9 +2995,34 @@ export function Prompt(props: PromptProps) {
               r.listEditing = tuiConfig.prompt?.lists ?? true
               r.indentWidth = tuiConfig.prompt?.indent_width ?? DEFAULT_INDENT_WIDTH
               const handleKeyPress = r.handleKeyPress.bind(r)
-              r.handleKeyPress = (key) => typing.capture(() => handleKeyPress(key), {
-                replaceSelection: !key.ctrl && !key.meta && !key.super && !key.hyper && /^[^\u0000-\u001f\u007f-\u009f]+$/u.test(key.sequence),
-              })
+              r.handleKeyPress = (key) => {
+                let changedSession: string | null | undefined
+                const result = typing.capture(() => {
+                  if (!promptRef.activity.observed) return handleKeyPress(key)
+                  if (
+                    promptRef.current !== ref ||
+                    r.isDestroyed ||
+                    !r.focused ||
+                    renderer.terminalFocused === false ||
+                    disabled() ||
+                    props.visible === false ||
+                    props.focusSuspended ||
+                    dialog.stack.length > 0 ||
+                    store.mode !== "normal"
+                  ) return handleKeyPress(key)
+
+                  // Measure only the synchronous textarea key path, not the separate paste or draft setters.
+                  const sessionID = props.sessionID ?? null
+                  const before = r.plainText
+                  const handled = handleKeyPress(key)
+                  if (!r.isDestroyed && before !== r.plainText) changedSession = sessionID
+                  return handled
+                }, {
+                  replaceSelection: !key.ctrl && !key.meta && !key.super && !key.hyper && /^[^\u0000-\u001f\u007f-\u009f]+$/u.test(key.sequence),
+                })
+                if (changedSession !== undefined) promptRef.activity.emit("prompt-draft", changedSession)
+                return result
+              }
               for (const method of ["deleteChar", "deleteCharBackward", "deleteLine", "deleteToLineEnd", "deleteToLineStart", "deleteWordForward", "deleteWordBackward", "newLine"] as const) {
                 const original = r[method].bind(r)
                 r[method] = () => typing.capture(original)

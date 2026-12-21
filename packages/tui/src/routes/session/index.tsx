@@ -15,6 +15,7 @@ import {
   useContext,
 } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
+import type { CommandContext } from "@opentui/keymap"
 import path from "node:path"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
@@ -39,6 +40,7 @@ import {
   TextAttributes,
   RGBA,
   type MouseEvent,
+  type KeyEvent,
   Renderable,
   StyledText,
   CodeRenderable,
@@ -374,6 +376,7 @@ export function Session(props: {
   const kv = useKV()
   const { theme, syntax } = useTheme()
   const promptRef = usePromptRef()
+  const activity = promptRef.activity
   const session = createMemo(() => sync.session.get(route.sessionID))
   const location = createMemo(() => {
     const current = session()
@@ -796,6 +799,24 @@ export function Session(props: {
   // Where messages_last left a scrolled-up reader, for messages_first to
   // return to. Any other navigation command or wheel scroll drops it.
   let scrollReturn: ScrollReturn<Renderable> | undefined
+  const observeTranscriptScroll = (view: ScrollBoxRenderable, move: () => void) => {
+    if (!activity.observed || view.isDestroyed || !view.parent || !view.visible || find.olderView() || dialog.stack.length) {
+      move()
+      return
+    }
+    const sessionID = route.sessionID
+    const top = view.scrollTop
+    move()
+    if (route.sessionID === sessionID && view.scrollTop !== top) activity.emit("transcript-scroll", sessionID)
+  }
+
+  const scrollTranscript = (distance: () => number) => (ctx: CommandContext<Renderable, KeyEvent>) => {
+    scrollReturn = undefined
+    const move = () => scroll.scrollBy(distance())
+    if (ctx.event.name !== "command" && ctx.event.raw) observeTranscriptScroll(scroll, move)
+    else move()
+    dialog.clear()
+  }
   const viewAtBottom = () => scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height - 1
   const viewTop = () => {
     const child = scroll.getChildren().find((child) => child.y + child.height > scroll.viewport.y)
@@ -1274,66 +1295,42 @@ export function Session(props: {
       value: "session.page.up",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(-scroll.height / 2)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => -scroll.height / 2),
     },
     {
       title: "Page down",
       value: "session.page.down",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(scroll.height / 2)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => scroll.height / 2),
     },
     {
       title: "Line up",
       value: "session.line.up",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(-1)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => -1),
     },
     {
       title: "Line down",
       value: "session.line.down",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(1)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => 1),
     },
     {
       title: "Half page up",
       value: "session.half.page.up",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(-scroll.height / 4)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => -scroll.height / 4),
     },
     {
       title: "Half page down",
       value: "session.half.page.down",
       category: "Session",
       hidden: true,
-      run: () => {
-        scrollReturn = undefined
-        scroll.scrollBy(scroll.height / 4)
-        dialog.clear()
-      },
+      run: scrollTranscript(() => scroll.height / 4),
     },
     {
       title: "First message",
@@ -2028,6 +2025,15 @@ export function Session(props: {
                 ref={(r) => {
                   scroll = r
                   keepScrollAnchor(renderer, r)
+                  // The JSX scroll listener runs before OpenTUI applies the wheel delta.
+                  const processMouseEvent = r.processMouseEvent.bind(r)
+                  r.processMouseEvent = (event) => {
+                    const direction = event.scroll?.direction
+                    if (event.type !== "scroll" || event.modifiers.shift || (direction !== "up" && direction !== "down")) {
+                      return processMouseEvent(event)
+                    }
+                    observeTranscriptScroll(r, () => processMouseEvent(event))
+                  }
                 }}
                 viewportOptions={{
                   paddingRight: showScrollbar() ? 1 : 0,
