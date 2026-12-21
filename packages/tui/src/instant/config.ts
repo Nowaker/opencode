@@ -15,6 +15,7 @@ import type { LineDiscard } from "../util/line-discard"
 export type Settings = {
   instantPrompt: boolean
   earlyInput: boolean
+  startupProgress?: boolean
   promptMaxWidth?: TuiLayout.Size | "auto"
   promptMaxHeight?: TuiLayout.Size
   promptMinHeight?: TuiLayout.Size
@@ -76,6 +77,7 @@ export function files(env: NodeJS.ProcessEnv = process.env) {
 export function read(env: NodeJS.ProcessEnv = process.env): Settings {
   const raw = files(env).map(load).reduce(merge, {})
   const startup = isRecord(raw.startup) ? raw.startup : {}
+  const progress = env.OPENCODE_STARTUP_PROGRESS
   const prompt = isRecord(raw.prompt) ? raw.prompt : {}
   const home = isRecord(raw.home) ? raw.home : {}
   const cursor = isRecord(raw.cursor) ? raw.cursor : undefined
@@ -87,6 +89,7 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
   return {
     instantPrompt: startup.instant_prompt !== false,
     earlyInput: startup.early_input !== false,
+    startupProgress: progress === "1" || (progress !== "0" && startup.progress === true),
     promptMaxWidth: prompt.max_width === "auto" ? "auto" : size(prompt.max_width),
     promptMaxHeight: size(prompt.max_height),
     promptMinHeight: size(prompt.min_height),

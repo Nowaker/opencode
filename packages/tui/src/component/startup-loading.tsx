@@ -1,12 +1,22 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
+import { useTerminalDimensions } from "@opentui/solid"
 import { useTheme } from "../context/theme"
+import { fitStartupProgress } from "../instant/progress-label"
 import { Spinner } from "./spinner"
 import { TuiLayout } from "../layout"
 
-export function StartupLoading(props: { ready: () => boolean }) {
+export function StartupLoading(props: { ready: () => boolean; progress?: () => string | undefined }) {
   const theme = useTheme().theme
   const [show, setShow] = createSignal(false)
-  const text = createMemo(() => (props.ready() ? "Finishing startup…" : "Loading plugins…"))
+  const dimensions = props.progress ? useTerminalDimensions() : undefined
+  const text = createMemo(() => {
+    if (props.ready()) return "Finishing startup…"
+    if (!dimensions) return "Loading plugins…"
+    return fitStartupProgress(
+      props.progress?.() ?? "Starting OpenCode…",
+      dimensions().width - 2 * TuiLayout.StartupLoading.paddingX - 2,
+    )
+  })
   let wait: NodeJS.Timeout | undefined
   let hold: NodeJS.Timeout | undefined
   let stamp = 0
@@ -18,6 +28,10 @@ export function StartupLoading(props: { ready: () => boolean }) {
         wait = undefined
       }
       if (!show()) return
+      if (props.progress) {
+        setShow(false)
+        return
+      }
       if (hold) return
 
       const left = 3000 - (Date.now() - stamp)

@@ -86,6 +86,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
   let down: { x: number; y: number } | undefined
   let mark: InstantFrame.Mark | undefined
   let frame: InstantFrame.Output | undefined
+  let startupProgress: string | undefined
 
   // The session's own prompt when it is cached, else the directory's.
   const selected = () => (init.session?.entry?.agent ? init.session.entry : init.entry)
@@ -138,6 +139,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       action: clicked,
       mark: mark && !samePoint(mark.from, mark.to) ? mark : undefined,
       spinner,
+      startupProgress,
     })
     const caretRow = next.cursor.y - next.text.y
     if (caretRow >= 0 && caretRow < next.text.rows) return (frame = next)
@@ -263,6 +265,15 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return clicked
     },
     selection,
+    get startupProgress() {
+      return startupProgress
+    },
+    setStartupProgress(text: string | undefined) {
+      if (startupProgress === text) return false
+      startupProgress = text
+      dirty = true
+      return true
+    },
     adopt(request: StartupDraft) {
       if (request.phase === "offer" ? revision !== 0 || !!editor.text : !draft || draft.revision !== revision)
         return "conflict" as const

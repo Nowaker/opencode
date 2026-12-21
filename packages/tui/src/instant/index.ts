@@ -14,6 +14,8 @@ import { InstantSession } from "./session"
 import { transfer, watchStartupDraft, type Transfer } from "./startup-draft"
 import type { Message, Reply } from "./worker"
 
+export { InstantConfig }
+
 // The instant startup prompt. `opencode` calls start() before it loads the
 // rest of the CLI: the terminal goes into raw mode at once, so keys typed while
 // the TUI loads are neither echoed by the tty nor turned into stray Enters,
@@ -157,20 +159,17 @@ function workerPath() {
   return new URL("./worker.ts", import.meta.url).href
 }
 
-export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env) {
+export function start(kind: NonNullable<ReturnType<typeof classify>>, config: InstantConfig.Settings) {
   if (session || process.platform === "win32") return
-  if (!process.stdin.isTTY || !process.stdout.isTTY || env.TERM === "dumb") return
-  const kind = classify(argv)
-  if (!kind) return
+  if (!process.stdin.isTTY || !process.stdout.isTTY || process.env.TERM === "dumb") return
   if (kind.mode === "tui" || (kind.mode === "session" && kind.sessionID))
-    startupDraft = transfer(env.VIBETERM_STARTUP_DRAFT_DIR, kind.sessionID ?? null)
-  const config = InstantConfig.read(env)
+    startupDraft = transfer(process.env.VIBETERM_STARTUP_DRAFT_DIR, kind.sessionID ?? null)
   const screen = kind.mode !== "mini" && config.instantPrompt
   if (!screen && !config.earlyInput) return
 
   const cache = screen ? InstantCache.read() : undefined
   const kv = screen ? readKv() : {}
-  const modulePath = env.VIBETERM_INSTANT_DRAFT_CHECKPOINT_MODULE
+  const modulePath = process.env.VIBETERM_INSTANT_DRAFT_CHECKPOINT_MODULE
   const checkpoint = modulePath && kind.sessionID && path.isAbsolute(modulePath)
     ? { modulePath, sessionId: kind.sessionID, directory: kind.directory } : undefined
   const init: InstantSession.Init = {
@@ -258,12 +257,19 @@ export function start(argv = process.argv.slice(2), env: NodeJS.ProcessEnv = pro
 function fallback(self: Session) {
   if (self.phase !== "worker") return
   stopWorker(self)
-  if (self.checkpoint) self.core = InstantSession.create(self.init, undefined, { ...host, saveDraft: open(self.checkpoint) })
+  if (self.checkpoint) {
+    const progress = self.core.startupProgress
+    self.core = InstantSession.create(self.init, undefined, { ...host, saveDraft: open(self.checkpoint) })
+    self.core.setStartupProgress(progress)
+  }
   self.phase = "main"
   watchDraft(self)
   process.stdin.on("data", self.listeners.data)
   process.stdin.resume()
-  if (self.init.screen) self.timers.spinner = setInterval(() => write(self.core.tick()), TuiLayout.Spinner.interval)
+  if (self.init.screen) {
+    if (self.init.config.startupProgress) paint(self)
+    self.timers.spinner = setInterval(() => write(self.core.tick()), TuiLayout.Spinner.interval)
+  }
 }
 
 function watchDraft(self: Session) {
@@ -298,6 +304,13 @@ function paint(self: Session) {
   if (!self.init.screen) return
   if (self.host) return self.host.render()
   if (self.phase === "main") write(self.core.paint(size().width, size().height))
+}
+
+export function setStartupProgress(text: string | undefined) {
+  const self = session
+  if (!self?.init.screen || !self.init.config.startupProgress || !self.core.setStartupProgress(text)) return
+  if (self.phase === "worker") self.worker?.postMessage({ type: "progress", text } satisfies Message)
+  paint(self)
 }
 
 function read(self: Session, chunk: Buffer) {
@@ -411,7 +424,9 @@ function fromWorker(self: Session) {
         finish("")
         return quit(self)
       }
+      const progress = self.core.startupProgress
       self.core = InstantSession.create(self.init, event.data.state, { ...host, saveDraft: open(self.checkpoint) })
+      self.core.setStartupProgress(progress)
       startupDraft = event.data.draft
       finish(event.data.pending)
     }

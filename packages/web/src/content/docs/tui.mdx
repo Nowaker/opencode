@@ -1298,6 +1298,7 @@ Dragging across any text on these screens, such as the version, the directory or
 
 - `instant_prompt` - Show the home screen and prompt while OpenCode starts. Defaults to `true`.
 - `early_input` - When `instant_prompt` is off, or with `--mini`, keep the keys you type while OpenCode starts and place them in the prompt when it appears. Enter pressed during startup is dropped. Defaults to `true`.
+- `progress` - Show the work that is running while opening the home screen or an existing session. This still works when `instant_prompt` is off. Defaults to `false` in OpenCode; Vibeterm enables it by default. Set this in the global `tui.json`, the file selected by `OPENCODE_TUI_CONFIG`, or the `tui.json` in `OPENCODE_CONFIG_DIR`. An explicit `OPENCODE_STARTUP_PROGRESS=1` or `0` overrides the file.
 
 ```json title="tui.json"
 {

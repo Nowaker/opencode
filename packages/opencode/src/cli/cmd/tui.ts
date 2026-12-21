@@ -16,6 +16,8 @@ import { writeHeapSnapshot } from "v8"
 import { ServerAuth } from "@/server/auth"
 import { validateSession } from "../tui/validate-session"
 import { win32InstallCtrlCGuard } from "@opencode-ai/tui/terminal-win32"
+import { InstantConfig, InstantPrompt } from "@opencode-ai/tui/instant"
+import { createStartupProgress, type StartupSpan } from "@opencode-ai/tui/context/startup-progress"
 
 declare global {
   const OPENCODE_WORKER_PATH: string
@@ -226,6 +228,14 @@ export const TuiThreadCommand = cmd({
     }
 
     const unguard = win32InstallCtrlCGuard()
+    const startupProgress = process.env.OPENCODE_STARTUP_PROGRESS
+    const enabled = startupProgress === "1" || (startupProgress !== "0" && InstantConfig.read().startupProgress)
+    if (enabled) process.env.OPENCODE_STARTUP_PROGRESS = "1"
+    const progress = enabled
+      ? createStartupProgress((text) => InstantPrompt.setStartupProgress(text))
+      : undefined
+    if (progress && InstantPrompt.screen() && InstantPrompt.active()) progress.markInstantEditable()
+    const prepared = progress?.start("Prepare client and worker")
     try {
       const { TuiConfig } = await import("@/config/tui")
       if (args.fork && !args.continue && !args.session) {
@@ -241,6 +251,7 @@ export const TuiThreadCommand = cmd({
       try {
         process.chdir(next)
       } catch {
+        prepared?.("error")
         UI.error("Failed to change directory to " + next)
         return
       }
@@ -254,6 +265,8 @@ export const TuiThreadCommand = cmd({
         ),
       })
       const client = Rpc.client<typeof rpc>(worker)
+      const offProgress = progress && client.on<StartupSpan>("startup.progress", progress.accept)
+      prepared?.()
       const reload = () => {
         client.call("reload", undefined).catch(() => {})
       }
@@ -264,13 +277,14 @@ export const TuiThreadCommand = cmd({
         if (stopped) return
         stopped = true
         process.off("SIGUSR2", reload)
+        offProgress?.()
         await withTimeout(client.call("shutdown", undefined), 5000).catch(() => {})
         worker.terminate()
       }
       await using _workerLifetime = { [Symbol.asyncDispose]: stop }
 
       const prompt = await input(args.prompt)
-      const config = await TuiConfig.get()
+      const config = await (progress ? progress.track("Read terminal configuration", TuiConfig.get) : TuiConfig.get())
 
       const network = resolveNetworkOptionsNoConfig(args)
       const external = hasArg("--port") || hasArg("--hostname") || network.mdns === true
@@ -292,6 +306,7 @@ export const TuiThreadCommand = cmd({
             events: createEventSource(client),
           }
 
+      const checked = progress?.start("Validate startup route")
       try {
         const validated = await validateSession({
           url: transport.url,
@@ -303,7 +318,9 @@ export const TuiThreadCommand = cmd({
         if (validated && !args.fork && !args.continue) {
           await client.call("bindAutoSwitchOwner", { sessionID: validated.id })
         }
+        checked?.()
       } catch (error) {
+        checked?.("error")
         UI.error(errorMessage(error))
         process.exitCode = 1
         return
@@ -311,9 +328,19 @@ export const TuiThreadCommand = cmd({
 
       const updater = createUpdater(async () => await client.call("checkUpgrade", { directory: cwd }))
 
-      const { Effect } = await import("effect")
-      const { run } = await import("../tui/layer")
-      const { createLegacyTuiPluginHost } = await import("@/plugin/tui/runtime")
+      const loaded = progress?.start("Load terminal client")
+      const { Effect, run, createLegacyTuiPluginHost } = await (async () => {
+        try {
+          const { Effect } = await import("effect")
+          const { run } = await import("../tui/layer")
+          const { createLegacyTuiPluginHost } = await import("@/plugin/tui/runtime")
+          loaded?.()
+          return { Effect, run, createLegacyTuiPluginHost }
+        } catch (error) {
+          loaded?.("error")
+          throw error
+        }
+      })()
       await Effect.runPromise(
         run({
           url: transport.url,
@@ -323,6 +350,7 @@ export const TuiThreadCommand = cmd({
             return [tui, server]
           },
           config,
+          startupProgress: progress,
           pluginHost: createLegacyTuiPluginHost(),
           directory: cwd,
           fetch: transport.fetch,
@@ -359,6 +387,7 @@ export const TuiThreadCommand = cmd({
         }),
       )
     } finally {
+      progress?.close()
       try {
         unguard?.()
       } catch {}

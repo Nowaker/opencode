@@ -800,6 +800,9 @@ export const Home = Schema.Struct({
 export type Home = Schema.Schema.Type<typeof Home>
 
 export const Startup = Schema.Struct({
+  progress: Schema.optional(Schema.Boolean).annotate({
+    description: "Show active startup work in the loading indicators (default: false)",
+  }),
   instant_prompt: Schema.optional(Schema.Boolean).annotate({
     description:
       "Paint the home screen with an editable prompt the moment opencode starts, before the TUI has loaded (default: true)",

@@ -4,6 +4,7 @@ import { TuiLayout } from "../layout"
 import { logo } from "../logo"
 import { abbreviateHome } from "../runtime"
 import { InstantEditor } from "./editor"
+import { fitStartupProgress } from "./progress-label"
 import { optionsSummary, showsOptionsSummary } from "../component/prompt/prompt-options"
 import type { InstantCache } from "./cache"
 import type { InstantConfig } from "./config"
@@ -50,6 +51,7 @@ export type Input = {
   // Cells a drag outside the prompt selected, from the press to where it is now.
   mark?: Mark
   spinner: number
+  startupProgress?: string
 }
 
 export type Point = { x: number; y: number }
@@ -395,11 +397,15 @@ function paintHome(c: Canvas, input: Input) {
 
   const loading = TuiLayout.StartupLoading
   const notice = TuiLayout.StartupNotice
-  const loadingWidth = 2 * loading.paddingX + 1 + notice.gap + width(notice.loading)
+  const overhead = 2 * loading.paddingX + 1 + notice.gap
+  const label = input.startupProgress
+    ? fitStartupProgress(input.startupProgress, input.width - overhead)
+    : notice.loading
+  const loadingWidth = overhead + width(label)
   const loadingX = Math.round((input.width - loadingWidth) / 2)
   const loadingY = input.height - 1 - loading.bottom
   c.fill(loadingX, loadingY, loadingWidth, panel)
-  c.spin(loadingX + loading.paddingX, loadingY, notice.loading, muted, panel ?? background)
+  c.spin(loadingX + loading.paddingX, loadingY, label, muted, panel ?? background)
   return result
 }
 
@@ -410,7 +416,11 @@ function paintSession(c: Canvas, input: Input & { session: SessionView }) {
   const box = sessionLayout(input)
   const selected = input.session.entry?.agent ? input.session.entry : input.entry
 
-  c.spin(S.paddingX, S.logPaddingTop, TuiLayout.StartupNotice.sessionLoading, muted)
+  const notice = TuiLayout.StartupNotice
+  const label = input.startupProgress
+    ? fitStartupProgress(input.startupProgress, box.prompt.width - 1 - notice.gap)
+    : notice.sessionLoading
+  c.spin(S.paddingX, S.logPaddingTop, label, muted)
   const result = paintPrompt(c, input, box.prompt, selected)
   if (!box.sidebar) return result
 

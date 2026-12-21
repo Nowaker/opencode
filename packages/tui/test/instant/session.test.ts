@@ -33,6 +33,32 @@ const widths = [1, 2, 3, 5, 8, 13, 20, 30, 40, 47, 50, 51, 55, 60, 75, 80, 100, 
 const heights = [1, 2, 3, 5, 8, 10, 15, 20, 24, 30, 40, 45]
 
 describe("instant session", () => {
+  test.each([
+    ["home", () => create()],
+    ["session", createSession],
+  ] as const)("the %s frame replaces and clears startup progress without moving the prompt", (_, make) => {
+    const session = make()
+    const render = () => session.compute(120, 40)
+    const screen = () =>
+      render()
+        .grid.map((row) => row.map((cell) => cell.ch).join(""))
+        .join("\n")
+    session.input(bytes("draft"))
+    const before = screen()
+    const cursor = render().cursor
+
+    session.setStartupProgress("Checking a fixture")
+    expect(screen()).toContain("Checking a fixture")
+    expect(render().cursor).toEqual(cursor)
+
+    session.setStartupProgress("Reading another fixture")
+    expect(screen()).toContain("Reading another fixture")
+    expect(screen()).not.toContain("Checking a fixture")
+
+    session.setStartupProgress(undefined)
+    expect(screen()).toBe(before)
+  })
+
   test("every terminal size paints and animates, home and session, idle and queued", () => {
     for (const make of [() => create(), createSession]) {
       for (const queued of [false, true]) {

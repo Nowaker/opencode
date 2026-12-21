@@ -3,10 +3,10 @@ import path from "path"
 import { InstantConfig } from "../../src/instant/config"
 import { tmpdir } from "../fixture/fixture"
 
-const read = async (config: unknown) => {
+const read = async (config: unknown, progress?: string) => {
   await using tmp = await tmpdir()
   await Bun.write(path.join(tmp.path, "tui.json"), JSON.stringify(config))
-  return InstantConfig.read({ OPENCODE_CONFIG_DIR: tmp.path })
+  return InstantConfig.read({ OPENCODE_CONFIG_DIR: tmp.path, OPENCODE_STARTUP_PROGRESS: progress })
 }
 
 test("the instant screen reads prompt sizes, percentages and the home screen layout", async () => {
@@ -39,4 +39,14 @@ test("the instant screen ignores sizes and positions tui.json would reject", asy
     homeTips: undefined,
     homePromptPosition: "middle",
   })
+})
+
+test.each([
+  [undefined, undefined, false],
+  [true, undefined, true],
+  [true, "0", false],
+  [false, "1", true],
+] as const)("startup progress resolves config %s and environment %s to %s", async (progress, env, enabled) => {
+  const settings = await read({ startup: { progress, instant_prompt: false, early_input: false } }, env)
+  expect(settings.startupProgress).toBe(enabled)
 })

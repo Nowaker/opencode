@@ -16,6 +16,7 @@ import { watchStartupDraft, type Transfer } from "./startup-draft"
 export type Message =
   | { type: "init"; init: InstantSession.Init; size: { width: number; height: number }; flags: SharedArrayBuffer; draft?: Transfer; checkpoint?: Target }
   | { type: "resize"; size: { width: number; height: number } }
+  | { type: "progress"; text: string | undefined }
   | { type: "stop" }
 
 export type Reply = { type: "stopped"; state: InstantSession.State; pending: string; draft?: Transfer } | { type: "quit" }
@@ -107,6 +108,10 @@ self.onmessage = (event) => {
     return paint()
   }
   if (!session) return
+  if (message.type === "progress") {
+    if (session.setStartupProgress(message.text)) paint()
+    return
+  }
   stop()
   // Bytes the stream read ahead of the parser go back with the state.
   let rest = ""

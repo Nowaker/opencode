@@ -1,4 +1,5 @@
 import { createComponent, createContext, type JSX, useContext } from "solid-js"
+import type { StartupProgress } from "./startup-progress"
 
 export type TuiPaths = Readonly<{
   cwd: string
@@ -16,6 +17,7 @@ export type TuiTerminalEnvironment = Readonly<{
 export type TuiStartup = Readonly<{
   initialRoute?: unknown
   skipInitialLoading: boolean
+  progress?: StartupProgress
 }>
 
 const PathsContext = createContext<TuiPaths>()

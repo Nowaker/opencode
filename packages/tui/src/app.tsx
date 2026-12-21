@@ -12,7 +12,8 @@ import { ClipboardProvider, useClipboard, type ClipboardService } from "./contex
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
 import * as Selection from "./util/selection"
-import { createCliRenderer, MouseButton, type MouseEvent } from "@opentui/core"
+import { CliRenderEvents, createCliRenderer, MouseButton, type MouseEvent } from "@opentui/core"
+import type { StartupProgress } from "./context/startup-progress"
 import { RouteProvider, useRoute } from "./context/route"
 import {
   Switch,
@@ -174,6 +175,7 @@ export type TuiInput = {
   nextTurn?: NextTurnSource
   pluginHost: TuiPluginHost
   updater?: UpdateSource
+  startupProgress?: StartupProgress
   // The clipboard copies go to; the system clipboard when omitted.
   clipboard?: ClipboardService
 }
@@ -198,6 +200,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
+      const rendererStarted = input.startupProgress?.start("Initialize terminal renderer")
       yield* Effect.promise(() => InstantPrompt.handover())
       const renderer = yield* Effect.acquireRelease(
         Effect.tryPromise({
@@ -224,6 +227,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
             destroyRenderer(renderer)
           }),
       )
+      rendererStarted?.()
       win32DisableProcessedInput()
       // Until the renderer is gone, a warning, console line or stray write would land over the screen at the
       // cursor; it goes to output.jsonl in the log directory instead, and console lines still reach the overlay.
@@ -337,6 +341,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                         value={{
                           initialRoute: process.env.OPENCODE_ROUTE ? JSON.parse(process.env.OPENCODE_ROUTE) : undefined,
                           skipInitialLoading: Boolean(process.env.OPENCODE_FAST_BOOT),
+                          progress: input.startupProgress,
                         }}
                       >
                         <ClipboardProvider value={input.clipboard}>
@@ -529,6 +534,16 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     },
   )
   const [ready, setReady] = createSignal(false)
+  const progress = startup.progress
+  const [progressText, setProgressText] = createSignal(progress?.summary())
+  const [progressFinished, setProgressFinished] = createSignal(false)
+  const [startupForkFailed, setStartupForkFailed] = createSignal(false)
+  if (progress)
+    onCleanup(progress.subscribe(() => {
+      setProgressText(progress.summary())
+      setProgressFinished(!progress.running())
+    }))
+  const pluginsStarted = progress?.start("Initialize terminal plugins")
   props.pluginHost
     .start({
       api,
@@ -537,9 +552,11 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       dispose: () => attention.dispose(),
     })
     .catch((error) => {
+      pluginsStarted?.("error")
       console.error("Failed to load TUI plugins", error)
     })
     .finally(() => {
+      pluginsStarted?.()
       setReady(true)
     })
 
@@ -636,19 +653,30 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   })
 
   async function openStartupSession(sessionID: string) {
-    if (sdk.bindSessionOwner) await sdk.bindSessionOwner(sessionID).catch(toast.error)
+    const bind = sdk.bindSessionOwner
+    if (bind) {
+      const task = () => bind(sessionID)
+      await (progress ? progress.track("Bind startup session", task) : task()).catch(toast.error)
+    }
     route.navigate({ type: "session", sessionID })
   }
 
   function forkStartupSession(sessionID: string) {
+    const finish = startup.progress?.start("Fork startup session")
     void sdk.client.session
       .fork({ sessionID })
       .then((result) => {
         const forkID = result.data?.id
-        if (forkID) return openStartupSession(forkID)
+        if (forkID) return openStartupSession(forkID).then(() => finish?.())
+        finish?.("error")
+        if (progress) setStartupForkFailed(true)
         toast.show({ message: "Failed to fork session", variant: "error" })
       })
-      .catch(toast.error)
+      .catch((error) => {
+        finish?.("error")
+        if (progress) setStartupForkFailed(true)
+        toast.error(error)
+      })
   }
 
   let continued = false
@@ -674,6 +702,37 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     forked = true
     forkStartupSession(args.sessionID)
   })
+
+  const startupRouteReady = () => {
+    if (!ready() || props.instant() || sync.status === "loading" || !local.model.ready) return false
+    if (route.data.type === "session") {
+      return sync.session.hydrated(route.data.sessionID)
+    }
+    return !args.sessionID && (!args.continue || (!continued && !sync.data.session.some((x) => x.parentID === undefined)))
+  }
+  const startupRouteFailed = () => startupForkFailed() || (
+    route.data.type === "session" && sync.data.history_error[route.data.sessionID] !== undefined
+  )
+  if (progress) {
+    const target = () => route.data.type === "session" ? route.data.sessionID : null
+    let eligible: string | null | undefined
+    const beforeFrame = async () => { eligible = startupRouteReady() ? target() : undefined }
+    const detach = () => {
+      renderer.removeFrameCallback(beforeFrame)
+      renderer.off(CliRenderEvents.FRAME, presented)
+    }
+    const presented = () => {
+      if (eligible === undefined || eligible !== target() || !startupRouteReady()) return
+      detach()
+      progress.markUsableFrame()
+    }
+    renderer.setFrameCallback(beforeFrame)
+    renderer.on(CliRenderEvents.FRAME, presented)
+    createEffect(() => {
+      if (startupRouteReady()) renderer.requestRender()
+    })
+    onCleanup(detach)
+  }
 
   createEffect(
     on(
@@ -1234,7 +1293,10 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         <pluginRuntime.Slot name="app" />
       </Show>
       <Show when={!startup.skipInitialLoading && !props.instant()}>
-        <StartupLoading ready={ready} />
+        <StartupLoading
+          ready={() => progress ? progressFinished() || startupRouteFailed() : ready()}
+          progress={progress ? progressText : undefined}
+        />
       </Show>
     </box>
   )

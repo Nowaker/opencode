@@ -28,7 +28,7 @@ import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
-import { batch, onMount } from "solid-js"
+import { batch, createSignal, onMount } from "solid-js"
 import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
@@ -188,6 +188,7 @@ export const {
       store.hidden[sessionID] ?? { head: 0, count: 0, limit: maxMessages() }
 
     const fullSyncedSessions = new Set<string>()
+    const hydrationRevision = startup.progress ? createSignal(0) : undefined
     const syncingSessions = new Map<string, Promise<void>>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     const pagingTextChanges = new Map<string, Set<string>>()
@@ -556,7 +557,8 @@ export const {
     const exit = useExit()
     const args = useArgs()
 
-    async function bootstrap(input: { fatal?: boolean } = {}) {
+    async function bootstrap(input: { fatal?: boolean; initial?: boolean } = {}) {
+      const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
       const workspace = project.workspace.current()
       const projectPromise = project.sync()
@@ -618,6 +620,7 @@ export const {
         })
         .then(() => {
           if (store.status !== "complete") setStore("status", "partial")
+          finish?.()
           // non-blocking
           void Promise.all([
             // Every known provider and model (megabytes); only the connect dialog reads it.
@@ -644,6 +647,7 @@ export const {
           })
         })
         .catch(async (e) => {
+          finish?.("error")
           console.error("tui bootstrap failed", {
             error: e instanceof Error ? e.message : String(e),
             name: e instanceof Error ? e.name : undefined,
@@ -658,7 +662,7 @@ export const {
     }
 
     onMount(() => {
-      void bootstrap()
+      void bootstrap({ initial: true })
     })
 
     const result = {
@@ -675,6 +679,10 @@ export const {
         return project.instance.path()
       },
       session: {
+        hydrated(sessionID: string) {
+          hydrationRevision?.[0]()
+          return fullSyncedSessions.has(sessionID) && store.history_error[sessionID] === undefined
+        },
         get(sessionID: string) {
           const match = search(store.session, sessionID, (s) => s.id)
           if (match.found) return store.session[match.index]
@@ -705,25 +713,31 @@ export const {
           hydratingSessions.set(sessionID, tracker)
           const task = (async () => {
             const limit = maxMessages()
+            const progress = startup.progress?.running() ? startup.progress : undefined
+            const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
+            const readMessages = () => sdk.client.session.messages({ sessionID, limit })
+            const readTodo = () => sdk.client.session.todo({ sessionID })
+            const readDiff = () => sdk.client.session.diff({ sessionID })
             const [session, messages, todo, diff] = await Promise.all([
-              sdk.client.session.get({ sessionID }, { throwOnError: true }),
-              sdk.client.session.messages({ sessionID, limit }),
-              sdk.client.session.todo({ sessionID }),
-              sdk.client.session.diff({ sessionID }),
+              progress ? progress.track("Load session", readSession) : readSession(),
+              progress ? progress.track("Load messages", readMessages, (result) => result.data !== undefined) : readMessages(),
+              progress ? progress.track("Load todos", readTodo, (result) => result.data !== undefined) : readTodo(),
+              progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
-            const first =
-              cropped && keepFirstPrompt()
-                ? await sdk.client.session.messages({ sessionID, limit: 1, order: "asc" })
-                : undefined
+            const readFirst = () => sdk.client.session.messages({ sessionID, limit: 1, order: "asc" })
+            const first = cropped && keepFirstPrompt()
+              ? await (progress ? progress.track("Load first message", readFirst, (result) => result.data !== undefined) : readFirst())
+              : undefined
             const oldest = first?.data?.[0]
             const pinned =
               oldest?.info.role === "user" && !(history ?? []).some((message) => message.info.id === oldest.info.id)
                 ? oldest
                 : undefined
             const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
+            const committed = progress?.start("Apply session history")
             setStore(
               produce((draft) => {
                 const match = search(draft.session, sessionID, (s) => s.id)
@@ -791,7 +805,11 @@ export const {
                 draft.message[sessionID] = visible
               }),
             )
-            if (history) fullSyncedSessions.add(sessionID)
+            if (history) {
+              fullSyncedSessions.add(sessionID)
+              hydrationRevision?.[1]((value) => value + 1)
+            }
+            committed?.(history ? "ok" : "error")
           })().finally(() => {
             syncingSessions.delete(sessionID)
             hydratingSessions.delete(sessionID)
