@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`)
+- Development branch(es): original `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`); follow-up `advanced-control` (held for paired review)
 - First local commit: `337b619c7f`
 - Current local commit(s): `337b619c7f`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
@@ -39,7 +39,7 @@
 
 ## Non-goals
 
-- The model rows are read-only: whether "ability to change" means a per-session override or a fleet pin is with the coordinator and Damian. A row's choices come from the host (`editable` and `choices` on `TuiSessionOptionRow`), so an editable picker needs no modal change.
+- No fleet-pin editing, category/provider policy editing, or changes to the parent session's own model. The standing model defaults are per-session and apply only where the child tool would otherwise inherit its ordinary default.
 - The catalog, its resolver and vibeterm-api's `/vibeterm/session/{id}/options` live in opencode-tools (`_lib/session-options`, `68ca9e778`; route plugin source `3d35b6bc1`, `1ba363912`).
 - Vibeterm's loading screen paints its own summary (opencode-tools, `ses_d8872c791ffe`), with the same wording.
 
@@ -80,9 +80,15 @@
 
 Candidate rows for **This session**, noted and not built yet (TUI-plumbing coordinator `ses_d887e9c9affebQndlW8hi6e2s4`, 2026-12-16): cybersec preservation per session (today a palette entry, `/cybersec`); delivery wake policy at the working-session cap (wake or wait for a slot; vibeterm-api already serves `/vibeterm/session/{id}/delivery-wake-policy`); the session's auto-approve; the compaction model. Each one is a catalog row in opencode-tools `_lib/session-options` and needs no modal change.
 
-The subtask and spawn model rows stay read-only until Damian answers what "ability to change" means; a per-session override is being built on opencode-tools `feat/session-model-override`, unlanded.
+### Writable child defaults and nested Escape (held review)
+
+Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now. who is in charge of it, your or opencode & omo fork coordinator? whoever that is, this is now P0 - full support as per original defined scope.” He also asked that Escape return to the previous level in a nested menu instead of closing Advanced.
+
+`advanced-control` includes the paired Spawn/Subtask pickers and labels. The current owner's catalog adds structured saved and resolved profiles and guarded writes with an owner epoch and revision; the TUI goes read-only with older Tools/OMO or an unavailable owner. Save and Inherit return to the selected Advanced row. Escape in a picker returns to its parent, preserving the unsaved choice until the editor itself is closed. The participating OMO `task` receives one default at the prelaunch resolver, not by rewriting the child's prompt. Tools and OMO are required for the paired release.
+
+The signed source check `eab299208a` passed TUI typecheck and 49 rendered tests on hania-arch, including legacy and directory-aware home catalogs, saved-profile editing, and nested Escape. The engine's five isolated loopback tests passed for exact tool-call context, per-instance eligibility and a later legacy `task` registration. No release or install: paired owner persistence and real child routes remain acceptance gates.
 
 ## Current maintenance notes
 
-- Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated: `ses_d8872c791ffehsT555OVZ9EzO3` adds it, with its Focus decision, in the same regeneration commit as `prompt.default_priority` (opencode-tools `feat/tui-default-priority`). Until then the key is unknown to the catalog and nothing writes it.
-- The row keys and wire shape are opencode-tools `_lib/session-options` (`SessionOptionRow`); `TuiSessionOptionRow` mirrors it field for field.
+- `prompt.options_summary: never` hides only the glyphs on the held Unified Advanced candidate. The label and shortcut remain; Vibeterm does not globally force `always`.
+- The row keys and wire shape are opencode-tools `_lib/session-options`. The optional model-defaults detail is negotiated independently of legacy reads and writes, and a home directory is sent only to a source that advertises it.
