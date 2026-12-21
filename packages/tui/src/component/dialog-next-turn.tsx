@@ -2,7 +2,7 @@ import { createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useSync } from "../context/sync"
 import { useTheme } from "../context/theme"
-import { useDialog } from "../ui/dialog"
+import { escapeBack, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { Locale } from "../util/locale"
@@ -23,7 +23,8 @@ const SESSION = ""
 
 // The next-turn override's own screen, opened from its row in the advanced options: each part (agent, model,
 // variant) is set or left to the session's choice, and Clear drops the whole override. Every choice is saved
-// through the owner at once and comes back here, so the screen always shows what the owner holds.
+// through the owner at once and comes back here, so the screen always shows what the owner holds. Escape steps
+// back one screen: from a part's choices to here, on that part, and from here to the advanced options.
 export function DialogNextTurn(props: Props) {
   const local = useLocal()
   const sync = useSync()
@@ -61,6 +62,7 @@ export function DialogNextTurn(props: Props) {
       <DialogSelect<string>
         title="Next turn: agent"
         current={pending().agent ?? SESSION}
+        bindings={escapeBack(() => reopen("agent"))}
         options={[
           { title: "Session's agent", value: SESSION, description: Locale.titlecase(local.agent.current()?.name ?? "") },
           ...agents.map((agent) => ({
@@ -89,6 +91,7 @@ export function DialogNextTurn(props: Props) {
       <DialogSelect<string>
         title="Next turn: model"
         current={pending().model ? key(pending().model!) : SESSION}
+        bindings={escapeBack(() => reopen("model"))}
         options={[{ title: "Session's model", value: SESSION, footer: current ? key(current) : "" }, ...options]}
         onSelect={(option) => {
           const [providerID, ...rest] = option.value.split("/")
@@ -108,6 +111,7 @@ export function DialogNextTurn(props: Props) {
       <DialogSelect<string>
         title="Next turn: variant"
         current={pending().variant ?? SESSION}
+        bindings={escapeBack(() => reopen("variant"))}
         options={[
           { title: "Model's default", value: SESSION },
           ...variants(variantModel()).map((variant) => ({ title: variant, value: variant })),
@@ -148,6 +152,7 @@ export function DialogNextTurn(props: Props) {
     <DialogSelect<Field>
       title="Next turn"
       initialCursor={props.cursor}
+      bindings={escapeBack(props.onBack)}
       options={options()}
       onSelect={(option) => {
         if (option.value === "agent") return pickAgent()

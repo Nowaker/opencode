@@ -2,6 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { NextTurnProfile, NextTurnSource, NextTurnState } from "../../../src/component/prompt/next-turn"
+import type { BuiltinTuiPlugin } from "../../../src/feature-plugins/builtins"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -128,7 +129,9 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     expect(fake.writes[2]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
 
     await rig.press(ESC)
-    await rig.until("the dialog to close", () => !rig.frame().includes("Next turn: "))
+    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the dialog to close", () => !rig.frame().includes("Advanced options"))
     // Editing started no turn and left the draft alone.
     expect(rig.draft().input).toBe("half-typed thought")
     await rig.until("the waiting item", () => rig.frame().includes("Next turn override · waiting for the next turn"))
@@ -149,6 +152,102 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     expect(rig.frame()).toContain("Plan · test/other max")
     expect(rig.fg("Plan", "Plan · test/other max")).toEqual(planColor(rig))
     expect(rig.frame()).not.toContain("next turn override used")
+  })
+})
+
+// The dialog's other bindings for up and down (dialog.select.prev/next): one byte each, so a press is one key.
+const UP = "\x10"
+const DOWN = "\x0e"
+
+// A host row that is read-only, as Vibeterm's subtask model is: Enter shows what it is made of.
+const readOnly: BuiltinTuiPlugin = {
+  id: "test.session-options",
+  tui: async (api) => {
+    api.sessionOptions.register({
+      read: async () => ({
+        sessionID,
+        rows: [
+          {
+            key: "session.subtaskModel",
+            scope: "session",
+            label: "Subtask model",
+            value: null,
+            resolved: "test/model",
+            source: { kind: "rule", label: "from a rule" },
+            summary: "test/model · from a rule",
+            changed: false,
+            editable: false,
+            details: [{ label: "Rule", value: "subtasks.model" }],
+          },
+        ],
+      }),
+    })
+  },
+}
+
+test("Escape steps back one screen at a time and closes only from the advanced options", async () => {
+  const fake = owner({ model: { providerID: "test", modelID: "other" } })
+  await withApp({ width: 120, choices: true, nextTurn: fake.source, plugins: [readOnly] }, async (rig) => {
+    await rig.ready("second answer")
+    rig.setDraft("half-typed thought")
+    const advanced = () => rig.frame().includes("Advanced options")
+    const nextTurn = () => rig.frame().includes("Session's agent") && !rig.frame().includes("Next turn: ") && !advanced()
+    // Each screen is told apart by what only it shows; Escape must land on it, and Enter there must reopen the
+    // screen it came back from, which proves the cursor came back to that row.
+    const screens = {
+      autoReturn: () => rig.frame().includes("Auto-return") && !rig.frame().includes("Auto-switch") && rig.frame().includes("Inherit"),
+      agent: () => rig.frame().includes("Next turn: agent"),
+      model: () => rig.frame().includes("Next turn: model"),
+      variant: () => rig.frame().includes("Next turn: variant"),
+      readOnly: () => rig.frame().includes("Subtask model (read-only)") && rig.frame().includes("subtasks.model"),
+    }
+    const roundTrip = async (name: keyof typeof screens, back: string, landed: () => boolean) => {
+      await rig.press(ENTER)
+      await rig.until(name, screens[name])
+      await rig.press(ESC)
+      await rig.until(`${back} after Escape`, landed)
+      await rig.press(ENTER)
+      await rig.until(`${name} again, from the row Escape came back to`, screens[name])
+      await rig.press(ESC)
+      await rig.until(`${back} again`, landed)
+    }
+
+    await rig.press(CTRL_O)
+    await rig.until("the advanced options", () => advanced() && rig.frame().includes("Subtask model"))
+
+    await rig.press(DOWN)
+    await rig.press(DOWN)
+    await roundTrip("autoReturn", "the advanced options", advanced)
+
+    // The next-turn override: each part's choices step back to its screen, and its screen to the options.
+    await rig.press(DOWN)
+    await rig.press(ENTER)
+    await rig.until("the Next turn screen", nextTurn)
+    await rig.until("its variant row", () => rig.frame().includes("Model's default"))
+    await roundTrip("agent", "the Next turn screen", nextTurn)
+    await rig.press(DOWN)
+    await roundTrip("model", "the Next turn screen", nextTurn)
+    await rig.press(DOWN)
+    await roundTrip("variant", "the Next turn screen", nextTurn)
+    await rig.press(ESC)
+    await rig.until("the advanced options from the Next turn screen", advanced)
+    await rig.press(ENTER)
+    await rig.until("the Next turn screen again, from its row", nextTurn)
+    await rig.press(ESC)
+    await rig.until("the advanced options again", advanced)
+
+    // A read-only row's view: from Next turn, Up past the first row wraps to it, the last.
+    await rig.press(UP)
+    await rig.press(UP)
+    await rig.press(UP)
+    await rig.press(UP)
+    await roundTrip("readOnly", "the advanced options", advanced)
+
+    // Only here does Escape close the modal, and it leaves the draft and the override alone.
+    await rig.press(ESC)
+    await rig.until("the modal to close", () => !advanced() && !rig.frame().includes("Subtask model"))
+    expect(rig.draft().input).toBe("half-typed thought")
+    expect(fake.writes).toEqual([])
   })
 })
 
