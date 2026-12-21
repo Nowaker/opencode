@@ -1,4 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import { Renderable, TextBufferRenderable } from "@opentui/core"
+import { MouseButtons } from "@opentui/core/testing"
 import SidebarFiles from "../../../src/feature-plugins/sidebar/files"
 import SidebarTodo from "../../../src/feature-plugins/sidebar/todo"
 import { session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
@@ -101,24 +103,54 @@ test("four drags from the gap above Todo each copy the heading and first item", 
   })
 })
 
-test("dragging the Todo heading below Modified Files reorders without copying", async () => {
+test.each(["▼ Todo", "Todo"])("a plain drag starting on %s copies the heading text without reordering", async (start) => {
+  await withSidebar(async (rig, lines) => {
+    const heading = cell(lines, "▼ Todo")
+    const from = cell(lines, start)
+    const item = cell(lines, firstItem)
+    await rig.mouse.pressDown(from.x, from.y)
+    await draw(rig)
+    await rig.mouse.moveTo(item.x + firstItem.length, item.y)
+    await draw(rig)
+    await rig.mouse.release(item.x + firstItem.length, item.y)
+    await draw(rig)
+
+    expect(rig.copied).toEqual([`${start}\n[ ] ${firstItem}`])
+    expect(cell(rig.frame().split("\n"), "▼ Todo").y).toBe(heading.y)
+  })
+})
+
+test.each(["grip", "ctrl"])("dragging Todo by its %s reorders without copying an existing selection", async (gesture) => {
   await withSidebar(async (rig, lines) => {
     const todo = cell(lines, "▼ Todo")
     const files = cell(lines, "Modified Files")
     expect(todo.y).toBeLessThan(files.y)
 
-    await rig.mouse.pressDown(todo.x, todo.y)
+    const renderer = rig.api.renderer
+    const text = Renderable.renderablesByNumber.get(renderer.hitTest(todo.x + 2, todo.y))
+    if (!(text instanceof TextBufferRenderable)) throw new Error("no text under the Todo heading")
+    renderer.startSelection(text, todo.x + 2, todo.y)
+    renderer.updateSelection(text, todo.x + 6, todo.y, { finishDragging: true })
+    expect(renderer.getSelection()?.getSelectedText()).toBe("Todo")
+
+    const start = gesture === "grip" ? lines[todo.y].indexOf("⠿") : todo.x + 2
+    expect(start).toBeGreaterThanOrEqual(todo.x)
+    const options = { modifiers: { ctrl: gesture === "ctrl" } }
+    await rig.mouse.pressDown(start, todo.y, MouseButtons.LEFT, options)
     await draw(rig)
-    await rig.mouse.moveTo(todo.x + 2, todo.y)
-    await draw(rig)
-    await rig.mouse.moveTo(files.x, files.y)
-    await draw(rig)
-    await rig.mouse.release(files.x, files.y)
+    if (gesture === "grip") {
+      const gap = files.y - 1
+      expect(lines[gap].slice(todo.x).trim()).toBe("")
+      await rig.mouse.moveTo(start, gap, options)
+      await draw(rig)
+    }
+    await rig.mouse.release(files.x, files.y, MouseButtons.LEFT, options)
     await draw(rig)
 
     const reordered = rig.frame().split("\n")
     expect(cell(reordered, "Modified Files").y).toBeLessThan(cell(reordered, "▼ Todo").y)
     expect(rig.copied).toEqual([])
+    expect(renderer.getSelection()).toBeNull()
   })
 })
 
@@ -128,6 +160,42 @@ test("clicking the Todo heading folds the items without copying", async () => {
     await rig.mouse.click(todo.x, todo.y)
     await rig.until("Todo to fold", () => rig.frame().includes("▶ Todo"))
     expect(rig.frame()).not.toContain(firstItem)
+    expect(rig.copied).toEqual([])
+  })
+})
+
+test("tapping the grip or ctrl-clicking the heading does not fold the items", async () => {
+  await withSidebar(async (rig, lines) => {
+    const todo = cell(lines, "▼ Todo")
+    const grip = lines[todo.y].indexOf("⠿")
+    expect(grip).toBeGreaterThan(todo.x)
+    await rig.mouse.click(grip, todo.y)
+    await draw(rig)
+    expect(rig.frame()).toContain(firstItem)
+    await rig.mouse.click(todo.x, todo.y, MouseButtons.LEFT, { modifiers: { ctrl: true } })
+    await draw(rig)
+    expect(rig.frame()).toContain(firstItem)
+    expect(rig.copied).toEqual([])
+  })
+})
+
+test("releasing a grip outside the sidebar does not leave a reorder armed for the next drag", async () => {
+  await withSidebar(async (rig, lines) => {
+    const todo = cell(lines, "▼ Todo")
+    const files = cell(lines, "Modified Files")
+    const grip = lines[todo.y].indexOf("⠿")
+    await rig.mouse.pressDown(grip, todo.y)
+    await rig.mouse.moveTo(0, files.y)
+    await rig.mouse.release(0, files.y)
+    await draw(rig)
+
+    const ctrl = { modifiers: { ctrl: true } }
+    await rig.mouse.pressDown(0, files.y, MouseButtons.LEFT, ctrl)
+    await rig.mouse.moveTo(files.x, files.y, ctrl)
+    await rig.mouse.release(files.x, files.y, MouseButtons.LEFT, ctrl)
+    await draw(rig)
+    const after = rig.frame().split("\n")
+    expect(cell(after, "▼ Todo").y).toBeLessThan(cell(after, "Modified Files").y)
     expect(rig.copied).toEqual([])
   })
 })

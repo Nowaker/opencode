@@ -1,6 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
 import { createSlot, createSolidSlotRegistry, testRender, useRenderer } from "@opentui/solid"
+import { MouseButtons } from "@opentui/core/testing"
 import type { TuiPluginApi, TuiPluginMeta, TuiSlotPlugin } from "@opencode-ai/plugin/tui"
 import { onMount } from "solid-js"
 import { type TuiConfig, TuiConfigProvider } from "../../src/config"
@@ -124,16 +125,13 @@ test("dragging a section moves it to the drop target's place", () => {
   expect(moveSidebarSection(names, "mcp", "mcp")).toEqual(names)
 })
 
-// Two sections shaped like the built-in ones: an unselectable name with selectable data after
-// it, then a row whose gap after the bullet is not text.
-//   y0 "Context 12 tokens", y1 "• row", y3 "MCP •3", y4 "• row"
 async function renderDraggableSidebar() {
   const slots = createSlots()
   const base = createTuiPluginApi()
   const section = (title: string, data: string) => () => (
     <box>
       <box flexDirection="row" gap={1}>
-        <text selectable={false}>{title}</text>
+        <text>{title}</text>
         <text>{data}</text>
       </box>
       <box flexDirection="row" gap={1}>
@@ -161,20 +159,22 @@ async function renderDraggableSidebar() {
   return { app, order: () => base.kv.get(SIDEBAR_ORDER_KEY) }
 }
 
-test("a section drags by its header", async () => {
+test("a section drags by its grip", async () => {
   const sidebar = await renderDraggableSidebar()
   try {
-    await sidebar.app.mockMouse.drag(0, 3, 0, 0)
+    const grip = sidebar.app.captureCharFrame().split("\n")[3].indexOf("⠿")
+    expect(grip).toBe(29)
+    await sidebar.app.mockMouse.drag(grip, 3, 0, 0)
     expect(sidebar.order()).toEqual(["mcp", "context"])
   } finally {
     sidebar.app.renderer.destroy()
   }
 })
 
-test("a drag that starts below a section's header never moves the section", async () => {
+test.each([false, true])("a body drag with ctrl=%s never moves the section", async (ctrl) => {
   const sidebar = await renderDraggableSidebar()
   try {
-    await sidebar.app.mockMouse.drag(1, 4, 1, 0)
+    await sidebar.app.mockMouse.drag(1, 4, 1, 0, MouseButtons.LEFT, { modifiers: { ctrl } })
     expect(sidebar.order()).toBeUndefined()
   } finally {
     sidebar.app.renderer.destroy()
@@ -218,7 +218,7 @@ async function renderMcpSection(sidebar: TuiConfig.Sidebar) {
   }
   const app = await testRender(() => <App />, { width: 40, height: 10 })
   await app.renderOnce()
-  return { app, heading: () => app.captureCharFrame().split("\n")[0].trim() }
+  return { app, heading: () => app.captureCharFrame().split("\n")[0].slice(0, -1).trimEnd() }
 }
 
 test("the collapsed MCP summary selects as text and still toggles on click", async () => {
@@ -266,13 +266,14 @@ test("a section header toggles on click but not after a drag or a drop", () => {
   let toggles = 0
   const header = onHeaderClick(() => toggles++)
   const still = { ctx: { pointerClick: true } }
-  header.onMouseDown({ x: 3, y: 10, button: 0, target: still })
-  header.onMouseUp({ x: 3, y: 10, button: 0, target: still })
+  const press = { x: 3, y: 10, button: 0, target: still, modifiers: { ctrl: false } }
+  header.onMouseDown(press)
+  header.onMouseUp(press)
   expect(toggles).toBe(1)
-  header.onMouseDown({ x: 3, y: 10, button: 0, target: still })
-  header.onMouseUp({ x: 3, y: 5, button: 0, target: { ctx: { pointerClick: false } } })
+  header.onMouseDown(press)
+  header.onMouseUp({ ...press, y: 5, target: { ctx: { pointerClick: false } } })
   expect(toggles).toBe(1)
-  header.onMouseUp({ x: 3, y: 10, button: 0, target: still })
+  header.onMouseUp(press)
   expect(toggles).toBe(1)
 })
 
