@@ -47,6 +47,9 @@ const Receipt = Schema.Struct({
   sourceDigest: Schema.String,
   constraintsDigest: Schema.String,
   waiterID: Schema.String,
+  waiterOwner: Schema.optional(SessionPause.Info.fields.waiter),
+  refusedAssistantID: Schema.optional(MessageID),
+  recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown"])),
   fence: ExactOwnerFence,
   state: Schema.Literals(["pending", "claimed", "settled"]),
 })
@@ -64,7 +67,8 @@ export function receipts(session: Session.Info): readonly Receipt[] | undefined 
 }
 
 const accepted = (receipt: Receipt): ParkedChildResubmissionResult => ({
-  kind: "accepted", messageID: receipt.messageID, dispatch: receipt.state === "pending" ? "pending" : "claimed",
+  kind: "accepted", messageID: receipt.messageID,
+  dispatch: receipt.state === "pending" || receipt.recovery === "never-dispatched" ? "pending" : "claimed",
 })
 export function refused(code: Extract<ParkedChildResubmissionResult, { readonly kind: "refused" }>["code"]): ParkedChildResubmissionResult {
   return { kind: "refused", code }
@@ -161,7 +165,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), Date.now()) }
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
         retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: sourceDigest(text.value),
-        constraintsDigest: originalConstraints, waiterID: deps.waiter.id, fence: input.fence, state: "pending" }
+        constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
+        refusedAssistantID: evidence.refusedAssistantID, fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
         ...input.selection, tools: original.tools, system: original.system, format,
         resubmittedFrom: sourceID, promptOrigin: MessageV2.storedPromptOrigin(retry) })

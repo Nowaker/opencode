@@ -7,7 +7,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
-import { Context, Deferred, Effect, Fiber, Latch } from "effect"
+import { Context, Deferred, Effect, Fiber, Latch, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -215,7 +215,7 @@ it.instance(`keeps an OMO explore input's constraints on the selected route (${m
 )
 }
 
-for (const outcome of ["owner interruption", "late input"] as const) {
+for (const outcome of ["owner interruption", "late input", "lost before dispatch"] as const) {
   it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -230,7 +230,27 @@ for (const outcome of ["owner interruption", "late input"] as const) {
       const originalWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
         variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      if (outcome === "lost before dispatch") {
+        const events = yield* EventV2Bridge.Service
+        const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+        const off = yield* events.listen((event) => {
+          if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+          const update = decode(event.data)
+          return update.sessionID === child.id && update.pause === null ? prompts.cancel(child.id) : Effect.void
+        })
+        yield* Effect.addFinalizer(() => off)
+      }
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (outcome === "lost before dispatch") {
+        yield* Fiber.await(originalWaiter)
+        expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "pending" })
+        const pauses = yield* SessionPause.Service
+        expect(yield* pauses.get(child.id)).toMatchObject({ reason: expect.stringContaining("before dispatch"),
+          error: { resubmissionEvidence: { retryUserID: handoff.messageID } } })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        return
+      }
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
       expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
@@ -242,6 +262,21 @@ for (const outcome of ["owner interruption", "late input"] as const) {
         expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
         expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+        const pauses = yield* SessionPause.Service
+        const recovered = yield* pauses.get(child.id)
+        expect(recovered).toMatchObject({ reason: expect.stringContaining("may already have run"),
+          error: { resubmissionEvidence: { retryUserID: handoff.messageID } } })
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
+        expect(yield* pauses.get(child.id)).toEqual(recovered)
+        const evidence = recovered?.error?.resubmissionEvidence
+        if (!evidence || !recovered) return yield* Effect.die(new Error("missing recovery pause"))
+        const next = { ...handoff, expectedPauseAt: recovered.at, expectedPauseSource: recovered.source,
+          retryUserID: evidence.retryUserID, refusedAssistantID: evidence.refusedAssistantID,
+          messageID: MessageID.ascending(), operationID: "explicit-recovery", selection: { agent: "general", model: source } }
+        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
+        yield* pollWithTimeout(Effect.sync(() => fixture.captured.filter(({ wire }) => wire === "openai")[1]),
+          "the new operation did not send on its selected route", "10 seconds")
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
         return
       }
       const later = MessageID.ascending()

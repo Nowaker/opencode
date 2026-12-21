@@ -86,6 +86,7 @@ import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
+import { ParkedChildRecovery } from "./parked-child-recovery"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -541,6 +542,7 @@ class SupersededPauseNotice extends AdmissionRejected {}
 class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 3
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
+const RecoverChildWait = Context.Reference<boolean>("opencode/RecoverChildWait", { defaultValue: () => false })
 
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
@@ -1858,6 +1860,18 @@ const layer = Layer.effect(
 
     const resubmitParkedChild: Interface["resubmitParkedChild"] = Effect.fn("SessionPrompt.resubmitParkedChild")(
       function* (input) {
+        yield* reconcileChild(input.sessionID, input.fence)
+        if (!runs.has(input.sessionID) && ParkedChildRecovery.isRecovery(yield* pauses.get(input.sessionID)) &&
+            (yield* ParkedChildRecovery.mayArm(input, pauses).pipe(
+          Effect.provideService(Database.Service, database), Effect.orDie,
+        ))) {
+          yield* resumeOrphans([input.sessionID]).pipe(Effect.provideService(RecoverChildWait, true))
+          while (Date.now() < input.fence.deadlineMs) {
+            const pause = yield* pauses.get(input.sessionID)
+            if (!pause || pause.at !== input.expectedPauseAt || waiting.get(input.sessionID)?.current(pause)) break
+            yield* Effect.sleep("25 millis")
+          }
+        }
         const waiter = waiting.get(input.sessionID)
         const supportedAgent = Effect.gen(function* () {
           const agent = yield* agents.get(input.selection.agent)
@@ -1881,6 +1895,10 @@ const layer = Layer.effect(
         )
       },
     )
+
+    const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
+      ParkedChildRecovery.reconcile({ sessionID, fence, locallyIdle: () => !runs.has(sessionID) && !waiting.has(sessionID) },
+        { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -2077,6 +2095,7 @@ const layer = Layer.effect(
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
     const claimedRetry = (session: Session.Info, current: SessionPause.Info | undefined) => {
+      if (ParkedChildRecovery.isRecovery(current)) return true
       const retry = current?.error?.retryMessageID
       return retry !== undefined && ParkedChildResubmission.receipts(session)?.some((entry) =>
         entry.messageID === retry && entry.state !== "settled") === true
@@ -2634,7 +2653,8 @@ const layer = Layer.effect(
     const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, waiter: NonNullable<SessionPause.Info["waiter"]>) {
       yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
-          current && current.waiter?.owner !== waiter.owner
+          current && current.waiter?.owner !== waiter.owner &&
+              (!ParkedChildRecovery.isRecovery(current) || !current.waiter || ParkedChildRecovery.ownerGone(current.waiter))
             ? pauses.write(sessionID, { ...current, waiter })
             : Effect.void,
         )
@@ -3010,6 +3030,14 @@ const layer = Layer.effect(
           // the summary already holds.
           if (tasks.at(-1)?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
+
+          if (ParkedChildRecovery.isRecovery(paused)) {
+            if (!paused || !(yield* RecoverChildWait) || !paused.error?.resubmissionEvidence)
+              return yield* Effect.die(new AdmissionRejected({ message: "This child needs an explicit resubmission after owner loss" }))
+            childHandoff = yield* waitForUnpause(sessionID, paused)
+            if (!childHandoff) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            continue
+          }
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
           if ((handoff && handoff.messageID !== lastUser.id) || (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished))
@@ -4073,6 +4101,7 @@ const layer = Layer.effect(
       again?: () => boolean,
       executionRecorded = false,
     ) {
+      yield* reconcileChild(sessionID)
       // The session stays busy until its background snapshots are recorded, including after an abort or a
       // failure, so revert and the next turn never see a finished step without its snapshot hashes.
       return yield* state.ensureRunning(
