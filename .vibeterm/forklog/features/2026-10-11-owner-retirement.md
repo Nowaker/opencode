@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch: `owner-quiescence`
 - First local commit: `bd2840ad04`
-- Current source commits: `bd2840ad04`, `6deb4c2570`, `0cc042bb1c`
+- Current source commits: `bd2840ad04`, `6deb4c2570`, `0cc042bb1c`, `2ef919ec85`
 - Upstream base and last checked: `dfb56f76c7637d5d34167bba405fe23f916f37e9`
 
 ## Original request
@@ -28,6 +28,7 @@
 | `6deb4c2570` | Native composer seal, visible rejection of new input, exact-original-seal cooperative exit | `packages/plugin/src/tui-prompt.ts`, `api.lifecycle.retire`, `packages/tui/src/context/composer-seal.tsx` |
 | `0cc042bb1c` | Read-only composer busy evidence for foreground parking without suppressing input | `api.prompt.snapshot().busy`, `packages/tui/src/plugin/prompt-control.ts` |
 | `1fd7d0c7bd` | Seal over an open dialog without closing it; `replace()` restores a draft's mode; `syncing` reported before `dialog`/`shell` | `api.prompt.sealsOverDialog`, `api.prompt.replacesMode`, `packages/tui/src/plugin/prompt-control.ts` |
+| `2ef919ec85` | Count a subagent waiting for unpause as `parked` rather than `active`; ordinary seal is allowed with parked work and no active work | `OwnerQuiescence.Subject`, `park`, `status`, `acquire`; `/global/quiescence` |
 
 The engine seal counts reservations, not unique sessions. Promise admissions
 remain owned until underlying settlement even after fiber interruption. A
@@ -65,6 +66,7 @@ An accepted retirement response is not proof of OS process death.
   fast-forward integration; host install evidence is in the session record.
 - 2026-11-30 [Foreground idle parking](../sessions/2026-11-30-foreground-idle-parking.md): expose both busy sources without taking a seal; the old retirement behavior remains unchanged.
 - 2026-12-01 [Retire through an open dialog and shell mode](../sessions/2026-12-01-retire-through-dialog.md): seal over an open dialog, restore shell-mode drafts, report `syncing` first; vt-743 on both hosts.
+- 2026-12-01 [Paused background subagents survive engine replacement](../sessions/2026-12-01-parked-subagent-resume.md): seal with `active=0` even when `parked>0`; a replacement resumes the durable child work on unpause.
 - 2026-12-12 [Strict OMO owner idle proof](../sessions/2026-12-12-omo-owner-idle-proof.md): require complete OMO admission coverage under the same native lease for opt-in automatic retirement.
 
 ## Maintenance
