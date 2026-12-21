@@ -14,6 +14,7 @@ import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { Workspace } from "@/control-plane/workspace"
 import { registerAdapter } from "@/control-plane/adapters"
 import { AppRuntime } from "@/effect/app-runtime"
+import { markExactResubmitOwnerRequest } from "@/owner/exact-resubmit-request"
 import { QuestionID } from "@/question/schema"
 import { Server } from "@/server/server"
 import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery, workspaceRoutingLayer } from "@/server/routes/instance/httpapi/middleware/workspace-routing"
@@ -111,6 +112,57 @@ test("generated exact-abort client sends the named payload as the root JSON body
 const it = testEffect(TestLLMServer.layer)
 const routing = testEffect(NodeHttpServer.layerTest)
 
+test("exact resubmission is callable only through the in-process owner transport", async () => {
+  await using tmp = await tmpdir()
+  const previous = process.env.VIBETERM_MACHINE_ID
+  const machineId = "http-exact-resubmit-fixture"
+  process.env.VIBETERM_MACHINE_ID = machineId
+  try {
+    const app = Server.Default().app
+    const headers = { "x-opencode-directory": tmp.path, "content-type": "application/json" }
+    const created = await app.request("/session", { method: "POST", headers, body: "{}" })
+    expect(created.status).toBe(200)
+    const { id } = Schema.decodeUnknownSync(Schema.Struct({ id: SessionID }))(await created.json())
+    const path = `/session/${id}/exact-resubmit`
+    const body = {
+      version: 1,
+      expectedPauseAt: 1,
+      expectedPauseSource: { kind: "tool" },
+      retryUserID: MessageID.ascending(),
+      refusedAssistantID: MessageID.ascending(),
+      operationID: "exact-resubmit-fixture",
+      messageID: MessageID.ascending(),
+      selection: { agent: "build", model: { providerID: "test", modelID: "test-model" } },
+      fence: { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER },
+    }
+    const request = (marked: boolean, suffix = "", payload?: object) => {
+      const req = new Request(`http://localhost${path}${suffix}`, {
+        method: payload ? "POST" : "GET",
+        headers,
+        body: payload && JSON.stringify(payload),
+      })
+      return app.fetch(marked ? markExactResubmitOwnerRequest(req) : req)
+    }
+    const unsupported = { version: 1, supported: false }
+    const unverified = { kind: "refused", code: "unverified" }
+    expect(await (await request(false)).json()).toEqual(unsupported)
+    expect(await (await request(false, "", body)).json()).toEqual(unverified)
+    expect(await (await request(true)).json()).toEqual({ version: 1, supported: true })
+    expect(await (await request(true, "?workspace=wrk_override")).json()).toEqual(unsupported)
+    expect(await (await request(true, "?workspace=wrk_override", body)).json()).toEqual(unverified)
+    expect((await request(true, "", { ...body, sessionID: id })).status).toBe(400)
+    expect((await request(true, "", { ...body, version: 2 })).status).toBe(400)
+    const refused = await request(true, "", { ...body, fence: { ...body.fence, machineId: "not-the-fixture-owner" } })
+    expect(refused.status).toBe(200)
+    expect(await refused.json()).toEqual({ kind: "refused", code: "wrong-home" })
+    expect((await Server.openapi()).paths["/session/{sessionID}/exact-resubmit"]).toBeUndefined()
+  } finally {
+    if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = previous
+    await resetDatabase()
+  }
+})
+
 routing.live("exact paths do not look up the requested workspace, but legacy settlement does", () =>
   Effect.gen(function* () {
     const previous = Flag.OPENCODE_WORKSPACE_ID
@@ -174,6 +226,9 @@ test("exact routes stay local without widening the legacy forwarding classificat
   const cases = [
     ["GET", "/session/ses_a/exact-abort", true, true],
     ["POST", "/session/ses_a/exact-abort", true, true],
+    ["GET", "/session/ses_a/exact-resubmit", true, true],
+    ["POST", "/session/ses_a/exact-resubmit", true, true],
+    ["POST", "/session/ses_a/exact-resubmit/", false, false],
     ["POST", "/question/que_a/settle-exact", true, true],
     ["GET", "/session/ses_a/exact-abort/extra", false, true],
     ["POST", "/session/ses_a/exact-abort/", false, false],

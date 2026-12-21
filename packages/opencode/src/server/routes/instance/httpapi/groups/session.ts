@@ -7,6 +7,7 @@ import { AutoSwitchSchema } from "@/session/auto-switch-schema"
 import { CybersecPreservation } from "@/session/cybersec-preservation"
 import { NextTurn } from "@/session/next-turn"
 import { ExactOwnerFence } from "@/session/exact-owner-fence"
+import { ParkedChildResubmissionBody } from "@/session/parked-child-resubmission"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
@@ -98,6 +99,15 @@ export const ExactAbortPayload = Schema.Struct({
   ...ExactAbortTarget.fields,
   fence: ExactOwnerFence,
 })
+
+export const ExactResubmitPayload = Schema.Struct({ version: Schema.Literal(1), ...ParkedChildResubmissionBody.fields })
+const ExactResubmitResult = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("accepted"), messageID: MessageID, dispatch: Schema.Literals(["pending", "claimed"]) }),
+  Schema.Struct({
+    kind: Schema.Literal("refused"),
+    code: Schema.Literals(["stale", "unsafe", "competing-input", "unsupported-route", "conflict", "wrong-home", "expired", "unverified"]),
+  }),
+])
 const ExactAbortResult = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("accepted") }),
   Schema.Struct({
@@ -176,6 +186,7 @@ export const SessionPaths = {
   fork: `${root}/:sessionID/fork`,
   abort: `${root}/:sessionID/abort`,
   exactAbort: `${root}/:sessionID/exact-abort`,
+  exactResubmit: `${root}/:sessionID/exact-resubmit`,
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
@@ -468,6 +479,19 @@ export const SessionApi = HttpApi.make("session")
             description: "Accepted means this exact turn was claimed for interruption, not that it has settled.",
           }),
         ),
+        HttpApiEndpoint.get("exactResubmitCapability", SessionPaths.exactResubmit, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: Schema.Struct({ version: Schema.Literal(1), supported: Schema.Boolean }),
+          error: HttpApiError.BadRequest,
+        }),
+        HttpApiEndpoint.post("exactResubmit", SessionPaths.exactResubmit, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: ExactResubmitPayload,
+          success: ExactResubmitResult,
+          error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+        }),
         HttpApiEndpoint.post("init", SessionPaths.init, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,

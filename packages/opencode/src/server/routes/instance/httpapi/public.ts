@@ -97,6 +97,7 @@ const RequiredLegacyRequestBodies = new Set([
 
 function matchLegacyOpenApi(input: Record<string, unknown>) {
   const spec = input as OpenApiSpec
+  delete spec.paths?.["/session/{sessionID}/exact-resubmit"]
 
   // Effect's multi-document JSON Schema deduplicator can produce self-referencing
   // component schemas (e.g. `{"$ref":"#/components/schemas/X"}` as the definition

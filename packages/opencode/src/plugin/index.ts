@@ -263,6 +263,7 @@ const layer = Layer.effect(
         }
 
         const { Server } = yield* Effect.promise(() => import("../server/server"))
+        const { markExactResubmitOwnerRequest } = yield* Effect.promise(() => import("../owner/exact-resubmit-request"))
 
         const serverUrl = Server.url
         // One client for every plugin of this instance. OMO and Vibeterm find each other's registrations by its identity
@@ -271,7 +272,9 @@ const layer = Layer.effect(
           baseUrl: serverUrl?.toString() ?? "http://localhost:4096",
           directory: ctx.directory,
           headers: ServerAuth.headers(),
-          ...(serverUrl ? {} : { fetch: async (...args) => Server.Default().app.fetch(...args) }),
+          ...(serverUrl ? {} : {
+            fetch: async (request: Request) => Server.Default().app.fetch(markExactResubmitOwnerRequest(request)),
+          }),
         })
         const cfg = yield* config.get()
         const executeHistory = MessageHistory.make({ db, events, live, status, signal: lifetime.signal })

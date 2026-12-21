@@ -38,6 +38,7 @@ import {
   CommandPayload,
   DiffQuery,
   ExactAbortPayload,
+  ExactResubmitPayload,
   ForkPayload,
   InitPayload,
   ListQuery,
@@ -68,6 +69,7 @@ import {
 import * as SessionError from "./session-errors"
 import { makePartHandlers } from "./session-parts"
 import { localExactControl } from "../middleware/workspace-routing"
+import { consumeExactResubmitOwnerRequest } from "@/owner/exact-resubmit-request"
 
 const tryParseJson = (text: string) =>
   Effect.try({
@@ -76,6 +78,7 @@ const tryParseJson = (text: string) =>
   })
 
 const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExcessProperty: "error" })
+const decodeExactResubmit = Schema.decodeUnknownOption(ExactResubmitPayload, { onExcessProperty: "error" })
 
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
@@ -437,6 +440,20 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* runState.exactAbort(ctx.params.sessionID, payload.value, payload.value.fence).pipe(
         Effect.mapError(() => new HttpApiError.InternalServerError({})),
       )
+    })
+
+    const exactResubmit = Effect.fn("SessionHttpApi.exactResubmit")(function* (ctx: {
+      params: { sessionID: SessionID }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      if (!consumeExactResubmitOwnerRequest(ctx.request.source)) return { kind: "refused", code: "unverified" } as const
+      const body = yield* ctx.request.text.pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      const payload = decodeExactResubmit(yield* tryParseJson(body))
+      if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
+      const route = yield* localExactControl
+      if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      const { version: _version, ...input } = payload.value
+      return yield* promptSvc.resubmitParkedChild({ ...input, sessionID: ctx.params.sessionID })
     })
 
     const init = Effect.fn("SessionHttpApi.init")(function* (ctx: {
@@ -819,6 +836,13 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("abort", abort)
       .handle("exactAbortTarget", (ctx) => exactAbortTarget(ctx.params.sessionID))
       .handleRaw("exactAbort", exactAbort)
+      .handleRaw("exactResubmitCapability", ({ params, request }) => localExactControl.pipe(
+        Effect.map((route) => ({
+          version: 1 as const,
+          supported: consumeExactResubmitOwnerRequest(request.source) && route?.sessionID === params.sessionID,
+        })),
+      ))
+      .handleRaw("exactResubmit", exactResubmit)
       .handle("init", init)
       .handle("share", share)
       .handle("unshare", unshare)
