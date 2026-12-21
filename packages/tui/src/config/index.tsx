@@ -258,7 +258,7 @@ export const Footer = Schema.Struct({
     "The variant a turn ran with, such as its reasoning effort ('high'), after the model; turns without a variant show nothing. Applies to: assistant. Default: none, or all with the legacy footer_variant: true.",
   ),
   machine: footerElement(
-    "The Vibeterm machine that wrote the message, as it was named when it was written, drawn dim as '@mini' after the variant; a message that names no machine shows nothing. Shown to you only, never sent to the model. Applies to: user, assistant. Default: assistant.",
+    "The Vibeterm machine that wrote the message, as it was named when it was written, drawn dim as '@mini' after the variant; a machine without a name shows the first eight characters of its machine ID, and a message with neither a usable name nor an ID shows nothing. An assistant footer too narrow for it on one row leaves it out. Shown to you only, never sent to the model. Applies to: user, assistant. Default: assistant.",
   ),
   time: footerElement(
     [
