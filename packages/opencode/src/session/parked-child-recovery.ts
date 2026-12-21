@@ -44,21 +44,25 @@ export const mayArm = Effect.fnUntraced(function* (
 export const reconcile = Effect.fnUntraced(function* (input: {
   readonly sessionID: SessionID
   readonly fence?: ExactOwnerFence
-  readonly locallyIdle: () => boolean
+  readonly current: () => boolean
+  readonly changedSource?: ParkedChildResubmission.Receipt
 }, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
-  if (!input.locallyIdle()) return
+  if (!input.current()) return
   const { db } = yield* Database.Service
   const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
   if (!before) return
   const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
-  if (!candidate || !ownerGone(candidate.waiterOwner)) return
+  const eligible = (receipt: ParkedChildResubmission.Receipt) => input.changedSource
+    ? receipt.state === "pending" && receipt.waiterID === input.changedSource.waiterID && receipt.fingerprint === input.changedSource.fingerprint
+    : ownerGone(receipt.waiterOwner)
+  if (!candidate || !eligible(candidate)) return
   const fence = input.fence ?? { ...candidate.fence, deadlineMs: Date.now() + 10_000 }
   yield* writeExactOwner(db, input.sessionID, fence, (deadline) => Effect.gen(function* () {
     const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
     const journal = ParkedChildResubmission.receipts(session)
     const open = journal?.filter(({ state }) => state !== "settled")
     const receipt = open?.length === 1 ? open[0] : undefined
-    if (!journal || !receipt || receipt.fingerprint !== candidate.fingerprint || !ownerGone(receipt.waiterOwner) ||
+    if (!journal || !receipt || receipt.fingerprint !== candidate.fingerprint || !eligible(receipt) ||
         !session.parentID || session.revert || (yield* deps.pauses.get(input.sessionID)) ||
         Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return
     const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
@@ -67,10 +71,11 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const emptyAttempts = attempts.every(({ info, parts }) => info.role === "assistant" && info.structured === undefined &&
       !info.finish && parts.every(({ type }) => type === "step-start" || type === "step-finish"))
     const canRetry = user?.role === "user" && user.resubmittedFrom === receipt.sourceID && !!receipt.refusedAssistantID && emptyAttempts
-    if (!input.locallyIdle() || !deadline()) return
-    const recovery = receipt.state === "pending" ? "never-dispatched" : "outcome-unknown"
-    const reason = recovery === "never-dispatched" ? "The previous owner stopped before dispatch." :
-      "The previous request may already have run. It was not sent again."
+    if (!input.current() || !deadline()) return
+    const recovery = input.changedSource ? "source-changed" : receipt.state === "pending" ? "never-dispatched" : "outcome-unknown"
+    const reason = recovery === "source-changed" ? "The original input changed after admission. The selected provider was not sent the request." :
+      recovery === "never-dispatched" ? "The previous owner stopped before dispatch." :
+        "The previous request may already have run. It was not sent again."
     const now = Date.now()
     if (canRetry) {
       for (const attempt of attempts) yield* deps.sessions.removeMessage({ sessionID: input.sessionID, messageID: attempt.info.id })
@@ -81,7 +86,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
       at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason,
       ...(canRetry && receipt.refusedAssistantID && { error: {
         code: SessionPause.REFUSAL_CODE, message: reason, api_error: null, model: receipt.selection.model,
-        retryMessageID: receipt.messageID, resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: receipt.messageID,
+        retryMessageID: receipt.messageID, resubmissionEvidence: { kind: input.changedSource ? "source-changed" : "orphan-no-output", retryUserID: receipt.messageID,
           refusedAssistantID: receipt.refusedAssistantID },
       } }),
     })

@@ -1897,7 +1897,7 @@ const layer = Layer.effect(
     )
 
     const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
-      ParkedChildRecovery.reconcile({ sessionID, fence, locallyIdle: () => !runs.has(sessionID) && !waiting.has(sessionID) },
+      ParkedChildRecovery.reconcile({ sessionID, fence, current: () => !runs.has(sessionID) && !waiting.has(sessionID) },
         { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
     const notice = Effect.fnUntraced(function* (
@@ -3411,8 +3411,21 @@ const layer = Layer.effect(
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
           const stepMessages = msgs.some(({ info }) => info.role === "user" && info.resubmittedFrom) ?
             yield* ParkedChildResubmission.modelHistory({ sessionID, messages: msgs, handoff }).pipe(
+              Effect.map(Option.some), Effect.catchTag("ParkedChildSourceChanged", () => Effect.succeed(Option.none())),
               Effect.provideService(Database.Service, database), Effect.orDie,
-            ) : msgs
+            ) : Option.some(msgs)
+          if (Option.isNone(stepMessages)) {
+            if (!handoff || handoffSent) return yield* Effect.die(new AdmissionRejected({ message: "A linked source changed after dispatch" }))
+            yield* ParkedChildRecovery.reconcile({ sessionID, changedSource: handoff, current: () => runs.get(sessionID) === run && !handoffSent },
+              { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+            const paused = yield* pauses.get(sessionID)
+            if (!ParkedChildRecovery.isRecovery(paused) || paused?.error?.retryMessageID !== handoff.messageID)
+              return yield* Effect.die(new AdmissionRejected({ message: "Could not re-park a changed linked source" }))
+            childHandoff = yield* waitForUnpause(sessionID, paused)
+            if (!childHandoff) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            step = 0
+            continue
+          }
 
           const runAttempt = Effect.fnUntraced(function* (input: {
             readonly model: Provider.Model
@@ -3429,7 +3442,7 @@ const layer = Layer.effect(
             const isLastStep = step >= Math.min(agent.steps ?? Infinity, sourceAgent.steps ?? Infinity)
             const msgs = yield* SessionReminders.apply({
               messages:
-                input.projectHistory || plannedAlternate ? structuredClone(stepMessages) : stepMessages,
+                input.projectHistory || plannedAlternate ? structuredClone(stepMessages.value) : stepMessages.value,
               agent,
               session,
             }).pipe(

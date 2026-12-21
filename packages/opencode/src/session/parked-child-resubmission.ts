@@ -49,7 +49,7 @@ const Receipt = Schema.Struct({
   waiterID: Schema.String,
   waiterOwner: Schema.optional(SessionPause.Info.fields.waiter),
   refusedAssistantID: Schema.optional(MessageID),
-  recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown"])),
+  recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
   fence: ExactOwnerFence,
   state: Schema.Literals(["pending", "claimed", "settled"]),
 })
@@ -68,7 +68,7 @@ export function receipts(session: Session.Info): readonly Receipt[] | undefined 
 
 const accepted = (receipt: Receipt): ParkedChildResubmissionResult => ({
   kind: "accepted", messageID: receipt.messageID,
-  dispatch: receipt.state === "pending" || receipt.recovery === "never-dispatched" ? "pending" : "claimed",
+  dispatch: receipt.state === "pending" || receipt.recovery === "never-dispatched" || receipt.recovery === "source-changed" ? "pending" : "claimed",
 })
 export function refused(code: Extract<ParkedChildResubmissionResult, { readonly kind: "refused" }>["code"]): ParkedChildResubmissionResult {
   return { kind: "refused", code }
@@ -225,6 +225,8 @@ export const transition = Effect.fnUntraced(function* (input: {
   return result.kind === "claimed" && result.value
 })
 
+export class SourceChanged extends Schema.TaggedErrorClass<SourceChanged>()("ParkedChildSourceChanged", { messageID: MessageID }) {}
+
 export const modelHistory = Effect.fnUntraced(function* (input: {
   readonly sessionID: SessionID
   readonly messages: readonly SessionV1.WithParts[]
@@ -236,9 +238,11 @@ export const modelHistory = Effect.fnUntraced(function* (input: {
   const current = input.handoff
   for (const { info } of input.messages) {
     if (info.role !== "user" || !info.resubmittedFrom || linked.has(info.resubmittedFrom)) continue
-    const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: info.resubmittedFrom })
-    if (current?.sourceID === info.resubmittedFrom && current.sourceDigest !== sourceDigest(text))
-      return yield* Effect.die(new Error(`Original input of parked child handoff ${current.messageID} changed after admission`))
+    const source = resolveResubmittedText({ sessionID: input.sessionID, messageID: info.resubmittedFrom })
+    const text = current?.sourceID === info.resubmittedFrom
+      ? yield* source.pipe(Effect.mapError(() => new SourceChanged({ messageID: current.messageID })))
+      : yield* source
+    if (current?.sourceID === info.resubmittedFrom && current.sourceDigest !== sourceDigest(text)) return yield* new SourceChanged({ messageID: current.messageID })
     linked.set(info.resubmittedFrom, text)
   }
   return input.messages.flatMap((entry): SessionV1.WithParts[] => {

@@ -215,7 +215,7 @@ it.instance(`keeps an OMO explore input's constraints on the selected route (${m
 )
 }
 
-for (const outcome of ["owner interruption", "late input", "lost before dispatch"] as const) {
+for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission"] as const) {
   it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -230,6 +230,20 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
       const originalWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
         variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      if (outcome === "source edit after admission") {
+        const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
+        const part = original?.parts.find((entry) => entry.type === "text")
+        if (!part) return yield* Effect.die(new Error("fixture source text is missing"))
+        const events = yield* EventV2Bridge.Service
+        const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+        const off = yield* events.listen((event) => {
+          if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+          const update = decode(event.data)
+          return update.sessionID === child.id && update.pause === null ?
+            sessions.updatePart({ ...part, text: "Edited before exact dispatch" }).pipe(Effect.asVoid) : Effect.void
+        })
+        yield* Effect.addFinalizer(() => off)
+      }
       if (outcome === "lost before dispatch") {
         const events = yield* EventV2Bridge.Service
         const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
@@ -241,6 +255,14 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         yield* Effect.addFinalizer(() => off)
       }
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (outcome === "source edit after admission") {
+        const pauses = yield* SessionPause.Service
+        const pause = yield* pollWithTimeout(pauses.get(child.id), "changed source did not re-park the handoff", "3 seconds")
+        expect(pause.reason).toContain("changed after admission")
+        expect(pause.error?.resubmissionEvidence?.retryUserID).toBe(handoff.messageID)
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        return
+      }
       if (outcome === "lost before dispatch") {
         yield* Fiber.await(originalWaiter)
         expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
