@@ -399,7 +399,7 @@ function paintHome(c: Canvas, input: Input) {
   const notice = TuiLayout.StartupNotice
   const overhead = 2 * loading.paddingX + 1 + notice.gap
   const label = input.startupProgress
-    ? fitStartupProgress(input.startupProgress, input.width - overhead)
+    ? fitStartupProgress(`${notice.loading} ${input.startupProgress}`, input.width - overhead)
     : notice.loading
   const loadingWidth = overhead + width(label)
   const loadingX = Math.round((input.width - loadingWidth) / 2)
@@ -418,7 +418,7 @@ function paintSession(c: Canvas, input: Input & { session: SessionView }) {
 
   const notice = TuiLayout.StartupNotice
   const label = input.startupProgress
-    ? fitStartupProgress(input.startupProgress, box.prompt.width - 1 - notice.gap)
+    ? fitStartupProgress(`${notice.sessionLoading} ${input.startupProgress}`, box.prompt.width - 1 - notice.gap)
     : notice.sessionLoading
   c.spin(S.paddingX, S.logPaddingTop, label, muted)
   const result = paintPrompt(c, input, box.prompt, selected)

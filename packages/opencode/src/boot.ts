@@ -2,6 +2,11 @@
 import "@opencode-ai/core/database/sqlite-library"
 import { SessionTransferFenceVersion } from "./owner/transfer-fence-version"
 
+if (process.env.VIBETERM_STARTUP_PROGRESS_FILE !== undefined) {
+  const { consumeStartupSummaryFile } = await import("./cli/tui/startup-summary")
+  consumeStartupSummaryFile()
+}
+
 if (process.argv.length === 3 && process.argv[2] === "--session-transfer-fence") {
   process.stdout.write(`${SessionTransferFenceVersion}\n`)
 } else {
@@ -15,10 +20,7 @@ if (process.argv.length === 3 && process.argv[2] === "--session-transfer-fence")
       : undefined
   if (kind) {
     try {
-      const config = InstantConfig.read()
-      // The CLI may have no instant screen; its server worker still needs the effective setting.
-      if (kind.mode !== "mini") process.env.OPENCODE_STARTUP_PROGRESS = config.startupProgress ? "1" : "0"
-      InstantPrompt.start(kind, config)
+      InstantPrompt.start(kind, InstantConfig.read())
       InstantPrompt.setStartupProgress("Starting command line…")
     } catch {
       InstantPrompt.dismiss()

@@ -116,6 +116,9 @@ function withBashOwner<A>(
 }
 
 export const rpc = {
+  enableStartupProgress(_: undefined) {
+    StartupProgress.configure(FSUtil.resolve(process.cwd()), (event) => Rpc.emit("startup.progress", event))
+  },
   enableApprovedActions(input: { directory: string }) {
     if (transport !== undefined && transport !== "portless") return false
     if (!path.isAbsolute(input.directory)) return false
@@ -219,6 +222,4 @@ export const rpc = {
   },
 }
 
-if (process.env.OPENCODE_STARTUP_PROGRESS === "1")
-  StartupProgress.configure(FSUtil.resolve(process.cwd()), (event) => Rpc.emit("startup.progress", event))
 Rpc.listen(rpc)

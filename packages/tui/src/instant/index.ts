@@ -68,6 +68,9 @@ type Session = {
   host?: Host
   closeDraft?: () => void
   backlog: boolean
+  painted: boolean
+  editableAt?: number
+  onEditable?: (at: number) => void
   timers: { spinner?: ReturnType<typeof setInterval>; escape?: ReturnType<typeof setTimeout> }
   listeners: {
     data: (chunk: Buffer) => void
@@ -79,6 +82,7 @@ type Session = {
 
 let session: Session | undefined
 let startupDraft: Transfer | undefined
+let startupProgress: boolean | undefined
 
 const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const
 
@@ -144,8 +148,10 @@ function readKv(): Record<string, unknown> {
 
 const write = (text: string) => {
   try {
-    fs.writeSync(1, text)
-  } catch {}
+    return fs.writeSync(1, text) > 0
+  } catch {
+    return false
+  }
 }
 
 const size = () => ({ width: process.stdout.columns || 80, height: process.stdout.rows || 24 })
@@ -160,6 +166,7 @@ function workerPath() {
 }
 
 export function start(kind: NonNullable<ReturnType<typeof classify>>, config: InstantConfig.Settings) {
+  if (kind.mode !== "mini") startupProgress = config.startupProgress === true
   if (session || process.platform === "win32") return
   if (!process.stdin.isTTY || !process.stdout.isTTY || process.env.TERM === "dumb") return
   if (kind.mode === "tui" || (kind.mode === "session" && kind.sessionID))
@@ -203,6 +210,7 @@ export function start(kind: NonNullable<ReturnType<typeof classify>>, config: In
     flags: new Int32Array(new SharedArrayBuffer(8)),
     checkpoint,
     backlog: true,
+    painted: false,
     timers: {},
     listeners: {
       data: (chunk) => read(self, chunk),
@@ -225,12 +233,13 @@ export function start(kind: NonNullable<ReturnType<typeof classify>>, config: In
   process.on("exit", self.listeners.exit)
   for (const signal of SIGNALS) process.on(signal, self.listeners.signal)
   process.stdout.on("resize", self.listeners.resize)
-  if (screen) write(InstantSession.enter(init) + self.core.paint(size().width, size().height))
+  if (screen) self.painted = write(InstantSession.enter(init) + self.core.paint(size().width, size().height))
 
   try {
     const worker = new Worker(workerPath())
     worker.onmessage = (event: MessageEvent<Reply>) => {
       if (event.data.type === "quit") quit(self)
+      if (event.data.type === "editable") markEditable(self, event.data.at)
     }
     worker.onerror = () => {
       startupDraft = undefined
@@ -267,7 +276,11 @@ function fallback(self: Session) {
   process.stdin.on("data", self.listeners.data)
   process.stdin.resume()
   if (self.init.screen) {
-    if (self.init.config.startupProgress) paint(self)
+    if (self.init.config.startupProgress) {
+      const painted = write(self.core.paint(size().width, size().height))
+      self.painted ||= painted
+      markEditable(self, performance.timeOrigin + performance.now())
+    }
     self.timers.spinner = setInterval(() => write(self.core.tick()), TuiLayout.Spinner.interval)
   }
 }
@@ -311,6 +324,29 @@ export function setStartupProgress(text: string | undefined) {
   if (!self?.init.screen || !self.init.config.startupProgress || !self.core.setStartupProgress(text)) return
   if (self.phase === "worker") self.worker?.postMessage({ type: "progress", text } satisfies Message)
   paint(self)
+}
+
+export function startupProgressEnabled() {
+  return startupProgress
+}
+
+export function startupEditableAt() {
+  return session?.editableAt
+}
+
+export function onStartupEditable(notify: (at: number) => void) {
+  const self = session
+  if (!self?.init.screen) return
+  self.onEditable = notify
+  return () => {
+    self.onEditable = undefined
+  }
+}
+
+function markEditable(self: Session, at: number) {
+  if (!self.painted || self.editableAt !== undefined) return
+  self.editableAt = at
+  self.onEditable?.(at)
 }
 
 function read(self: Session, chunk: Buffer) {
@@ -420,6 +456,7 @@ function fromWorker(self: Session) {
       resolve(pending)
     }
     worker.onmessage = (event: MessageEvent<Reply>) => {
+      if (event.data.type === "editable") return markEditable(self, event.data.at)
       if (event.data.type === "quit") {
         finish("")
         return quit(self)

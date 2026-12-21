@@ -26,8 +26,8 @@ export const Current = Context.Reference<Trace | undefined>("@opencode/StartupPr
 
 let foreground: ((directory: string) => Trace | undefined) | undefined
 
-export function configure(directory: string, emit: (event: Progress) => void) {
-  if (process.env.OPENCODE_STARTUP_PROGRESS !== "1") {
+export function configure(directory: string, emit?: (event: Progress) => void) {
+  if (!emit) {
     foreground = undefined
     return
   }

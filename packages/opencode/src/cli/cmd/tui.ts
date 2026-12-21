@@ -18,6 +18,7 @@ import { validateSession } from "../tui/validate-session"
 import { win32InstallCtrlCGuard } from "@opencode-ai/tui/terminal-win32"
 import { InstantConfig, InstantPrompt } from "@opencode-ai/tui/instant"
 import { createStartupProgress, type StartupSpan } from "@opencode-ai/tui/context/startup-progress"
+import { consumeStartupSummaryFile, startupSummaryPublisher } from "../tui/startup-summary"
 
 declare global {
   const OPENCODE_WORKER_PATH: string
@@ -183,7 +184,8 @@ export const TuiThreadCommand = cmd({
         hidden: true,
       }),
   handler: async (args) => {
-    if (args.replay === true) {
+    const summaryFile = consumeStartupSummaryFile()
+    if (args.mini && args.replay === true) {
       UI.error("--replay is not supported; replay is enabled by default")
       process.exitCode = 1
       return
@@ -216,29 +218,45 @@ export const TuiThreadCommand = cmd({
       return
     }
 
-    const unsupported = [
-      ["--no-replay", noReplay],
-      ["--replay-limit", args.replayLimit !== undefined],
-      ["--demo", args.demo !== undefined],
-    ].find((entry) => entry[1])?.[0]
-    if (unsupported) {
-      UI.error(`${unsupported} requires --mini`)
-      process.exitCode = 1
-      return
-    }
-
-    const unguard = win32InstallCtrlCGuard()
     const startupProgress = process.env.OPENCODE_STARTUP_PROGRESS
-    const enabled = startupProgress === "1" || (startupProgress !== "0" && InstantConfig.read().startupProgress)
-    if (enabled) process.env.OPENCODE_STARTUP_PROGRESS = "1"
+    const enabled =
+      startupProgress === "1" ||
+      (startupProgress !== "0" && (InstantPrompt.startupProgressEnabled() ?? InstantConfig.read().startupProgress))
+    const publish = enabled && summaryFile ? startupSummaryPublisher(summaryFile) : undefined
     const progress = enabled
-      ? createStartupProgress((text) => InstantPrompt.setStartupProgress(text))
+      ? createStartupProgress((text) => {
+          InstantPrompt.setStartupProgress(text)
+          publish?.(text)
+        })
       : undefined
-    if (progress && InstantPrompt.screen() && InstantPrompt.active()) progress.markInstantEditable()
-    const prepared = progress?.start("Prepare client and worker")
+    const editableAt = progress && InstantPrompt.startupEditableAt()
+    const offEditable =
+      progress && editableAt === undefined && InstantPrompt.onStartupEditable(progress.markInstantEditable)
+    if (progress) {
+      if (editableAt !== undefined) progress.markInstantEditable(editableAt)
+      process.once("exit", progress.close)
+    }
+    const unguard = win32InstallCtrlCGuard()
     try {
+      const unsupported = [
+        ["--no-replay", noReplay],
+        ["--replay-limit", args.replayLimit !== undefined],
+        ["--demo", args.demo !== undefined],
+      ].find((entry) => entry[1])?.[0]
+      if (args.replay === true || unsupported) {
+        progress?.fail()
+        UI.error(
+          args.replay === true
+            ? "--replay is not supported; replay is enabled by default"
+            : `${unsupported} requires --mini`,
+        )
+        process.exitCode = 1
+        return
+      }
+      const prepared = progress?.start("Prepare client and worker")
       const { TuiConfig } = await import("@/config/tui")
       if (args.fork && !args.continue && !args.session) {
+        progress?.fail()
         UI.error("--fork requires --continue or --session")
         process.exitCode = 1
         return
@@ -252,6 +270,7 @@ export const TuiThreadCommand = cmd({
         process.chdir(next)
       } catch {
         prepared?.("error")
+        progress?.fail()
         UI.error("Failed to change directory to " + next)
         return
       }
@@ -282,6 +301,8 @@ export const TuiThreadCommand = cmd({
         worker.terminate()
       }
       await using _workerLifetime = { [Symbol.asyncDispose]: stop }
+
+      if (progress) await progress.track("Initialize server worker", () => client.call("enableStartupProgress", undefined))
 
       const prompt = await input(args.prompt)
       const config = await (progress ? progress.track("Read terminal configuration", TuiConfig.get) : TuiConfig.get())
@@ -321,6 +342,7 @@ export const TuiThreadCommand = cmd({
         checked?.()
       } catch (error) {
         checked?.("error")
+        progress?.fail()
         UI.error(errorMessage(error))
         process.exitCode = 1
         return
@@ -386,7 +408,12 @@ export const TuiThreadCommand = cmd({
           },
         }),
       )
+    } catch (error) {
+      progress?.fail()
+      throw error
     } finally {
+      if (offEditable) offEditable()
+      if (progress) process.off("exit", progress.close)
       progress?.close()
       try {
         unguard?.()

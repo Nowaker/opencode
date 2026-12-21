@@ -19,7 +19,10 @@ export type Message =
   | { type: "progress"; text: string | undefined }
   | { type: "stop" }
 
-export type Reply = { type: "stopped"; state: InstantSession.State; pending: string; draft?: Transfer } | { type: "quit" }
+export type Reply =
+  | { type: "stopped"; state: InstantSession.State; pending: string; draft?: Transfer }
+  | { type: "editable"; at: number }
+  | { type: "quit" }
 
 declare const self: {
   onmessage: ((event: MessageEvent<Message>) => void) | null
@@ -92,6 +95,8 @@ self.onmessage = (event) => {
     })
     process.stdin.on("data", read)
     process.stdin.resume()
+    if (session.init.screen && session.init.config.startupProgress && Atomics.load(flags, 1) === 0)
+      self.postMessage({ type: "editable", at: performance.timeOrigin + performance.now() })
     draft = message.draft
     const core = session
     closeDraft = watchStartupDraft(draft, core.adopt, (request) => {

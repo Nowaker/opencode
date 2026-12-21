@@ -3,26 +3,16 @@ import { Effect, Exit } from "effect"
 import { StartupProgress } from "@/project/startup-progress"
 
 test("emits paired foreground spans with outcomes, excluding background directories and late completions", async () => {
-  const previous = process.env.OPENCODE_STARTUP_PROGRESS
   const events: StartupProgress.Progress[] = []
   const emit = (event: StartupProgress.Progress) => events.push(event)
   const trace = (() => {
     try {
-      for (const disabled of [undefined, "0"]) {
-        if (disabled === undefined) delete process.env.OPENCODE_STARTUP_PROGRESS
-        else process.env.OPENCODE_STARTUP_PROGRESS = disabled
-        StartupProgress.configure("foreground", emit)
-        expect(StartupProgress.forDirectory("foreground")).toBeUndefined()
-      }
-      process.env.OPENCODE_STARTUP_PROGRESS = "1"
+      expect(StartupProgress.forDirectory("foreground")).toBeUndefined()
       StartupProgress.configure("foreground", emit)
       expect(StartupProgress.forDirectory("background")).toBeUndefined()
       return StartupProgress.forDirectory("foreground")
     } finally {
-      process.env.OPENCODE_STARTUP_PROGRESS = "0"
-      StartupProgress.configure("foreground", emit)
-      if (previous === undefined) delete process.env.OPENCODE_STARTUP_PROGRESS
-      else process.env.OPENCODE_STARTUP_PROGRESS = previous
+      StartupProgress.configure("foreground")
     }
   })()
   if (!trace) throw new TypeError("Foreground tracing did not activate")
