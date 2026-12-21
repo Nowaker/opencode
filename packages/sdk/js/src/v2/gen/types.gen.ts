@@ -293,6 +293,7 @@ export type UserMessage = {
   role: "user"
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
+  resubmittedFrom?: string
   time: {
     created: number
   }

@@ -179,6 +179,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     vibeterm: d.vibeterm,
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
+    resubmittedFrom: d.resubmittedFrom,
     time: d.time,
     format: d.format,
     summary: d.summary,

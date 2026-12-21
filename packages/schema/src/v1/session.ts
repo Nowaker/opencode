@@ -376,6 +376,7 @@ export const User = Schema.Struct({
   role: Schema.Literal("user"),
   promptOrigin: Schema.optional(PromptOrigin),
   promptOptions: Schema.optionalKey(PromptOptions),
+  resubmittedFrom: Schema.optional(MessageID),
   time: Schema.Struct({
     created: Timestamp,
   }),
