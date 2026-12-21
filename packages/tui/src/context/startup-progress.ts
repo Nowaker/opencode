@@ -17,14 +17,13 @@ export function createStartupProgress(publish: (summary: string | undefined) => 
   const recent: StartupSpan[] = []
   const listeners = new Set<() => void>()
   let sequence = 0
-  let instantEditable = false
-  let usableFrame = false
-  let closed = false
+  let instantEditableAt: number | undefined
+  let terminal: { outcome: Outcome; at: number } | undefined
   let measureIndex = 0
   let timer: ReturnType<typeof setInterval> | undefined
 
   function summary() {
-    if (!active.size || closed || usableFrame) return
+    if (!active.size || terminal) return
     const spans = [...active.values()].slice(-2)
     const time = now()
     const more = active.size - spans.length
@@ -35,7 +34,7 @@ export function createStartupProgress(publish: (summary: string | undefined) => 
   function update() {
     publish(summary())
     for (const notify of listeners) notify()
-    if (!active.size || closed || usableFrame) {
+    if (!active.size || terminal) {
       clearInterval(timer)
       timer = undefined
     } else {
@@ -63,7 +62,7 @@ export function createStartupProgress(publish: (summary: string | undefined) => 
   }
 
   function accept(span: StartupSpan) {
-    if (closed || usableFrame || !Number.isFinite(span.at)) return
+    if (terminal || !Number.isFinite(span.at)) return
     if (span.phase === "start") {
       if (active.has(span.id) || active.size >= limit) return
       active.set(span.id, span)
@@ -81,10 +80,20 @@ export function createStartupProgress(publish: (summary: string | undefined) => 
     }
   }
 
+  function settle(outcome: Outcome, at = now()) {
+    if (terminal) return
+    terminal = { outcome, at }
+    for (const span of active.values()) {
+      finish({ ...span, phase: "end", at, durationMs: Math.max(0, at - span.at), outcome: "interrupted" })
+    }
+    update()
+    listeners.clear()
+  }
+
   return {
     accept,
     start,
-    running: () => !closed && !usableFrame,
+    running: () => terminal === undefined,
     async track<T>(label: string, run: () => Promise<T>, ok?: (value: T) => boolean) {
       const finish = start(label)
       try {
@@ -97,29 +106,25 @@ export function createStartupProgress(publish: (summary: string | undefined) => 
       }
     },
     summary,
-    snapshot: () => ({ active: [...active.values()], recent: [...recent], instantEditable, usableFrame }),
+    snapshot: () => ({
+      active: [...active.values()], recent: [...recent], instantEditable: instantEditableAt !== undefined,
+      instantEditableAt, usableFrame: terminal?.outcome === "ok", terminal,
+    }),
     subscribe(notify: () => void) {
       listeners.add(notify)
       return () => { listeners.delete(notify) }
     },
-    markInstantEditable() {
-      instantEditable = true
-      start("Instant prompt editable")()
+    markInstantEditable(at = now()) {
+      if (!terminal) instantEditableAt ??= at
     },
-    markUsableFrame() {
-      start("Usable frame presented")()
-      usableFrame = true
-      active.clear()
-      update()
+    markUsableFrame(at = now()) {
+      settle("ok", at)
+    },
+    fail() {
+      settle("error")
     },
     close() {
-      closed = true
-      const at = now()
-      for (const span of active.values()) {
-        finish({ ...span, phase: "end", at, durationMs: Math.max(0, at - span.at), outcome: "interrupted" })
-      }
-      update()
-      listeners.clear()
+      settle("interrupted")
     },
   }
 }

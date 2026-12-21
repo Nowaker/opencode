@@ -654,6 +654,7 @@ export const {
             stack: e instanceof Error ? e.stack : undefined,
           })
           if (fatal) {
+            if (input.initial) startup.progress?.fail()
             exit(e)
           } else {
             throw e

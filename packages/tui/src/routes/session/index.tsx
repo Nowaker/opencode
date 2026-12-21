@@ -351,6 +351,7 @@ function findRichRef(messageID: string, anchorID: string, key: string, ordinal: 
 export function Session(props: {
   textClicks: { readonly active: boolean; readonly run: TuiTextClickHandler }
   chatVisibility: ReturnType<typeof createSessionChatVisibility>
+  onStartupFailure?: (sessionID: string) => void
 }) {
   const setEpilogue = useEpilogue()
   const clipboard = useClipboard()
@@ -614,6 +615,7 @@ export function Session(props: {
       const previousWorkspace = untrack(() => project.workspace.current())
       const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
       if (!result.data) {
+        if (route.sessionID === sessionID) props.onStartupFailure?.(sessionID)
         toast.show({
           message: `Session not found: ${sessionID}`,
           variant: "error",
@@ -639,6 +641,7 @@ export function Session(props: {
       if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
     })().catch((error) => {
       if (route.sessionID !== sessionID) return
+      props.onStartupFailure?.(sessionID)
       toast.show({
         message: errorMessage(error),
         variant: "error",

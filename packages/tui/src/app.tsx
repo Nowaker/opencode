@@ -537,12 +537,16 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   const progress = startup.progress
   const [progressText, setProgressText] = createSignal(progress?.summary())
   const [progressFinished, setProgressFinished] = createSignal(false)
-  const [startupForkFailed, setStartupForkFailed] = createSignal(false)
-  if (progress)
-    onCleanup(progress.subscribe(() => {
+  if (progress) {
+    const unsubscribe = progress.subscribe(() => {
       setProgressText(progress.summary())
       setProgressFinished(!progress.running())
-    }))
+    })
+    onCleanup(() => {
+      unsubscribe()
+      progress.close()
+    })
+  }
   const pluginsStarted = progress?.start("Initialize terminal plugins")
   props.pluginHost
     .start({
@@ -553,6 +557,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     })
     .catch((error) => {
       pluginsStarted?.("error")
+      progress?.fail()
       console.error("Failed to load TUI plugins", error)
     })
     .finally(() => {
@@ -630,6 +635,9 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
   })
 
   const args = useArgs()
+  const [startupTarget, setStartupTarget] = createSignal(
+    (args.fork || args.continue) ? undefined : args.sessionID ?? (route.data.type === "session" ? route.data.sessionID : null),
+  )
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
@@ -658,6 +666,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       const task = () => bind(sessionID)
       await (progress ? progress.track("Bind startup session", task) : task()).catch(toast.error)
     }
+    setStartupTarget(sessionID)
     route.navigate({ type: "session", sessionID })
   }
 
@@ -669,12 +678,12 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         const forkID = result.data?.id
         if (forkID) return openStartupSession(forkID).then(() => finish?.())
         finish?.("error")
-        if (progress) setStartupForkFailed(true)
+        progress?.fail()
         toast.show({ message: "Failed to fork session", variant: "error" })
       })
       .catch((error) => {
         finish?.("error")
-        if (progress) setStartupForkFailed(true)
+        progress?.fail()
         toast.error(error)
       })
   }
@@ -687,7 +696,10 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     const match = sync.data.session
       .toSorted((a, b) => b.time.updated - a.time.updated)
       .find((x) => x.parentID === undefined)?.id
-    if (!match) return
+    if (!match) {
+      if (!args.sessionID) progress?.fail()
+      return
+    }
     continued = true
     if (args.fork) return forkStartupSession(match)
     void openStartupSession(match)
@@ -705,18 +717,24 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
 
   const startupRouteReady = () => {
     if (!ready() || props.instant() || sync.status === "loading" || !local.model.ready) return false
-    if (route.data.type === "session") {
-      return sync.session.hydrated(route.data.sessionID)
-    }
-    return !args.sessionID && (!args.continue || (!continued && !sync.data.session.some((x) => x.parentID === undefined)))
+    const expected = startupTarget()
+    return route.data.type === "session"
+      ? expected === route.data.sessionID && sync.session.hydrated(expected)
+      : route.data.type === "home" && expected === null
   }
-  const startupRouteFailed = () => startupForkFailed() || (
-    route.data.type === "session" && sync.data.history_error[route.data.sessionID] !== undefined
-  )
+  const startupSessionFailed = (sessionID: string) => {
+    if (startupTarget() === sessionID) progress?.fail()
+  }
   if (progress) {
+    createEffect(() => {
+      const expected = startupTarget()
+      if (expected && sync.data.history_error[expected] !== undefined) startupSessionFailed(expected)
+    })
     const target = () => route.data.type === "session" ? route.data.sessionID : null
     let eligible: string | null | undefined
-    const beforeFrame = async () => { eligible = startupRouteReady() ? target() : undefined }
+    const beforeFrame = async () => {
+      eligible = !progressFinished() && startupRouteReady() ? target() : undefined
+    }
     const detach = () => {
       renderer.removeFrameCallback(beforeFrame)
       renderer.off(CliRenderEvents.FRAME, presented)
@@ -729,7 +747,8 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     renderer.setFrameCallback(beforeFrame)
     renderer.on(CliRenderEvents.FRAME, presented)
     createEffect(() => {
-      if (startupRouteReady()) renderer.requestRender()
+      if (progressFinished()) detach()
+      else if (startupRouteReady()) renderer.requestRender()
     })
     onCleanup(detach)
   }
@@ -1281,7 +1300,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
             </Match>
             <Match when={route.data.type === "session"}>
               <Show when={route.data.type === "session" ? route.data.sessionID : undefined} keyed>
-                {(_) => <Session textClicks={textClicks} chatVisibility={chatVisibility} />}
+                {(_) => <Session textClicks={textClicks} chatVisibility={chatVisibility} onStartupFailure={progress ? startupSessionFailed : undefined} />}
               </Show>
             </Match>
           </Switch>
@@ -1292,9 +1311,9 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         </box>
         <pluginRuntime.Slot name="app" />
       </Show>
-      <Show when={!startup.skipInitialLoading && !props.instant()}>
+      <Show when={!startup.skipInitialLoading && !props.instant() && (!progress || (!progressFinished() && !startupRouteReady()))}>
         <StartupLoading
-          ready={() => progress ? progressFinished() || startupRouteFailed() : ready()}
+          ready={progress ? progressFinished : ready}
           progress={progress ? progressText : undefined}
         />
       </Show>

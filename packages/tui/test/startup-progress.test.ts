@@ -33,3 +33,26 @@ test("instant editing is not a usable frame; late spans do not reopen startup", 
     progress.close()
   }
 })
+
+test("failed history is terminal without a usable frame", async () => {
+  const progress = createStartupProgress(() => {})
+  await progress.track("Load messages", async () => undefined, (data) => data !== undefined)
+  progress.fail()
+  progress.markUsableFrame()
+  expect(progress.snapshot()).toMatchObject({
+    terminal: { outcome: "error" }, usableFrame: false, recent: [{ label: "Load messages", outcome: "error" }],
+  })
+})
+
+test("closing while plugins are pending cuts off the span and clears the display", () => {
+  const published: (string | undefined)[] = []
+  const progress = createStartupProgress((text) => published.push(text))
+  const finish = progress.start("Initialize terminal plugins")
+  expect(published.at(-1)).toContain("Initialize terminal plugins")
+  progress.close()
+  finish()
+  expect(published.at(-1)).toBeUndefined()
+  expect(progress.snapshot()).toMatchObject({
+    terminal: { outcome: "interrupted" }, active: [], recent: [{ label: "Initialize terminal plugins", outcome: "interrupted" }],
+  })
+})
