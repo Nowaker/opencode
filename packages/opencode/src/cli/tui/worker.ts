@@ -20,6 +20,7 @@ import { Global } from "@opencode-ai/core/global"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { ErrorRecord } from "@opencode-ai/core/observability/error-record"
 import { StrayOutput } from "@opencode-ai/core/observability/stray-output"
+import { ErrorReport } from "@opencode-ai/core/observability/error-report"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import path from "path"
 import { InstanceRef } from "@/effect/instance-ref"
@@ -70,13 +71,18 @@ function toastError(error: unknown) {
   })
 }
 
+// The worker's own handlers decide that it survives, so the collector (OPENCODE_ERROR_REPORT_DSN) hears from them.
+ErrorReport.install({ component: "opencode-worker", version: InstallationVersion, listen: false })
+
 const onUnhandledRejection = (error: unknown) => {
   errors.record(error, "unhandledRejection")
+  ErrorReport.capture(error, "onunhandledrejection", true)
   toastError(error)
 }
 
 const onUncaughtException = (error: Error) => {
   errors.record(error, "uncaughtException")
+  ErrorReport.capture(error, "onuncaughtexception", true)
   toastError(error)
 }
 

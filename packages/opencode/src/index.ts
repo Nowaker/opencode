@@ -30,6 +30,11 @@ import { errorMessage } from "./util/error"
 import { PluginCommand } from "./cli/cmd/plug"
 import { Heap } from "./cli/heap"
 import { InstantPrompt } from "@opencode-ai/tui/instant"
+import { ErrorReport } from "@opencode-ai/core/observability/error-report"
+
+// With OPENCODE_ERROR_REPORT_DSN set, this process's uncaught exceptions and unhandled rejections (the TUI thread,
+// serve, run) go to that collector; a crash still crashes.
+ErrorReport.install({ component: "opencode-cli", version: InstallationVersion })
 
 const args = hideBin(process.argv)
 

@@ -707,6 +707,7 @@ OpenCode can be configured using environment variables.
 | `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS` | boolean | Disable loading `.claude/skills`                  |
 | `OPENCODE_DISABLE_MODELS_FETCH`       | boolean | Disable fetching models from remote sources       |
 | `OPENCODE_DISABLE_MOUSE`              | boolean | Disable mouse capture in the TUI                  |
+| `OPENCODE_ERROR_REPORT_DSN`           | string  | Sentry or GlitchTip DSN for opencode's own errors |
 | `OPENCODE_FAKE_VCS`                   | string  | Fake VCS provider for testing purposes            |
 | `OPENCODE_CLIENT`                     | string  | Client identifier (defaults to `cli`)             |
 | `OPENCODE_ENABLE_EXA`                 | boolean | Enable Exa web search tools                       |
@@ -718,6 +719,12 @@ OpenCode can be configured using environment variables.
 | `OPENCODE_BUSY_STATE_DIR`             | string  | Directory for busy-state files                    |
 
 ---
+
+### Error reporting
+
+Set `OPENCODE_ERROR_REPORT_DSN` to a Sentry-compatible DSN (`https://key@host/project-id`, for example a GlitchTip project's) and opencode reports its own uncaught exceptions and unhandled rejections there: from the TUI, its server worker, `serve` and `run`. It is off when the variable is unset, and `OPENCODE_ERROR_REPORTING=0` turns it off anywhere.
+
+Each report carries only the error: its type, message, stack frames with your home directory written as `~`, the opencode version, the process and the host name. No environment, arguments, prompts, breadcrumbs, traces or profiles are sent. Reports are written to a spool under opencode's state directory first and sent afterwards, at most 30 a minute per process, so an error that ends the process, or a collector that is down, is delivered by the next opencode start. Reporting never changes whether an error ends the process.
 
 ### Busy state
 
