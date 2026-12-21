@@ -6,6 +6,7 @@ import { writeExactOwner, type ExactOwnerFence } from "./exact-owner-fence"
 import { MessageHistoryState } from "./message-history-state"
 import { ParkedChildResubmission } from "./parked-child-resubmission"
 import { SessionPause } from "./pause"
+import { resolveResubmittedText } from "./resubmitted-text"
 import type { SessionID } from "./schema"
 import type { Session } from "./session"
 
@@ -48,7 +49,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly changedSource?: ParkedChildResubmission.Receipt
 }, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
   if (!input.current()) return
-  const { db } = yield* Database.Service
+  const database = yield* Database.Service
+  const { db } = database
   const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
   if (!before) return
   const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
@@ -70,7 +72,10 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const attempts = history.filter(({ info }) => info.role === "assistant" && info.parentID === receipt.messageID)
     const emptyAttempts = attempts.every(({ info, parts }) => info.role === "assistant" && info.structured === undefined &&
       !info.finish && parts.every(({ type }) => type === "step-start" || type === "step-finish"))
-    const canRetry = user?.role === "user" && user.resubmittedFrom === receipt.sourceID && !!receipt.refusedAssistantID && emptyAttempts
+    const source = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: receipt.sourceID }).pipe(Effect.option)
+    const digest = Option.isSome(source) ? ParkedChildResubmission.sourceDigest(source.value) : undefined
+    const canRetry = user?.role === "user" && user.resubmittedFrom === receipt.sourceID && !!receipt.refusedAssistantID &&
+      emptyAttempts && digest !== undefined && (input.changedSource || digest === receipt.sourceDigest)
     if (!input.current() || !deadline()) return
     const recovery = input.changedSource ? "source-changed" : receipt.state === "pending" ? "never-dispatched" : "outcome-unknown"
     const reason = recovery === "source-changed" ? "The original input changed after admission. The selected provider was not sent the request." :
@@ -87,10 +92,10 @@ export const reconcile = Effect.fnUntraced(function* (input: {
       ...(canRetry && receipt.refusedAssistantID && { error: {
         code: SessionPause.REFUSAL_CODE, message: reason, api_error: null, model: receipt.selection.model,
         retryMessageID: receipt.messageID, resubmissionEvidence: { kind: input.changedSource ? "source-changed" : "orphan-no-output", retryUserID: receipt.messageID,
-          refusedAssistantID: receipt.refusedAssistantID },
+          refusedAssistantID: receipt.refusedAssistantID, sourceDigest: digest },
       } }),
     })
-  }))
+  }).pipe(Effect.provideService(Database.Service, database)))
 })
 
 export * as ParkedChildRecovery from "./parked-child-recovery"

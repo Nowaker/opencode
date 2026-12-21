@@ -85,7 +85,7 @@ function fingerprint(input: ParkedChildResubmissionInput) {
   ])
 }
 
-const sourceDigest = (parts: readonly ResubmittedText[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
+export const sourceDigest = (parts: readonly ResubmittedText[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
 
 function constraints({ tools, system, format, promptOptions }: SessionV1.User) {
   return { tools, system, format, priority: promptOptions?.priority, autoSwitch: promptOptions?.autoSwitch, autoReturn: promptOptions?.autoReturn }
@@ -172,7 +172,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
           entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID &&
           !MessageV2.isNotice(entry) && !answered.has(entry.info.id))) return refused("competing-input")
       const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: sourceID }).pipe(Effect.option)
-      if (Option.isNone(text)) return refused("unsafe")
+      if (Option.isNone(text) || evidence.sourceDigest !== sourceDigest(text.value)) return refused("unsafe")
       const existing = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
       if (existing || history.some(({ info }) => info.id >= input.messageID) ||
           journal.some((entry) => entry.messageID === input.messageID)) return refused("conflict")
@@ -181,7 +181,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!current || !deps.waiter.current(current) || JSON.stringify(current) !== JSON.stringify(pause)) return refused("stale")
       const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), Date.now()) }
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
-        retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: sourceDigest(text.value),
+        retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: evidence.sourceDigest,
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
         refusedAssistantID: evidence.refusedAssistantID, fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,

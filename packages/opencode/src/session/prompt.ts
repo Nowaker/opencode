@@ -87,6 +87,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { ParkedChildRecovery } from "./parked-child-recovery"
+import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -2521,10 +2522,15 @@ const layer = Layer.effect(
             parts.some((part) => part.type === "tool" && (part.state.status === "pending" || part.state.status === "running")),
           ).pipe(Effect.option)
         : undefined
-      const resubmissionEvidence: SessionPause.Refusal["resubmissionEvidence"] =
-        conflicts && Option.isSome(conflicts) && Option.isNone(conflicts.value)
-          ? { kind: "first-step-no-effects", refusedAssistantID: input.messageID, retryUserID: input.parentID }
-          : undefined
+      const resubmissionEvidence: SessionPause.Refusal["resubmissionEvidence"] = yield* Effect.gen(function* () {
+        if (!conflicts || Option.isNone(conflicts) || Option.isSome(conflicts.value)) return
+        const retry = yield* MessageV2.get({ sessionID, messageID: input.parentID }).pipe(Effect.option)
+        if (Option.isNone(retry) || retry.value.info.role !== "user") return
+        const source = yield* resolveResubmittedText({ sessionID, messageID: retry.value.info.resubmittedFrom ?? input.parentID }).pipe(Effect.option)
+        if (Option.isNone(source)) return
+        return { kind: "first-step-no-effects", refusedAssistantID: input.messageID, retryUserID: input.parentID,
+          sourceDigest: ParkedChildResubmission.sourceDigest(source.value) } as const
+      }).pipe(Effect.provideService(Database.Service, database))
       if (!input.preserveAttempt) yield* sessions.removeMessage({ sessionID, messageID: input.messageID })
       yield* Effect.logWarning("step parked: no routable account", {
         "session.id": sessionID,
@@ -2624,6 +2630,7 @@ const layer = Layer.effect(
           JSON.stringify(current.source) === JSON.stringify(pause.source) &&
           current.error?.resubmissionEvidence?.retryUserID === pause.error?.resubmissionEvidence?.retryUserID &&
           current.error?.resubmissionEvidence?.refusedAssistantID === pause.error?.resubmissionEvidence?.refusedAssistantID &&
+          current.error?.resubmissionEvidence?.sourceDigest === pause.error?.resubmissionEvidence?.sourceDigest &&
           current.waiter?.owner === localOwner.owner && current.waiter.pid === localOwner.pid && current.waiter.host === localOwner.host &&
           !OwnerQuiescence.status().sealed,
       }

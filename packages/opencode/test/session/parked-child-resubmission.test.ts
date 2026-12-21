@@ -221,7 +221,7 @@ it.instance(`keeps an OMO explore input's constraints on the selected route (${m
 )
 }
 
-for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission", "unsupported turn options"] as const) {
+for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission", "source edit before admission", "unsupported turn options"] as const) {
   it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -238,6 +238,16 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         ...(outcome === "unsupported turn options" && { promptOptions: { autoSwitch: "off", autoReturn: "on" } }),
         parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      if (outcome === "source edit before admission") {
+        const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
+        const part = original?.parts.find((entry) => entry.type === "text")
+        if (!part) return yield* Effect.die(new Error("fixture source text is missing"))
+        yield* sessions.updatePart({ ...part, text: "Edited after park" })
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "unsafe" })
+        expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === handoff.messageID)).toBe(false)
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        return
+      }
       if (outcome === "unsupported turn options") {
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "unsupported-route" })
         expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])

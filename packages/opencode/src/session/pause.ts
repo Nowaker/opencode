@@ -103,6 +103,7 @@ const resubmissionEvidence = Schema.Struct({
   kind: Schema.Literals(["first-step-no-effects", "orphan-no-output", "source-changed"]),
   refusedAssistantID: MessageID,
   retryUserID: MessageID,
+  sourceDigest: Schema.optional(Schema.String),
 })
 const decodeResubmissionEvidence = Schema.decodeUnknownOption(resubmissionEvidence)
 // Engine-only binding to the exact user input after a refused assistant row is dropped.
