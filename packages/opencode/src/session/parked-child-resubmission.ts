@@ -35,7 +35,7 @@ export const ParkedChildResubmissionBody = Schema.Struct({
 export type ParkedChildResubmissionInput = typeof ParkedChildResubmissionBody.Type & { readonly sessionID: SessionID }
 export type ParkedChildResubmissionResult =
   | { readonly kind: "accepted"; readonly messageID: MessageID; readonly dispatch: "pending" | "claimed" }
-  | { readonly kind: "refused"; readonly code: "stale" | "unsafe" | "competing-input" | "unsupported-route" | "conflict" | "wrong-home" | "expired" | "unverified" }
+  | { readonly kind: "refused"; readonly code: "stale" | "unsafe" | "competing-input" | "unsupported-route" | "conflict" | "wrong-home" | "expired" | "unverified" | "source-changed" }
 
 const Receipt = Schema.Struct({
   operationID: Schema.String,
@@ -66,9 +66,9 @@ export function receipts(session: Session.Info): readonly Receipt[] | undefined 
   return journal.receipts
 }
 
-const accepted = (receipt: Receipt): ParkedChildResubmissionResult => ({
+const accepted = (receipt: Receipt): ParkedChildResubmissionResult => receipt.recovery === "source-changed" ? refused("source-changed") : ({
   kind: "accepted", messageID: receipt.messageID,
-  dispatch: receipt.state === "pending" || receipt.recovery === "never-dispatched" || receipt.recovery === "source-changed" ? "pending" : "claimed",
+  dispatch: receipt.state === "pending" || receipt.recovery === "never-dispatched" ? "pending" : "claimed",
 })
 export function refused(code: Extract<ParkedChildResubmissionResult, { readonly kind: "refused" }>["code"]): ParkedChildResubmissionResult {
   return { kind: "refused", code }
@@ -144,7 +144,7 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
         return refused("unsafe")
       if (pause.held?.length || journal.some((entry) => entry.state !== "settled" && entry.messageID !== input.retryUserID))
         return refused("competing-input")
-      if (!pause.error?.model || (pause.error.model.providerID === input.selection.model.providerID &&
+      if (!pause.error?.model || (evidence.kind !== "source-changed" && pause.error.model.providerID === input.selection.model.providerID &&
           pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
 
       const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
@@ -218,12 +218,12 @@ export const transition = Effect.fnUntraced(function* (input: {
     Effect.gen(function* () {
       const session = yield* input.sessions.requireExecutionHome(input.sessionID)
       if (!input.current() || !deadline() || session.revert ||
-          Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return false
-      if (input.to === "claimed" && SessionPause.read(session.metadata)) return false
+          Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return "blocked" as const
+      if (input.to === "claimed" && SessionPause.read(session.metadata)) return "blocked" as const
       const journal = receipts(session)
       const current = journal?.find((entry) => entry.waiterID === input.receipt.waiterID && entry.messageID === input.receipt.messageID)
       if (!journal || current?.fingerprint !== input.receipt.fingerprint ||
-          current.state !== (input.to === "claimed" ? "pending" : "claimed")) return false
+          current.state !== (input.to === "claimed" ? "pending" : "claimed")) return "blocked" as const
       if (input.to === "claimed") {
         const user = Option.getOrUndefined(yield* MessageV2.get({ sessionID: session.id, messageID: current.messageID }).pipe(Effect.option))
         const original = Option.getOrUndefined(yield* MessageV2.get({ sessionID: session.id, messageID: current.sourceID }).pipe(Effect.option))
@@ -231,17 +231,17 @@ export const transition = Effect.fnUntraced(function* (input: {
         if (user?.info.role !== "user" || user.parts.length || user.info.resubmittedFrom !== current.sourceID ||
             user.info.agent !== current.selection.agent || user.info.model.providerID !== current.selection.model.providerID ||
             user.info.model.modelID !== current.selection.model.modelID || user.info.model.variant !== current.selection.model.variant ||
-            original?.info.role !== "user" || constraintsDigest(original.info) !== current.constraintsDigest ||
-            constraintsDigest(user.info) !== current.constraintsDigest ||
+            constraintsDigest(user.info) !== current.constraintsDigest) return "blocked" as const
+        if (original?.info.role !== "user" || constraintsDigest(original.info) !== current.constraintsDigest ||
             JSON.stringify(user.info.promptOptions) !== JSON.stringify(linkedOptions(original.info, current.selection)) ||
-            Option.isNone(source) || sourceDigest(source.value) !== current.sourceDigest) return false
+            Option.isNone(source) || sourceDigest(source.value) !== current.sourceDigest) return "source-changed" as const
       }
-      if (!input.current() || !deadline()) return false
+      if (!input.current() || !deadline()) return "blocked" as const
       yield* write(input.sessions, session, journal.map((entry) => entry === current ? { ...entry, state: input.to } : entry))
-      return true
+      return input.to
     }),
   )
-  return result.kind === "claimed" && result.value
+  return result.kind === "claimed" ? result.value : "blocked"
 })
 
 export class SourceChanged extends Schema.TaggedErrorClass<SourceChanged>()("ParkedChildSourceChanged", { messageID: MessageID }) {}

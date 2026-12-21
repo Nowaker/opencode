@@ -3416,6 +3416,16 @@ const layer = Layer.effect(
           }
           const switchingAgent = effectiveRoute.agent !== preferredRoute.agent
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
+          const waitAfterSourceDrift = (receipt: ParkedChildResubmission.Receipt) => Effect.gen(function* () {
+            yield* ParkedChildRecovery.reconcile({ sessionID, changedSource: receipt, current: () => runs.get(sessionID) === run && !handoffSent },
+              { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+            const paused = yield* pauses.get(sessionID)
+            if (!ParkedChildRecovery.isRecovery(paused) || paused?.error?.retryMessageID !== receipt.messageID)
+              return yield* Effect.die(new AdmissionRejected({ message: "Could not re-park a changed linked source" }))
+            const next = yield* waitForUnpause(sessionID, paused)
+            if (!next) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            return next
+          })
           const stepMessages = msgs.some(({ info }) => info.role === "user" && info.resubmittedFrom) ?
             yield* ParkedChildResubmission.modelHistory({ sessionID, messages: msgs, handoff }).pipe(
               Effect.map(Option.some), Effect.catchTag("ParkedChildSourceChanged", () => Effect.succeed(Option.none())),
@@ -3423,13 +3433,7 @@ const layer = Layer.effect(
             ) : Option.some(msgs)
           if (Option.isNone(stepMessages)) {
             if (!handoff || handoffSent) return yield* Effect.die(new AdmissionRejected({ message: "A linked source changed after dispatch" }))
-            yield* ParkedChildRecovery.reconcile({ sessionID, changedSource: handoff, current: () => runs.get(sessionID) === run && !handoffSent },
-              { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
-            const paused = yield* pauses.get(sessionID)
-            if (!ParkedChildRecovery.isRecovery(paused) || paused?.error?.retryMessageID !== handoff.messageID)
-              return yield* Effect.die(new AdmissionRejected({ message: "Could not re-park a changed linked source" }))
-            childHandoff = yield* waitForUnpause(sessionID, paused)
-            if (!childHandoff) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            childHandoff = yield* waitAfterSourceDrift(handoff)
             step = 0
             continue
           }
@@ -3732,6 +3736,7 @@ const layer = Layer.effect(
           })
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
+          let sourceChangedAtClaim = false
           nextInput = undefined
           if (released && releasedInput.get(sessionID) === released) {
             releasedInput.delete(sessionID)
@@ -3748,7 +3753,11 @@ const layer = Layer.effect(
               current: () => runs.get(sessionID) === run && childHandoff === handoff && !handoffSent && input?.selected(handoff.messageID) === true,
             }).pipe(
               Effect.provideService(Database.Service, database),
-              Effect.tap((claimed) => Effect.sync(() => { if (claimed) handoffSent = true })),
+               Effect.map((claim) => {
+                 sourceChangedAtClaim = claim === "source-changed"
+                 if (claim === "claimed") handoffSent = true
+                 return claim === "claimed"
+               }),
               Effect.catch(() => Effect.succeed(false)),
             ) : returning ? () => Effect.gen(function* () {
               if (!(yield* latestInputIsCurrent())) return false
@@ -3802,6 +3811,11 @@ const layer = Layer.effect(
           }
           if (sticky) yield* AutoSwitch.finishBoundary(sessions, sticky, lastUser.promptOptions)
           if (handoff && outcome === "blocked") {
+            if (sourceChangedAtClaim) {
+              childHandoff = yield* waitAfterSourceDrift(handoff)
+              step = 0
+              continue
+            }
             yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff could not dispatch the selected route" }))
           }

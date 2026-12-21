@@ -221,7 +221,7 @@ it.instance(`keeps an OMO explore input's constraints on the selected route (${m
 )
 }
 
-for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission", "source edit before admission", "unsupported turn options"] as const) {
+for (const outcome of ["owner interruption", "late input", "lost before dispatch", "source edit after admission", "source edit before admission", "source edit at dispatch", "unsupported turn options"] as const) {
   it.instance(`does not send a linked input twice when facing ${outcome}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -238,6 +238,20 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         ...(outcome === "unsupported turn options" && { promptOptions: { autoSwitch: "off", autoReturn: "on" } }),
         parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "exact-boundary" })
+      if (outcome === "source edit at dispatch") {
+        const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
+        const part = original?.parts.find((entry) => entry.type === "text")
+        if (!part) return yield* Effect.die(new Error("fixture source text is missing"))
+        const events = yield* EventV2Bridge.Service
+        const decode = Schema.decodeUnknownSync(SessionV1.Event.MessageUpdated.data)
+        const off = yield* events.listen((event) => {
+          if (event.type !== SessionV1.Event.MessageUpdated.type) return Effect.void
+          const { info } = decode(event.data)
+          return info.role === "assistant" && info.parentID === handoff.messageID && !info.time.completed ?
+            sessions.updatePart({ ...part, text: "Edited after model history preparation" }).pipe(Effect.asVoid) : Effect.void
+        })
+        yield* Effect.addFinalizer(() => off)
+      }
       if (outcome === "source edit before admission") {
         const original = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)
         const part = original?.parts.find((entry) => entry.type === "text")
@@ -278,6 +292,22 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         yield* Effect.addFinalizer(() => off)
       }
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (outcome === "source edit at dispatch") {
+        const pauses = yield* SessionPause.Service
+        const pause = yield* pollWithTimeout(pauses.get(child.id), "the final claim left a stranded receipt instead of re-parking", "3 seconds")
+        expect(pause.reason).toContain("changed after admission")
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "source-changed" })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        const next = yield* request(child.id, handoff.messageID, { model: target, operationID: "retry-after-review" })
+        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
+        yield* boundary.open
+        const result = yield* awaitWithTimeout(Fiber.join(originalWaiter), "explicit recovery never answered", "10 seconds")
+        expect(result.info).toMatchObject({ role: "assistant", parentID: next.messageID, providerID: target.providerID })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+        expect(JSON.stringify(fixture.captured.find(({ wire }) => wire === "anthropic")?.body)).toContain("Edited after model history preparation")
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "source-changed" })
+        return
+      }
       if (outcome === "source edit after admission") {
         const pauses = yield* SessionPause.Service
         const pause = yield* pollWithTimeout(pauses.get(child.id), "changed source did not re-park the handoff", "3 seconds")

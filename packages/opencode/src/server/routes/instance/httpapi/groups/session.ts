@@ -105,7 +105,7 @@ const ExactResubmitResult = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("accepted"), messageID: MessageID, dispatch: Schema.Literals(["pending", "claimed"]) }),
   Schema.Struct({
     kind: Schema.Literal("refused"),
-    code: Schema.Literals(["stale", "unsafe", "competing-input", "unsupported-route", "conflict", "wrong-home", "expired", "unverified"]),
+    code: Schema.Literals(["stale", "unsafe", "competing-input", "unsupported-route", "conflict", "wrong-home", "expired", "unverified", "source-changed"]),
   }),
 ])
 const ExactAbortResult = Schema.Union([
