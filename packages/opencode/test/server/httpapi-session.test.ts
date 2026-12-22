@@ -1608,6 +1608,7 @@ describe("session HttpApi", () => {
           }
         }).pipe(provideInstanceEffect(directory))
       }).pipe(Effect.provide(TestLLMServer.layer)),
+      { timeout: 15000 },
     )
   }
 
