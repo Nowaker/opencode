@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { AssistantMessage, GlobalEvent, Part, UserMessage } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, GlobalEvent, Part, Session, SnapshotFileDiff, Todo, UserMessage } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount, wait } from "./sync-fixture"
 
@@ -65,6 +65,18 @@ function stream({ emit }: Harness) {
     disposed(other: string) {
       return send({ id: id(), type: "server.instance.disposed", properties: { directory: other } })
     },
+    removed(sessionID: string, messageID: string) {
+      return send({ id: id(), type: "message.removed", properties: { sessionID, messageID } })
+    },
+    session(info: Session) {
+      return send({ id: id(), type: "session.updated", properties: { sessionID: info.id, info } })
+    },
+    todos(sessionID: string, todos: Todo[]) {
+      return send({ id: id(), type: "todo.updated", properties: { sessionID, todos } })
+    },
+    diff(sessionID: string, diff: SnapshotFileDiff[]) {
+      return send({ id: id(), type: "session.diff", properties: { sessionID, diff } })
+    },
   }
 }
 
@@ -99,6 +111,10 @@ function questionRequest(sessionID: string) {
 
 function fixtureSession(id: string) {
   return { id, title: id, directory, time: { created: 0, updated: 0 }, version: "0.0.0-test" }
+}
+
+function liveSession(id: string): Session {
+  return { ...fixtureSession(id), slug: id, projectID: "proj_test" }
 }
 
 function scopedStatus(url: URL, request: Request, active: Record<string, { type: "busy" }> = {}) {
@@ -592,6 +608,158 @@ test("an event during the status check sweeps once more instead of keeping settl
     expect(sync.data.part[stored.info.id]).toBeUndefined()
   } finally {
     check.resolve(json({}))
+    app.renderer.destroy()
+  }
+})
+
+test("a reread keeps the session, todos and changed files that live updates wrote during it", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_reread_writes"
+  const stored = row(sessionID)
+  const reread = Promise.withResolvers<Response>()
+  const asked = Promise.withResolvers<void>()
+  let reads = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads !== 2) return json([stored])
+      asked.resolve()
+      return reread.promise
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  const files = [{ file: "src/a.ts", additions: 2, deletions: 1, status: "modified" as const }]
+  const todos = [{ content: "Write the test", status: "in_progress", priority: "high" }]
+  const leave = sync.session.hold(sessionID)
+  try {
+    await sync.session.sync(sessionID)
+    await harness.delivered(() => events.diff(sessionID, files))
+    await harness.delivered(() => events.disposed(`${directory}/other`))
+    await within(asked.promise, "the reread")
+    // An undo while the reread runs: the server's older answer must not bring the undone messages back.
+    await harness.delivered(() => {
+      events.session({ ...liveSession(sessionID), revert: { messageID: stored.info.id } })
+      return events.todos(sessionID, todos)
+    })
+    reread.resolve(json([stored]))
+    await sync.session.sync(sessionID)
+    expect(reads).toBe(2)
+    expect(sync.session.get(sessionID)?.revert?.messageID).toBe(stored.info.id)
+    expect(sync.data.todo[sessionID]).toEqual(todos)
+    expect(sync.data.session_diff[sessionID]).toEqual(files)
+  } finally {
+    reread.resolve(json([stored]))
+    leave()
+    app.renderer.destroy()
+  }
+})
+
+test("removed and missed messages take their parts along, so the session is still released", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_removed_parts"
+  const kept = row(sessionID, 1)
+  const removed = row(sessionID, 3)
+  const missed = row(sessionID, 5)
+  const reread = Promise.withResolvers<void>()
+  let reads = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads === 2) reread.resolve()
+      return json(reads === 1 ? [kept, removed] : [kept])
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    const leave = sync.session.hold(sessionID)
+    await sync.session.sync(sessionID)
+    await harness.delivered(() => events.removed(sessionID, removed.info.id))
+    expect(sync.data.part[removed.info.id]).toBeUndefined()
+    // A message that arrives live and is deleted while its removal is missed: the reread no longer serves it.
+    await harness.delivered(() => {
+      events.message(missed.info)
+      return events.part(missed.parts[0])
+    })
+    await harness.delivered(() => events.disposed(`${directory}/other`))
+    await within(reread.promise, "the reread")
+    await sync.session.sync(sessionID)
+    expectHistory(harness, sessionID, [kept])
+    expect(sync.data.part[missed.info.id]).toBeUndefined()
+    await harness.delivered(() => events.status(sessionID, "idle"))
+    leave()
+    await wait(() => sync.data.message[sessionID] === undefined)
+    expect(sync.data.part[kept.info.id]).toBeUndefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a finished part of a hidden message is not stored, so the session is still released", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_hidden_update"
+  const rows = [1, 3, 5, 7].map((created) => row(sessionID, created))
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`)
+      return json(rows.slice(-3), { headers: { "x-total-count": "4" } })
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, { transcript: { ...optIn.transcript, keep_first_prompt: false } })
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    const leave = sync.session.hold(sessionID)
+    await sync.session.sync(sessionID)
+    expect(sync.session.hidden(sessionID)?.count).toBe(1)
+    await harness.delivered(() => events.part({ ...rows[0].parts[0], text: "Edited while hidden" }))
+    expect(sync.data.part[rows[0].info.id]).toBeUndefined()
+    await harness.delivered(() => events.status(sessionID, "idle"))
+    leave()
+    await wait(() => sync.data.message[sessionID] === undefined)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a reread that hangs on one held session does not stop rereads of the others", async () => {
+  await using tmp = await tmpdir()
+  const stuck = { sessionID: "ses_hung", stored: row("ses_hung"), reads: 0, hang: Promise.withResolvers<Response>() }
+  const moving = { sessionID: "ses_reread_on", stored: row("ses_reread_on"), reads: 0, asked: [1, 2, 3].map(() => Promise.withResolvers<void>()) }
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    for (const session of [stuck, moving]) {
+      const path = `/session/${session.sessionID}`
+      if (url.pathname === path) return json(fixtureSession(session.sessionID))
+      if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
+    }
+    if (url.pathname === `/session/${stuck.sessionID}/message`) return ++stuck.reads === 1 ? json([stuck.stored]) : stuck.hang.promise
+    if (url.pathname === `/session/${moving.sessionID}/message`) {
+      moving.asked[moving.reads++]?.resolve()
+      return json([moving.stored])
+    }
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  const leaves = [stuck, moving].map(({ sessionID }) => sync.session.hold(sessionID))
+  try {
+    await Promise.all([stuck, moving].map(({ sessionID }) => sync.session.sync(sessionID)))
+    await harness.delivered(() => events.disposed(`${directory}/other-1`))
+    await within(moving.asked[1].promise, "the first reread")
+    await sync.session.sync(moving.sessionID)
+    await harness.delivered(() => events.disposed(`${directory}/other-2`))
+    await within(moving.asked[2].promise, "the second reread")
+    await sync.session.sync(moving.sessionID)
+    expect(sync.session.hydrated(moving.sessionID)).toBe(true)
+    expect(sync.session.hydrated(stuck.sessionID)).toBe(false)
+  } finally {
+    stuck.hang.resolve(json([stuck.stored]))
+    for (const leave of leaves) leave()
     app.renderer.destroy()
   }
 })
