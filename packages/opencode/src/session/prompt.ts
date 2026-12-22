@@ -520,6 +520,10 @@ type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
+export const InboxPromptAttempt = Context.Reference<{
+  readonly admission: Deferred.Deferred<void, AdmissionError>
+  readonly value: string
+} | undefined>("@opencode/SessionPrompt.InboxPromptAttempt", { defaultValue: () => undefined })
 type PromptError = Image.Error | AdmissionError | MachineProvenance.ExecutionHomeChangedAfterAdmission
 
 const layer = Layer.effect(
@@ -1166,6 +1170,7 @@ const layer = Layer.effect(
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
+      vibetermInboxPromptAttempt?: string,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const nextTurn = yield* takeNextTurn(input)
@@ -1554,6 +1559,7 @@ const layer = Layer.effect(
           model: counterpartModel,
           messageID: input.messageID,
           variant: once?.variant ?? input.variant,
+          ...(vibetermInboxPromptAttempt !== undefined && { vibetermInboxPromptAttempt }),
         },
         { message: info, parts: resolvedParts },
       )
@@ -2820,7 +2826,12 @@ const layer = Layer.effect(
       admission: Deferred.Deferred<void, AdmissionError>,
       expectedPause?: PauseIdentity,
     ) {
-      const { message, held, release } = yield* createUserMessage(input, expectedPause).pipe(
+      const attempt = yield* InboxPromptAttempt
+      const { message, held, release } = yield* createUserMessage(
+        input,
+        expectedPause,
+        attempt?.admission === admission ? attempt.value : undefined,
+      ).pipe(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
       yield* Deferred.succeed(admission, undefined)

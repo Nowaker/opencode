@@ -2,8 +2,9 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { afterEach, describe, expect } from "bun:test"
 import { NodeHttpServer, NodeServices } from "@effect/platform-node"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { mkdir } from "node:fs/promises"
+import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
@@ -256,6 +257,73 @@ afterEach(async () => {
 })
 
 describe("session HttpApi", () => {
+  for (const scenario of ["async header", "async wrong header", "async body lookalike", "sync header"] as const) {
+    it.live(`API prompt attempt reaches the owner hook only via prompt_async header: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const llm = yield* TestLLMServer
+        const directory = yield* tmpdirScoped()
+        const plugin = path.join(directory, "attempt.js")
+        const messageID = MessageID.ascending()
+        const attempt = crypto.randomUUID()
+        yield* Effect.promise(() => writeFile(plugin, `export default async () => ({
+          "chat.message": async (input, output) => {
+            if (input.messageID === ${JSON.stringify(messageID)} &&
+                input.vibetermInboxPromptAttempt === ${JSON.stringify(attempt)}) {
+              output.vibetermPausePromptOrigin = "machine"
+            }
+          },
+        })`))
+        yield* Effect.promise(() => writeFile(path.join(directory, "opencode.json"), JSON.stringify({
+          ...testProviderConfig(llm.url),
+          plugin: [pathToFileURL(plugin).href],
+        })))
+        yield* Effect.gen(function* () {
+          const session = yield* createSession()
+          const route = (path: string) => pathFor(path, { sessionID: session.id })
+          const headers = { "x-opencode-directory": directory, "content-type": "application/json" }
+          const pause = yield* request(route(SessionPaths.pause), { method: "POST", headers })
+          expect(pause.status).toBe(200)
+          yield* llm.text("completed by the fixture provider")
+          const response = yield* request(
+            route(scenario === "sync header" ? SessionPaths.prompt : SessionPaths.promptAsync),
+            {
+              method: "POST",
+              headers: {
+                ...headers,
+                ...(scenario !== "async body lookalike" && {
+                  "x-vibeterm-inbox-prompt-attempt": scenario === "async wrong header" ? crypto.randomUUID() : attempt,
+                }),
+              },
+              body: JSON.stringify({
+                messageID,
+                agent: "build",
+                model: { providerID: "test", modelID: "test-model" },
+                unpause: true,
+                vibetermInboxPromptAttempt: attempt,
+                vibetermPausePromptOrigin: "machine",
+                parts: [{ type: "text", text: "unpause through the API" }],
+              }),
+            },
+          )
+          expect(response.status).toBe(scenario === "sync header" ? 200 : 204)
+          if (scenario === "sync header") yield* response.json
+          yield* awaitWithTimeout(llm.wait(1), "the admitted prompt did not reach the fixture provider", "15 seconds")
+          const transcript = yield* Session.use.messages({ sessionID: session.id })
+          const notice = transcript.flatMap((message) => message.parts).find(
+            (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+          )
+          expect(notice?.ignored).toBe(true)
+          expect(notice?.metadata?.pause.source).toEqual({
+            kind: "api",
+            client: "prompt",
+            ...(scenario === "async header" && { origin: "machine" }),
+          })
+          expect(JSON.stringify(transcript)).not.toContain(attempt)
+        }).pipe(provideInstanceEffect(directory))
+      }).pipe(Effect.provide(TestLLMServer.layer)),
+    )
+  }
+
   for (const authority of ["transferHome", "lastExecution", "duplicate lastExecution"] as const) {
     it.instance(
       `POST prompt_async refuses ${authority} without writing a user message or part`,

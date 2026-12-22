@@ -496,8 +496,11 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       yield* requireSession(ctx.params.sessionID)
       const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
       const client = yield* SessionError.archiveClient
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const attempt = request.headers["x-vibeterm-inbox-prompt-attempt"]
       yield* promptSvc.prompt({ ...ctx.payload, sessionID: ctx.params.sessionID }, admission).pipe(
         Effect.provideService(SessionArchive.Client, client),
+        Effect.provideService(SessionPrompt.InboxPromptAttempt, attempt ? { admission, value: attempt } : undefined),
         Effect.catchTag("ProtectedMessageHistoryError", (error) => Deferred.fail(admission, error)),
         Effect.onError((cause) => Deferred.failCause(admission, Cause.die(Cause.squash(cause)))),
         Effect.catchCause((cause) =>
