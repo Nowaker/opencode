@@ -136,6 +136,56 @@ test("a receipt owner is identified by machine and process start, never by hostn
   }
 })
 
+for (const state of ["pending", "claimed"] as const) {
+  it.instance(`a crashed owner's ${state} receipt ends in a visible recovery pause with no parent call`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, handoff } = yield* lostBeforeDispatch(fixture, "crashed-owner")
+      const session = yield* sessions.get(child.id)
+      const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+      yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+        entry.messageID === handoff.messageID ? { ...entry, state, waiterOwner: crashed } : entry))
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+
+      expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      const pause = yield* pauses.get(child.id)
+      expect(pause?.source).toEqual({ kind: "api", client: "parked-child-recovery" })
+      expect(pause?.recovery).toBe(state === "pending" ? "never-dispatched" : "outcome-unknown")
+      expect(pause?.error?.resubmissionEvidence?.kind).toBe(state === "pending" ? "never-dispatched" : undefined)
+      expect(yield* prompts.recoverParkedChildren()).toBe(0)
+      const fence = { ...handoff.fence, deadlineMs: Date.now() + 10_000 }
+      if (!pause?.recovery) return yield* Effect.die(new Error("missing recovery pause"))
+      const recovered = { kind: "paused", recovery: pause.recovery, pauseAt: pause.at, resendable: state === "pending" } as const
+      expect(yield* prompts.recoverParkedChild({ sessionID: child.id, fence })).toEqual(recovered)
+      expect(yield* prompts.recoverParkedChild({ sessionID: child.id, fence })).toEqual(recovered)
+      expect(yield* prompts.recoverParkedChild({ sessionID: child.id, fence: { ...fence, machineId: "another-machine" } }))
+        .toEqual({ kind: "refused", code: "wrong-home" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
+it.instance("recovery leaves a receipt whose owner still runs on this machine alone", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "living-owner")
+    const session = yield* sessions.get(child.id)
+    const living = Bun.spawn(["sleep", "30"])
+    yield* Effect.addFinalizer(() => Effect.sync(() => living.kill()))
+    const owner = { owner: "living-owner", pid: living.pid, host: "this-machine", machineId, startedAt: Date.now() }
+    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+      entry.messageID === handoff.messageID ? { ...entry, waiterOwner: owner } : entry))
+    expect(yield* prompts.recoverParkedChildren()).toBe(0)
+    expect(yield* prompts.recoverParkedChild({ sessionID: child.id, fence: { ...handoff.fence, deadlineMs: Date.now() + 10_000 } }))
+      .toEqual({ kind: "refused", code: "owner-alive" })
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+  })),
+)
+
 it.instance("settles a receipt fenced by a replaced execution authority as outcome unknown", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

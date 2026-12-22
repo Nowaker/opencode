@@ -156,6 +156,20 @@ test("exact resubmission is callable only through the in-process owner transport
     expect(refused.status).toBe(200)
     expect(await refused.json()).toEqual({ kind: "refused", code: "wrong-home" })
     expect((await Server.openapi()).paths["/session/{sessionID}/exact-resubmit"]).toBeUndefined()
+
+    const recover = (marked: boolean, payload: object, suffix = "") => {
+      const req = new Request(`http://localhost/session/${id}/exact-recover${suffix}`, { method: "POST", headers, body: JSON.stringify(payload) })
+      return app.fetch(marked ? markExactResubmitOwnerRequest(req) : req)
+    }
+    const recoverBody = { version: 1, fence: body.fence }
+    expect(await (await recover(false, recoverBody)).json()).toEqual(unverified)
+    expect(await (await recover(true, recoverBody, "?workspace=wrk_override")).json()).toEqual(unverified)
+    expect((await recover(true, { ...recoverBody, operationID: "extra" })).status).toBe(400)
+    expect((await recover(true, { ...recoverBody, version: 2 })).status).toBe(400)
+    const elsewhere = await recover(true, { ...recoverBody, fence: { ...body.fence, machineId: "not-the-fixture-owner" } })
+    expect(elsewhere.status).toBe(200)
+    expect(await elsewhere.json()).toEqual({ kind: "refused", code: "wrong-home" })
+    expect((await Server.openapi()).paths["/session/{sessionID}/exact-recover"]).toBeUndefined()
   } finally {
     if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
     else process.env.VIBETERM_MACHINE_ID = previous
@@ -229,6 +243,9 @@ test("exact routes stay local without widening the legacy forwarding classificat
     ["GET", "/session/ses_a/exact-resubmit", true, true],
     ["POST", "/session/ses_a/exact-resubmit", true, true],
     ["POST", "/session/ses_a/exact-resubmit/", false, false],
+    ["POST", "/session/ses_a/exact-recover", true, true],
+    ["GET", "/session/ses_a/exact-recover", false, true],
+    ["POST", "/session/ses_a/exact-recover/", false, false],
     ["POST", "/question/que_a/settle-exact", true, true],
     ["GET", "/session/ses_a/exact-abort/extra", false, true],
     ["POST", "/session/ses_a/exact-abort/", false, false],

@@ -38,6 +38,7 @@ import {
   CommandPayload,
   DiffQuery,
   ExactAbortPayload,
+  ExactRecoverPayload,
   ExactResubmitPayload,
   ForkPayload,
   InitPayload,
@@ -79,6 +80,7 @@ const tryParseJson = (text: string) =>
 
 const decodeExactAbort = Schema.decodeUnknownOption(ExactAbortPayload, { onExcessProperty: "error" })
 const decodeExactResubmit = Schema.decodeUnknownOption(ExactResubmitPayload, { onExcessProperty: "error" })
+const decodeExactRecover = Schema.decodeUnknownOption(ExactRecoverPayload, { onExcessProperty: "error" })
 
 const preservationUnavailable = () =>
   new ServiceUnavailableError({ message: "Session cybersec preservation owner unavailable" })
@@ -454,6 +456,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
       const { version: _version, ...input } = payload.value
       return yield* promptSvc.resubmitParkedChild({ ...input, sessionID: ctx.params.sessionID })
+    })
+
+    const exactRecover = Effect.fn("SessionHttpApi.exactRecover")(function* (ctx: {
+      params: { sessionID: SessionID }
+      request: HttpServerRequest.HttpServerRequest
+    }) {
+      if (!consumeExactResubmitOwnerRequest(ctx.request.source)) return { kind: "refused", code: "unverified" } as const
+      const body = yield* ctx.request.text.pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
+      const payload = decodeExactRecover(yield* tryParseJson(body))
+      if (Option.isNone(payload)) return yield* new HttpApiError.BadRequest({})
+      const route = yield* localExactControl
+      if (route?.sessionID !== ctx.params.sessionID) return { kind: "refused", code: "unverified" } as const
+      return yield* promptSvc.recoverParkedChild({ sessionID: ctx.params.sessionID, fence: payload.value.fence })
     })
 
     const init = Effect.fn("SessionHttpApi.init")(function* (ctx: {
@@ -843,6 +858,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         })),
       ))
       .handleRaw("exactResubmit", exactResubmit)
+      .handleRaw("exactRecover", exactRecover)
       .handle("init", init)
       .handle("share", share)
       .handle("unshare", unshare)

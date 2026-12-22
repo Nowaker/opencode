@@ -108,6 +108,17 @@ const ExactResubmitResult = Schema.Union([
     code: Schema.Literals(["stale", "unsafe", "competing-input", "unsupported-route", "conflict", "wrong-home", "expired", "unverified", "source-changed"]),
   }),
 ])
+export const ExactRecoverPayload = Schema.Struct({ version: Schema.Literal(1), fence: ExactOwnerFence })
+const ExactRecoverResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("paused"),
+    recovery: Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"]),
+    pauseAt: Schema.Finite,
+    resendable: Schema.Boolean,
+  }),
+  Schema.Struct({ kind: Schema.Literals(["idle", "running"]) }),
+  Schema.Struct({ kind: Schema.Literal("refused"), code: Schema.Literals(["owner-alive", "wrong-home", "expired", "unverified"]) }),
+])
 const ExactAbortResult = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("accepted") }),
   Schema.Struct({
@@ -187,6 +198,7 @@ export const SessionPaths = {
   abort: `${root}/:sessionID/abort`,
   exactAbort: `${root}/:sessionID/exact-abort`,
   exactResubmit: `${root}/:sessionID/exact-resubmit`,
+  exactRecover: `${root}/:sessionID/exact-recover`,
   share: `${root}/:sessionID/share`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
@@ -490,6 +502,13 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: ExactResubmitPayload,
           success: ExactResubmitResult,
+          error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+        }),
+        HttpApiEndpoint.post("exactRecover", SessionPaths.exactRecover, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          payload: ExactRecoverPayload,
+          success: ExactRecoverResult,
           error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
         }),
         HttpApiEndpoint.post("init", SessionPaths.init, {

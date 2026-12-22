@@ -87,6 +87,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { Runner } from "@/effect/runner"
 import { ParkedChildResubmission, type ParkedChildResubmissionInput, type ParkedChildResubmissionResult } from "./parked-child-resubmission"
 import { ParkedChildRecovery } from "./parked-child-recovery"
+import { writeExactOwner } from "./exact-owner-fence"
 import { resolveResubmittedText } from "./resubmitted-text"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
@@ -508,6 +509,13 @@ export interface Interface {
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, MessageHistoryState.Error>
   readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
   readonly resubmitParkedChild: (input: ParkedChildResubmissionInput) => Effect.Effect<ParkedChildResubmissionResult>
+  /** Re-parks one child whose resubmission lost its engine; sends nothing. */
+  readonly recoverParkedChild: (input: {
+    readonly sessionID: SessionID
+    readonly fence: ParkedChildResubmissionInput["fence"]
+  }) => Effect.Effect<ParkedChildRecovery.Recovered>
+  /** Re-parks the children with open receipts whose engine is gone; returns how many it re-parked. */
+  readonly recoverParkedChildren: () => Effect.Effect<number>
   readonly discard: (
     input: DiscardInput,
   ) => Effect.Effect<DiscardResult, Session.BusyError | SessionPause.ChangedError | MessageHistoryState.Error>
@@ -1896,6 +1904,26 @@ const layer = Layer.effect(
         )
       },
     )
+
+    const recoverParkedChild: Interface["recoverParkedChild"] = Effect.fn("SessionPrompt.recoverParkedChild")(function* (input) {
+      const owned = yield* writeExactOwner(db, input.sessionID, input.fence, () => Effect.void).pipe(Effect.orDie)
+      if (owned.kind !== "claimed") return { kind: "refused", code: owned.kind } as const
+      const outcome = yield* reconcileChild(input.sessionID, input.fence)
+      if (outcome === "busy") return { kind: "running" } as const
+      if (outcome === "owner-alive" || outcome === "wrong-home" || outcome === "expired") return { kind: "refused", code: outcome } as const
+      return ParkedChildRecovery.recovered(yield* pauses.get(input.sessionID))
+    })
+
+    const recoverParkedChildren: Interface["recoverParkedChildren"] = Effect.fn("SessionPrompt.recoverParkedChildren")(function* () {
+      let reparked = 0
+      for (const sessionID of yield* ParkedChildRecovery.openReceiptSessions(db, 32).pipe(Effect.orDie)) {
+        const outcome = yield* reconcileChild(sessionID).pipe(Effect.catchCause((cause) =>
+          Effect.logWarning("parked child not recovered", { "session.id": sessionID, cause: Cause.pretty(cause) }).pipe(Effect.as("none")),
+        ))
+        if (outcome === "reconciled") reparked++
+      }
+      return reparked
+    })
 
     const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
       // An input an unpause released is about to be adopted by the next loop here, not orphaned.
@@ -4518,6 +4546,12 @@ const layer = Layer.effect(
       return result
     })
 
+    // A crashed engine left its children's open receipts with no pause, waiter or parent call to settle them.
+    yield* recoverParkedChildren().pipe(
+      Effect.catchCause((cause) => Effect.logWarning("parked child recovery scan failed", { cause: Cause.pretty(cause) })),
+      (work) => OwnerQuiescence.fork(work, scope, false, true),
+    )
+
     return Service.of({
       cancel,
       prompt,
@@ -4532,6 +4566,8 @@ const layer = Layer.effect(
       pause: (input) => withWritableHistory(input.sessionID, pause(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
       resubmitParkedChild,
+      recoverParkedChild,
+      recoverParkedChildren,
       discard: (input) => withWritableHistory(input.sessionID, discard(input)),
     })
   }),

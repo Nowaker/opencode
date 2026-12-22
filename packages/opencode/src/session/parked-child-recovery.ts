@@ -1,4 +1,6 @@
 import { Database } from "@opencode-ai/core/database/database"
+import { SessionTable } from "@opencode-ai/core/session/sql"
+import { and, desc, isNotNull, isNull, sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -112,29 +114,30 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly current: () => boolean
   readonly changedSource?: ParkedChildResubmission.Receipt
 }, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
-  if (!input.current()) return
+  type Outcome = "reconciled" | "none" | "busy" | "owner-alive" | "wrong-home" | "expired"
+  if (!input.current()) return "busy" as Outcome
   const database = yield* Database.Service
   const { db } = database
   const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
-  if (!before) return
+  if (!before) return "none" as Outcome
   const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
-  if (!candidate) return
+  if (!candidate) return "none" as Outcome
   const fence = input.fence ?? (yield* currentFence(db, input.sessionID, Date.now() + 10_000).pipe(Effect.orDie))
-  if (!fence) return
+  if (!fence) return "wrong-home" as Outcome
   // The receipt's own fence no longer holds after a takeover: the old home may have claimed and sent it unseen here.
   const moved = (receipt: ParkedChildResubmission.Receipt) => !sameAuthority(receipt.fence, fence)
   const eligible = (receipt: ParkedChildResubmission.Receipt) => input.changedSource
     ? receipt.state === "pending" && receipt.waiterID === input.changedSource.waiterID && receipt.fingerprint === input.changedSource.fingerprint
     : moved(receipt) || ownerGone(receipt.waiterOwner)
-  if (!eligible(candidate)) return
-  yield* writeExactOwner(db, input.sessionID, fence, (deadline) => Effect.gen(function* () {
+  if (!eligible(candidate)) return "owner-alive" as Outcome
+  const result = yield* writeExactOwner(db, input.sessionID, fence, (deadline) => Effect.gen(function* () {
     const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
     const journal = ParkedChildResubmission.receipts(session)
     const open = journal?.filter(({ state }) => state !== "settled")
     const receipt = open?.length === 1 ? open[0] : undefined
     if (!journal || !receipt || receipt.fingerprint !== candidate.fingerprint || !eligible(receipt) ||
         !session.parentID || session.revert || (yield* deps.pauses.get(input.sessionID)) ||
-        Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return
+        Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return "none" as Outcome
     const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
     const user = history.find(({ info }) => info.id === receipt.messageID)?.info
     const attempts = history.filter(({ info }) => info.role === "assistant" && info.parentID === receipt.messageID)
@@ -142,7 +145,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
       !info.finish && parts.every(({ type }) => type === "step-start" || type === "step-finish"))
     const source = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: receipt.sourceID }).pipe(Effect.option)
     const digest = Option.isSome(source) ? ParkedChildResubmission.sourceDigest(source.value) : undefined
-    if (!input.current() || !deadline()) return
+    if (!input.current()) return "busy" as Outcome
+    if (!deadline()) return "expired" as Outcome
     const recovery = input.changedSource ? "source-changed" :
       receipt.state === "pending" && !moved(receipt) ? "never-dispatched" : "outcome-unknown"
     const refusedAssistantID = receipt.refusedAssistantID
@@ -170,7 +174,32 @@ export const reconcile = Effect.fnUntraced(function* (input: {
           refusedAssistantID, sourceDigest: digest },
       } }),
     })
+    return "reconciled" as Outcome
   }).pipe(Effect.provideService(Database.Service, database)))
+  return result.kind === "claimed" ? result.value : result.kind
+})
+
+export type Recovered =
+  | { readonly kind: "paused"; readonly recovery: NonNullable<SessionPause.Info["recovery"]>; readonly pauseAt: number; readonly resendable: boolean }
+  | { readonly kind: "idle" }
+  | { readonly kind: "running" }
+  | { readonly kind: "refused"; readonly code: "owner-alive" | "wrong-home" | "expired" | "unverified" }
+
+export function recovered(pause: SessionPause.Info | undefined): Recovered {
+  if (!isRecovery(pause) || !pause?.recovery) return { kind: "idle" }
+  return { kind: "paused", recovery: pause.recovery, pauseAt: pause.at, resendable: pause.error?.resubmissionEvidence !== undefined }
+}
+
+export const openReceiptSessions = Effect.fnUntraced(function* (db: Database.Interface["db"], limit: number) {
+  const rows = yield* db.select({ id: SessionTable.id }).from(SessionTable).where(and(
+    isNotNull(SessionTable.parent_id),
+    isNull(SessionTable.workspace_id),
+    isNull(SessionTable.time_archived),
+    sql`json_valid(${SessionTable.metadata}) AND EXISTS (
+      SELECT 1 FROM json_each(${SessionTable.metadata}, '$.parkedChildResubmissions.receipts') AS receipt
+      WHERE json_extract(receipt.value, '$.state') <> 'settled')`,
+  )).orderBy(desc(SessionTable.time_updated)).limit(limit).all()
+  return rows.map(({ id }) => id)
 })
 
 export * as ParkedChildRecovery from "./parked-child-recovery"
