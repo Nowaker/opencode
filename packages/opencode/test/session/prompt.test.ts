@@ -2604,6 +2604,263 @@ for (const phase of ["pending", "streaming"] as const) {
   )
 }
 
+/*
+ * A turn at rest since the user canceled its automatic compaction while it summarized: two model requests so far. With
+ * `usage` over the limit the compaction is the engine's own and the next step needs another; without, it is made by
+ * hand and the conversation stays small.
+ */
+const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input: {
+  queued_prompts?: ConfigV1.Info["queued_prompts"]
+  usage?: number
+}) {
+  const { llm } = yield* useServerConfig((url) => takeoverConfig(url, input.queued_prompts ?? "next_step"))
+  const sessions = yield* Session.Service
+  const prompt = yield* SessionPrompt.Service
+  const compaction = yield* SessionCompaction.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  const ask = (text: string, override: Partial<SessionPrompt.PromptInput> = {}) =>
+    prompt.prompt({ sessionID, agent: "build", model: ref, parts: [{ type: "text", text }], ...override })
+  const wake = (text: string) => ask(`${text} <!-- OMO_INTERNAL_INITIATOR -->`)
+  // Cancels the compaction that follows the step `turn` is in.
+  const cancelCompaction = Effect.fnUntraced(function* (turn: Fiber.Fiber<unknown, unknown>, gate: Deferred.Deferred<void>) {
+    const calls = yield* llm.calls
+    yield* llm.push(reply().hang())
+    if (!input.usage) yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* llm.wait(calls + 1)
+    yield* prompt.cancel(sessionID, { requester: "tui" })
+    yield* Fiber.await(turn)
+  })
+  const step = (gate: Deferred.Deferred<void>) =>
+    reply().tool("first", { value: "first" }).usage({ input: input.usage ?? 100, output: 10 }).wait(deferredAsPromise(gate))
+  const gate = yield* Deferred.make<void>()
+  yield* llm.push(step(gate))
+  const turn = yield* ask("canceled work", { promptOrigin: takeoverOrigin }).pipe(Effect.forkChild)
+  yield* llm.wait(1)
+  yield* cancelCompaction(turn, gate)
+  expect(yield* llm.calls).toBe(2)
+  const requests = llm.hits.pipe(Effect.map((hits) => hits.slice(2).map((hit) => JSON.stringify(hit.body))))
+  const continuations = sessions.messages({ sessionID }).pipe(Effect.map((msgs) =>
+    msgs.flatMap((msg) => msg.parts.filter((part) => part.type === "text" && part.metadata?.compaction_continue))))
+  return { llm, sessions, prompt, compaction, sessionID, ask, wake, step, cancelCompaction, requests, continuations }
+})
+
+const goOn = "Continue if you have next steps"
+const otherProfile = { agent: "plan", model: takeover, variant: "high" }
+
+for (const [queued_prompts, name, override] of [
+  ["next_step", "another", otherProfile],
+  ["next_step", "the same", {}],
+  ["turn_end", "the same", {}],
+] as const) {
+  it.instance(
+    `with ${queued_prompts}, a prompt on ${name} profile sent during a machine turn's tools continues the canceled work`,
+    () =>
+      Effect.gen(function* () {
+        const { llm, sessionID, ask, wake, step, requests, continuations } = yield* canceledCompaction({ queued_prompts })
+        const gate = yield* Deferred.make<void>()
+        yield* llm.push(step(gate))
+        yield* llm.text("one answer")
+        yield* llm.text("another answer")
+        const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+        yield* llm.wait(3)
+        const messageID = MessageID.ascending()
+        const person = yield* ask("the person's prompt", { ...override, messageID }).pipe(Effect.forkChild)
+        yield* stored(sessionID, messageID)
+        yield* Deferred.succeed(gate, undefined)
+        yield* Fiber.join(machine)
+        yield* Fiber.join(person)
+
+        const sent = yield* requests
+        expect(sent[0]).toContain("machine wake")
+        const answered = sent.filter((body) => body.includes("the person's prompt"))
+        expect(answered).toHaveLength(1)
+        expect(occurrences(answered[0]!, goOn)).toBe(1)
+        expect(answered[0]!.indexOf(goOn)).toBeLessThan(answered[0]!.indexOf("the person's prompt"))
+        expect(yield* continuations).toHaveLength(1)
+      }),
+    30_000,
+  )
+}
+
+it.instance("a delivery for another model after a canceled compaction is answered on it, not held behind the canceled turn", () =>
+  Effect.gen(function* () {
+    const { llm, ask, requests } = yield* canceledCompaction({})
+    const text = "delivered prompt"
+    yield* llm.text("delivery answered")
+    yield* llm.text("unexpected extra response")
+
+    yield* ask(text, {
+      ...otherProfile, parts: [{ type: "text", text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+    })
+
+    expect(yield* requests).toHaveLength(1)
+    expect((yield* llm.hits).at(-1)?.body.model).toBe(takeover.modelID)
+    expect((yield* requests)[0]).toContain(text)
+    expect((yield* requests)[0]).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a command runs while canceled work is owed, and the work still waits for the next prompt", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, prompt, compaction, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
+    const command = yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, time: { created: Date.now() },
+    })
+    yield* addSubtask(sessionID, command.id)
+    yield* llm.text("subagent answer")
+    yield* llm.text("answer about the subagent")
+    yield* prompt.loop({ sessionID })
+    expect((yield* requests)[0]).toContain("look into the cache key path")
+
+    const before = yield* llm.calls
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* llm.text("summary of everything")
+    yield* prompt.loop({ sessionID })
+    expect(yield* llm.calls).toBe(before + 1)
+
+    yield* llm.text("the answer")
+    yield* ask("the person's prompt")
+    const sent = (yield* requests).at(-1)!
+    expect(sent).toContain("summary of everything")
+    expect(occurrences(sent, goOn)).toBe(1)
+    expect(sent.indexOf(goOn)).toBeLessThan(sent.indexOf("the person's prompt"))
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("two compactions canceled in a row are settled by one continuation", () =>
+  Effect.gen(function* () {
+    const { llm, ask, wake, step, cancelCompaction, requests, continuations } = yield* canceledCompaction({})
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(step(gate))
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* cancelCompaction(machine, gate)
+    yield* llm.text("first answer")
+    yield* llm.text("second answer")
+
+    yield* ask("the person's prompt")
+    yield* ask("the prompt after it")
+
+    expect(yield* llm.calls).toBe(6)
+    for (const body of (yield* requests).slice(2)) expect(occurrences(body, goOn)).toBe(1)
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("canceling again before the recovered continuation's first step keeps one continuation", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
+    const events = yield* EventV2Bridge.Service
+    const written = yield* Deferred.make<void>()
+    const publication = yield* Deferred.make<void>()
+    const off = yield* events.listen((event) => {
+      if (event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
+      const { part } = event.data as typeof SessionV1.Event.PartUpdated.data.Type
+      if (part.type !== "text" || part.metadata?.compaction_recovered === undefined) return Effect.void
+      return Deferred.succeed(written, undefined).pipe(Effect.andThen(Deferred.await(publication)))
+    })
+    yield* Effect.addFinalizer(() => off)
+    const turn = yield* ask("the person's prompt").pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(written), "the continuation was not written", "20 seconds")
+    const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
+    yield* Deferred.succeed(publication, undefined)
+    yield* Fiber.join(cancel)
+    yield* Fiber.await(turn)
+    expect(yield* llm.calls).toBe(2)
+    yield* llm.text("the answer")
+    yield* llm.text("unexpected extra response")
+
+    yield* ask("the prompt after it")
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(1)
+    expect(occurrences(sent[0]!, goOn)).toBe(1)
+    expect(sent[0]).toContain("the person's prompt")
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("a machine turn that needs the canceled compaction gets it and its own answer, not the canceled work", () =>
+  Effect.gen(function* () {
+    const { llm, ask, wake, requests, continuations } = yield* canceledCompaction({ usage: 95_000 })
+    yield* llm.text("summary of everything")
+    yield* llm.text("wake answered")
+    yield* llm.text("the answer")
+    yield* llm.text("unexpected extra response")
+
+    yield* wake("machine wake")
+
+    const woken = yield* requests
+    expect(woken).toHaveLength(2)
+    expect(woken[0]).not.toContain("machine wake")
+    expect(woken[1]).toContain("summary of everything")
+    expect(woken[1]).toContain("machine wake")
+    expect(woken[1]).not.toContain(goOn)
+
+    yield* ask("the person's prompt")
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(3)
+    expect(occurrences(sent[2]!, goOn)).toBe(1)
+    expect(sent[2]!.indexOf(goOn)).toBeLessThan(sent[2]!.indexOf("the person's prompt"))
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("a machine turn compacted between its tools goes on with its own request, not the canceled work", () =>
+  Effect.gen(function* () {
+    const { llm, compaction, sessionID, wake, step, requests, continuations } = yield* canceledCompaction({})
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(step(gate))
+    yield* llm.text("summary of everything")
+    yield* llm.text("wake answered")
+    yield* llm.text("unexpected extra response")
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(machine)
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toContain("machine wake")
+    expect(sent[2]).not.toContain(goOn)
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("a prompt queued behind a refused machine step still gets its answer and the canceled work", () =>
+  Effect.gen(function* () {
+    const { llm, sessionID, ask, wake, requests } = yield* canceledCompaction({})
+    const gate = yield* Deferred.make<void>()
+    const refused = { error: { message: JSON.stringify({ type: "error", error: { code: "context_length_exceeded" } }) } }
+    yield* llm.push(raw({ wait: deferredAsPromise(gate), tail: [refused] }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the answer")
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    const messageID = MessageID.ascending()
+    const person = yield* ask("the person's prompt", { ...otherProfile, messageID }).pipe(Effect.forkChild)
+    yield* stored(sessionID, messageID)
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(machine)
+    yield* Fiber.join(person)
+
+    const sent = (yield* requests).at(-1)!
+    expect(sent).toContain("the person's prompt")
+    expect(occurrences(sent, goOn)).toBe(1)
+  }),
+  30_000,
+)
+
 it.instance("a machine-only queue does not change an ordinary compaction continuation's route", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "turn_end"))
@@ -2701,7 +2958,7 @@ it.instance("canceling at summary publication keeps one continuation for the nex
     yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
     yield* llm.text("completed summary")
     const turn = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
-    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary")
+    yield* awaitWithTimeout(Deferred.await(ready), "compaction did not publish its summary", "20 seconds")
     const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
     yield* Fiber.join(cancel)
     yield* Deferred.succeed(publication, undefined)

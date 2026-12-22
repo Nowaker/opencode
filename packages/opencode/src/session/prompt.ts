@@ -30,6 +30,7 @@ import {
   canceledPart,
   continuationPart,
   isExplicitInput,
+  isQueuedInput,
   owedContinuation,
   recoveredHistory,
   settleContinuation,
@@ -242,8 +243,15 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
 }
 
 // Raw row order can differ from model order after compaction. Select each cohort by its stored chronology,
-// then move its waiting inputs behind the turn they were held by without changing their stored IDs.
-function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID, chosen?: Profile) {
+// then move its waiting inputs behind the turn they were held by without changing their stored IDs. A turn a person
+// `canceled` holds nothing back, though its newest step ended on tool calls.
+function projectTurnHistory(
+  msgs: SessionV1.WithParts[],
+  turnEnd: boolean,
+  exact?: MessageID,
+  chosen?: Profile,
+  canceled = false,
+) {
   const last = MessageV2.latest(msgs).assistant
   const continuation = pendingContinuation(msgs, last)
   const target = exact && msgs.find((msg) => msg.info.id === exact)?.info
@@ -252,8 +260,8 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   const parentMsg = last && msgs.find((msg) => msg.info.id === last.parentID)
   const parent = parentMsg?.info
   const step = last && msgs.find((msg) => msg.info.id === last.id)
-  const active = !pinned && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
-  if (!pinned && turnEnd && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
+  const active = !pinned && !canceled && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
+  if (!pinned && turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
     return answerAfterTurn(holdForTurnEnd(msgs))
   }
   const oldestAfter = (
@@ -2931,19 +2939,21 @@ const layer = Layer.effect(
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined
           const history = owed ? withoutOwed(filtered, owed) : filtered
+          let meanwhile: SessionV1.WithParts[] | undefined
+          let canceledTurn = false
           if (owed?.resume) {
-            const step = history.find((msg) => msg.info.id === owed.after.id)
+            const step = owed.step && history.find((msg) => msg.info.id === owed.step?.id)
+            const canceled = owed.debts.at(-1)
             // Machine input the session answered meanwhile has a turn of its own. A person's prompt that turn cannot
             // read waits for its end, and so does the continuation.
-            const running = step?.info.role === "assistant" && !step.info.error &&
-              compareMessageTime(step.info, owed.marker) > 0 && hasOutstandingTurn(step) ? profileOf(step.info) : undefined
+            const running = step?.info.role === "assistant" && !step.info.error && canceled &&
+              compareMessageTime(step.info, canceled.info) > 0 && hasOutstandingTurn(step) ? step.info : undefined
             const settled = yield* settleContinuation({
-              sessionID, parent: owed.marker, source: owed.owner ?? owed.marker,
-              origin: owed.owner && MessageV2.storedPromptOrigin(owed.owner),
+              sessionID, source: owed.owner, origin: MessageV2.storedPromptOrigin(owed.owner),
               claim: claimQueued(run), onContinuation: (part) => { run.continuation = part },
               boundary: {
-                kind: "canceled", after: owed.after,
-                ready: (prompt) => !running || (!holding && sameProfile(prompt, running)),
+                kind: "canceled", owed,
+                ready: (prompt) => !running || (!holding && sameProfile(prompt, profileOf(running))),
               },
             }).pipe(
               Effect.provideService(Database.Service, database),
@@ -2954,14 +2964,21 @@ const layer = Layer.effect(
               Effect.provideService(Provider.Service, provider),
             )
             if (settled) continue
-            // Nobody asked for the interrupted step to go on.
-            const unread = history.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
+            const unread = history.filter((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
               compareMessageTime(msg.info, owed.after) > 0)
-            if (!running && !unread) break
-            if (!owed.stored)
-              yield* sessions.updatePart(canceledPart({ sessionID, messageID: owed.marker.id, resume: true }))
+            // Nobody asked for the interrupted step to go on. A command asked for since runs all the same.
+            if (!running && !unread.length && !MessageV2.latest(history).tasks.length) break
+            for (const debt of owed.debts)
+              if (!debt.stored) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: true }))
+            // A compaction this turn needs summarizes the canceled work. What the turn answers is not part of that: it
+            // goes behind the summary and is answered there, while the canceled work goes on waiting.
+            const answering = running && history.find((msg) => msg.info.id === running.parentID)
+            canceledTurn = !running
+            meanwhile = [...(answering ? [answering] : []), ...unread]
           }
-          const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
+          const msgs = projectTurnHistory(
+            history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen, canceledTurn,
+          )
           if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
@@ -3223,6 +3240,7 @@ const layer = Layer.effect(
             if (request) for (const msg of history) {
               if (isExplicitInput(msg) && compareMessageTime(msg.info, request) > 0) profileDeferred.add(msg.info.id)
             }
+            for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             const result = yield* compaction.process({
               messages: holding || visible ? history : msgs,
               settled: unwithdrawn.filter((msg) => !filtered.includes(msg)),
@@ -3232,7 +3250,8 @@ const layer = Layer.effect(
               part: task,
               sessionID,
               deferQueued: inflight,
-              resume,
+              resume: resume || meanwhile !== undefined,
+              owes: meanwhile && owed?.owner,
               route: chosen,
             })
             yield* compactionDebug({
