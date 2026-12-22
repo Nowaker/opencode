@@ -9,8 +9,10 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
-import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
+import { Busy } from "@/busy"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import os from "os"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
@@ -2757,5 +2759,142 @@ fileBacked.instance("unpause rereads a history that changed while it waited for 
       model: other,
     })
   }),
+  120_000,
+)
+
+/*
+ * A turn whose answer arrives while another process holds SQLite's writer. Time runs on a shifted clock: every retry of
+ * a refused BEGIN moves it on by a second, so minutes of waiting pass in as many real milliseconds.
+ */
+const turnWithoutWriter = Effect.gen(function* () {
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  const { db } = yield* Database.Service
+  const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
+    (entry) => entry.name === "main",
+  )?.file
+  if (!filename) throw new Error("expected a file-backed database")
+  const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
+  const writer = yield* Effect.acquireRelease(
+    Effect.sync(() => new SqliteDatabase(filename, { create: false })),
+    (writer) => Effect.sync(() => writer.close()),
+  )
+  const clock = yield* Clock.Clock
+  let shift = 0
+  const now = () => clock.currentTimeMillisUnsafe() + shift
+  const shifted = {
+    currentTimeMillis: Effect.sync(now),
+    currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+    currentTimeMillisUnsafe: now,
+    currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+    sleep: (duration: Duration.Duration) =>
+      Effect.suspend(() => {
+        const ms = Duration.toMillis(duration)
+        if (!writer.inTransaction || (ms > 8 && ms < 1000)) return clock.sleep(duration)
+        shift += Math.max(ms, 1000)
+        return clock.sleep(Duration.millis(1))
+      }),
+  }
+  const gate = yield* Deferred.make<void>()
+  yield* ctx.llm.hold("answered once", Effect.runPromise(Deferred.await(gate)))
+  const turn = yield* ctx.prompt
+    .prompt(text(sessionID, "do the work"))
+    .pipe(Effect.provideService(Clock.Clock, shifted), Effect.forkScoped)
+  yield* awaitWithTimeout(ctx.llm.wait(1), "the turn never reached the model", "60 seconds")
+  const waiting = yield* Deferred.make<void>()
+  const stop = DatabaseTransaction.observeWait(() => {
+    Effect.runSync(Deferred.succeed(waiting, undefined))
+    return () => {}
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(stop))
+  writer.run("BEGIN IMMEDIATE")
+  yield* Deferred.succeed(gate, undefined)
+  yield* awaitWithTimeout(Deferred.await(waiting), "the turn never waited for the writer", "30 seconds")
+  const began = now()
+  const waitedFor = (ms: number) =>
+    pollWithTimeout(Effect.sync(() => (now() - began >= ms ? true : undefined)), "time never moved on", "60 seconds")
+  return { ...ctx, sessionID, writer, turn, shifted, now, waitedFor }
+})
+
+const answers = (ctx: { sessions: Session.Interface }, sessionID: SessionID) =>
+  ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) => messages.filter((msg) => msg.info.role === "assistant")))
+
+fileBacked.instance(
+  "a turn that waits minutes for SQLite's writer shows it and then finishes once",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(300_000)
+      expect(Busy.stage(ctx.sessionID)?.path.at(-1)?.name).toBe("sqlite.wait")
+      expect(ctx.turn.pollUnsafe()).toBeUndefined()
+
+      ctx.writer.run("ROLLBACK")
+      const answer = yield* awaitWithTimeout(Fiber.join(ctx.turn), "the turn never finished", "30 seconds")
+
+      expect(answer.info.role === "assistant" && answer.info.error).toBeUndefined()
+      const stored = yield* answers(ctx, ctx.sessionID)
+      expect(stored).toHaveLength(1)
+      expect(stored[0].parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["answered once"])
+      expect(stored[0].parts.filter((part) => part.type === "step-finish")).toHaveLength(1)
+      expect(yield* ctx.llm.calls).toBe(1)
+      yield* idle(ctx.sessionID)
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "Stop ends a turn that waits for SQLite's writer within a minute, though the writer never comes free",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(120_000)
+      const stopped = ctx.now()
+      yield* awaitWithTimeout(ctx.prompt.cancel(ctx.sessionID), "Stop waited for the writer", "30 seconds")
+      yield* idle(ctx.sessionID)
+      expect(ctx.writer.inTransaction).toBe(true)
+      expect(ctx.now() - stopped).toBeLessThan(75_000)
+      ctx.writer.run("ROLLBACK")
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "a pause asked for while a turn waits for SQLite's writer stops it at its step boundary",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(30_000)
+      const pause = yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } }).pipe(Effect.forkScoped)
+      ctx.writer.run("ROLLBACK")
+      expect(yield* awaitWithTimeout(Fiber.join(pause), "the pause never landed", "30 seconds")).toMatchObject({ changed: true })
+      yield* awaitWithTimeout(Fiber.join(ctx.turn), "the turn never ended", "30 seconds")
+      expect((yield* ctx.pauses.get(ctx.sessionID))?.state).toBe("paused")
+      expect(yield* ctx.llm.calls).toBe(1)
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "a turn that never gets SQLite's writer ends with an error after ten minutes",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      const errors: string[] = []
+      const listener = (event: GlobalEvent) => {
+        if (event.payload?.type === "session.error") errors.push(JSON.stringify(event.payload.properties))
+      }
+      GlobalBus.on("event", listener)
+      yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", listener)))
+      const began = ctx.now()
+      yield* ctx.waitedFor(590_000)
+      expect(ctx.turn.pollUnsafe()).toBeUndefined()
+      yield* awaitWithTimeout(Fiber.await(ctx.turn), "the turn never gave up", "60 seconds")
+      yield* idle(ctx.sessionID)
+      // Ten minutes for the write that gave up, one for the writes that close the turn, and the completion retries.
+      expect(ctx.now() - began).toBeLessThan(16 * 60_000)
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toContain("database is locked")
+      ctx.writer.run("ROLLBACK")
+    }),
   120_000,
 )

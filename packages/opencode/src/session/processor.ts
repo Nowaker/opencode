@@ -32,6 +32,7 @@ import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { textStop } from "./text-stop"
@@ -1586,7 +1587,12 @@ const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
 )
 
 function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
-  const attempt = write.pipe(
+  const attempt = DatabaseTransaction.Deadline.use((deadline) =>
+    write.pipe(
+      // One minute an attempt, as COMPLETION_RETRY assumes, and less once the run was stopped.
+      Effect.provideService(DatabaseTransaction.Deadline, (started, now) => Math.min(started + 60_000, deadline(started, now))),
+    ),
+  ).pipe(
     Effect.catchDefect((defect) => {
       const sqlite = TransactionDiagnostic.get(defect)
       return sqlite?.phase === "acquire" && sqlite.retryAcquisition ? Effect.fail(defect) : Effect.die(defect)

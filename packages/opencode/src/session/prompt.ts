@@ -2853,6 +2853,18 @@ const layer = Layer.effect(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
       yield* Deferred.succeed(admission, undefined)
+      // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run.
+      return yield* runAdmitted(input, message, held, cleared).pipe(
+        Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.patient),
+      )
+    })
+
+    const runAdmitted = Effect.fnUntraced(function* (
+      input: PromptInput,
+      message: SessionV1.WithParts,
+      held: boolean,
+      cleared: SessionPause.Info | undefined,
+    ) {
       if (cleared) {
         const orphans = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
         yield* resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])

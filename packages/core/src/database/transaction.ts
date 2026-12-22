@@ -1,7 +1,7 @@
 export * as DatabaseTransaction from "./transaction"
 
 import { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
-import { Cause, Clock, Context, Effect, Exit, Option } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Option, Random } from "effect"
 import { isSqlError, type SqlError } from "effect/unstable/sql/SqlError"
 import type { Database } from "./database"
 import { SqliteFailure } from "./sqlite-error"
@@ -17,6 +17,39 @@ const PostCommit = Context.Reference<Array<Effect.Effect<void>> | undefined>("op
 const RetriesBusyBegin = Context.Reference<boolean>("opencode/DatabaseTransaction.RetriesBusyBegin", {
   defaultValue: () => false,
 })
+
+const DEFAULT_WAIT_MS = 60_000
+const PATIENT_WAIT_MS = 10 * 60_000
+
+/*
+ * When a transaction stops waiting for SQLite's writer, from when it started to wait and the time now. It is asked
+ * again before every retry, so a caller can cut a wait short. A refused BEGIN has written nothing: waiting longer never
+ * loses or repeats work, it only keeps the caller, so requests keep the short default and a running turn does not.
+ */
+export type Deadline = (started: number, now: number) => number
+export const Deadline = Context.Reference<Deadline>("opencode/DatabaseTransaction.Deadline", {
+  defaultValue: () => (started) => started + DEFAULT_WAIT_MS,
+})
+export const patient: Deadline = (started) => started + PATIENT_WAIT_MS
+
+/*
+ * How long a refused BEGIN sleeps before the next one: a random few milliseconds. A connection that writes back to back
+ * holds the writer over 95% of the time and leaves it free for a millisecond or two (mini, 2026-12-22: a starting
+ * engine's plugin, in holds of 0.5-0.9 s). Waiters polling every 100 ms missed those gaps for 60 s and their turns
+ * died. The jitter keeps many waiters from polling in step.
+ */
+const RETRY_MIN_MS = 2
+const RETRY_MAX_MS = 8
+
+const waitObservers = new Set<(context: Context.Context<never>) => () => void>()
+
+/** `observer` runs when a transaction starts to wait for the writer, and what it returns when that wait is over. */
+export function observeWait(observer: (context: Context.Context<never>) => () => void) {
+  waitObservers.add(observer)
+  return () => {
+    waitObservers.delete(observer)
+  }
+}
 
 /** Runs a driver's `statement` so that a retried transaction's BEGIN never waits on busy_timeout. */
 export function withoutBusyWait<T>(
@@ -77,6 +110,14 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
       Effect.gen(function* () {
         const nested = Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))
         const started = yield* Clock.currentTimeMillis
+        const context = yield* Effect.context<never>()
+        const deadline = Context.get(context, Deadline)
+        let waiting: Array<() => void> | undefined
+        let reported = false
+        const acquired = () => {
+          for (const done of waiting ?? []) done()
+          waiting = []
+        }
         let attempts = 0
         let phase: TransactionDiagnostic.Details["phase"] = "acquire"
         let bodyOutcome: TransactionDiagnostic.Details["bodyOutcome"]
@@ -97,62 +138,80 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
             }
           })
         }
-        // A BEGIN that fails at once is retried about as often as SQLite's own busy handler polls (up to every 100 ms).
-        function acquire(last?: SqlError, delay = 10): Effect.Effect<A, E | SqlError, R> {
-          return Effect.gen(function* () {
-            yield* restore(Effect.void)
-            if (last && (yield* Clock.currentTimeMillis) - started >= 60_000) return yield* Effect.fail(last)
-            let entered = false
-            attempts++
-            return yield* db
-              .transaction(
-                () =>
-                  Effect.gen(function* () {
-                    // Mark entry before constructing user work: neither thrown construction nor commit can be retried.
-                    yield* Effect.sync(() => {
-                      entered = true
-                    })
-                    return yield* Effect.suspend(body).pipe(
-                      Effect.onExit((exit) =>
-                        Effect.sync(() => {
-                          bodyOutcome = Exit.isSuccess(exit) ? "success" : "failure"
-                          if (Exit.isFailure(exit)) {
-                            for (const error of errors(exit.cause)) bodyErrors.add(error)
-                          }
-                          phase = "finalize"
-                        }),
-                      ),
-                    )
-                  }),
-                { behavior: "immediate" },
-              )
-              .pipe(
-                (transaction) =>
-                  preventYield
-                    ? Effect.provideService(transaction, EffectDrizzleSqlite.PreventTransactionYield, true)
-                    : transaction,
-                Effect.provideService(RetriesBusyBegin, !nested),
-                Effect.catch((error) => {
-                  if (entered || nested || !isSqlError(error) || !SqliteFailure.parse(error)?.retryAcquisition)
-                    return Effect.fail(error)
-                  return Effect.gen(function* () {
-                    const remaining = 60_000 - ((yield* Clock.currentTimeMillis) - started)
-                    if (remaining <= 0) return yield* Effect.fail(error)
-                    yield* restore(Effect.sleep(Math.min(delay, remaining)))
-                    return yield* acquire(error, Math.min(delay * 2, 100))
+        // One BEGIN: the transaction's result, or the refusal of a BEGIN that found the writer taken.
+        function attempt() {
+          let entered = false
+          attempts++
+          return db
+            .transaction(
+              () =>
+                Effect.gen(function* () {
+                  // Mark entry before constructing user work: neither thrown construction nor commit can be retried.
+                  yield* Effect.sync(() => {
+                    entered = true
+                    acquired()
                   })
+                  return yield* Effect.suspend(body).pipe(
+                    Effect.onExit((exit) =>
+                      Effect.sync(() => {
+                        bodyOutcome = Exit.isSuccess(exit) ? "success" : "failure"
+                        if (Exit.isFailure(exit)) {
+                          for (const error of errors(exit.cause)) bodyErrors.add(error)
+                        }
+                        phase = "finalize"
+                      }),
+                    ),
+                  )
                 }),
-              )
-          })
+              { behavior: "immediate" },
+            )
+            .pipe(
+              (transaction) =>
+                preventYield
+                  ? Effect.provideService(transaction, EffectDrizzleSqlite.PreventTransactionYield, true)
+                  : transaction,
+              Effect.provideService(RetriesBusyBegin, !nested),
+              Effect.map((value) => ({ value })),
+              Effect.catch((error) =>
+                entered || nested || !isSqlError(error) || !SqliteFailure.parse(error)?.retryAcquisition
+                  ? Effect.fail(error)
+                  : Effect.succeed({ refused: error }),
+              ),
+            )
         }
+        // A loop, not recursion: a patient wait makes over a hundred thousand attempts.
+        const acquire = Effect.gen(function* () {
+          while (true) {
+            yield* restore(Effect.void)
+            const result = yield* attempt()
+            if ("value" in result) return result.value
+            const now = yield* Clock.currentTimeMillis
+            const remaining = deadline(started, now) - now
+            if (remaining <= 0) return yield* Effect.fail(result.refused)
+            waiting ??= Array.from(waitObservers, (observer) => observer(context))
+            if (!reported && now - started >= DEFAULT_WAIT_MS) {
+              reported = true
+              yield* Effect.logWarning("still waiting for the sqlite writer", {
+                attempts,
+                elapsedMs: now - started,
+                remainingMs: remaining,
+              })
+            }
+            yield* restore(Effect.sleep(Math.min(yield* Random.nextIntBetween(RETRY_MIN_MS, RETRY_MAX_MS), remaining)))
+            // No BEGIN starts at or past the deadline.
+            const woke = yield* Clock.currentTimeMillis
+            if (woke >= deadline(started, woke)) return yield* Effect.fail(result.refused)
+          }
+        })
         return yield* Effect.gen(function* () {
-          const value = yield* acquire()
+          const value = yield* acquire
           if (afterCommit) {
             phase = "after_commit"
             yield* Effect.suspend(() => afterCommit(value))
           }
           return value
         }).pipe(
+          Effect.ensuring(Effect.sync(acquired)),
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               const elapsedMs = (yield* Clock.currentTimeMillis) - started

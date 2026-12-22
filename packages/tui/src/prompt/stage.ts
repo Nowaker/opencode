@@ -38,6 +38,7 @@ const LABELS: Record<string, (detail: string | undefined) => string | undefined>
   "permission.wait": (detail) => `waiting for permission ${detail ?? ""}`.trim(),
   "question.wait": () => "waiting for an answer",
   "pause.wait": () => "paused",
+  "sqlite.wait": () => "waiting for the database",
   "sqlite.query": (detail) => `sqlite ${detail ?? ""}`.trim(),
 }
 

@@ -1,5 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
@@ -94,7 +95,10 @@ const layer = Layer.effect(
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
           abort = { metadata: data.disposal.metadata }
-          return work.pipe(Effect.provideService(SessionAbort.Current, abort))
+          return work.pipe(
+            Effect.provideService(SessionAbort.Current, abort),
+            Effect.provideService(DatabaseTransaction.Deadline, runDeadline(abort)),
+          )
         },
         onIdle: Effect.gen(function* () {
           const current = data.runners.get(sessionID)
@@ -230,6 +234,23 @@ const layer = Layer.effect(
     })
   }),
 )
+
+// A run waits long for SQLite's writer rather than die of it. Once it was stopped, or one write gave up on the writer,
+// only the writes that close it are left: they share one minute, so a writer that is truly stuck cannot keep the
+// session busy for as long again with each of them.
+const CLOSING_WAIT_MS = 60_000
+const CLOSING_ATTEMPT_MS = 5_000
+
+function runDeadline(abort: SessionAbort.State): DatabaseTransaction.Deadline {
+  let closing: number | undefined
+  return (started, now) => {
+    const patient = DatabaseTransaction.patient(started, now)
+    if (abort.metadata || now >= patient) closing ??= now
+    if (closing === undefined) return patient
+    if (now >= patient) return patient
+    return Math.max(closing + CLOSING_WAIT_MS, started + CLOSING_ATTEMPT_MS)
+  }
+}
 
 const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(function* (
   background: BackgroundJob.Interface,
