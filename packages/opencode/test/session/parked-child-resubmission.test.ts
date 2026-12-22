@@ -114,6 +114,17 @@ const lostBeforeDispatch = Effect.fnUntraced(function* (fixture: ReturnType<type
   expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", dispatch: "pending" })
   yield* Fiber.await(waiter)
   yield* off
+  // The cancelled run recovers its own child as it ends; wait for that, then put back the state a crash leaves.
+  const pauses = yield* SessionPause.Service
+  yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => ParkedChildRecovery.isRecovery(pause) ? pause : undefined)),
+    "the cancelled run never recovered its child", "10 seconds")
+  const session = yield* sessions.get(child.id)
+  yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) => {
+    if (entry.messageID !== handoff.messageID) return entry
+    const { recovery: _recovered, ...pending } = entry
+    return { ...pending, state: "pending" as const }
+  }))
+  yield* pauses.write(child.id, undefined)
   return { child, handoff, originalID }
 })
 
