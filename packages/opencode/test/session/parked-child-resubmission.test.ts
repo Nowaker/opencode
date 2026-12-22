@@ -607,6 +607,7 @@ const compactionScenarios: readonly CompactionScenario[] = [
   "park, unpause, too large",
   "two compactions",
   "three compactions",
+  "a machine note mid-turn",
 ]
 for (const scenario of compactionScenarios) {
   it.instance(`every compaction of a linked turn keeps the chosen route: ${scenario}`, () =>

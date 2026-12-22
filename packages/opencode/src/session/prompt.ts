@@ -1817,16 +1817,25 @@ const layer = Layer.effect(
 
     /*
      * The linked resubmission a turn answers, read from the turn itself, from `from` (the compaction request being
-     * processed) or the newest message back: its newest user message past notices and a compaction's automatic
-     * continuations. A compaction request stands for the message it continues, which a summary may have taken out of
-     * `msgs`, so that one is read from the database. Every compaction and continuation of the turn runs on the linked
-     * route, however many parks or compactions came before; a person's prompt starts an ordinary turn.
+     * processed) or the newest message back: its newest user message past notices, a compaction's automatic
+     * continuations and machine input that did not choose its own profile, which a running turn reads on its own
+     * profile (projectTurnHistory). A compaction request stands for the message it continues, which a summary may have
+     * taken out of `msgs`, so that one is read from the database. Every compaction and continuation of the turn runs on
+     * the linked route, however many parks, compactions or notes came before; a person's prompt, and machine input
+     * that arrived after the linked turn ended, start an ordinary turn.
      */
-    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: readonly SessionV1.WithParts[], from?: MessageID) {
+    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: SessionV1.WithParts[], from?: MessageID) {
       const start = from === undefined ? -1 : msgs.findIndex(({ info }) => info.id === from)
+      let note = false
       for (let index = start < 0 ? msgs.length - 1 : start; index >= 0; index--) {
         const msg = msgs[index]
+        if (note && msg.info.role === "assistant" && !msg.info.summary && (!!msg.info.error ||
+            (!!msg.info.finish && !["tool-calls", "unknown"].includes(msg.info.finish)))) return undefined
         if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isCompactionContinuation(msg)) continue
+        if (isMachineInput(msg) && !choseProfile(msgs, msg)) {
+          note = true
+          continue
+        }
         const request = msg.parts.find((part) => part.type === "compaction")
         if (!request) return msg.info.resubmittedFrom ? msg.info : undefined
         const continued = request.continuation_message_id
@@ -3184,7 +3193,11 @@ const layer = Layer.effect(
           }
           if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
-          const msgs = projectTurnHistory(history, holding, handoff?.messageID ?? released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
+          // While a linked turn runs, machine input it reads, or that a compaction moved behind its summary to carry it
+          // on, runs on the route the parent chose rather than the session's own.
+          const linked = journal.length > 0 ? yield* linkedTurn(sessionID, history) : undefined
+          const msgs = projectTurnHistory(history, holding, handoff?.messageID ?? released ?? nextInput ?? paused?.error?.retryMessageID,
+            linked ?? chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
