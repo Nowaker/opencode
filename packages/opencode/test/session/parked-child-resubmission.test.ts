@@ -627,7 +627,7 @@ it.instance("a linked turn refused on a later step parks as usual and carries on
   })),
 )
 
-for (const step of ["first", "later"] as const) {
+for (const step of ["first", "later", "first after a takeover"] as const) {
   it.instance(`reconciles a crashed owner's claimed receipt under a park pause from a ${step} step`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -648,8 +648,16 @@ for (const step of ["first", "later"] as const) {
         source: { kind: "api", client: SessionPause.REFUSAL_CODE }, reason: SessionPause.parkReason(message),
         error: { code: SessionPause.REFUSAL_CODE, message, api_error: null, model: { providerID: target.providerID, modelID: target.modelID },
           retryMessageID: handoff.messageID,
-          ...(step === "first" && { resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID,
+          ...(step !== "later" && { resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID,
             refusedAssistantID, sourceDigest: claimed.sourceDigest } }) } })
+      if (step === "first after a takeover") {
+        const { db } = yield* Database.Service
+        const home = { sessionId: child.id, jobId: "takeover-fixture", machineId, machine: "mini", sourceMachineId: "previous-home",
+          source: "previous", at: Date.now(), epoch: 1 }
+        yield* db.update(SessionTable).set({
+          metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferHome', json(${JSON.stringify(home)}))`,
+        }).where(eq(SessionTable.id, child.id)).run()
+      }
 
       expect(yield* prompts.recoverParkedChildren()).toBe(1)
       const pause = yield* pauses.get(child.id)
@@ -660,6 +668,12 @@ for (const step of ["first", "later"] as const) {
           error: { model: { providerID: target.providerID }, retryMessageID: handoff.messageID,
             resubmissionEvidence: { kind: "never-dispatched", retryUserID: handoff.messageID, refusedAssistantID } } })
         expect(settled?.recovery).toBe("never-dispatched")
+      } else if (step === "first after a takeover") {
+        // The old home may have claimed and sent it again after this copy was taken: it is never sent from here.
+        expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+        expect(pause?.error).toBeUndefined()
+        expect(settled?.recovery).toBe("outcome-unknown")
+        expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
       } else {
         expect(pause?.source).toEqual({ kind: "api", client: SessionPause.REFUSAL_CODE })
         expect(settled?.recovery).toBeUndefined()

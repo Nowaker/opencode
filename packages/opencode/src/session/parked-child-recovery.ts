@@ -237,7 +237,7 @@ const settle = Effect.fnUntraced(function* (input: {
   if (!input.current()) return "busy" as Outcome
   if (!deadline()) return "expired" as Outcome
   const recovery = input.changedSource ? "source-changed" :
-    refused || (receipt.state === "pending" && !moved) ? "never-dispatched" : "outcome-unknown"
+      !moved && (refused || receipt.state === "pending") ? "never-dispatched" : "outcome-unknown"
   const refusedAssistantID = refused?.refusedAssistantID ?? receipt.refusedAssistantID
   const resendable = recovery !== "outcome-unknown" && user?.role === "user" && user.resubmittedFrom === receipt.sourceID &&
     refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
