@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Effect, Layer, Scope } from "effect"
+import { Clock, Context, Duration, Effect, Layer, Scope, Semaphore } from "effect"
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { Entry, Match } from "@opencode-ai/schema/filesystem"
@@ -126,11 +126,22 @@ export const ripgrepLayer = Layer.effect(
   }),
 )
 
+// fff's file watcher made every idle tab re-walk the tree and recompute git status after each change under it, about a
+// tenth to a fifth of a core per tab in a repository other agents keep writing into. Without the watcher the index is
+// rebuilt when a search finds that its last scan finished longer ago than this, so results are at most this old plus
+// the time a scan takes, or up to twice this when no search saw that scan finish. Two seconds lets one rescan serve a
+// burst of file-completion keystrokes: for 15,000 files the scan answers in about 50 ms, but with its git status and
+// post-scan pass it uses about 1 s of CPU over the next 2 s.
+export const indexMaxAge = Duration.seconds(2)
+
 export const fffLayer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const location = yield* Location.Service
     const scope = yield* Scope.Scope
+    const rescan = yield* Semaphore.make(1)
+    // When the last scan started, and when a search saw it finish: undefined until one has.
+    const index: { startedAt: number; scannedAt?: number } = { startedAt: 0 }
     const acquire = yield* Effect.cached(
       Effect.acquireRelease(
         Effect.try({
@@ -140,6 +151,7 @@ export const fffLayer = Layer.effect(
               aiMode: true,
               disableMmapCache: true,
               disableContentIndexing: true,
+              disableWatch: true,
             }),
           catch: (cause) => cause,
         }),
@@ -147,6 +159,7 @@ export const fffLayer = Layer.effect(
       ).pipe(
         Effect.provideService(Scope.Scope, scope),
         Effect.flatMap((result) => (result.ok ? Effect.succeed(result.value) : Effect.fail(result.error))),
+        Effect.tap(() => Clock.currentTimeMillis.pipe(Effect.map((now) => (index.startedAt = now)))),
         Effect.catch((error) => Effect.logWarning("failed to initialize fff", { error }).pipe(Effect.as(undefined))),
       ),
     )
@@ -154,8 +167,35 @@ export const fffLayer = Layer.effect(
       Effect.gen(function* () {
         const finder = yield* acquire
         if (!finder) return []
-        // Native searches can return a partial index while the first scan is in flight.
-        if (finder.isScanning()) yield* Effect.promise(() => finder.waitForScan())
+        yield* rescan.withPermits(1)(
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis
+            // A scan can finish with nobody waiting, once its search was aborted or gave up. Its index is then as old as
+            // the scan's start says, however late the next search comes.
+            const running = index.scannedAt === undefined && finder.isScanning()
+            if (!running && now - (index.scannedAt ?? index.startedAt) >= Duration.toMillis(indexMaxAge)) {
+              // reindex swaps in a new index already marked as scanning. scanFiles is no use here: while the last
+              // scan's post-scan pass still runs, it defers the rescan without ever reporting it as scanning.
+              const reindexed = finder.reindex(location.directory)
+              if (reindexed.ok) {
+                index.scannedAt = undefined
+                index.startedAt = now
+              } else yield* Effect.logWarning("failed to rescan fff", { error: reindexed.error })
+            }
+            if (index.scannedAt !== undefined) return
+            // Native searches return a partial index while a scan is in flight. The wait gives up after 5 s; the scan
+            // then stays unfinished here, so the next search waits for it again instead of restarting it.
+            const scan = yield* Effect.promise(() => finder.waitForScan())
+            if (scan.ok && scan.value) {
+              index.scannedAt = yield* Clock.currentTimeMillis
+              return
+            }
+            yield* Effect.logWarning("gave up waiting for the fff scan, so this search can miss files", {
+              directory: location.directory,
+              error: scan.ok ? undefined : scan.error,
+            })
+          }),
+        )
         return run(finder)
       })
     return Service.of({

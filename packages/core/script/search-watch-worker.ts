@@ -36,4 +36,4 @@ await Effect.runPromise(Effect.gen(function* () {
   }
   console.log(JSON.stringify({ ready: true, entries: entries.length, hidden: hidden.length, empty: empty.length }))
   yield* Effect.sleep("30 seconds")
-}).pipe(Effect.provide(searchLayer(directory, vcs, mode === "baseline" ? "watched" : "default"))))
+}).pipe(Effect.provide(searchLayer(directory, vcs, mode === "baseline" ? "fff" : "default"))))

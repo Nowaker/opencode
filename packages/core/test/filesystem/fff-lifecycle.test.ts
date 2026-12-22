@@ -1,7 +1,8 @@
 import { expect, spyOn } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect } from "effect"
+import { Duration, Effect, Fiber, Queue } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { Fff } from "#fff"
 import { FileSystemSearch } from "@opencode-ai/core/filesystem/search"
 import { RelativePath } from "@opencode-ai/core/schema"
@@ -20,7 +21,7 @@ it.live("allocates a native finder only when searched and releases it with the l
       if (result.ok) finders.push(result.value)
       return result
     })
-    const layer = searchLayer(tmp.path, undefined, "watched")
+    const layer = searchLayer(tmp.path, undefined, "fff")
     try {
       await Effect.runPromise(FileSystemSearch.Service.pipe(Effect.provide(layer)))
       expect(create).not.toHaveBeenCalled()
@@ -36,17 +37,6 @@ it.live("allocates a native finder only when searched and releases it with the l
           expect(files.map((item) => item.path)).toEqual(expected)
           expect(glob.map((item) => item.path)).toEqual(expected)
           expect(grep.map((item) => item.entry.path)).toEqual(expected)
-
-          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "added.ts"), "needle\n"))
-          const added = RelativePath.make("added.ts")
-          const appeared = yield* Effect.gen(function* () {
-            while (true) {
-              const entries = yield* search.find({ query: added, type: "file" })
-              if (entries.some((entry) => entry.path === added)) return true
-              yield* Effect.sleep("50 millis")
-            }
-          }).pipe(Effect.timeoutOption("5 seconds"))
-          expect(appeared._tag).toBe("Some")
           expect(create).toHaveBeenCalledTimes(1)
         }).pipe(Effect.provide(layer)),
       )
@@ -54,5 +44,126 @@ it.live("allocates a native finder only when searched and releases it with the l
     } finally {
       create.mockRestore()
     }
+  }),
+)
+
+it.effect("rescans before a search once the index is older than its maximum age", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    )
+    const first = RelativePath.make("first.ts")
+    const added = RelativePath.make("added.ts")
+    yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, first), "needle\n"))
+    yield* Effect.gen(function* () {
+      const search = yield* FileSystemSearch.Service
+      const paths = Effect.all([
+        search.find({ query: added, type: "file" }),
+        search.glob({ pattern: "*.ts" }),
+        search.grep({ pattern: "needle" }).pipe(Effect.map((matches) => matches.map((match) => match.entry))),
+      ]).pipe(Effect.map((results) => results.map((entries) => entries.map((entry) => entry.path).toSorted())))
+
+      expect(yield* paths).toEqual([[], [first], [first]])
+      yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, added), "needle\n"))
+      // Nothing watches the tree: within its maximum age the index is reused as it is.
+      expect(yield* paths).toEqual([[], [first], [first]])
+
+      yield* TestClock.adjust(FileSystemSearch.indexMaxAge)
+      expect(yield* paths).toEqual([[added], [added, first], [added, first]])
+    }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
+  }),
+)
+
+// A finder whose scans the test ends by hand. Each wait for a scan is held in `waits` until the test answers it: true when
+// the scan finished, false when the wait gave up.
+const heldScans = Effect.gen(function* () {
+  const waits = yield* Queue.unbounded<(finished: boolean) => void>()
+  const scan = { running: true, restarts: 0 }
+  const createNative = Fff.create
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      spyOn(Fff, "create").mockImplementation((options) => {
+        const result = createNative(options)
+        if (!result.ok) return result
+        return {
+          ok: true,
+          value: {
+            ...result.value,
+            isScanning: () => scan.running,
+            reindex: () => {
+              scan.running = true
+              scan.restarts++
+              return { ok: true, value: undefined }
+            },
+            waitForScan: () =>
+              new Promise((resolve) =>
+                Queue.offerUnsafe(waits, (finished) => {
+                  scan.running = !finished
+                  resolve({ ok: true, value: finished })
+                }),
+              ),
+          },
+        }
+      }),
+    ),
+    (create) => Effect.sync(() => create.mockRestore()),
+  )
+  return { waits, scan }
+})
+
+it.effect("waits for a running scan instead of restarting it", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    )
+    const { waits, scan } = yield* heldScans
+    yield* Effect.gen(function* () {
+      const search = yield* FileSystemSearch.Service
+      const slowScan = Effect.gen(function* () {
+        const finds = yield* Effect.all(
+          Array.from({ length: 4 }, () => search.find({ query: "first.ts" })),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkScoped)
+        const timeOut = yield* Queue.take(waits)
+        yield* TestClock.adjust(Duration.times(FileSystemSearch.indexMaxAge, 3))
+        timeOut(false)
+        const finish = yield* Queue.take(waits)
+        finish(true)
+        yield* Fiber.join(finds)
+      })
+
+      yield* slowScan
+      expect(scan.restarts).toBe(0)
+
+      yield* TestClock.adjust(FileSystemSearch.indexMaxAge)
+      yield* slowScan
+      expect(scan.restarts).toBe(1)
+    }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
+  }),
+)
+
+it.effect("rescans when the last scan finished after its search was aborted", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    )
+    const { waits, scan } = yield* heldScans
+    yield* Effect.gen(function* () {
+      const search = yield* FileSystemSearch.Service
+      const aborted = yield* search.find({ query: "first.ts" }).pipe(Effect.forkScoped)
+      const finishUnseen = yield* Queue.take(waits)
+      yield* Fiber.interrupt(aborted)
+      finishUnseen(true)
+
+      yield* TestClock.adjust(FileSystemSearch.indexMaxAge)
+      const next = yield* search.find({ query: "first.ts" }).pipe(Effect.forkScoped)
+      const finish = yield* Queue.take(waits)
+      finish(true)
+      yield* Fiber.join(next)
+      expect(scan.restarts).toBe(1)
+    }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
   }),
 )
