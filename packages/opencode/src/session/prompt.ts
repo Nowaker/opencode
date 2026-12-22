@@ -1943,9 +1943,9 @@ const layer = Layer.effect(
     // Prompts an unpause let through, announced when the loop that answers them reaches its next model call.
     const releasing = new Map<SessionID, SessionPause.Held[]>()
     const releasedInput = new Map<SessionID, MessageID>()
-    // The waiter IDs of the receipts a run here took. An unpause commits the receipt it reopens before `releasedInput`
-    // names it, and a recovery check in between must not take that receipt for one a run lost.
-    const takenReceipts = new Set<string>()
+    // The receipt each unpause here reopened (its waiter ID) and is still handing to a run, and whether one waited for it.
+    // A recovery check meanwhile must not take it for one a run lost; `handOver` ends that.
+    const reopening = new Map<SessionID, { readonly waiterID: string; readonly waited: boolean }>()
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, {
       readonly id: string
@@ -2012,11 +2012,26 @@ const layer = Layer.effect(
     })
 
     const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
-      // An input an unpause released is about to be adopted by the next loop here, not orphaned.
       ParkedChildRecovery.reconcile({ sessionID, fence,
-        current: () => !runs.has(sessionID) && !waiting.has(sessionID) && !releasedInput.has(sessionID),
-        awaitsRun: (receipt) => ParkedChildRecovery.reopenedHere(receipt) && !takenReceipts.has(receipt.waiterID) },
+        current: () => !runs.has(sessionID) && !waiting.has(sessionID),
+        awaitsRun: (receipt) => reopening.get(sessionID)?.waiterID === receipt.waiterID },
         { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+
+    /*
+     * Ends the hand-over of the receipt an unpause reopened, as it stands when this is called: a run has it now, or the
+     * run the unpause started is over. An input that run never sent (a cancel, a failed start) goes back under its
+     * recovery pause; without that its receipt stayed open with no pause and every later prompt died on it.
+     */
+    const handOver = (sessionID: SessionID): Effect.Effect<void> => {
+      const held = reopening.get(sessionID)
+      if (!held) return Effect.void
+      return Effect.suspend(() => {
+        if (reopening.get(sessionID) !== held) return Effect.void
+        reopening.delete(sessionID)
+        return reconcileChild(sessionID).pipe(Effect.catchCause((cause) =>
+          Effect.logWarning("released input not recovered", { "session.id": sessionID, cause: Cause.pretty(cause) })), Effect.asVoid)
+      })
+    }
 
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -2229,8 +2244,12 @@ const layer = Layer.effect(
 
     // An unpaused input proven unsent (a never-dispatched recovery, or a park whose refusal proves its linked first
     // step never ran) is sent through the same receipt claim as a handoff.
-    const reopenRecovered = (session: Session.Info, current: SessionPause.Info) =>
-      ParkedChildRecovery.reopensReceipt(session, current) ? ParkedChildRecovery.reopen(db, sessions, session, current) : Effect.succeed(true)
+    const reopenRecovered = Effect.fnUntraced(function* (session: Session.Info, current: SessionPause.Info) {
+      if (!ParkedChildRecovery.reopensReceipt(session, current)) return true
+      const waiterID = yield* ParkedChildRecovery.reopen(db, sessions, session, current)
+      if (waiterID) reopening.set(session.id, { waiterID, waited: waiting.has(session.id) })
+      return waiterID !== undefined
+    })
 
     const retireMoved = (sessionID: SessionID) =>
       ParkedChildRecovery.retireMoved(sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
@@ -2359,7 +2378,12 @@ const layer = Layer.effect(
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
         const signal = waiting.get(sessionID)?.signal
         if (signal) yield* Deferred.succeed(signal, undefined)
-        else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
+        // The run that waited was cancelled as the pause cleared: its input is not sent from another run.
+        else if (!reopening.get(sessionID)?.waited && (yield* orphaned(sessionID, pause, sessionID !== input.sessionID))) {
+          orphans.push(sessionID)
+          continue
+        }
+        if (signal || sessionID !== input.sessionID || reopening.get(sessionID)?.waited) yield* handOver(sessionID)
       }
       if (cleared.length === 0) return
       if (root) {
@@ -2452,6 +2476,7 @@ const layer = Layer.effect(
           Effect.catchCause((cause) =>
             Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
           ),
+          Effect.ensuring(handOver(sessionID)),
           (work) => OwnerQuiescence.fork(work, scope, false, true),
           OwnerQuiescence.subject(sessionID),
         )
@@ -2552,6 +2577,7 @@ const layer = Layer.effect(
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
+      const reopened = reopening.has(input.sessionID)
       const orphans = yield* finishRelease(input, current)
       if (!orphans) return { sessionID: input.sessionID, changed: false, deferred: 0 }
       if (!current) {
@@ -2567,11 +2593,13 @@ const layer = Layer.effect(
       if (
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
+        !(reopened && !reopening.has(input.sessionID) && !run) &&
         (current.stoppedAt !== undefined || !run || (input.selection && run.drained))
       )
-        yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(Effect.ignore, (run) =>
-          OwnerQuiescence.fork(run, scope),
+        yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(
+          Effect.ignore, Effect.ensuring(handOver(input.sessionID)), (run) => OwnerQuiescence.fork(run, scope),
         )
+      else if (!orphans.includes(input.sessionID)) yield* handOver(input.sessionID)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, changed: true, deferred }
     })
@@ -3149,6 +3177,16 @@ const layer = Layer.effect(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
       yield* Deferred.succeed(admission, undefined)
+      const released = cleared ? handOver(input.sessionID) : Effect.void
+      return yield* answerAdmitted(input, message, held, cleared).pipe(Effect.ensuring(released))
+    })
+
+    const answerAdmitted = Effect.fnUntraced(function* (
+      input: PromptInput,
+      message: SessionV1.WithParts,
+      held: boolean,
+      cleared: SessionPause.Info | undefined,
+    ) {
       if (cleared) {
         const orphans = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
         yield* resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])
@@ -3229,7 +3267,6 @@ const layer = Layer.effect(
           const unwithdrawn = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const history = MessageV2.withoutSettledCompactions(unwithdrawn)
           const handoff = childHandoff
-          if (handoff) takenReceipts.add(handoff.waiterID)
           const handoffTarget = handoff && history.find(({ info }) => info.id === handoff.messageID)?.info
           if (handoff && (handoffTarget?.role !== "user" || !handoffTarget.resubmittedFrom))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff lost its exact input" }))

@@ -25,6 +25,7 @@ import { SessionPause } from "@/session/pause"
 import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
 import { MessageID } from "@/session/schema"
 import { Session } from "@/session/session"
+import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
@@ -1172,6 +1173,60 @@ for (const held of ["user", "inherited"] as const) {
       expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
       expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
+for (const [run, at] of [["waiting", "as the unpause commits"], ["waiting", "at its next pass"], ["started by the unpause", "at its next pass"]] as const) {
+  it.instance(`a run ${run}, cancelled ${at}, puts the input an unpause released back under its recovery pause`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const events = yield* EventV2Bridge.Service
+      const { child, handoff } = run === "waiting"
+        ? yield* refusedUnsettled(fixture, `cancelled-${at}`, () => Effect.sync(() => { delete process.env.VIBETERM_MACHINE_ID }))
+        : yield* lostBeforeDispatch(fixture, "cancelled-started")
+      if (run !== "waiting") expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      const posts = () => fixture.captured.filter(({ method }) => method === "POST").length
+      const before = posts()
+      let armed = true
+      let released = false
+      const paused = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+      const status = Schema.decodeUnknownSync(SessionStatus.Event.Status.data)
+      const off = yield* events.listen((event) => Effect.gen(function* () {
+        if (!armed) return
+        if (event.type === SessionPause.Event.Updated.type) {
+          const update = paused(event.data)
+          if (update.sessionID !== child.id || update.pause !== null) return
+          released = true
+          if (at !== "as the unpause commits") return
+          armed = false
+          return yield* prompts.cancel(child.id)
+        }
+        if (event.type !== SessionStatus.Event.Status.type || !released || at !== "at its next pass") return
+        const update = status(event.data)
+        if (update.sessionID !== child.id || update.status.type !== "busy") return
+        armed = false
+        // The run publishes this itself: it stays here until the cancel interrupts it.
+        yield* prompts.cancel(child.id).pipe(Effect.forkDetach)
+        return yield* Effect.never
+      }))
+      yield* Effect.addFinalizer(() => off)
+      yield* prompts.unpause({ sessionID: child.id })
+      const recovered = yield* pollWithTimeout(pauses.get(child.id), "the released input was lost", "10 seconds")
+      expect(armed).toBe(false)
+      expect(recovered).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "never-dispatched",
+        error: { retryMessageID: handoff.messageID } })
+      expect(posts()).toBe(before)
+
+      fixture.enqueue("anthropic", "Answer after the second unpause")
+      expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+      yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+        messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.finish === "stop"))),
+        "the second unpause sent nothing", "10 seconds")
+      expect(posts()).toBe(before + 1)
+      expect(yield* pauses.get(child.id)).toBeUndefined()
     })),
   )
 }

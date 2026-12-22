@@ -111,7 +111,7 @@ export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
-/** Reopens the receipt an unpause of this pause sends, for this engine, inside the unpause's transaction. */
+/** Reopens the receipt an unpause of this pause sends, for this engine, inside the unpause's transaction. Answers its waiter ID. */
 export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"], sessions: Session.Interface,
   session: Session.Info, pause: SessionPause.Info) {
   const journal = ParkedChildResubmission.receipts(session)
@@ -120,7 +120,7 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
     entry.recovery === "never-dispatched")
   const fence = yield* currentFence(db, session.id, Date.now() + 10_000).pipe(Effect.orDie)
   // A receipt under another authority may have been sent from the old home since: it is never sent from here.
-  if (!journal || !receipt || !fence || !sameAuthority(receipt.fence, fence)) return false
+  if (!journal || !receipt || !fence || !sameAuthority(receipt.fence, fence)) return undefined
   if (unsent) {
     // The refused attempt must still be gone.
     const attempt = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
@@ -128,13 +128,14 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
       or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? unsent.messageID),
         sql`json_extract(${MessageTable.data}, '$.parentID') = ${unsent.messageID}`),
     )).get().pipe(Effect.orDie)
-    if (attempt) return false
+    if (attempt) return undefined
   }
   const { recovery: _settled, ...open } = receipt
+  const waiterID = `${UNPAUSE_WAITER}${randomUUID()}`
   yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
-    ? { ...open, state: "pending" as const, waiterID: `${UNPAUSE_WAITER}${randomUUID()}`, waiterOwner: localOwner(), fence }
+    ? { ...open, state: "pending" as const, waiterID, waiterOwner: localOwner(), fence }
     : entry))
-  return true
+  return waiterID
 })
 
 /**
@@ -195,7 +196,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly sessionID: SessionID
   readonly fence?: ExactOwnerFence
   readonly current: () => boolean
-  /** Whether an unpause here reopened the receipt and no run has taken it yet: it is about to be sent, not lost. */
+  /** Whether an unpause here is still handing the receipt it reopened to a run: it is about to be sent, not lost. */
   readonly awaitsRun?: (receipt: ParkedChildResubmission.Receipt) => boolean
   readonly changedSource?: ParkedChildResubmission.Receipt
   readonly refused?: Refused
