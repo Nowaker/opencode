@@ -138,7 +138,6 @@ type Boundary =
       readonly kind: "summarized"
       readonly after: MessageID
       readonly queued: readonly SessionV1.WithParts[]
-      readonly profileDeferred?: ReadonlySet<MessageID>
       readonly resume: boolean
       readonly waitForExplicit?: boolean
       readonly replay?: UserMessage
@@ -205,12 +204,12 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const resumed = boundary.kind === "summarized" && boundary.resume
     const replay = boundary.kind === "summarized" && boundary.resume ? boundary.replay : undefined
     const waiting = boundary.kind === "summarized" && (boundary.waitForExplicit === true || aborted)
-    const natural = boundary.kind === "summarized" && resumed && !replay &&
-      (!explicit || boundary.profileDeferred?.has(explicit.info.id))
-    if (boundary.kind === "summarized" && !waiting && ((resumed && replacement) || natural) && enabled === undefined) {
+    // A replayed prompt is itself the interrupted work, so only a turn that changes profile needs the continuation too.
+    const continues = resumed && (!replay || replacement !== undefined)
+    if (continues && !waiting && enabled === undefined) {
       return { restore: profile } as const
     }
-    const carry = boundary.kind === "canceled" || (resumed && (waiting || ((replacement || natural) && enabled !== false)))
+    const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
     if (!carry && !replay && !requeue.length && !tailStart) {
