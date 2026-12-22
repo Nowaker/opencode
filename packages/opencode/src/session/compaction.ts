@@ -241,6 +241,8 @@ type ProcessInput = {
   /** The loop was already running a turn: prompts queued behind it are answered after the summary. */
   readonly deferQueued?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
+  /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
+  readonly settled?: readonly SessionV1.WithParts[]
   /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
   /** The session's chosen profile now. An automatic compaction runs and continues on it, not on its request's stamp. */
@@ -646,9 +648,10 @@ const layer = Layer.effect(
           text: cutNote({
             at: Date.now(),
             held: visible.slice(cutIndex),
-            failed: messages
-              .slice(messages.findIndex((msg) => msg.info.id === cut))
-              .filter((msg) => msg.info.role === "assistant" && msg.info.summary && msg.info.error).length,
+            failed: [
+              ...messages.slice(messages.findIndex((msg) => msg.info.id === cut)),
+              ...(input.settled ?? []).filter((msg) => MessageV2.isAfter(msg.info, visible[cutIndex]?.info)),
+            ].filter((msg) => msg.info.role === "assistant" && msg.info.summary && msg.info.error).length,
           }),
         })
       }

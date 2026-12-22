@@ -1106,6 +1106,30 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
   return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 
+/**
+ * Drops every compaction the conversation went on without: its attempt failed and is over, having ended with a finish
+ * or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt as
+ * its answer. One whose attempt can still be repeated stays, as does one that succeeded later.
+ */
+export function withoutSettledCompactions(msgs: WithParts[]) {
+  const finished = msgs.reduce<Info | undefined>(
+    (newest, { info }) =>
+      info.role === "assistant" && info.finish && !info.summary && isAfter(info, newest) ? info : newest,
+    undefined,
+  )
+  const settled = new Set(
+    msgs.flatMap(({ info }) =>
+      info.role === "assistant" && info.summary && info.error && (info.finish || (finished && isAfter(finished, info)))
+        ? [info.parentID]
+        : [],
+    ),
+  )
+  for (const { info } of msgs)
+    if (info.role === "assistant" && info.summary && !info.error) settled.delete(info.parentID)
+  if (settled.size === 0) return msgs
+  return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
+}
+
 export function filterCompacted(msgs: Iterable<WithParts>) {
   const stop = compactionCut()
   const result: WithParts[] = []
@@ -1229,7 +1253,7 @@ export function isOneTurn(info: { readonly role: string; readonly promptOptions?
   return options !== undefined && (options.agent !== undefined || options.model !== undefined || options.variant !== undefined)
 }
 
-function isAfter(info: Info, other?: Info) {
+export function isAfter(info: Info, other?: Info) {
   if (!other) return true
   if (info.time.created !== other.time.created) return info.time.created > other.time.created
   return info.id > other.id
