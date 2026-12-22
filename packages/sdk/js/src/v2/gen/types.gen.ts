@@ -778,10 +778,13 @@ export type SessionPause = {
   root?: string
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
+  recovery?: "never-dispatched" | "outcome-unknown" | "source-changed"
   waiter?: {
     owner: string
     pid: number
     host: string
+    machineId?: string
+    startedAt?: number
   }
 }
 
