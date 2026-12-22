@@ -227,8 +227,26 @@ export function createDialogProviderOptions() {
 }
 
 export function DialogProvider() {
+  const sync = useSync()
+  const toast = useToast()
+  const { theme } = useTheme()
   const options = createDialogProviderOptions()
-  return <DialogSelect title="Connect a provider" options={options()} />
+  const [loading, setLoading] = createSignal(true)
+  sync
+    .loadProviderCatalog()
+    .catch(toast.error)
+    .finally(() => setLoading(false))
+  return (
+    <DialogSelect
+      title="Connect a provider"
+      options={options()}
+      footer={
+        loading() && sync.data.provider_next.all.length === 0 ? (
+          <text fg={theme.textMuted}>Loading providers…</text>
+        ) : undefined
+      }
+    />
+  )
 }
 
 interface AutoMethodProps {

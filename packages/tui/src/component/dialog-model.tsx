@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onMount } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount } from "solid-js"
 import { useLocal } from "../context/local"
 import { map, pipe, flatMap, entries, filter, sortBy, take } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
@@ -47,6 +47,10 @@ export function DialogModel(props: {
 
   const connected = useConnected()
   const providers = createDialogProviderOptions()
+  // With nothing connected the list offers popular providers instead, out of the full catalog.
+  createEffect(() => {
+    if (!connected()) sync.loadProviderCatalog().catch(toast.error)
+  })
 
   const showExtra = createMemo(() => connected() && !props.providerID)
 

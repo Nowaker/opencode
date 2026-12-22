@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { describe, expect, test } from "bun:test"
 import { tmpdir } from "../../../fixture/fixture"
-import { mount, wait } from "./sync-fixture"
+import { json, mount, wait } from "./sync-fixture"
 import type { GlobalEvent } from "@opencode-ai/sdk/v2"
 
 function branchEvent(branch: string, workspace?: string): GlobalEvent {
@@ -58,6 +58,37 @@ describe("tui sync", () => {
       await wait(() => sync.data.vcs?.branch === "feature")
 
       expect(sync.data.vcs?.branch).toBe("feature")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
+  test("the provider catalog loads when it is first needed, and a later bootstrap refreshes it", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/kv.json`, "{}")
+    let requests = 0
+    const refreshed = Promise.withResolvers<void>()
+    const { app, sync } = await mount((url) => {
+      if (url.pathname !== "/provider") return
+      if (++requests === 3) refreshed.resolve()
+      if (requests === 1) return new Response("unavailable", { status: 500 })
+      return json({ all: [], default: {}, connected: [`request-${requests}`] })
+    }, tmp.path)
+
+    try {
+      await sync.bootstrap()
+      expect(requests).toBe(0)
+
+      await expect(sync.loadProviderCatalog()).rejects.toBeDefined()
+      await Promise.all([sync.loadProviderCatalog(), sync.loadProviderCatalog()])
+      expect(requests).toBe(2)
+      expect(sync.data.provider_next.connected).toEqual(["request-2"])
+
+      await sync.bootstrap()
+      await refreshed.promise
+      await sync.loadProviderCatalog()
+      expect(requests).toBe(3)
+      expect(sync.data.provider_next.connected).toEqual(["request-3"])
     } finally {
       app.renderer.destroy()
     }

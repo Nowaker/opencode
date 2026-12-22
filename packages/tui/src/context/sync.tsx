@@ -685,6 +685,21 @@ export const {
     const exit = useExit()
     const args = useArgs()
 
+    // Every known provider and model, megabytes the server encodes on the thread that runs turns. Only the connect
+    // dialog reads it, so it loads when that first opens, and a later bootstrap refreshes only a loaded one.
+    let catalog: Promise<void> | undefined
+    function fetchProviderCatalog() {
+      const loading = sdk.client.provider
+        .list({ workspace: project.workspace.current() }, { throwOnError: true })
+        .then((x) => setStore("provider_next", reconcile(x.data!)))
+        .catch((error) => {
+          if (catalog === loading) catalog = undefined
+          throw error
+        })
+      catalog = loading
+      return loading
+    }
+
     async function bootstrap(input: { fatal?: boolean; initial?: boolean } = {}) {
       const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
@@ -754,10 +769,7 @@ export const {
           const epoch = residency?.epoch
           // non-blocking
           void Promise.all([
-            // Every known provider and model (megabytes); only the connect dialog reads it.
-            sdk.client.provider
-              .list({ workspace }, { throwOnError: true })
-              .then((x) => setStore("provider_next", reconcile(x.data!))),
+            ...(catalog ? [fetchProviderCatalog()] : []),
             ...(args.continue ? [] : [sessionListPromise.then((sessions) => setStore("session", reconcile(sessions)))]),
             consoleStatePromise.then((consoleState) => setStore("console_state", reconcile(consoleState))),
             sdk.client.command.list({ workspace }).then((x) => setStore("command", reconcile(x.data ?? []))),
@@ -1149,6 +1161,7 @@ export const {
           }
         },
       },
+      loadProviderCatalog: () => catalog ?? fetchProviderCatalog(),
       bootstrap,
     }
     return result
