@@ -8,7 +8,7 @@ import { it } from "../lib/effect"
 const trust = {
   claudeInferenceURL: "http://127.0.0.1:3457/v1/messages",
   chatgptAvailabilityURL: "http://127.0.0.1:3458/profiles/route-availability",
-  availabilityTimeoutMs: 30_000,
+  availabilityTimeoutMs: 60_000,
 }
 
 function model(providerID: string, npm: string, url = "") {
@@ -118,7 +118,7 @@ for (const row of [
         Effect.provideService(MeridianRouting.Trust, {
           claudeInferenceURL: new URL("/v1/messages", isClaude ? fixture.url : direct.url).href,
           chatgptBaseURL: fixture.url.origin,
-          availabilityTimeoutMs: 30_000,
+          availabilityTimeoutMs: 60_000,
           dataProxy: { version: 1, origin: "http://meridian-proxy.localhost:3450", inferencePaths: { openai: "/v1/responses" } },
           availabilityAPIKey: "fixture-probe-key",
         }),

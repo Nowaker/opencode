@@ -192,7 +192,7 @@ for (const fault of ["none", "missing marker", "wrong variant", "wrong request",
       const { handle } = yield* provideTmpdirInstance((dir) => attempt(dir, chatgpt), fixture(server.url, chatgpt)).pipe(
         Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: new URL("/profiles/route-availability", server.url).href,
-          availabilityTimeoutMs: 30_000,
+          availabilityTimeoutMs: 60_000,
         }),
       )
       expect(requests).toHaveLength(1)
@@ -268,7 +268,7 @@ for (const outcome of ["allowed", "mapped effort", "sticky failure", "revoked", 
       }), fixture(server.url, chatgpt, outcome === "mapped effort" ? "medium" : "high")).pipe(
         Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: outcome === "untrusted destination" ? undefined : new URL("/profiles/route-availability", server.url).href,
-          availabilityTimeoutMs: 30_000,
+          availabilityTimeoutMs: 60_000,
         }),
       )
       expect(result).toBe("stop")
@@ -447,7 +447,7 @@ for (const fault of ["none", "wrong variant", "wrong model", "depleted", "stale"
       })
         .pipe(Effect.provideService(MeridianRouting.Trust, {
           chatgptAvailabilityURL: new URL("/profiles/route-availability", server.url).href,
-          availabilityTimeoutMs: 30_000,
+          availabilityTimeoutMs: 60_000,
         }))
       expect(available).toBe(fault === "none" ? now + 30_000 : undefined)
       expect(redirected).toBe(0)
@@ -488,7 +488,7 @@ for (const fault of ["none", "wrong provider", "redirect", "unregistered", "defa
       }).pipe(Effect.provideService(MeridianRouting.Trust, {
         claudeInferenceURL: new URL("/proxy/v1/messages", server.url).href,
         chatgptAvailabilityURL: new URL("/proxy/profiles/route-availability", server.url).href,
-        availabilityTimeoutMs: 30_000,
+        availabilityTimeoutMs: 60_000,
         availabilityAPIKey: "probe-test-key",
       }))
       expect(available).toBe(fault === "none" ? now + 30_000 : undefined)

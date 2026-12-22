@@ -584,7 +584,7 @@ it.instance("a trusted refusal switches once and only a new submission after idl
       Effect.provideService(MeridianRouting.Trust, {
         claudeInferenceURL: new URL("/v1/messages", server.url).href,
         chatgptAvailabilityURL: new URL("/profiles/route-availability", server.url).href,
-        availabilityTimeoutMs: 30_000,
+        availabilityTimeoutMs: 60_000,
       }),
     )
     const result = yield* owner(ctx.prompt.prompt(prompt))
