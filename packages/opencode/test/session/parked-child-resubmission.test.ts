@@ -955,6 +955,27 @@ for (const held of ["user", "inherited"] as const) {
   )
 }
 
+for (const guarded of [false, true]) {
+  it.instance(`a parent's ${guarded ? "guarded " : ""}unpause tells it to relaunch a child taken over under its pause, with no startup scan`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, parentID, receipt } = yield* crashedUnderPause(fixture, `inherited-takeover-${guarded}`, "inherited")
+      yield* takeOver(child.id)
+      const held = yield* pauses.get(parentID)
+      expect(yield* prompts.unpause({ sessionID: parentID, source: { kind: "tui" },
+        ...(guarded && { expectedPauseAt: held?.at, expectedPauseSource: held?.source }) })).toMatchObject({ changed: true })
+      expect(yield* pauses.get(parentID)).toBeUndefined()
+      const pause = yield* pauses.get(child.id)
+      expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+      expect(pause?.root).toBeUndefined()
+      expect(pause?.reason).toContain("Cancel and relaunch")
+      expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
 for (const step of ["first", "later", "first after a takeover"] as const) {
   it.instance(`reconciles a crashed owner's claimed receipt under a park pause from a ${step} step`, () =>
     withFixture((fixture) => Effect.gen(function* () {

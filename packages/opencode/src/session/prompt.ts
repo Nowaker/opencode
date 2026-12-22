@@ -2199,6 +2199,9 @@ const layer = Layer.effect(
     const reopenRecovered = (session: Session.Info, current: SessionPause.Info) =>
       ParkedChildRecovery.reopensReceipt(session, current) ? ParkedChildRecovery.reopen(db, sessions, session, current) : Effect.succeed(true)
 
+    const retireMoved = (sessionID: SessionID) =>
+      ParkedChildRecovery.retireMoved(sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
+
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
       input: UnpauseInput,
@@ -2292,7 +2295,13 @@ const layer = Layer.effect(
               !(yield* sessions.recordExecution(id, (row) => Effect.succeed(row.time.archived === undefined))))
               return undefined
             const child = yield* sessions.get(id).pipe(Effect.orDie)
-            if (claimedRetry(child, current) || !(yield* reopenRecovered(child, current))) return undefined
+            if (claimedRetry(child, current)) return undefined
+            if (!(yield* reopenRecovered(child, current))) {
+              // Taken over under this pause, the child can never send its input from here: with the root's pause gone,
+              // only a pause that says so tells the parent to relaunch it.
+              yield* retireMoved(id)
+              return undefined
+            }
             // As in clearPause: a loop started for this child after an engine replacement adopts the input it released.
             const exact = current.error?.retryMessageID
             if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => { releasedInput.set(id, exact) }))
@@ -2505,7 +2514,7 @@ const layer = Layer.effect(
     })
 
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
-      yield* ParkedChildRecovery.retireMoved(input.sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
+      yield* retireMoved(input.sessionID)
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
       const orphans = yield* finishRelease(input, current)
