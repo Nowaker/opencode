@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `compaction-continue-visible`
 - First local commit: `102d4e4f38`
-- Current local commit(s): `102d4e4f38`, `d174a0b681`, `a61004b34b`, `01a899f466`, `44be3c0924`
+- Current local commit(s): `102d4e4f38`, `d174a0b681`, `a61004b34b`, `01a899f466`, `44be3c0924`, `e2fcefa2f0`, `43c237a49d`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none.
@@ -44,6 +44,7 @@ Damian, relayed by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal
 | `d174a0b681` | 2026-12-18 | every non-blank, non-ignored synthetic text shows in its user message under an "automatic" label with its own bar color; long text folds after six lines or 600 characters and opens with a click, the message's actions or `/automatic`; the continuation keeps its place under the divider in the same style | `AutomaticInput` (`packages/tui/src/routes/session/automatic-input.ts`); user-message sections in `index.tsx`; tests `automatic-input.test.ts`, `automatic-input-view.test.tsx` |
 | `a61004b34b` | 2026-12-22 | undo, Revert and Fork restore typed text and files only; `AutomaticInput.automaticOnly` is the one predicate for the badge, the menu's Unqueue/Send now and `promptKind`, so a file-only prompt is QUEUED again; a head-only message shows its section; `tui.mdx` "Automatic input" | `messagePrompt` (`revert.ts`); `automaticOnly`; `packages/web/src/content/docs/tui.mdx` |
 | `01a899f466`, `44be3c0924` | 2026-12-22 | a prompt that comes back to the composer keeps a file with no marker in its text, and the draft it is put above keeps its files; both forks before a prompt keep its files | `mergeFailedPrompt` (`packages/tui/src/prompt/merge.ts`); `packages/tui/src/prompt/part.ts`; `messagePrompt` (`revert.ts`) |
+| `e2fcefa2f0`, `43c237a49d` | 2026-12-22 | Unqueue over a draft with a pasted file gives the prompt back instead of losing it; a file in the draft whose numbered label the returned prompt also has gets the next free number, and nothing the user typed is rewritten | `renumbered` (`packages/tui/src/prompt/merge.ts`); `freePlaceholder` (`prompt/part.ts`) |
 
 ## Verification
 
@@ -57,4 +58,4 @@ See the [session record](../sessions/2026-12-18-compaction-continue-visible.md).
 ## Current maintenance notes
 
 - If upstream renames or drops the `compaction_continue` marker (the code calls it "not a stable plugin contract"), move `compactionContinue` to whatever marks the continuation part; the copilot plugin in `packages/opencode/src/plugin/github-copilot/copilot.ts` reads the same marker.
-- Known bug, older than this feature: Unqueue loses the prompt when the draft already holds a pasted file. `structuredClone(part)` in `mergeFailedPrompt` throws on the store proxy after the server removed the message; it needs `unwrap`.
+- Known gap: a file's stored position can be off (a tab, or a paste expanded on submit). The renumbering then leaves the label alone, but the highlight and the caret can be a few cells off; `messagePrompt` should find the label in the sent text again.
