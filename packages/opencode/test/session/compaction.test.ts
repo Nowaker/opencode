@@ -208,6 +208,7 @@ function createMessageAt(
     variant?: string
     promptOrigin?: SessionV1.PromptOrigin
     promptOptions?: SessionV1.PromptOptions
+    agent?: string
   },
 ) {
   return SessionNs.Service.use((ssn) =>
@@ -216,7 +217,7 @@ function createMessageAt(
         id: MessageID.ascending(),
         role: "user",
         sessionID,
-        agent: "build",
+        agent: input.agent ?? "build",
         model: { ...ref, variant: input.variant },
         promptOrigin: input.promptOrigin,
         ...(input.promptOptions === undefined ? {} : { promptOptions: input.promptOptions }),
@@ -1350,17 +1351,45 @@ describe("session.compaction.process", () => {
         expect(ids).not.toContain(before.id)
         expect(ids).not.toContain(after.id)
         expect(ids).toContain(note.id)
-        expect(all.slice(-2).map(texts)).toEqual([["queued before compact"], ["queued after compact"]])
-        expect(all.slice(-2).every((msg) => msg.info.id > summary!.info.id)).toBe(true)
-        expect(all.some((msg) => texts(msg)?.some((text) => text.includes("Continue if you have next steps")))).toBe(
-          false,
-        )
+        const continued = [expect.stringContaining("Continue if you have next steps")]
+        const expected = [continued, ["queued before compact"], ["queued after compact"]]
+        expect(all.slice(-3).map(texts)).toEqual(expected)
+        expect(all.slice(-3).every((msg) => msg.info.id > summary!.info.id)).toBe(true)
         const filtered = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
-        expect(filtered.slice(-2).map(texts)).toEqual([["queued before compact"], ["queued after compact"]])
+        expect(filtered.slice(-3).map(texts)).toEqual(expected)
       }).pipe(withCompaction({ llm: stub.llmLayer }))
     },
     { git: true },
   )
+
+  for (const agent of ["build", "plan"]) {
+    itCompaction.instance(
+      `moves a queued ${agent} prompt behind the summary without a continuation when a plugin turns that off`,
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const turn = yield* createMessageAt(session.id, 1_000, { text: "working turn" })
+        yield* createInterruptedStep(session.id, turn.id, test.directory, 2_000)
+        const compact = yield* createMessageAt(session.id, 3_000, { compaction: true })
+        yield* createMessageAt(session.id, 4_000, { text: "queued prompt", agent })
+
+        yield* SessionCompaction.use.process({
+          parentID: compact.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: false,
+          deferQueued: true,
+          resume: true,
+        })
+
+        const all = yield* ssn.messages({ sessionID: session.id })
+        expect(all.at(-1)?.parts[0]).toMatchObject({ type: "text", text: "queued prompt" })
+        expect(all.at(-2)?.info).toMatchObject({ role: "assistant", summary: true })
+      }).pipe(withCompaction({ plugin: autocontinue(false) })),
+      { git: true },
+    )
+  }
 
   itCompaction.instance(
     "resumes the interrupted turn after a manual compaction",

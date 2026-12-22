@@ -670,7 +670,7 @@ const layer = Layer.effect(
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
           boundary: {
-            kind: "summarized", after: msg.id, queued, profileDeferred: input.profileDeferred, resume, replay,
+            kind: "summarized", after: msg.id, queued, resume, replay,
             overflow, waitForExplicit, tailStart,
           },
         }).pipe(
