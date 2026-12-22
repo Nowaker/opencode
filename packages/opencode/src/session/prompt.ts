@@ -2578,6 +2578,20 @@ const layer = Layer.effect(
         messageID: input.messageID,
         incident: input.refusal.incident_id,
       })
+      const route = { providerID: input.route.providerID, modelID: input.route.modelID }
+      const linked = input.session.parentID && resubmissionEvidence
+        ? ParkedChildResubmission.receipts(yield* sessions.get(sessionID).pipe(Effect.orDie))
+            ?.find((receipt) => receipt.messageID === input.parentID && receipt.state === "claimed")
+        : undefined
+      // The chosen route refused the linked input before running it: settle its receipt and re-park it for a new choice.
+      if (linked) {
+        const outcome = yield* ParkedChildRecovery.reconcile({ sessionID, current: () => runs.has(sessionID),
+          refused: { receipt: linked, refusal: input.refusal, model: route, refusedAssistantID: input.messageID } },
+          { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+        const reparked = yield* pauses.get(sessionID)
+        if (outcome === "reconciled" && reparked && ParkedChildRecovery.isRecovery(reparked))
+          return yield* waitForUnpause(sessionID, reparked)
+      }
       const result = yield* pause(
         {
           sessionID,
@@ -2586,7 +2600,7 @@ const layer = Layer.effect(
         },
         {
           ...input.refusal,
-          model: { providerID: input.route.providerID, modelID: input.route.modelID },
+          model: route,
           retryMessageID: input.parentID,
           ...(resubmissionEvidence && { resubmissionEvidence }),
         },
@@ -2686,7 +2700,8 @@ const layer = Layer.effect(
         Effect.andThen(OwnerQuiescence.park(sessionID, Effect.raceFirst(Deferred.await(signal), cleared))),
         Effect.andThen(Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(sessionID)
-          return ParkedChildResubmission.receipts(session)?.find((receipt) => receipt.waiterID === registered.id && receipt.state === "pending")
+          return ParkedChildResubmission.receipts(session)?.find((receipt) =>
+            (receipt.waiterID === registered.id && receipt.state === "pending") || ParkedChildRecovery.reopenedHere(receipt))
         })),
         Busy.track("pause.wait", { session: sessionID }),
         Effect.ensuring(

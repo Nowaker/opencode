@@ -251,7 +251,14 @@ it.instance("resubmits a parked child twice through its original waiter and repl
       yield* sessions.removeMessage({ sessionID: child.id, messageID: competing })
       expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
       const second = yield* request(child.id, first.messageID, { model: source, operationID: "second" })
-      expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      const refusedAgain = yield* (yield* SessionPause.Service).get(child.id)
+      expect(refusedAgain).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "never-dispatched",
+        error: { model: { providerID: target.providerID, modelID: target.modelID }, retryMessageID: first.messageID,
+          resubmissionEvidence: { kind: "never-dispatched", retryUserID: first.messageID } } })
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === first.messageID))
+        .toMatchObject({ state: "settled", recovery: "never-dispatched" })
+      expect(yield* prompts.resubmitParkedChild({ ...second, operationID: "same-route", messageID: MessageID.ascending(),
+        selection: { ...second.selection, model: target } })).toEqual({ kind: "refused", code: "unsupported-route" })
       expect(yield* prompts.resubmitParkedChild(second)).toMatchObject({ kind: "accepted", messageID: second.messageID })
 
       const result = yield* awaitWithTimeout(Fiber.join(firstPrompt), "the original child waiter did not receive the result", "10 seconds")
@@ -285,6 +292,35 @@ it.instance("resubmits a parked child twice through its original waiter and repl
       expect(JSON.stringify(last?.body)).toContain(later)
       expect((yield* sessions.children(parent.id)).map(({ id }) => id)).toEqual([child.id])
     })),
+)
+
+it.instance("an unpause sends a re-refused linked input once more on the route that refused it", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { refusal: "quota_exhausted" }, "Answer once the route recovered")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "refused-again" })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.waiter && pause.recovery ? pause : undefined)),
+      "the re-refused handoff never re-parked", "10 seconds")
+    expect(pause).toMatchObject({ recovery: "never-dispatched", error: { model: { providerID: target.providerID } } })
+
+    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked input never answered", "10 seconds")
+    expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer once the route recovered" }))
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+      .toMatchObject({ state: "settled" })
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
+  })),
 )
 
 for (const mode of ["text", "json_schema", "json_schema without permission"] as const) {

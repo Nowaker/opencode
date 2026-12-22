@@ -11,7 +11,7 @@ import { MessageHistoryState } from "./message-history-state"
 import { ParkedChildResubmission } from "./parked-child-resubmission"
 import { SessionPause } from "./pause"
 import { resolveResubmittedText } from "./resubmitted-text"
-import type { SessionID } from "./schema"
+import type { MessageID, SessionID } from "./schema"
 import type { Session } from "./session"
 
 const client = "parked-child-recovery"
@@ -113,6 +113,13 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly fence?: ExactOwnerFence
   readonly current: () => boolean
   readonly changedSource?: ParkedChildResubmission.Receipt
+  /** The claimed handoff's first step, refused before inference with no effects: it was never run. */
+  readonly refused?: {
+    readonly receipt: ParkedChildResubmission.Receipt
+    readonly refusal: SessionPause.Refusal
+    readonly model: NonNullable<SessionPause.Refusal["model"]>
+    readonly refusedAssistantID: MessageID
+  }
 }, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
   type Outcome = "reconciled" | "none" | "busy" | "owner-alive" | "wrong-home" | "expired"
   if (!input.current()) return "busy" as Outcome
@@ -128,7 +135,10 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   const moved = (receipt: ParkedChildResubmission.Receipt) => !sameAuthority(receipt.fence, fence)
   const eligible = (receipt: ParkedChildResubmission.Receipt) => input.changedSource
     ? receipt.state === "pending" && receipt.waiterID === input.changedSource.waiterID && receipt.fingerprint === input.changedSource.fingerprint
-    : moved(receipt) || ownerGone(receipt.waiterOwner)
+    : input.refused
+      ? receipt.state === "claimed" && !moved(receipt) && receipt.waiterID === input.refused.receipt.waiterID &&
+        receipt.fingerprint === input.refused.receipt.fingerprint
+      : moved(receipt) || ownerGone(receipt.waiterOwner)
   if (!eligible(candidate)) return "owner-alive" as Outcome
   const result = yield* writeExactOwner(db, input.sessionID, fence, (deadline) => Effect.gen(function* () {
     const session = yield* deps.sessions.requireExecutionHome(input.sessionID)
@@ -148,8 +158,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     if (!input.current()) return "busy" as Outcome
     if (!deadline()) return "expired" as Outcome
     const recovery = input.changedSource ? "source-changed" :
-      receipt.state === "pending" && !moved(receipt) ? "never-dispatched" : "outcome-unknown"
-    const refusedAssistantID = receipt.refusedAssistantID
+      input.refused || (receipt.state === "pending" && !moved(receipt)) ? "never-dispatched" : "outcome-unknown"
+    const refusedAssistantID = input.refused?.refusedAssistantID ?? receipt.refusedAssistantID
     const resendable = recovery !== "outcome-unknown" && user?.role === "user" && user.resubmittedFrom === receipt.sourceID &&
       refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
       (recovery === "source-changed" || digest === receipt.sourceDigest)
@@ -159,17 +169,20 @@ export const reconcile = Effect.fnUntraced(function* (input: {
         ? "The engine running this subagent stopped and its input can no longer be sent as it was. Cancel and relaunch the subagent."
         : recovery === "source-changed"
           ? "The original input changed after admission. The selected provider was not sent the request."
-          : "The engine running this subagent stopped before sending its input. Unpause to send it once on its chosen route, or resubmit it on another."
+          : input.refused
+            ? "The route chosen for this subagent's resubmitted input refused it before sending. Resubmit it on another route, or unpause to try this one once more."
+            : "The engine running this subagent stopped before sending its input. Unpause to send it once on its chosen route, or resubmit it on another."
     const now = Date.now()
     if (resendable) {
       for (const attempt of attempts) yield* deps.sessions.removeMessage({ sessionID: input.sessionID, messageID: attempt.info.id })
     }
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) =>
-      entry === receipt ? { ...entry, state: "settled", recovery } : entry))
+      entry === receipt ? { ...entry, state: "settled", recovery, ...(refusedAssistantID && { refusedAssistantID }) } : entry))
     yield* deps.pauses.write(input.sessionID, {
       at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason, recovery,
       ...(resendable && { error: {
-        code: SessionPause.REFUSAL_CODE, message: reason, api_error: null, model: receipt.selection.model,
+        ...(input.refused ? input.refused.refusal : { code: SessionPause.REFUSAL_CODE, message: reason, api_error: null }),
+        model: input.refused?.model ?? receipt.selection.model,
         retryMessageID: receipt.messageID, resubmissionEvidence: { kind: recovery, retryUserID: receipt.messageID,
           refusedAssistantID, sourceDigest: digest },
       } }),
