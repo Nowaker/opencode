@@ -13,6 +13,8 @@ type LeafPosition = {
 }
 
 export type FindLeaf<Target = TextBufferRenderable> = FindRecord & LeafPosition & {
+  /** Searched however much newer text there is; at most one leaf at a time. */
+  readonly uncapped?: boolean
   readonly target?: Target
 }
 
@@ -38,7 +40,7 @@ export function findLeafID(key: {
 
 /** A message found by its own ID, whether or not its footer shows it. */
 export function messageIDLeaf(messageID: string) {
-  return { id: findLeafID({ messageID, kind: "message-id", blockKey: 0 }), messageID, ordinal: -1, text: messageID }
+  return { id: findLeafID({ messageID, kind: "message-id", blockKey: 0 }), messageID, ordinal: -1, text: messageID, uncapped: true }
 }
 
 export function createFindCorpus<Target = TextBufferRenderable>(options: {
@@ -90,13 +92,21 @@ export function createFindCorpus<Target = TextBufferRenderable>(options: {
       .filter((leaf) => leaf !== undefined)
       .sort((a, b) => order(b, a))
     const records: FindRecord[] = []
-    let remaining = MAX_TEXT_UNITS
+    let units = MAX_TEXT_UNITS
+    let slots = MAX_LEAVES
     // Keep the newest searchable suffix: skip leaves that can never fit, but stop at the first that could fit in a fresh budget.
     for (const leaf of ordered) {
+      if (leaf.uncapped) {
+        records.push({ id: leaf.id, text: leaf.text })
+        continue
+      }
       if (leaf.text.length > MAX_TEXT_UNITS) continue
-      if (records.length === MAX_LEAVES || leaf.text.length > remaining) break
-      records.push({ id: leaf.id, text: leaf.text })
-      remaining -= leaf.text.length
+      if (slots === 0 || leaf.text.length > units) slots = 0
+      else {
+        records.push({ id: leaf.id, text: leaf.text })
+        slots--
+        units -= leaf.text.length
+      }
     }
     const value = { records: records.reverse(), limited: records.length < ordered.length }
     cached = { revision: current, order, value }

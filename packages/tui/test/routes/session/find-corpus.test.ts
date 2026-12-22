@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createSignal } from "solid-js"
-import { createFindCorpus, findLeafID } from "../../../src/routes/session/find-corpus"
+import { createFindCorpus, findLeafID, messageIDLeaf } from "../../../src/routes/session/find-corpus"
 
 const position = { messageID: "message", anchorID: "part", ordinal: 0 }
 const id = findLeafID({ ...position, partID: "part", kind: "markdown", blockKey: 0 })
@@ -92,6 +92,20 @@ test("the leaf cap keeps the newest records in transcript order and reports omit
 
   const capped = corpus.snapshot()
   expect(capped.records.map((record) => record.id)).toEqual(ids.slice(1))
+  expect(capped.limited).toBe(true)
+})
+
+test("a message named by its ID stays searchable beyond the caps, in transcript order", () => {
+  const corpus = createFindCorpus({ order })
+  const named = { ...messageIDLeaf(position.messageID), anchorID: "part" }
+  corpus.registerProjected(named)
+  const ids = Array.from({ length: 2_049 }, (_, blockKey) =>
+    findLeafID({ ...position, partID: "part", kind: "markdown", blockKey }),
+  )
+  for (const [ordinal, id] of ids.entries()) corpus.register({ ...position, id, ordinal, text: "x" })
+
+  const capped = corpus.snapshot()
+  expect(capped.records.map((record) => record.id)).toEqual([named.id, ...ids.slice(1)])
   expect(capped.limited).toBe(true)
 })
 

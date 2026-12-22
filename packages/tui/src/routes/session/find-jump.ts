@@ -53,7 +53,8 @@ export function findViewportMatch(
     // This measured hit puts the preceding unmeasured run on the wrong side too.
     unmeasured = undefined
   }
-  return unmeasured ?? (input.limited ? undefined : input.hits[edge])
+  // Every match is on the other side of the screen. Without a wrap, the nearest one is still a first match to go to.
+  return unmeasured ?? input.hits[input.limited ? input.hits.length - 1 - edge : edge]
 }
 
 /** Measure after paint, once fold/layout changes and scroll anchoring have settled. */

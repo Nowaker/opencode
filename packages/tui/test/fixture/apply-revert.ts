@@ -100,6 +100,8 @@ export async function withApp(
     history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
     /** Messages the server holds that no page of `history` returned yet. */
     unread?: readonly { readonly info: { readonly id: string } }[]
+    /** A message the server fails to read by its ID. */
+    unreadable?: string
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -129,6 +131,7 @@ export async function withApp(
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
+      if (options.unreadable && url.pathname.endsWith(`/${options.unreadable}`)) return json({}, { status: 500 })
       const found = [...server.messages, ...(options.unread ?? [])].find((item) => url.pathname.endsWith(`/${item.info.id}`))
       return found ? json(found) : json({ name: "NotFoundError", data: { message: "no such message" } }, { status: 404 })
     }
