@@ -2,6 +2,7 @@ import { expect, spyOn } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { Fff } from "#fff"
 import { FileSystemSearch } from "@opencode-ai/core/filesystem/search"
 import { RelativePath } from "@opencode-ai/core/schema"
@@ -20,7 +21,7 @@ it.live("allocates a native finder only when searched and releases it with the l
       if (result.ok) finders.push(result.value)
       return result
     })
-    const layer = searchLayer(tmp.path, undefined, "watched")
+    const layer = searchLayer(tmp.path, undefined, "fff")
     try {
       await Effect.runPromise(FileSystemSearch.Service.pipe(Effect.provide(layer)))
       expect(create).not.toHaveBeenCalled()
@@ -36,17 +37,6 @@ it.live("allocates a native finder only when searched and releases it with the l
           expect(files.map((item) => item.path)).toEqual(expected)
           expect(glob.map((item) => item.path)).toEqual(expected)
           expect(grep.map((item) => item.entry.path)).toEqual(expected)
-
-          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "added.ts"), "needle\n"))
-          const added = RelativePath.make("added.ts")
-          const appeared = yield* Effect.gen(function* () {
-            while (true) {
-              const entries = yield* search.find({ query: added, type: "file" })
-              if (entries.some((entry) => entry.path === added)) return true
-              yield* Effect.sleep("50 millis")
-            }
-          }).pipe(Effect.timeoutOption("5 seconds"))
-          expect(appeared._tag).toBe("Some")
           expect(create).toHaveBeenCalledTimes(1)
         }).pipe(Effect.provide(layer)),
       )
@@ -54,5 +44,33 @@ it.live("allocates a native finder only when searched and releases it with the l
     } finally {
       create.mockRestore()
     }
+  }),
+)
+
+it.effect("rescans before a search once the index is older than its maximum age", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    )
+    const first = RelativePath.make("first.ts")
+    const added = RelativePath.make("added.ts")
+    yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, first), "needle\n"))
+    yield* Effect.gen(function* () {
+      const search = yield* FileSystemSearch.Service
+      const paths = Effect.all([
+        search.find({ query: added, type: "file" }),
+        search.glob({ pattern: "*.ts" }),
+        search.grep({ pattern: "needle" }).pipe(Effect.map((matches) => matches.map((match) => match.entry))),
+      ]).pipe(Effect.map((results) => results.map((entries) => entries.map((entry) => entry.path).toSorted())))
+
+      expect(yield* paths).toEqual([[], [first], [first]])
+      yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, added), "needle\n"))
+      // Nothing watches the tree: within its maximum age the index is reused as it is.
+      expect(yield* paths).toEqual([[], [first], [first]])
+
+      yield* TestClock.adjust(FileSystemSearch.indexMaxAge)
+      expect(yield* paths).toEqual([[added], [added, first], [added, first]])
+    }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
   }),
 )

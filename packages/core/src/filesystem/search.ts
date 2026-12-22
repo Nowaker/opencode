@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Effect, Layer, Scope } from "effect"
+import { Clock, Context, Duration, Effect, Layer, Scope, Semaphore } from "effect"
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { Entry, Match } from "@opencode-ai/schema/filesystem"
@@ -126,11 +126,19 @@ export const ripgrepLayer = Layer.effect(
   }),
 )
 
+// fff's file watcher made every idle tab re-walk the tree and recompute git status after each change under it, about a
+// tenth to a fifth of a core per tab in a repository other agents keep writing into. Without the watcher the index is
+// rebuilt when a search finds it older than this, so results reflect the tree as it was at most this long ago. Two
+// seconds lets one rescan (about 50 ms for 15,000 files) serve a burst of file-completion keystrokes.
+export const indexMaxAge = Duration.seconds(2)
+
 export const fffLayer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const location = yield* Location.Service
     const scope = yield* Scope.Scope
+    const rescan = yield* Semaphore.make(1)
+    const index = { scannedAt: 0 }
     const acquire = yield* Effect.cached(
       Effect.acquireRelease(
         Effect.try({
@@ -140,6 +148,7 @@ export const fffLayer = Layer.effect(
               aiMode: true,
               disableMmapCache: true,
               disableContentIndexing: true,
+              disableWatch: true,
             }),
           catch: (cause) => cause,
         }),
@@ -147,6 +156,7 @@ export const fffLayer = Layer.effect(
       ).pipe(
         Effect.provideService(Scope.Scope, scope),
         Effect.flatMap((result) => (result.ok ? Effect.succeed(result.value) : Effect.fail(result.error))),
+        Effect.tap(() => Clock.currentTimeMillis.pipe(Effect.map((now) => (index.scannedAt = now)))),
         Effect.catch((error) => Effect.logWarning("failed to initialize fff", { error }).pipe(Effect.as(undefined))),
       ),
     )
@@ -154,8 +164,20 @@ export const fffLayer = Layer.effect(
       Effect.gen(function* () {
         const finder = yield* acquire
         if (!finder) return []
-        // Native searches can return a partial index while the first scan is in flight.
-        if (finder.isScanning()) yield* Effect.promise(() => finder.waitForScan())
+        yield* rescan.withPermits(1)(
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis
+            if (now - index.scannedAt >= Duration.toMillis(indexMaxAge)) {
+              // reindex swaps in a new index already marked as scanning. scanFiles is no use here: while the last
+              // scan's post-scan pass still runs, it defers the rescan without ever reporting it as scanning.
+              const reindexed = finder.reindex(location.directory)
+              if (reindexed.ok) index.scannedAt = now
+              else yield* Effect.logWarning("failed to rescan fff", { error: reindexed.error })
+            }
+            // Native searches return a partial index while a scan is in flight.
+            if (finder.isScanning()) yield* Effect.promise(() => finder.waitForScan())
+          }),
+        )
         return run(finder)
       })
     return Service.of({
