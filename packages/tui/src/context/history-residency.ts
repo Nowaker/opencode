@@ -6,6 +6,8 @@ type History = {
   holds: number
   queued: boolean
   checking: boolean
+  // A sweep was asked for while a status check ran: sweep once more when it ends.
+  again: boolean
   widened: boolean
   revision: number
   moved: number
@@ -24,8 +26,11 @@ export function createHistoryResidency(input: {
   readonly releasable: (id: string, buckets: ReadonlySet<string>, seen: Route | undefined) => Route | undefined
   readonly confirm: (route: Route) => Promise<Record<string, SessionStatus> | undefined>
   readonly drop: (id: string, buckets: ReadonlySet<string>) => void
+  // How long to wait before asking once more after a failed or timed-out status request.
+  readonly retryDelay?: number
 }) {
   const histories = new Map<string, History>()
+  const timers = new Set<ReturnType<typeof setTimeout>>()
   // One status request per route answers every session swept on that route at the same time.
   const confirming = new Map<string, Promise<Record<string, SessionStatus> | undefined>>()
   let epoch = 0
@@ -33,7 +38,7 @@ export function createHistoryResidency(input: {
   function entry(id: string): History {
     const existing = histories.get(id)
     if (existing) return existing
-    const next: History = { buckets: new Set(), holds: 0, queued: false, checking: false, widened: false, revision: 0, moved: 0, seen: undefined }
+    const next: History = { buckets: new Set(), holds: 0, queued: false, checking: false, again: false, widened: false, revision: 0, moved: 0, seen: undefined }
     histories.set(id, next)
     return next
   }
@@ -49,9 +54,14 @@ export function createHistoryResidency(input: {
     return next
   }
 
-  function sweep(id: string) {
+  function sweep(id: string, retry = false) {
     const history = histories.get(id)
-    if (!history || history.queued || history.checking) return
+    if (!history) return
+    if (history.checking) {
+      history.again = true
+      return
+    }
+    if (history.queued) return
     history.queued = true
     queueMicrotask(() => {
       history.queued = false
@@ -68,15 +78,28 @@ export function createHistoryResidency(input: {
         return now?.directory === route.directory && now.workspace === route.workspace
       }
       history.checking = true
-      void confirm(route).then((statuses) => {
+      history.again = false
+      void confirm(route).catch(() => undefined).then((statuses) => {
         history.checking = false
-        if (!unchanged()) return
-        const status = statuses?.[id]
-        if (!statuses || (status && (status.type !== "idle" || status.paused))) return
-        histories.delete(id)
-        input.drop(id, history.buckets)
-      }, () => {
-        history.checking = false
+        if (histories.get(id) !== history) return
+        if (statuses && unchanged()) {
+          const status = statuses[id]
+          if (!status || (status.type === "idle" && !status.paused)) {
+            histories.delete(id)
+            input.drop(id, history.buckets)
+            return
+          }
+        }
+        if (!statuses && !retry) {
+          const timer = setTimeout(() => {
+            timers.delete(timer)
+            sweep(id, true)
+          }, input.retryDelay ?? 1000)
+          timers.add(timer)
+          return
+        }
+        // Whatever changed during the check (an event, a released hold, a reconnect) gets its own sweep.
+        if (history.again || history.revision !== revision || history.moved !== moved || epoch !== started) sweep(id)
       })
     })
   }
@@ -117,7 +140,11 @@ export function createHistoryResidency(input: {
       histories.delete(id)
       if (history) input.drop(id, history.buckets)
     },
-    dispose() { histories.clear() },
+    dispose() {
+      for (const timer of timers) clearTimeout(timer)
+      timers.clear()
+      histories.clear()
+    },
   }
 }
 
