@@ -520,6 +520,42 @@ for (const failure of ["retryable", "invalid-request"] as const) {
   )
 }
 
+it.instance("a later-step park never shows its linked receipt still claimed", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const events = yield* EventV2Bridge.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } }, { refusal: "quota_exhausted" }, "Answer after the later step")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "later-step-atomic" })
+    // Every metadata write publishes the session as written, so a park committed before its settle shows up here.
+    const stranded: string[] = []
+    const off = yield* events.listen((event) => Effect.sync(() => {
+      if (event.type !== SessionV1.Event.Updated.type) return
+      const info = (event.data as { readonly info?: Session.Info }).info
+      if (info?.id !== child.id) return
+      const pause = SessionPause.read(info.metadata)
+      const receipt = ParkedChildResubmission.receipts(info)?.find(({ messageID }) => messageID === handoff.messageID)
+      if (pause?.error?.retryMessageID === handoff.messageID && receipt?.state === "claimed") stranded.push(JSON.stringify(pause.source))
+    }))
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const pauses = yield* SessionPause.Service
+    yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)),
+      "the later step never parked", "10 seconds")
+    yield* off
+    expect(stranded).toEqual([])
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID)?.state).toBe("settled")
+    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never finished", "10 seconds")
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the later step" }))
+  })),
+)
+
 it.instance("a linked turn refused on a later step parks as usual and carries on when unpaused", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

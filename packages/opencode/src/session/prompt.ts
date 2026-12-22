@@ -2060,17 +2060,25 @@ const layer = Layer.effect(
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
       const existing = yield* pauses.get(input.sessionID)
       if (existing) return { sessionID: input.sessionID, pause: existing, changed: false }
-      const at = Date.now()
-      const source = sourceOf(input.source)
-      const next: SessionPause.Info = {
-        at,
-        mode: "soft",
-        state: runs.has(input.sessionID) ? "pending" : "paused",
-        source,
-        ...(input.reason !== undefined && { reason: input.reason }),
-        ...(error && { error }),
-      }
+      const next = pauseRecord(input, error)
       yield* pauses.write(input.sessionID, next)
+      yield* announcePause(input, next, error, preserved)
+      return { sessionID: input.sessionID, pause: next, changed: true }
+    })
+
+    const pauseRecord = (input: PauseInput, error?: SessionPause.Refusal): SessionPause.Info => ({
+      at: Date.now(),
+      mode: "soft",
+      state: runs.has(input.sessionID) ? "pending" : "paused",
+      source: sourceOf(input.source),
+      ...(input.reason !== undefined && { reason: input.reason }),
+      ...(error && { error }),
+    })
+
+    // Hands a pause just written down to the live subagents and leaves its notice in the transcript.
+    const announcePause = Effect.fnUntraced(function* (input: PauseInput, next: SessionPause.Info, error?: SessionPause.Refusal,
+      preserved?: boolean) {
+      const { at, source } = next
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
@@ -2100,7 +2108,6 @@ const layer = Layer.effect(
           { action: "pause", source, at },
         )
       }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-      return { sessionID: input.sessionID, pause: next, changed: true }
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -2605,35 +2612,41 @@ const layer = Layer.effect(
         if (outcome === "reconciled" && reparked && ParkedChildRecovery.isRecovery(reparked))
           return yield* waitForUnpause(sessionID, reparked)
       }
-      const result = yield* pause(
-        {
-          sessionID,
-          source: { kind: "api", client: SessionPause.REFUSAL_CODE },
-          reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
-        },
-        {
-          ...input.refusal,
-          model: route,
-          retryMessageID: input.parentID,
-          ...(resubmissionEvidence && { resubmissionEvidence }),
-        },
-        input.preserveAttempt,
-      )
-      // A later step was refused: the linked input itself was delivered, so the turn goes on as an ordinary park.
-      if (linked && !resubmissionEvidence)
-        yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: linked, to: "settled", current: () => runs.has(sessionID) })
-          .pipe(Effect.provideService(Database.Service, database), Effect.orDie)
-      // A pause already in place (the user's, or one inherited from the parent) keeps its source. It takes the
-      // refusal's proof that the linked input was never sent, so its unpause sends that input once.
-      const evidence = linked && resubmissionEvidence
-      const proven = evidence && !result.changed && !result.pause.error
-        ? yield* pauses.mutate({ sessionID, expectedPauseAt: result.pause.at, expectedPauseSource: result.pause.source }, (current) => {
-            if (!current || current.error) return Effect.succeed(current)
-            const marked = { ...current, error: { ...input.refusal, model: route, retryMessageID: input.parentID, resubmissionEvidence: evidence } }
-            return pauses.write(sessionID, marked).pipe(Effect.as(marked))
-          }).pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(undefined)))
-        : result.pause
-      if (input.session.parentID) return yield* waitForUnpause(sessionID, proven ?? result.pause)
+      const parkInput = {
+        sessionID,
+        source: { kind: "api", client: SessionPause.REFUSAL_CODE },
+        reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
+      } satisfies PauseInput
+      const refusal: SessionPause.Refusal = {
+        ...input.refusal,
+        model: route,
+        retryMessageID: input.parentID,
+        ...(resubmissionEvidence && { resubmissionEvidence }),
+      }
+      // The park and the linked receipt it decides commit together, or a failed second write strands the child. A
+      // later step was refused after the linked input was delivered: the receipt settles and the turn goes on as an
+      // ordinary park. A pause already in place (the user's, or one inherited from the parent) keeps its source and
+      // takes the refusal's proof that the linked input was never sent, so its unpause sends that input once.
+      const parked = yield* pauses.mutate({ sessionID }, (current) => Effect.gen(function* () {
+        if (linked && !resubmissionEvidence) {
+          const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+          const journal = ParkedChildResubmission.receipts(session)
+          const settles = (entry: ParkedChildResubmission.Receipt) => entry.messageID === linked.messageID && entry.state === "claimed"
+          if (journal?.some(settles))
+            yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => settles(entry) ? { ...entry, state: "settled" as const } : entry))
+        }
+        if (!current) {
+          const next = pauseRecord(parkInput, refusal)
+          yield* pauses.write(sessionID, next)
+          return { pause: next, created: true }
+        }
+        if (!linked || !resubmissionEvidence || current.error) return { pause: current, created: false }
+        const next = { ...current, error: refusal }
+        yield* pauses.write(sessionID, next)
+        return { pause: next, created: false }
+      })).pipe(Effect.orDie)
+      if (parked.created) yield* announcePause(parkInput, parked.pause, refusal, input.preserveAttempt)
+      if (input.session.parentID) return yield* waitForUnpause(sessionID, parked.pause)
     })
 
     /*
