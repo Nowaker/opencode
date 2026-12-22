@@ -25466,6 +25466,10 @@
             "type": "string",
             "enum": ["next_step", "turn_end"]
           },
+          "queued_prompts_match": {
+            "type": "string",
+            "enum": ["model", "profile"]
+          },
           "bash_background": {
             "type": "object",
             "properties": {
