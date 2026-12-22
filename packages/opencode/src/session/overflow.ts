@@ -17,6 +17,10 @@ export function usable(input: { cfg: ConfigV1.Info; model: Provider.Model; outpu
     : Math.max(0, context - ProviderTransform.maxOutputTokens(input.model, input.outputTokenMax))
 }
 
+export function tokenCount(tokens: SessionV1.Assistant["tokens"]) {
+  return tokens.total || tokens.input + tokens.output + tokens.cache.read + tokens.cache.write
+}
+
 export function isOverflow(input: {
   cfg: ConfigV1.Info
   tokens: SessionV1.Assistant["tokens"]
@@ -26,7 +30,14 @@ export function isOverflow(input: {
   if (input.cfg.compaction?.auto === false) return false
   if (input.model.limit.context === 0) return false
 
-  const count =
-    input.tokens.total || input.tokens.input + input.tokens.output + input.tokens.cache.read + input.tokens.cache.write
-  return count >= usable(input)
+  return tokenCount(input.tokens) >= usable(input)
+}
+
+/*
+ * How full the conversation has to be before an automatic compaction that failed is tried again: halfway from where
+ * it failed to the model's limit. The turn goes on meanwhile, and trying at every step would fail at every step.
+ */
+export function compactAgainAt(tokens: SessionV1.Assistant["tokens"], model: Provider.Model) {
+  const count = tokenCount(tokens)
+  return count + Math.max(0, (model.limit.input ?? model.limit.context) - count) / 2
 }

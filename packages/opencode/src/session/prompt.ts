@@ -25,7 +25,7 @@ import { CybersecPreservation } from "./cybersec-preservation"
 import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
-import { usable } from "./overflow"
+import { compactAgainAt, tokenCount, usable } from "./overflow"
 import { SystemPrompt } from "./system"
 import { Instruction } from "./instruction"
 import { Plugin } from "../plugin"
@@ -2876,6 +2876,9 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
+        // The compactions that failed in this run, by request, and how full the conversation must be for another one.
+        const failedCompactions = new Set<MessageID>()
+        let compactAgain = 0
         const turnSpan = yield* Busy.Current
         let stepSpan: Busy.Span | undefined
 
@@ -2895,7 +2898,11 @@ const layer = Layer.effect(
           const holding = (yield* config.get()).queued_prompts === "turn_end"
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          const history = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
+          const history = storedHistory.filter(
+            (msg) =>
+              !run?.withdrawn.has(msg.info.id) &&
+              !failedCompactions.has(msg.info.role === "assistant" && msg.info.summary ? msg.info.parentID : msg.info.id),
+          )
           const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
@@ -3064,16 +3071,11 @@ const layer = Layer.effect(
           // (2026-12-16/17: a model-fallback "continue" on openai-meridian/claude-opus-5-5 wedged two sessions).
           const providerID = ProviderV2.ID.make(effectiveRoute.providerID)
           const modelID = ModelV2.ID.make(effectiveRoute.modelID)
-          const resolved = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
-          if (Exit.isFailure(resolved)) {
-            const err = Cause.squash(resolved.cause)
-            if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
-            const error = modelNotFound(err)
-            yield* events.publish(Session.Event.Error, { sessionID, error })
+          const endWithError = (parentID: MessageID, error: NonNullable<SessionV1.Assistant["error"]>) => {
             const now = Date.now()
-            yield* sessions.createMessage({
+            return sessions.createMessage({
               id: MessageID.ascending(),
-              parentID: lastUser.id,
+              parentID,
               role: "assistant",
               mode: effectiveRoute.agent,
               agent: effectiveRoute.agent,
@@ -3088,6 +3090,14 @@ const layer = Layer.effect(
               finish: "error",
               sessionID,
             })
+          }
+          const resolved = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
+          if (Exit.isFailure(resolved)) {
+            const err = Cause.squash(resolved.cause)
+            if (!Provider.ModelNotFoundError.isInstance(err)) return yield* Effect.die(err)
+            const error = modelNotFound(err)
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            yield* endWithError(lastUser.id, error)
             continue
           }
           const model = resolved.value
@@ -3148,7 +3158,27 @@ const layer = Layer.effect(
                 result,
               },
             })
-            if (result === "stop") break
+            if (result === "stop") {
+              // A failed compaction changes nothing, so the turn it cut into goes on without it: ending the turn here
+              // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest only an automatic
+              // one had a prompt behind it; a manual one is over.
+              if (!inflight && !(task.auto && leftUnfinished(msgs))) break
+              failedCompactions.add(task.messageID)
+              if (!task.overflow) {
+                if (lastFinished && !lastFinished.summary) compactAgain = compactAgainAt(lastFinished.tokens, model)
+                continue
+              }
+              // The provider refused the step itself, so there is nothing left to go on with.
+              if (!lastAssistant) break
+              yield* endWithError(
+                lastAssistant.parentID,
+                new SessionV1.ContextOverflowError({
+                  message:
+                    "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
+                    "Compact before an earlier message or switch to a model with a larger context, then send it again.",
+                }).toObject(),
+              )
+            }
             continue
           }
 
@@ -3161,13 +3191,9 @@ const layer = Layer.effect(
               model,
               outputTokenMax: flags.outputTokenMax,
             })
-            const tokenCount =
-              lastFinished.tokens.total ||
-              lastFinished.tokens.input +
-                lastFinished.tokens.output +
-                lastFinished.tokens.cache.read +
-                lastFinished.tokens.cache.write
-            overflowDecision = yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })
+            overflowDecision =
+              (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })) &&
+              tokenCount(lastFinished.tokens) >= compactAgain
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,
@@ -3185,7 +3211,7 @@ const layer = Layer.effect(
                 compactionReserved: cfg.compaction?.reserved ?? null,
                 compactionAuto: cfg.compaction?.auto ?? null,
                 usableBudget,
-                tokenCount,
+                tokenCount: tokenCount(lastFinished.tokens),
                 tokenInput: lastFinished.tokens.input,
                 tokenOutput: lastFinished.tokens.output,
                 tokenReasoning: lastFinished.tokens.reasoning,
@@ -3498,6 +3524,7 @@ const layer = Layer.effect(
               if (result === "stop") return "break" as const
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
+                if (handle.message.finish && tokenCount(handle.message.tokens) < compactAgain) return "continue" as const
                 yield* compactionDebug({
                   event: "assistant_result_compact",
                   sessionID,

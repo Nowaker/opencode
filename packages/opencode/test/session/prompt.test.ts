@@ -59,7 +59,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
-import { reply, TestLLMServer } from "../lib/llm-server"
+import { reply, TestLLMServer, raw } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Busy } from "@/busy"
 import { Runner } from "@/effect/runner"
@@ -2417,6 +2417,97 @@ it.instance("/compact during a turn continues that turn after the summary", () =
     expect(last?.parts.some((part) => part.type === "text" && part.text === "after compaction")).toBe(true)
     const resumed = messages.find((msg) => msg.info.id === (last?.info.role === "assistant" && last.info.parentID))
     expect(resumed?.parts[0]).toMatchObject({ type: "text", synthetic: true, metadata: { compaction_continue: true } })
+  }),
+  30_000,
+)
+
+// The test model's limit is 100k with 10k of output, so a step over 90k asks for a compaction.
+const tooLarge = { error: { message: "request entity too large" } }
+
+const startLargeTurn = Effect.fn("test.startLargeTurn")(function* () {
+  const { llm } = yield* useServerConfig(providerCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const ask = (text: string) =>
+    prompt.prompt({ sessionID: chat.id, agent: "build", model: ref, parts: [{ type: "text", text }] })
+  return { llm, sessions, chat, ask, messages: sessions.messages({ sessionID: chat.id }) }
+})
+
+it.instance("a turn goes on when its automatic compaction fails", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 96_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 97_000, output: 10 } })
+
+    const result = yield* ask("do the work")
+
+    const stored = yield* messages
+    const question = stored.find((msg) => msg.info.role === "user")
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect(result.info).toMatchObject({ role: "assistant", finish: "stop", parentID: question?.info.id })
+    // One try only: the conversation did not grow halfway to the limit before the turn ended.
+    expect(stored.filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+    expect(yield* llm.hits).toHaveLength(4)
+  }),
+  30_000,
+)
+
+it.instance("a failed automatic compaction is tried again once the conversation has grown", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
+    yield* llm.text("summary of the work")
+    yield* llm.text("the answer")
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    const summaries = (yield* messages).flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))
+    expect(summaries).toEqual([true, false])
+  }),
+  30_000,
+)
+
+it.instance("a prompt that fits neither the model nor a compaction says it was not answered, and the next one runs", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, chat, ask, messages } = yield* startLargeTurn()
+    const gate = yield* Deferred.make<void>()
+    yield* llm.error(413, tooLarge)
+    yield* llm.push(
+      raw({
+        wait: deferredAsPromise(gate),
+        tail: [{ error: { message: JSON.stringify({ type: "error", error: { code: "context_length_exceeded" } }) } }],
+      }),
+    )
+    yield* llm.text("the answer")
+
+    const first = yield* ask("too much").pipe(Effect.forkChild)
+    yield* llm.wait(2)
+    const second = yield* ask("something small").pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      messages.pipe(
+        Effect.map((msgs) =>
+          msgs.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "something small")) ? true : undefined,
+        ),
+      ),
+      "timed out waiting for the second prompt to save",
+    )
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(first)
+    yield* Fiber.join(second)
+
+    const stored = yield* sessions.messages({ sessionID: chat.id })
+    const answers = (text: string) => {
+      const prompt = stored.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === text))
+      return stored.filter((msg) => msg.info.role === "assistant" && msg.info.parentID === prompt?.info.id)
+    }
+    expect(answers("too much").at(-1)?.info).toMatchObject({ finish: "error", error: { name: "ContextOverflowError" } })
+    expect(answers("something small").at(-1)?.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
   }),
   30_000,
 )
