@@ -8148,6 +8148,10 @@ export type GlobalHealthResponses = {
     autoSwitch?: 1
     cybersecPreservation?: 1
     nextTurnProfile?: 1
+    /**
+     * Serves `cut` on summarize and `exact` on revert. A server without it ignores both fields and compacts or reverts more than was asked
+     */
+    messageCut?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
   }

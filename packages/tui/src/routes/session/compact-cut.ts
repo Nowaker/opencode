@@ -1,4 +1,14 @@
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import type { Message, OpencodeClient, Part } from "@opencode-ai/sdk/v2"
+
+/**
+ * Rejects unless the server compacts and reverts at a chosen message. One that doesn't ignores the fields that ask for
+ * it, and would summarize the whole conversation or revert the whole turn instead.
+ */
+export async function requireMessageCut(client: OpencodeClient) {
+  const health = await client.global.health()
+  if (!health.data) throw new Error("Could not ask the server whether it can stop at a chosen message")
+  if (health.data.messageCut !== 1) throw new Error("This server cannot stop at a chosen message. Nothing was changed")
+}
 
 /**
  * Which sides of a message the session can be compacted at: `before` summarizes everything older and keeps the message,

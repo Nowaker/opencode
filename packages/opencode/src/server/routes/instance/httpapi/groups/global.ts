@@ -19,6 +19,10 @@ const GlobalHealth = Schema.Struct({
   autoSwitch: Schema.optionalKey(Schema.Literal(1)),
   cybersecPreservation: Schema.optionalKey(Schema.Literal(1)),
   nextTurnProfile: Schema.optionalKey(Schema.Literal(1)),
+  messageCut: Schema.optionalKey(Schema.Literal(1)).annotate({
+    description:
+      "Serves `cut` on summarize and `exact` on revert. A server without it ignores both fields and compacts or reverts more than was asked",
+  }),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
 })

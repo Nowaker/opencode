@@ -96,6 +96,22 @@ test("a refused compaction says why", async () => {
   })
 })
 
+test("a server that cannot stop at a chosen message is asked for neither a compaction nor a step revert", async () => {
+  await withApp({ width: 100, withoutMessageCut: true }, async (rig) => {
+    await rig.ready("second answer")
+    for (const action of ["Compact before this message", "Revert messages"]) {
+      await rig.actions("second answer")
+      await rig.click(action)
+      await rig.until("the reason", () => rig.frame().includes("cannot stop at a chosen message"))
+      await rig.until("the answer to stay", () => rig.frame().includes("second answer"))
+      rig.api.ui.toast({ variant: "info", message: "seen" })
+      await rig.until("the reason to go", () => !rig.frame().includes("cannot stop at a chosen message"))
+    }
+    expect(rig.posts(summarizePath)).toBe(0)
+    expect(rig.posts(revertPath)).toBe(0)
+  })
+})
+
 test("message_actions.prompt_button false opens the menu by clicking the prompt, and answers keep their button", async () => {
   await withApp({ width: 100, config: { message_actions: { prompt_button: false } } }, async (rig) => {
     await rig.ready("second answer")

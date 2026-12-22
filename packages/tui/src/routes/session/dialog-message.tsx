@@ -11,7 +11,7 @@ import { TuiConfig, useTuiConfig } from "../../config"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
-import { compactSides } from "./compact-cut"
+import { compactSides, requireMessageCut } from "./compact-cut"
 import {
   messageProvenance,
   provenanceExpanded,
@@ -85,15 +85,17 @@ export function DialogMessage(props: {
                   toast.show({ variant: "warning", message: "Connect a provider to compact this session" })
                   return
                 }
-                void sdk.client.session
-                  .summarize(
-                    {
-                      sessionID: props.sessionID,
-                      modelID: model.modelID,
-                      providerID: model.providerID,
-                      cut: { messageID: props.messageID, side },
-                    },
-                    { throwOnError: true },
+                void requireMessageCut(sdk.client)
+                  .then(() =>
+                    sdk.client.session.summarize(
+                      {
+                        sessionID: props.sessionID,
+                        modelID: model.modelID,
+                        providerID: model.providerID,
+                        cut: { messageID: props.messageID, side },
+                      },
+                      { throwOnError: true },
+                    ),
                   )
                   .catch((error: unknown) =>
                     toast.show({

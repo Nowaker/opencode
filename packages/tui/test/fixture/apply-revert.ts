@@ -85,6 +85,8 @@ export async function withApp(
     autoSwitch?: () => Response
     /** Answers `GET /session/{id}/cybersec-preservation`; without it the engine does not advertise it. */
     cybersecPreservation?: () => Response
+    /** An engine that ignores `cut` and `exact`, as v2 and older ones do. */
+    withoutMessageCut?: boolean
     /** The embedded owner's approved action activity; without it the TUI runs with no owner capability. */
     approvedAction?: ApprovedActivitySource
     /** The owner's next-turn override; without it the TUI offers none. */
@@ -128,6 +130,7 @@ export async function withApp(
         healthy: true,
         version: "0.0.0-test",
         sessionUnpauseSelection: true,
+        ...(options.withoutMessageCut ? {} : { messageCut: 1 }),
         ...(options.autoSwitch ? { autoSwitch: 1 } : {}),
         ...(options.cybersecPreservation ? { cybersecPreservation: 1 } : {}),
       })

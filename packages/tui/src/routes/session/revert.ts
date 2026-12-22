@@ -5,6 +5,7 @@ import type { useToast } from "../../ui/toast"
 import type { PromptInfo } from "../../component/prompt/history"
 import { stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
+import { requireMessageCut } from "./compact-cut"
 import { produce, unwrap } from "solid-js/store"
 
 type Sync = ReturnType<typeof useSync>
@@ -55,16 +56,18 @@ export function revertSession(input: {
   exact?: boolean
 }) {
   const rollback = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
+  const request = () =>
+    input.sdk.client.session.revert({
+      sessionID: input.sessionID,
+      messageID: input.messageID,
+      files: input.files,
+      ...(input.exact ? { exact: true } : {}),
+    })
   return trackRevert(
     input.sync,
     input.sessionID,
     settle(
-      input.sdk.client.session.revert({
-        sessionID: input.sessionID,
-        messageID: input.messageID,
-        files: input.files,
-        ...(input.exact ? { exact: true } : {}),
-      }),
+      input.exact ? requireMessageCut(input.sdk.client).then(request) : request(),
       rollback,
       input.toast,
       "Failed to revert",
