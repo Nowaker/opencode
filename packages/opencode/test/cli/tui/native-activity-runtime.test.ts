@@ -1,4 +1,5 @@
 import { expect } from "bun:test"
+import { Database, SQLiteError } from "bun:sqlite"
 import { Effect } from "effect"
 import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs"
 import path from "node:path"
@@ -10,7 +11,7 @@ const root = path.resolve(import.meta.dir, "../../..")
 const startup = "STARTUPCONTROL"
 const transcript = (prefix: string) => Array.from({ length: 100 }, (_, n) => `${prefix}${n}`).join("\n\n")
 
-const launch = Effect.fnUntraced(function* (home: string, provider: string) {
+const launch = Effect.fnUntraced(function* (home: string, provider: string, seed = true) {
   const file = (name: string) => path.join(home, name)
   const config = file("tui.json")
   const socket = file("tmux.sock")
@@ -31,6 +32,10 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string) {
     OPENCODE_TOOLS_DATA_DIR: file("tools"),
     OPENCODE_PLUGINS_DATA_DIR: file("plugins"),
     VIBETERM_SETTINGS: file("settings.json"),
+    VIBETERM_MACHINE_ID: crypto.randomUUID(),
+    VIBETERM_MACHINE_ID_PATH: file("machine-id"),
+    VIBETERM_HOST_SHARED_DIR: file("shared"),
+    VIBETERM_CONFIG: file("vibeterm.json"),
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...testProviderConfig(provider), share: "disabled", snapshot: false }),
     OPENCODE_TUI_CONFIG: config,
     OPENCODE_AUTH_CONTENT: "{}",
@@ -42,10 +47,29 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string) {
     BUN_RUNTIME_TRANSPILER_CACHE_PATH: file("bun-cache"),
     npm_config_offline: "true",
     NATIVE_ACTIVITY_TEST_DIR: home,
+    ...(process.env.NATIVE_ACTIVITY_TOOLS_ROOT ? { NATIVE_ACTIVITY_TOOLS_ROOT: process.env.NATIVE_ACTIVITY_TOOLS_ROOT } : {}),
   }
-  const argv = [process.execPath, "--no-env-file", "run", "src/boot.ts", home, "--model", testModelID, "--prompt", startup]
+  const argv = [process.execPath, "--no-env-file", "run", "src/boot.ts", home, "--model", testModelID, ...(seed ? ["--prompt", startup] : [])]
+  const plugin = [path.join(root, "test/fixture/native-activity-probe.ts")]
+  const tools = process.env.NATIVE_ACTIVITY_TOOLS_ROOT
+  let collector: string | undefined
+  if (tools) {
+    plugin.unshift(path.join(tools, "opencode-vibeterm-route-plugin/index.ts"))
+    yield* Effect.promise(() => Promise.all([
+      Bun.write(env.VIBETERM_SETTINGS, JSON.stringify({ activity: { collect: true } })),
+      Bun.write(env.VIBETERM_CONFIG, JSON.stringify({ directories: [home] })),
+    ]))
+    const migrated = Bun.spawnSync([
+      process.execPath, "--no-env-file", "-e",
+      `const { defaultCollectorPath, openCollector } = await import(process.argv[1]); const file = defaultCollectorPath(); openCollector(file).close(); console.log(file)`,
+      path.join(tools, "_lib/vibeterm-collector/schema.ts"),
+    ], { cwd: home, env })
+    if (migrated.exitCode !== 0) throw new Error(`Scratch collector migration failed: ${migrated.stderr.toString()}`)
+    collector = migrated.stdout.toString().trim()
+    if (!collector.startsWith(`${env.OPENCODE_TOOLS_DATA_DIR}/`)) throw new Error("Expected an isolated collector path")
+  }
   yield* Effect.promise(() => Promise.all([
-    Bun.write(config, JSON.stringify({ plugin: [path.join(root, "test/fixture/native-activity-probe.ts")] })),
+    Bun.write(config, JSON.stringify({ plugin })),
     Bun.write(tmuxConfig, "set -g default-terminal tmux-256color\nset -g status off\nset -g remain-on-exit on\n"),
     Bun.write(launcher, `${Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}`).join("\n")}\ncd ${quote(root)}\nexec ${argv.map(quote).join(" ")}\n`),
   ]))
@@ -62,12 +86,19 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string) {
     () => Effect.sync(() => invoke("kill-server")),
   )
   const screen = () => tmux("capture-pane", "-pt", "activity")
-  const until = <A>(probe: () => A | undefined, what: string) =>
-    pollWithTimeout(Effect.sync(probe), `Expected ${what}`, "25 seconds").pipe(
+  const until = <A>(probe: () => A | undefined, what: string, deadline: "25 seconds" | "60 seconds" = "25 seconds") =>
+    pollWithTimeout(Effect.sync(probe), `Expected ${what}`, deadline).pipe(
       Effect.mapError((error) => new Error(`${error.message}:\n${screen()}`)),
     )
   const read = (name: string) => existsSync(file(name)) ? readFileSync(file(name), "utf8") || undefined : undefined
   return {
+    collectorRows: collector ? () => {
+      using db = new Database(collector, { readonly: true })
+      return db.query<{ gesture: string; origin_machine_id: string }, []>(
+        "SELECT gesture, origin_machine_id FROM activity_human_gesture ORDER BY seq",
+      ).all().map((row) => ({ origin: row.origin_machine_id, gesture: JSON.parse(row.gesture) }))
+    } : undefined,
+    machineID: env.VIBETERM_MACHINE_ID,
     until,
     read,
     visible: (what: string, match = (text: string) => text.includes(what)) => until(() => {
@@ -92,10 +123,71 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string) {
 })
 
 if (process.platform !== "win32") {
+  if (process.env.NATIVE_ACTIVITY_COLD === "1") for (const mode of ["Home draft", "session scroll"] as const) {
+    cliIt.live(`cold first gesture: ${mode}`, ({ home, llm }) => Effect.gen(function* () {
+      const directory = realpathSync(home)
+      const session = mode === "session scroll"
+      if (session) yield* llm.text(transcript("INITIALROW"))
+      const tui = yield* launch(directory, llm.url, session)
+      expect(yield* tui.until(() => tui.read("capability"), "native observer", "60 seconds")).toBe("present")
+      const rows = tui.collectorRows
+      if (!rows) throw new Error("Cold qualification requires the real Tools checkout")
+      if (session) yield* tui.visible("INITIALROW99")
+      yield* tui.command("append")
+      yield* tui.visible("APPENDCONTROL")
+      yield* tui.command("replace")
+      yield* tui.visible("REPLACECONTROL", (screen) => screen.includes("REPLACECONTROL") && !screen.includes("APPENDCONTROL"))
+      tui.key("End")
+      tui.paste("PASTECONTROL")
+      yield* tui.visible("REPLACECONTROLPASTECONTROL")
+      if (session) {
+        yield* tui.command("page-up")
+        yield* tui.visible("programmatic scroll", (screen) => screen.includes("INITIALROW") && !screen.includes("INITIALROW99"))
+        yield* tui.command("last")
+        yield* tui.visible("INITIALROW99")
+        yield* tui.command("route")
+      }
+      expect(tui.events()).toEqual([])
+      const sessionID = session ? tui.read("session") : null
+      if (session && !sessionID) throw new Error("Missing session route")
+      const kind = session ? "transcript-scroll" : "prompt-draft"
+      if (session) {
+        tui.key("PPage")
+        yield* tui.visible("keyboard scroll", (screen) => screen.includes("INITIALROW") && !screen.includes("INITIALROW99"))
+      } else {
+        tui.input("Z")
+        yield* tui.visible("REPLACECONTROLPASTECONTROLZ")
+      }
+      expect(tui.events()).toEqual([{ kind, sessionID, atMs: expect.any(Number), keys: ["atMs", "kind", "sessionID"] }])
+      const recorded = yield* tui.until(() => {
+        try {
+          const found = rows()
+          return found.length ? found : undefined
+        } catch (error) {
+          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code)) return undefined
+          throw error
+        }
+      }, `first ${mode} collector row`).pipe(Effect.ensuring(Effect.gen(function* () {
+        yield* tui.command("collector-stats")
+        console.error(`Scratch writer diagnostics (${mode}): ${tui.read("collector-stats")}`)
+      })))
+      using db = new Database(path.join(directory, "opencode.db"), { readonly: true })
+      const stored = sessionID ? db.query<{ directory: string; projectId: string }, [string]>(
+        "SELECT directory, project_id AS projectId FROM session WHERE id = ?",
+      ).get(sessionID) : null
+      if (session) expect(stored?.directory).toBe(directory)
+      expect(recorded).toEqual([{ origin: tui.machineID, gesture: {
+        id: expect.stringMatching(/^[0-9a-f-]{36}$/), version: 1, surface: "tui", kind,
+        atMs: Reflect.get(Object(tui.events()[0]), "atMs"),
+        context: session ? { kind: "session", sessionId: sessionID, ...stored } : { kind: "global" },
+      } }])
+    }), 150_000)
+  }
   cliIt.live("native PTY activity reports editor and scroll input without reporting injected or automatic changes", ({ home, llm }) =>
     Effect.gen(function* () {
       yield* llm.text(transcript("INITIALROW"))
-      const tui = yield* launch(realpathSync(home), llm.url)
+      const directory = realpathSync(home)
+      const tui = yield* launch(directory, llm.url)
       expect(yield* tui.until(() => tui.read("capability"), "activity observer registration")).toBe("present")
       yield* tui.visible("INITIALROW99")
       yield* tui.command("route")
@@ -167,5 +259,37 @@ if (process.platform !== "win32") {
       tui.input("Q")
       yield* tui.visible("unsent home draft", (text) => /^\s*[┃│▌▎]?\s*Q\s*$/m.test(text))
       yield* observe("prompt-draft", null)
+      const readRows = tui.collectorRows
+      if (!readRows) return
+      using db = new Database(path.join(directory, "opencode.db"), { readonly: true })
+      const stored = db.query<{ directory: string; projectId: string }, [string]>(
+        "SELECT directory, project_id AS projectId FROM session WHERE id = ?",
+      ).get(sessionID ?? "")
+      expect(stored?.directory).toBe(directory)
+      expect(stored?.projectId).toEqual(expect.any(String))
+      const rows = yield* tui.until(() => {
+        try {
+          const current = readRows()
+          return current.some(({ gesture }) => gesture.context.kind === "global") ? current : undefined
+        } catch (error) {
+          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code)) return undefined
+          throw error
+        }
+      }, "normalized Home gesture in scratch collector")
+      const native = tui.events()
+      yield* tui.command("collector-stats")
+      console.error(`Scratch writer diagnostics (full): ${tui.read("collector-stats")}`)
+      expect(rows, `Emitter counters: ${tui.read("collector-stats")}`).toEqual(["prompt-draft", "transcript-scroll", "transcript-scroll", "prompt-draft"].map((kind, i) => ({
+        origin: tui.machineID,
+        gesture: {
+          id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+          version: 1,
+          surface: "tui",
+          kind,
+          atMs: Reflect.get(Object(native[i]), "atMs"),
+          context: i === 3 ? { kind: "global" } : { kind: "session", sessionId: sessionID, ...stored },
+        },
+      })))
+      expect(new Set(rows.map(({ gesture }) => gesture.id)).size).toBe(4)
     }), 150_000)
 }

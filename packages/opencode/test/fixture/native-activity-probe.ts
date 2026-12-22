@@ -18,6 +18,7 @@ export default {
       appendFileSync(path.join(dir, "events"), JSON.stringify({ kind, sessionID, atMs, keys }) + "\n")
     })
     const sessionFile = path.join(dir, "session")
+    const statsFile = path.join(dir, "collector-stats")
     writeFileSync(path.join(dir, "capability"), "present")
     const request = path.join(dir, "request")
     const timer = setInterval(() => {
@@ -36,6 +37,13 @@ export default {
 
     async function run(command: string) {
       switch (command) {
+        case "collector-stats": {
+          const tools = process.env.NATIVE_ACTIVITY_TOOLS_ROOT
+          if (!tools) throw new Error("Missing Tools checkout")
+          const { getHumanActivityEmitterStats } = await import(path.join(tools, "_lib/vibeterm-activity/human-evidence-emitter.ts"))
+          writeFileSync(statsFile, JSON.stringify(getHumanActivityEmitterStats()))
+          return
+        }
         case "append":
           await api.client.tui.appendPrompt({ text: "APPENDCONTROL" }, { throwOnError: true })
           return
