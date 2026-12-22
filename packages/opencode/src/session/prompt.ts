@@ -481,10 +481,11 @@ function sameProfile(left: Profile, right: Profile) {
 function liftedByRoute(session: Session.Info, pause: SessionPause.Info, prompt: SessionV1.User) {
   // Only opencode's own park holds just its route. A person's or a parent's pause may carry a refusal's evidence, but it
   // still holds the whole session, and a pause over an unsent linked input (a recovery, or a park that proves it) holds
-  // that input: lifting it has to send the input, which only an unpause or a resubmission asks for.
+  // that input: lifting it has to send the input, which only an unpause or a resubmission asks for. A park a linked turn
+  // waits in is not escaped either: that turn goes first.
   const own = pause.source.kind === "api" && pause.source.client === SessionPause.REFUSAL_CODE && !ParkedChildRecovery.reopensReceipt(session, pause)
   const refused = pause.error?.model
-  return own && refused !== undefined && pause.root === undefined && !sameRoute(refused, prompt.model)
+  return own && refused !== undefined && pause.root === undefined && !pause.error?.linkedMessageID && !sameRoute(refused, prompt.model)
 }
 
 type DeferredToolPart = SessionV1.ToolPart & { state: SessionV1.ToolStatePending }
@@ -1693,7 +1694,7 @@ const layer = Layer.effect(
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-          const escape = pause && (yield* escapesPark(current, pause, admittedInfo))
+          const escape = pause && liftedByRoute(current, pause, admittedInfo)
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
                 .pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
@@ -1870,11 +1871,6 @@ const layer = Layer.effect(
       if (!ParkedChildResubmission.receipts(session)?.length) return undefined
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       return yield* linkedTurn(session, MessageV2.withoutSettledCompactions(history))
-    })
-
-    // A prompt on another route escapes opencode's park, but not one a linked turn waits in: that turn goes first.
-    const escapesPark = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, prompt: SessionV1.User) {
-      return liftedByRoute(session, pause, prompt) && !(yield* storedLinkedTurn(session.id))
     })
 
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
@@ -2643,7 +2639,7 @@ const layer = Layer.effect(
       if (
         message.info.role === "user" &&
         !message.parts.some(ApprovedActionReceiptPart.ownsPart) &&
-        (yield* escapesPark(yield* sessions.get(sessionID).pipe(Effect.orDie), current, message.info))
+        liftedByRoute(yield* sessions.get(sessionID).pipe(Effect.orDie), current, message.info)
       ) return false
       const text = message.parts.find((part) => part.type === "text")
       const delivery = text?.type === "text" ? text.metadata?.vibeterm : undefined
@@ -2690,6 +2686,7 @@ const layer = Layer.effect(
       parentID: MessageID
       refusal: SessionPause.Refusal
       route: Route
+      linkedMessageID?: MessageID
       preserveAttempt?: boolean
       firstStepWithoutEffects?: boolean
       blockedReason?: AutoSwitchTranscript.BlockReason
@@ -2742,6 +2739,7 @@ const layer = Layer.effect(
         ...input.refusal,
         model: route,
         retryMessageID: input.parentID,
+        ...(input.linkedMessageID && { linkedMessageID: input.linkedMessageID }),
         ...(resubmissionEvidence && { resubmissionEvidence }),
       }
       // The park and the linked receipt it decides commit together, or a failed second write strands the child. A
@@ -4316,6 +4314,7 @@ const layer = Layer.effect(
                         parentID: attempt.handle.message.parentID,
                         refusal: attempt.handle.refusal,
                         route: { providerID: target.value.providerID, modelID: target.value.id },
+                        linkedMessageID: linked?.id,
                         preserveAttempt: attempt.handle.hasEffects,
                       })
                       if (childHandoff) {
@@ -4358,6 +4357,7 @@ const layer = Layer.effect(
               parentID: handle.message.parentID,
               refusal: handle.refusal,
               route: { providerID: model.providerID, modelID: model.id },
+              linkedMessageID: linked?.id,
               preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
               firstStepWithoutEffects:
                 step === 1 && !ranDeferredTools && !sourceRequestChanged &&

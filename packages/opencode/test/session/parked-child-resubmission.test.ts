@@ -12,7 +12,7 @@ import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { eq, sql } from "drizzle-orm"
 import { execFileSync } from "node:child_process"
 import { hostname } from "node:os"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Option, Schema } from "effect"
 import { Config } from "@/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -23,6 +23,7 @@ import { ParkedChildRecovery } from "@/session/parked-child-recovery"
 import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
+import { MessageV2 } from "@/session/message-v2"
 import { MessageID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
@@ -836,6 +837,15 @@ for (const input of ["a waiting prompt", "a prompt that unpauses", "the TUI's cu
         pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)), "the later step never parked", "10 seconds")
       const send = (unpause: boolean) => prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause,
         parts: [{ type: "text", text: "A later prompt" }] })
+      // A long child's history takes seconds to read: admitting a prompt must not do that under the write lock.
+      const { db } = yield* Database.Service
+      const read = MessageV2.filterCompactedEffect
+      let lockedReads = 0
+      const reads = spyOn(MessageV2, "filterCompactedEffect").mockImplementation((sessionID) => Effect.gen(function* () {
+        if (Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))) lockedReads++
+        return yield* read(sessionID)
+      }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => reads.mockRestore()))
       const asked = input === "a prompt that unpauses" ? yield* send(true).pipe(Effect.forkChild) : undefined
       if (input === "a waiting prompt") {
         yield* send(false)
@@ -850,6 +860,8 @@ for (const input of ["a waiting prompt", "a prompt that unpauses", "the TUI's cu
         .toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the prompt" }))
       if (input !== "the TUI's current model") yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
         messages.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Answer to the prompt")))), "the prompt was never answered", "10 seconds")
+      expect(reads.mock.calls.length).toBeGreaterThan(0)
+      expect(lockedReads).toBe(0)
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
         .toEqual(["openai", "anthropic", "anthropic", "anthropic", ...(input === "the TUI's current model" ? [] : ["openai"])])
     })),

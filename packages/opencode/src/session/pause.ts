@@ -62,11 +62,13 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const retryMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.retryMessageID))
   if (!retryMessageID) return pause
   const evidence = Option.getOrUndefined(decodeResubmissionEvidence(value.error.resubmissionEvidence))
+  const linkedMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.linkedMessageID))
   return {
     ...pause,
     error: {
       ...pause.error,
       retryMessageID,
+      ...(linkedMessageID && { linkedMessageID }),
       ...(evidence && evidence.retryUserID === retryMessageID && evidence.refusedAssistantID !== retryMessageID && {
         resubmissionEvidence: evidence,
       }),
@@ -109,6 +111,8 @@ const decodeResubmissionEvidence = Schema.decodeUnknownOption(resubmissionEviden
 // Engine-only binding to the exact user input after a refused assistant row is dropped.
 export type Refusal = SessionPauseEvent.Refusal & {
   readonly retryMessageID?: MessageID
+  /** The linked input whose turn the refused step belonged to. */
+  readonly linkedMessageID?: MessageID
   readonly resubmissionEvidence?: typeof resubmissionEvidence.Type
 }
 
