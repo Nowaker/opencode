@@ -1,7 +1,7 @@
 import { expect, mock } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { GlobalEvent, Session } from "@opencode-ai/sdk/v2"
-import { InputRenderable } from "@opentui/core"
+import { InputRenderable, TextAttributes } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -451,6 +451,13 @@ function createRig(input: {
       const span = line?.spans.find((item) => item.text.includes(text))
       return span && rgb(span.fg)
     },
+    /** The text of every crossed-out span on screen. */
+    struck: () =>
+      input.setup
+        .captureSpans()
+        .lines.flatMap((line) => line.spans)
+        .filter((span) => (span.attributes & TextAttributes.STRIKETHROUGH) !== 0)
+        .map((span) => span.text),
     theme: () => input.api.theme.current,
     async evidence(name: string) {
       if (!evidenceDir) return
