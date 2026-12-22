@@ -845,40 +845,68 @@ for (const held of ["no pause", "a user pause"] as const) {
   )
 }
 
-it.instance("after an engine restart a parent's unpause sends its child's proven-unsent input once", () =>
-  withFixture((fixture) => Effect.gen(function* () {
-    const sessions = yield* Session.Service
-    const prompts = yield* SessionPrompt.Service
-    const pauses = yield* SessionPause.Service
-    const { child, handoff } = yield* lostBeforeDispatch(fixture, "inherited-after-restart")
-    const session = yield* sessions.get(child.id)
-    const parentID = session.parentID
-    // The engine that waited in the pause is gone: its process ended on this machine.
-    const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
-    const journal = ParkedChildResubmission.receipts(session) ?? []
-    const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
-    if (!claimed || !parentID) return yield* Effect.die(new Error("missing handoff receipt"))
-    yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
-      entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: gone } : entry))
-    const at = Date.now()
-    yield* pauses.write(parentID, { at, mode: "soft", state: "paused", source: { kind: "tui" } })
-    yield* pauses.write(child.id, { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "tui" }, root: parentID, waiter: gone,
-      error: { code: SessionPause.REFUSAL_CODE, message: "No routable Claude account: fixture", api_error: null,
-        model: { providerID: target.providerID, modelID: target.modelID }, retryMessageID: handoff.messageID,
-        resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID, refusedAssistantID: MessageID.ascending(),
-          sourceDigest: claimed.sourceDigest } } })
-    fixture.enqueue("anthropic", "Answer after the parent's unpause")
+// A child whose engine crashed while a person's or its parent's pause held an input whose first step was refused unsent.
+const crashedUnderPause = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string,
+  held: "user" | "inherited") {
+  const sessions = yield* Session.Service
+  const pauses = yield* SessionPause.Service
+  const { child, handoff } = yield* lostBeforeDispatch(fixture, operationID)
+  const session = yield* sessions.get(child.id)
+  const parentID = session.parentID
+  const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
+  const journal = ParkedChildResubmission.receipts(session) ?? []
+  const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
+  if (!claimed || !parentID) return yield* Effect.die(new Error("missing handoff receipt"))
+  yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
+    entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: gone } : entry))
+  const at = Date.now()
+  if (held === "inherited") yield* pauses.write(parentID, { at, mode: "soft", state: "paused", source: { kind: "tui" } })
+  yield* pauses.write(child.id, { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "tui" }, waiter: gone,
+    ...(held === "inherited" && { root: parentID }),
+    error: { code: SessionPause.REFUSAL_CODE, message: "No routable Claude account: fixture", api_error: null,
+      model: { providerID: target.providerID, modelID: target.modelID }, retryMessageID: handoff.messageID,
+      resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID, refusedAssistantID: MessageID.ascending(),
+        sourceDigest: claimed.sourceDigest } } })
+  const receipt = () => sessions.get(child.id).pipe(Effect.map((current) =>
+    ParkedChildResubmission.receipts(current)?.find(({ messageID }) => messageID === handoff.messageID)))
+  return { child, parentID, handoff, receipt }
+})
 
-    expect(yield* prompts.unpause({ sessionID: parentID, source: { kind: "tui" } })).toMatchObject({ changed: true })
-    const reply = yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
-      messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.time.completed))),
-      "the parent's unpause sent nothing", "10 seconds")
-    expect(reply.info).toMatchObject({ providerID: target.providerID, modelID: target.modelID })
-    expect(reply.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the parent's unpause" }))
-    expect(yield* pauses.get(child.id)).toBeUndefined()
-    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
-  })),
-)
+for (const [held, scanned] of [["inherited", false], ["inherited", true], ["user", true]] as const) {
+  it.instance(`after an engine restart${scanned ? " and its startup scan" : ""} a ${held} pause still holds, and lifting it sends the proven-unsent input once`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, parentID, handoff, receipt } = yield* crashedUnderPause(fixture, `restart-${held}-${scanned}`, held)
+      const before = yield* pauses.get(child.id)
+      if (scanned) expect(yield* prompts.recoverParkedChildren()).toBe(0)
+      expect(yield* pauses.get(child.id)).toEqual(before)
+      expect((yield* receipt())?.state).toBe("claimed")
+      fixture.enqueue("anthropic", "Answer after the unpause")
+      if (held === "user") {
+        const automated = MessageID.ascending()
+        const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+        yield* prompts.prompt({ sessionID: child.id, messageID: automated, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: "An automated prompt on another route" }] }, admitted).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(Deferred.await(admitted), "the automated prompt was not admitted", "10 seconds")
+        yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+          pause?.source.kind === "tui" && pause.held?.some(({ messageID }) => messageID === automated) ? pause : undefined)),
+          "the user's pause did not hold the automated prompt", "10 seconds")
+        fixture.enqueue("openai", "Answer to the held prompt")
+      }
+
+      expect(yield* prompts.unpause({ sessionID: held === "user" ? child.id : parentID, source: { kind: "tui" } })).toMatchObject({ changed: true })
+      const reply = yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+        messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.time.completed))),
+        "the unpause sent nothing", "10 seconds")
+      expect(reply.info).toMatchObject({ providerID: target.providerID, modelID: target.modelID })
+      expect(reply.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the unpause" }))
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      expect(fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")).toHaveLength(1)
+    })),
+  )
+}
 
 it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
   withFixture((fixture) => Effect.gen(function* () {
@@ -906,35 +934,22 @@ it.instance("a never-dispatched recovery is not sent after a takeover and tells 
   })),
 )
 
-for (const [held, moved] of [["user", true], ["inherited", true], ["user", false]] as const) {
-  it.instance(`recovers a claimed receipt under a ${held} pause that took the refusal's evidence${moved ? " after a takeover" : ""}`, () =>
+for (const held of ["user", "inherited"] as const) {
+  it.instance(`recovers a claimed receipt under a ${held} pause that took the refusal's evidence after a takeover`, () =>
     withFixture((fixture) => Effect.gen(function* () {
-      const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
       const pauses = yield* SessionPause.Service
-      const { child, handoff } = yield* lostBeforeDispatch(fixture, `${held}-${moved}`)
-      const session = yield* sessions.get(child.id)
-      const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
-      const journal = ParkedChildResubmission.receipts(session) ?? []
-      const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
-      if (!claimed || !session.parentID) return yield* Effect.die(new Error("missing handoff receipt"))
-      yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
-        entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: crashed } : entry))
-      const message = "No routable Claude account: fixture"
-      yield* pauses.write(child.id, { at: Date.now(), mode: "soft", state: "paused", stoppedAt: Date.now(),
-        source: { kind: "tui" }, ...(held === "inherited" && { root: session.parentID }),
-        error: { code: SessionPause.REFUSAL_CODE, message, api_error: null, model: { providerID: target.providerID, modelID: target.modelID },
-          retryMessageID: handoff.messageID, resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID,
-            refusedAssistantID: MessageID.ascending(), sourceDigest: claimed.sourceDigest } } })
-      if (moved) yield* takeOver(child.id)
+      const { child, receipt } = yield* crashedUnderPause(fixture, `takeover-${held}`, held)
+      yield* takeOver(child.id)
 
       expect(yield* prompts.recoverParkedChildren()).toBe(1)
       const pause = yield* pauses.get(child.id)
       expect(pause?.source).toEqual({ kind: "api", client: "parked-child-recovery" })
       expect(pause?.root).toBeUndefined()
-      expect(pause?.recovery).toBe(moved ? "outcome-unknown" : "never-dispatched")
-      expect(pause?.error?.resubmissionEvidence?.kind).toBe(moved ? undefined : "never-dispatched")
-      if (moved) expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      expect(pause?.recovery).toBe("outcome-unknown")
+      expect(pause?.error).toBeUndefined()
+      expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+      expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
     })),
   )
