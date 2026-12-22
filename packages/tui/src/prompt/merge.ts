@@ -36,6 +36,8 @@ export function mergeFailedPrompt(failed: PromptInfo, current: PromptInfo) {
 
 type Part = PromptInfo["parts"][number]
 
+const NUMBERED = /^\[(Image|PDF|File) \d+\]$/
+
 function range(part: Part) {
   if (part.type === "agent") return part.source
   return part.source?.text
@@ -58,6 +60,9 @@ function renumbered(prompt: PromptInfo, above: string) {
     const span = part.type === "file" ? part.source?.text : undefined
     if (part.type !== "file" || !span || !above.includes(span.value)) continue
     const { start, end } = span
+    // Only a numbered label can stand twice for two files; an `@file` mention is typed text. A stored position
+    // can be off (a tab, or a paste expanded on submit), and cutting there would eat what was typed.
+    if (!NUMBERED.test(span.value) || displaySlice(input, start, end) !== span.value) continue
     const value = freePlaceholder(above + input, part.mime)
     const by = promptOffsetWidth(value) - (end - start)
     input = displaySlice(input, 0, start) + value + displaySlice(input, end)

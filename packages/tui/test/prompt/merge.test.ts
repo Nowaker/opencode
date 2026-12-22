@@ -104,6 +104,27 @@ describe("mergeFailedPrompt", () => {
     expect(current.input).toBe(text)
   })
 
+  test("leaves a file mention as it was typed, also below a prompt that names the same file", () => {
+    const text = "now fix @src/a.ts please"
+    for (const above of ["read @src/a.ts", "read @src/a.tsx"]) {
+      const merged = mergeFailedPrompt({ input: above, parts: [] }, { input: text, parts: [image(text, "@src/a.ts")] })
+      expect(merged?.prompt.input).toBe(`${above}\n\n--\n\n${text}`)
+      expect(placeholders(merged!.prompt)).toEqual(["@src/a.ts"])
+    }
+  })
+
+  test("keeps the text around a file whose stored position is off", () => {
+    const text = "const beta = 2 [Image 1] tail"
+    for (const off of [-10, -1, 1]) {
+      const part = image(text, "[Image 1]")
+      if (part.type !== "file" || !part.source?.text) throw new Error("expected a file with a placeholder")
+      part.source.text.start += off
+      part.source.text.end += off
+      expect(mergeFailedPrompt({ input: "see [Image 1]", parts: [] }, { input: text, parts: [part] })?.prompt.input)
+        .toBe(`see [Image 1]\n\n--\n\n${text}`)
+    }
+  })
+
   test("measures the shift in display cells for wide characters", () => {
     const failedText = "修复这个错误"
     const currentText = "x [Pasted ~4 lines]"
