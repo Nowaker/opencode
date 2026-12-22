@@ -2492,6 +2492,7 @@ const layer = Layer.effect(
     })
 
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
+      yield* ParkedChildRecovery.retireMoved(input.sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
       const orphans = yield* finishRelease(input, current)

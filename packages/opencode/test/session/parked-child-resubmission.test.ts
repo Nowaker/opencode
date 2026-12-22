@@ -459,7 +459,11 @@ for (const escape of ["guarded unpause", "tui unpause", "resubmit", "unpause rac
         expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: current.at, expectedPauseSource: current.source })
           .pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
         expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
-        expect((yield* receipt())?.state).toBe("claimed")
+        if (escape === "tampered evidence") expect((yield* receipt())?.state).toBe("claimed")
+        else {
+          expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+          expect(yield* pauses.get(child.id)).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+        }
         expect(posts()).toEqual(["openai", "anthropic"])
         return
       }
@@ -731,6 +735,32 @@ const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
     metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferHome', json(${JSON.stringify(home)}))`,
   }).where(eq(SessionTable.id, sessionID)).run()
 })
+
+it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "never-dispatched-takeover")
+    const session = yield* sessions.get(child.id)
+    const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+      entry.messageID === handoff.messageID ? { ...entry, waiterOwner: crashed } : entry))
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched" })
+    fixture.enqueue("anthropic", "A second send from a stale copy")
+    yield* takeOver(child.id)
+
+    expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+    const pause = yield* pauses.get(child.id)
+    expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+    expect(pause?.error).toBeUndefined()
+    expect(pause?.reason).toContain("Cancel and relaunch")
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+      .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+  })),
+)
 
 for (const [held, moved] of [["user", true], ["inherited", true], ["user", false]] as const) {
   it.instance(`recovers a claimed receipt under a ${held} pause that took the refusal's evidence${moved ? " after a takeover" : ""}`, () =>

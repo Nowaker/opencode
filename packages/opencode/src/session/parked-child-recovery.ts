@@ -17,6 +17,8 @@ import type { MessageID, SessionID } from "./schema"
 import type { Session } from "./session"
 
 const client = "parked-child-recovery"
+const OUTCOME_UNKNOWN = "The engine running this subagent stopped after sending its input, so the step may already have run. " +
+  "It was not sent again. Cancel and relaunch the subagent."
 export function isRecovery(pause: SessionPause.Info | undefined) {
   return pause?.source.kind === "api" && pause.source.client === client
 }
@@ -107,10 +109,10 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
   const receipt = unsent ?? journal?.find((entry) => entry.messageID === pause.error?.retryMessageID && entry.state === "settled" &&
     entry.recovery === "never-dispatched")
   const fence = yield* currentFence(db, session.id, Date.now() + 10_000).pipe(Effect.orDie)
-  if (!journal || !receipt || !fence) return false
+  // A receipt under another authority may have been sent from the old home since: it is never sent from here.
+  if (!journal || !receipt || !fence || !sameAuthority(receipt.fence, fence)) return false
   if (unsent) {
-    // A claim under another authority may have been sent from the old home; the refused attempt must still be gone.
-    if (!sameAuthority(unsent.fence, fence)) return false
+    // The refused attempt must still be gone.
     const attempt = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
       eq(MessageTable.session_id, session.id),
       or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? unsent.messageID),
@@ -123,6 +125,32 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
     ? { ...open, state: "pending" as const, waiterID: `${UNPAUSE_WAITER}${randomUUID()}`, waiterOwner: localOwner(), fence }
     : entry))
   return true
+})
+
+/**
+ * Turns a pause that would send a receipt's input into an outcome-unknown recovery once the session's authority has
+ * moved: the old home may have sent it since, so the parent is told to relaunch instead of being refused unpause after
+ * unpause. Runs in its own transaction, before an unpause and in recovery.
+ */
+export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
+  deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
+  const { db } = yield* Database.Service
+  const fence = yield* currentFence(db, sessionID, Date.now() + 10_000).pipe(Effect.orDie)
+  if (!fence) return false
+  return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
+    const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
+    if (!pause || !reopensReceipt(session, pause)) return false
+    const journal = ParkedChildResubmission.receipts(session)
+    const receipt = journal?.find((entry) => entry.messageID === pause.error?.retryMessageID &&
+      (entry.state === "claimed" || (entry.state === "settled" && entry.recovery === "never-dispatched")))
+    if (!journal || !receipt || sameAuthority(receipt.fence, fence)) return false
+    yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
+      ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
+    const now = Date.now()
+    yield* deps.pauses.write(sessionID, { at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client },
+      reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown" })
+    return true
+  })).pipe(Effect.orDie)
 })
 
 export const mayArm = Effect.fnUntraced(function* (
@@ -167,7 +195,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
     if (!before) return "none" as Outcome
     const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
-    if (!candidate) return "none" as Outcome
+    if (!candidate) return (yield* retireMoved(input.sessionID, deps)) ? "reconciled" as Outcome : "none" as Outcome
     const fence = input.fence ?? (yield* currentFence(db, input.sessionID, Date.now() + 10_000).pipe(Effect.orDie))
     if (!fence) return "wrong-home" as Outcome
     // The receipt's own fence no longer holds after a takeover: the old home may have claimed and sent it unseen here.
@@ -247,7 +275,7 @@ const settle = Effect.fnUntraced(function* (input: {
     refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
     (recovery === "source-changed" || digest === receipt.sourceDigest)
   const reason = recovery === "outcome-unknown"
-    ? "The engine running this subagent stopped after sending its input, so the step may already have run. It was not sent again. Cancel and relaunch the subagent."
+    ? OUTCOME_UNKNOWN
     : !resendable
       ? "The engine running this subagent stopped and its input can no longer be sent as it was. Cancel and relaunch the subagent."
       : recovery === "source-changed"
