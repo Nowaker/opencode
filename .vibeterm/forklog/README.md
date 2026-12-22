@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Message actions button, compaction at a chosen message, and revert from a step](./features/2026-12-21-message-actions-compaction-cut.md)
 - [A held SQLite writer no longer ends a run at a step's completion write](./features/2026-12-14-cleanup-lock-timeout.md)
 - [A session's next-turn override runs the next prompt once on another profile](./features/2026-12-19-next-turn-override.md)
 - [A whole test suite waits on the user's own machine while they use it](./features/2026-12-19-test-preload-user-machine-wait.md)
