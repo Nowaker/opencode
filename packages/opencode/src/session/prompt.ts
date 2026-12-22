@@ -397,19 +397,26 @@ function adoptProfile(
   })
 }
 
-// The input that opened the running turn, whose newest step answers `parent`: back through the steps that went on to
-// another one.
-function turnOpener(msgs: SessionV1.WithParts[], parent?: SessionV1.Info) {
-  const steps = msgs
-    .filter((msg) => msg.info.role === "assistant" && !msg.info.summary)
+/*
+ * What the turn whose newest step is `running` has read: every input after the one answered by the step before that
+ * turn. The turn is bounded by its steps, not by when an input came in. A wake can be older than the canceled
+ * compaction it is answered after: one that was already waiting, or one a summary moved ahead of the continuation.
+ */
+function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, canceled: SessionV1.Info) {
+  const before = msgs
+    .filter((msg) => msg.info.role === "assistant" && !msg.info.summary && compareMessageTime(msg.info, running) < 0)
     .toSorted((left, right) => compareMessageTime(right.info, left.info))
-  let opener = parent
-  for (const step of steps.slice(1)) {
-    if (step.info.role !== "assistant" || step.info.error || !hasOutstandingTurn(step)) break
-    const parentID = step.info.parentID
-    opener = msgs.find((msg) => msg.info.id === parentID)?.info ?? opener
-  }
-  return opener
+    .find((msg) => compareMessageTime(msg.info, canceled) <= 0 || !hasOutstandingTurn(msg) ||
+      (msg.info.role === "assistant" && msg.info.error))?.info
+  const input = (step: SessionV1.Info | undefined) =>
+    step?.role === "assistant" ? msgs.find((msg) => msg.info.id === step.parentID)?.info : undefined
+  const parent = input(running)
+  const answered = input(before)
+  if (!parent) return []
+  // The step before can have answered `parent` too, when it failed and was tried again.
+  return msgs.filter((msg) => msg.info.id === parent.id || (
+    msg.info.role === "user" && !MessageV2.isNotice(msg) && !msg.parts.some((part) => part.type === "compaction") &&
+    compareMessageTime(msg.info, parent) < 0 && (!answered || compareMessageTime(msg.info, answered) > 0)))
 }
 
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
@@ -2987,12 +2994,7 @@ const layer = Layer.effect(
               if (!debt.stored) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: true }))
             // A compaction this turn needs summarizes the canceled work. What the turn answers is not part of that: it
             // goes behind the summary and is answered there, while the canceled work goes on waiting.
-            const parent = running && history.find((msg) => msg.info.id === running.parentID)?.info
-            const opener = turnOpener(history, parent)
-            // The canceled work's own last step stopped at a tool call too, so its input is never part of this turn.
-            const answering = canceled && parent && opener ? history.filter((msg) => msg.info.role === "user" &&
-              !MessageV2.isNotice(msg) && compareMessageTime(msg.info, canceled.info) > 0 &&
-              compareMessageTime(msg.info, opener) >= 0 && compareMessageTime(msg.info, parent) <= 0) : []
+            const answering = running && canceled ? readByTurn(history, running, canceled.info) : []
             canceledTurn = !running
             meanwhile = [...answering, ...unread]
           }
