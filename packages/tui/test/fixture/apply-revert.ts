@@ -352,6 +352,8 @@ function createRig(input: {
     frame,
     until,
     press,
+    /** A bracketed paste, which raises no keypress to wait for: wait for what it leaves in the prompt. */
+    paste: (text: string) => void renderer.stdin.emit("data", Buffer.from(`\x1b[200~${text}\x1b[201~`)),
     filterFocused: () => renderer.currentFocusedRenderable instanceof InputRenderable,
     emit,
     updated,

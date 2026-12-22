@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
+import { tmpdir } from "../../fixture/fixture"
 import { directory, json } from "../../fixture/tui-sdk"
 import { ENTER, forkID, forkPath, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
@@ -263,5 +264,32 @@ test("/fork offers a prompt of only a file and leaves with the file in the promp
     await rig.press("look")
     await rig.until("the typed text after it", () => rig.draft().input === "[Image 1] look")
     expect(rig.api.prompt.read().parts.map((part) => part.type === "file" && part.url)).toEqual(["data:image/png;base64,AA=="])
+    // An unsent draft outlives its app within one process, so the next test would start with it.
+    rig.setDraft("")
+  })
+})
+
+test("Unqueue brings a prompt back above an image pasted since", async () => {
+  await using tmp = await tmpdir()
+  const shot = `${tmp.path}/shot.png`
+  await Bun.write(shot, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"))
+  await withApp({ width: 120, height: 60, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    running(rig)
+    const sent = [
+      { type: "text", text: "compare with this" },
+      { type: "file", mime: "image/png", filename: "sent.png", url: "data:image/png;base64,AA==" },
+    ] as const
+    user(rig, "msg_0101", [...sent])
+    await rig.until("the prompt to wait", () => rig.frame().includes("QUEUED") && rig.api.prompt.snapshot().focused)
+    rig.paste(shot)
+    await rig.until("the pasted image", () => rig.draft().input === "[Image 1] ")
+    await rig.actions("compare with this")
+    const unqueued = rig.gate(`/session/${sessionID}/message/msg_0101/unqueue`)
+    await rig.click("Unqueue")
+    unqueued.resolve(json({ parts: [] }))
+    await rig.until("both prompts", () => rig.draft().input === "compare with this [Image 1]\n\n--\n\n[Image 2] ")
+    const files = rig.api.prompt.read().parts.flatMap((part) => part.type === "file" ? [[part.source?.text.value, part.filename]] : [])
+    expect(files).toEqual([["[Image 1]", "sent.png"], ["[Image 2]", "shot.png"]])
   })
 })

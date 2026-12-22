@@ -1539,7 +1539,7 @@ export function Prompt(props: PromptProps) {
       return "restored"
     }
     syncExtmarksWithPromptParts()
-    const merged = mergeFailedPrompt(draft, structuredClone(unwrap({ ...store.prompt, input: input.plainText })))
+    const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText })
     if (!merged) return "present"
     const caret = readCaret()
     typing.replace(undefined, "merged_rejected_draft")
