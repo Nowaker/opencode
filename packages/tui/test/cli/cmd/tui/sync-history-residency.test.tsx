@@ -700,7 +700,7 @@ test("removed and missed messages take their parts along, so the session is stil
   }
 })
 
-test("a finished part of a hidden message is not stored, so the session is still released", async () => {
+test("a finished part of a hidden message does not keep the session, and release drops it", async () => {
   await using tmp = await tmpdir()
   const sessionID = "ses_hidden_update"
   const rows = [1, 3, 5, 7].map((created) => row(sessionID, created))
@@ -718,11 +718,86 @@ test("a finished part of a hidden message is not stored, so the session is still
     await sync.session.sync(sessionID)
     expect(sync.session.hidden(sessionID)?.count).toBe(1)
     await harness.delivered(() => events.part({ ...rows[0].parts[0], text: "Edited while hidden" }))
-    expect(sync.data.part[rows[0].info.id]).toBeUndefined()
     await harness.delivered(() => events.status(sessionID, "idle"))
     leave()
     await wait(() => sync.data.message[sessionID] === undefined)
+    expect(sync.data.part[rows[0].info.id]).toBeUndefined()
   } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a finished part of a new message whose creation was missed survives a reconnect reread", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_missed_creation"
+  const rows = [1, 3, 5, 7].map((created) => row(sessionID, created))
+  const fresh = row(sessionID, 9)
+  const reread = Promise.withResolvers<Response>()
+  const asked = Promise.withResolvers<void>()
+  let reads = 0
+  const page = (list: typeof rows) => json(list.slice(-3), { headers: { "x-total-count": String(list.length) } })
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads === 1) return page(rows)
+      asked.resolve()
+      return reread.promise
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, { transcript: { ...optIn.transcript, keep_first_prompt: false } })
+  const { sync, app, emit } = harness
+  const events = stream(harness)
+  const leave = sync.session.hold(sessionID)
+  try {
+    await sync.session.sync(sessionID)
+    expect(sync.session.hidden(sessionID)?.count).toBe(1)
+    await harness.delivered(() => {
+      for (const id of ["evt_connect_missed", "evt_reconnect_missed"])
+        emit({ directory, project: "proj_test", payload: { id, type: "server.connected", properties: {} } })
+      return "evt_reconnect_missed"
+    })
+    await within(asked.promise, "the reconnect reread")
+    // The new message's creation was lost with the old connection; only its finished part arrives.
+    await harness.delivered(() => events.part(fresh.parts[0]))
+    reread.resolve(page([...rows, fresh]))
+    await sync.session.sync(sessionID)
+    expectHistory(harness, sessionID, [rows[2], rows[3], fresh])
+  } finally {
+    reread.resolve(page([...rows, fresh]))
+    leave()
+    app.renderer.destroy()
+  }
+})
+
+test("a finished part of a new message is kept after loading a page above", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_paged_missed"
+  const rows = [1, 3, 5, 7, 9].map((created) => row(sessionID, created))
+  const fresh = row(sessionID, 11)
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) {
+      const limit = Number(url.searchParams.get("limit"))
+      const list = url.searchParams.get("order") === "asc" ? rows.slice(0, limit) : rows.slice(-limit)
+      return json(list, { headers: { "x-total-count": String(rows.length) } })
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, { transcript: { ...optIn.transcript, keep_first_prompt: false } })
+  const { sync, app } = harness
+  const events = stream(harness)
+  const leave = sync.session.hold(sessionID)
+  try {
+    await sync.session.sync(sessionID)
+    await sync.session.load(sessionID, "above", 1)
+    expect(sync.session.hidden(sessionID)?.count).toBe(1)
+    await harness.delivered(() => events.part(fresh.parts[0]))
+    expect(sync.data.part[fresh.info.id]).toEqual(fresh.parts)
+    await harness.delivered(() => events.message(fresh.info))
+    expect(sync.data.message[sessionID]?.at(-1)).toEqual(fresh.info)
+  } finally {
+    leave()
     app.renderer.destroy()
   }
 })
