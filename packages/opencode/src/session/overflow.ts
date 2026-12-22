@@ -35,9 +35,11 @@ export function isOverflow(input: {
 
 /*
  * How full the conversation has to be before an automatic compaction that failed is tried again: halfway from where
- * it failed to the model's limit. The turn goes on meanwhile, and trying at every step would fail at every step.
+ * it failed to the model's limit. The turn goes on meanwhile, and trying at every step would fail at every step. At
+ * the limit there is no halfway: the next step runs, and compacting is tried again only if the provider refuses it.
  */
 export function compactAgainAt(tokens: SessionV1.Assistant["tokens"], model: Provider.Model) {
   const count = tokenCount(tokens)
-  return count + Math.max(0, (model.limit.input ?? model.limit.context) - count) / 2
+  const limit = model.limit.input ?? model.limit.context
+  return count >= limit ? Infinity : count + (limit - count) / 2
 }
