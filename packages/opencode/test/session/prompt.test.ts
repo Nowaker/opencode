@@ -5850,6 +5850,7 @@ const sendDuringStep = <R>(input: {
     expect(exits.every(Exit.isSuccess)).toBe(true)
     return {
       dir,
+      llm,
       sessionID: chat.id,
       inputs: (yield* llm.inputs).map((body) => JSON.stringify(body)),
       messages: yield* sessions.messages({ sessionID: chat.id }),
@@ -6051,6 +6052,43 @@ it.instance(
   { git: true },
   30_000,
 )
+
+for (const chosen of [true, false]) {
+  it.instance(
+    `${chosen ? "compacting before" : "a compaction whose tail starts at"} a step keeps a prompt that waited through it`,
+    () =>
+      Effect.gen(function* () {
+        const long = Array.from({ length: 1_500 }, (_, index) => index).join(" ")
+        const run = yield* sendDuringStep({
+          config: { compaction: { auto: false, tail_turns: 2, preserve_recent_tokens: 500 } },
+          first: reply().text(long).tool("first", { value: "a" }),
+          send: (sessionID) => queueInputs([typedInput(sessionID, "for the other model", { model: other })]),
+          then: [reply().text("first turn done").stop(), reply().text("other answer").stop()],
+        })
+        const compaction = yield* SessionCompaction.Service
+        const prompt = yield* SessionPrompt.Service
+        const step = run.messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "first turn done"))
+        if (!step) throw new Error("no step to cut before")
+        const request = { sessionID: run.sessionID, agent: "build", model: ref }
+        yield* chosen
+          ? compaction.cut({ ...request, messageID: step.info.id, side: "before" })
+          : compaction.create({ ...request, auto: false })
+        yield* run.llm.text("the summary")
+        yield* prompt.loop({ sessionID: run.sessionID })
+        yield* run.llm.text("done")
+        yield* prompt.prompt(typedInput(run.sessionID, "go on"))
+
+        const later = (yield* run.llm.inputs).slice(run.inputs.length).map((body) => JSON.stringify(body))
+        expect(later).toHaveLength(2)
+        // The step itself stays, so the cut is between the prompt's stored place and where the model got it.
+        expect(later[1]).toContain("first turn done")
+        expect(later[1]).not.toContain(long)
+        expect(later.some((body) => body.includes("for the other model"))).toBe(true)
+      }),
+    { git: true },
+    30_000,
+  )
+}
 
 it.instance("a turn a one-turn delivery opened keeps its model after it reads a plain delivery on the session's", () =>
   Effect.gen(function* () {
@@ -6526,7 +6564,9 @@ describe("busy stage", () => {
 
       yield* Deferred.succeed(gate, undefined)
       yield* Fiber.join(compact)
-      expect(finished(chat.id)).toEqual(expect.arrayContaining(["llm.wait", "compaction.run"]))
+      // Not "llm.wait": the gate can open within the 5 ms under which a finished span is not listed.
+      expect(finished(chat.id)).toContain("compaction.run")
     }),
+    30_000,
   )
 })

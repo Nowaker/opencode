@@ -278,9 +278,9 @@ function queueRule(cfg: Pick<ConfigV1.Info, "queued_prompts" | "queued_prompts_m
   return { turnEnd: cfg.queued_prompts === "turn_end", match: cfg.queued_prompts_match ?? "model" }
 }
 
-// Raw row order can differ from model order after compaction. Select each cohort by its stored chronology,
-// then move its waiting inputs behind the turn they were held by without changing their stored IDs. A turn a person
-// `canceled` holds nothing back, though its newest step ended on tool calls.
+// Raw row order can differ from model order after compaction, so each cohort is selected by its stored chronology. The
+// result keeps the stored order; `placeWhereRead` and `answerAfterTurn` order a model request. A turn a person `canceled`
+// holds nothing back, though its newest step ended on tool calls.
 function projectTurnHistory(
   msgs: SessionV1.WithParts[],
   rule: QueueRule,
@@ -300,7 +300,7 @@ function projectTurnHistory(
   const active = !pinned && !canceled && !continuation && parent?.role === "user" && !!step && !last?.error &&
     hasOutstandingTurn(step)
   if (!pinned && rule.turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
-    return placeWhereRead(answerAfterTurn(holdForTurnEnd(msgs)))
+    return holdForTurnEnd(msgs)
   }
   const oldestAfter = (
     after: SessionV1.Info | undefined,
@@ -342,7 +342,7 @@ function projectTurnHistory(
   const earlierStep = earlier && !earlier.error && msgs.find((msg) => msg.info.id === earlier.id)
   const takenIn = !!earlierStep && hasOutstandingTurn(earlierStep)
   // What the turn has read so far. A plain delivery in it chose nothing, so an input that did keeps deciding.
-  const readByTurn = () => {
+  const newestDeciding = () => {
     const opener = turnOpener(msgs, parent)
     const read = (msg: SessionV1.WithParts) =>
       !isDerivedInput(msg.parts) && !!parent && compareMessageTime(msg.info, parent) <= 0
@@ -354,7 +354,7 @@ function projectTurnHistory(
     (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
       ? active
         ? (takenIn
-            ? readByTurn()
+            ? newestDeciding()
             : newestUser(msgs, (msg) => wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0)) ?? chosen
         : chosen ?? newestUser(msgs, wroteRow)
       : undefined)
@@ -386,10 +386,9 @@ function projectTurnHistory(
         return !cutoff || compareMessageTime(msg.info, cutoff) < 0
       })
     : msgs
-  const answered = profile && !pinned
+  return profile && !pinned
     ? adoptProfile(kept, steered ?? profile, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
     : kept
-  return placeWhereRead(!active && last ? answerAfterTurn(answered) : answered)
 }
 
 // The input that opened the running turn, whose newest step answers `parent`: back through the steps that went on to
@@ -3486,7 +3485,9 @@ const layer = Layer.effect(
           }
           const switchingAgent = effectiveRoute.agent !== preferredRoute.agent
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
-          const stepMessages = msgs
+          // Only the model reads them in this order. A compaction cuts the history as it is stored, so it has to choose the
+          // cut in that order too, or a prompt between the two places is in neither the summary nor what follows it.
+          const stepMessages = placeWhereRead(answerAfterTurn(msgs))
 
           const runAttempt = Effect.fnUntraced(function* (input: {
             readonly model: Provider.Model
