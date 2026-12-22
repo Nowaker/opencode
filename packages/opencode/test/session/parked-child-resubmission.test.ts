@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -941,6 +941,38 @@ const takenOverRecovery = Effect.fnUntraced(function* (fixture: ReturnType<typeo
   })
   return { child, handoff, expectRelaunch }
 })
+
+it.instance("recovery takes no write lock for a session it has nothing to change in", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { db } = yield* Database.Service
+    const ordinary = yield* sessions.create({ title: "Ordinary" })
+    fixture.enqueue("openai", "Answer")
+    yield* prompts.prompt({ sessionID: ordinary.id, model: source, variant: source.variant, agent: "general", parts: [{ type: "text", text: "Hello" }] })
+    const locks = <A, E, R>(work: Effect.Effect<A, E, R>) => Effect.acquireUseRelease(
+      Effect.sync(() => spyOn(db, "transaction")),
+      (transactions) => work.pipe(Effect.map(() => transactions.mock.calls.length)),
+      (transactions) => Effect.sync(() => transactions.mockRestore()),
+    )
+    // What a prompt, an unpause and a loop start run before their own work.
+    const checks = (sessionID: Session.Info["id"]) => Effect.gen(function* () {
+      yield* ParkedChildRecovery.retireMoved(sessionID, { sessions, pauses })
+      yield* ParkedChildRecovery.reconcile({ sessionID, current: () => true }, { sessions, pauses })
+    })
+    expect(yield* locks(checks(ordinary.id))).toBe(0)
+    // An unpause of a session nothing holds opens its own transaction only.
+    expect(yield* locks(prompts.unpause({ sessionID: ordinary.id }))).toBe(1)
+    yield* pauses.write(ordinary.id, { at: Date.now(), mode: "soft", state: "paused", source: { kind: "tui" } })
+    expect(yield* locks(checks(ordinary.id))).toBe(0)
+
+    const { child } = yield* lostBeforeDispatch(fixture, "no-lock")
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched" })
+    expect(yield* locks(checks(child.id))).toBe(0)
+  })),
+)
 
 it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
   withFixture((fixture) => Effect.gen(function* () {

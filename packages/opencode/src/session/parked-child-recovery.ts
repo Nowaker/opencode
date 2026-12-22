@@ -140,21 +140,25 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
 /**
  * Turns a pause that would send a receipt's input into an outcome-unknown recovery once the session's authority has
  * moved: the old home may have sent it since, so the parent is told to relaunch instead of being refused unpause after
- * unpause. Runs in its own transaction, before an unpause or a prompt and in recovery.
+ * unpause. It runs before every unpause, prompt and loop start, so it takes the write lock only for a pause it will
+ * replace, and checks again under it.
  */
 export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
   deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
   const { db } = yield* Database.Service
+  const sendable = (session: Session.Info, pause: SessionPause.Info | undefined) => reopensReceipt(session, pause)
+    ? ParkedChildResubmission.receipts(session)?.find((entry) => entry.messageID === pause?.error?.retryMessageID &&
+        (entry.state === "claimed" || (entry.state === "settled" && entry.recovery === "never-dispatched")))
+    : undefined
   const observed = Option.getOrUndefined(yield* deps.sessions.get(sessionID).pipe(Effect.option))
-  if (!observed || !reopensReceipt(observed, SessionPause.read(observed.metadata))) return false
+  const candidate = observed && sendable(observed, SessionPause.read(observed.metadata))
+  if (!candidate) return false
   const fence = yield* currentFence(db, sessionID, Date.now() + 10_000).pipe(Effect.orDie)
-  if (!fence) return false
+  if (!fence || sameAuthority(candidate.fence, fence)) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
     const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
-    if (!pause || !reopensReceipt(session, pause)) return false
     const journal = ParkedChildResubmission.receipts(session)
-    const receipt = journal?.find((entry) => entry.messageID === pause.error?.retryMessageID &&
-      (entry.state === "claimed" || (entry.state === "settled" && entry.recovery === "never-dispatched")))
+    const receipt = sendable(session, pause)
     if (!journal || !receipt || sameAuthority(receipt.fence, fence)) return false
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
