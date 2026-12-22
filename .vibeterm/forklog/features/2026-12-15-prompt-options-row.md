@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/composer-lists-and-options`, on top of `per-turn-options` (`829eff0f75`, `ff4a1ac08c`, worker [`ses_d8872c791ffehsT555OVZ9EzO3`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8872c791ffehsT555OVZ9EzO3))
 - First local commit: `b71ecc5e78`
-- Current local commit(s): `b71ecc5e78`, `f7daa1fea9`, `a5eeb2b953`
+- Current local commit(s): `b71ecc5e78`, `f7daa1fea9`, `a5eeb2b953`, `60a7a326c1`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -43,6 +43,7 @@
 | `b71ecc5e78` | 2026-12-15 | compaction carries `promptOptions` on replay and continuation | `SessionCompaction` `process` in `packages/opencode/src/session/compaction.ts`; `test/session/compaction.test.ts` |
 | `f7daa1fea9` | 2026-12-15 | the row, dialog, `prompt.default_priority`, keybind `prompt_options`, preset fills the row, `read()` reports it, instant frame row | `component/prompt/prompt-options.ts`; `component/dialog-prompt-options.tsx`; `TuiLayout.Prompt.optionsRows`; `instant/frame.ts` `paintPrompt`; `TuiComposerDraft.promptOptions` |
 | `a5eeb2b953` | 2026-12-15 | auto-switch route tests open the row | `test/routes/session/auto-switch.test.tsx` |
+| `60a7a326c1` | 2026-12-19 | layers that target the prompt textarea and share a condition share one layer (options, paste, raw paste, undo/redo/ctrl+u; history previous/next): each layer adds a `destroyed` listener to its target, and 12 passed Node's limit of 10, printing MaxListenersExceededWarning over the composer | the merged `useBindings` calls in `packages/tui/src/component/prompt/index.tsx`; `test/component/prompt-textarea-listeners.test.tsx` |
 
 ## Verification
 
@@ -55,6 +56,7 @@
 
 - 2026-12-15 [`ses_d849b992bffe2FC072MkunShB3`](../sessions/2026-12-15-composer-lists-and-options.md) - initial build on `feat/composer-lists-and-options`, not merged or installed.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - the re-ported `composer-lists-rebased` rebased onto `3d96a94cf1` and landed on `dev-nowaker` as `5431bf25e8`.
+- 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - textarea listener count 12 -> 8 (`60a7a326c1`); vt-911 on hania-arch and m4max.
 
 ## Current maintenance notes
 

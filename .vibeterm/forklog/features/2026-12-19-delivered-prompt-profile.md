@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `delivered-route`
 - First local commit: `76fe8179d4`
-- Current local commit(s): `76fe8179d4`, `aff13c832e`
+- Current local commit(s): `76fe8179d4`, `aff13c832e`, `8752c941b3`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none.
@@ -53,6 +53,7 @@ The coordinator's ruling on the two kinds of machine input:
 |---|---|---|---|
 | `76fe8179d4` | 2026-12-19 | machine input runs on its own stamp only when it chose a profile; plain and derived input follow the session row; pending automatic compactions follow the row | `projectTurnHistory` and `choseProfile` in `packages/opencode/src/session/prompt.ts`; `route` in `SessionCompaction.process` (`packages/opencode/src/session/compaction.ts`); tests in `packages/opencode/test/session/prompt.test.ts` ("a delivered prompt runs on its own", "a plain delivery follows the session's chosen", "a pending automatic compaction runs and continues") |
 | `aff13c832e` | 2026-12-19 | a non-GPT prompt to Hephaestus runs as Sisyphus | `AutoSwitch.claudeCounterpart` (`packages/opencode/src/session/auto-switch.ts`) and its use in `createUserMessage`; tests `gpt-primary.test.ts`, `gpt-primary-http.test.ts` |
+| `8752c941b3` | 2026-12-19 | derived input (OMO's marked prompts and notices) still never moves a profile the session row has, but fills a missing agent or model from its own stamp, so a task child gets a profile and plain deliveries and bash-exit notices to it route instead of being refused | `chosen` in `createUserMessage` (`packages/opencode/src/session/prompt.ts`); test "a subagent whose prompts all come from OMO takes its profile from them, and a later notice never moves it" in `test/session/prompt.test.ts` |
 
 ## Verification
 
@@ -62,6 +63,7 @@ See the [session record](../sessions/2026-12-19-delivered-prompt-profile.md).
 
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - initial build; vt-885 on mini, hania-arch and m4max.
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - merged with the one-turn profile: `choseProfile` counts a one-turn input as chosen and `wroteRow` skips it as the row's writer (`e3cec4d1ec`, tests `f30aed97c4`, `801830b4e0`).
+- 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - OMO task children had no agent on their row (all 36 children of `ses_d8830dca4ffe` on m4max), so deliveries to them failed model-unroutable and their bash-exit notices were refused; derived input now fills missing row fields (`8752c941b3`).
 
 ## Current maintenance notes
 
