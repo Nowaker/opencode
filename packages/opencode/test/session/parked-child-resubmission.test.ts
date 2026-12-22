@@ -492,6 +492,34 @@ for (const escape of ["unpause", "resubmit"] as const) {
   )
 }
 
+for (const failure of ["retryable", "invalid-request"] as const) {
+  it.instance(`an unpaused linked input whose send fails is not sent again (${failure === "retryable" ? "500" : "400"})`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { refusal: "quota_exhausted" }, { claudeFailure: failure })
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `send-fails-${failure}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.waiter && pause.recovery ? pause : undefined)),
+        "the re-refused handoff never re-parked", "10 seconds")
+      expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: pause.at, expectedPauseSource: pause.source }))
+        .toMatchObject({ changed: true })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked input never answered", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, error: expect.anything() })
+      // Joins the run the unpause started, or starts one: either way every send it would make has been made.
+      yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
+    })),
+  )
+}
+
 it.instance("a linked turn refused on a later step parks as usual and carries on when unpaused", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
