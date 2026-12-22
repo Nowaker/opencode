@@ -11,7 +11,9 @@ export const FAILED_PROMPT_SEPARATOR = "\n\n--\n\n"
  */
 export function mergeFailedPrompt(failed: PromptInfo, current: PromptInfo) {
   const text = failed.input.trimEnd()
-  if (current.input.includes(text)) return
+  const attached = (part: Part) =>
+    part.type !== "file" || current.parts.some((other) => other.type === "file" && other.url === part.url)
+  if (current.input.includes(text) && failed.parts.every(attached)) return
   const prefix = text + FAILED_PROMPT_SEPARATOR
   const width = promptOffsetWidth(prefix)
   const kept = promptOffsetWidth(text)

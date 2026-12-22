@@ -88,7 +88,7 @@ If the first history read for an open session fails, the transcript shows **Hist
 
 OpenCode, plugins and tools add text of their own to user messages, and the model reads it as part of the prompt: the result of a background task, the contents of a file you attached, the request to go on after an automatic compaction. The transcript shows it in its own color under an **automatic** label, with its source when known, apart from what you typed.
 
-A text over six lines or 600 characters shows its first lines and a **▸ N more lines** line. Click that line to open the text. **Expand automatic input** in the message's [actions](#message-actions) opens every long one in the message, and [`/automatic`](#automatic) every one in the session.
+A text over six lines or 600 characters shows its first lines and a **▸ N more lines** line, or **▸ N characters in full** when its first lines alone are too long. Click that line to open the text. **Expand automatic input** in the message's [actions](#message-actions) opens every long one in the message, and [`/automatic`](#automatic) every one in every session this OpenCode shows.
 
 A message of automatic input alone is not a prompt: it is never marked **QUEUED**, has no **Unqueue** or **Send now**, and `/undo`, Revert and Fork do not put its text in the prompt box. Find in chat does not search automatic input.
 
@@ -189,7 +189,7 @@ Here are all available slash commands:
 
 ### automatic
 
-Open or close every long [automatic input](#automatic-input) in the session. One opened or closed on its own since is set to match. The choice lasts until OpenCode exits.
+Open or close every long [automatic input](#automatic-input), in this session and any other you open in the same OpenCode. One opened or closed on its own since is set to match. The choice lasts until OpenCode exits.
 
 ```bash frame="none"
 /automatic

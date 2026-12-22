@@ -55,6 +55,13 @@ describe("mergeFailedPrompt", () => {
     ).toBeUndefined()
   })
 
+  test("puts back an attachment whose placeholder the new text has for another file", () => {
+    const failed = { input: "[Image 1] ", parts: [image("[Image 1] ", "[Image 1]")] }
+    const other = { ...image("[Image 1] ", "[Image 1]"), url: "data:image/png;base64,BB==" } as PromptInfo["parts"][number]
+    expect(mergeFailedPrompt(failed, { input: "[Image 1] ", parts: [other] })?.prompt.parts).toHaveLength(2)
+    expect(mergeFailedPrompt(failed, structuredClone(failed))).toBeUndefined()
+  })
+
   test("keeps every pasted, attached and agent part of both prompts on its placeholder", () => {
     const failedText = "see [Pasted ~3 lines] and [Image 1] "
     const failed = {

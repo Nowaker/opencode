@@ -101,13 +101,13 @@ test("a person's prompt still starts a turn during an approved action, and the r
   })
 })
 
-test("the row sits just above the first queued prompt while the model works", async () => {
+test.each([["typed", false], ["of only a file", true]] as const)("the row sits just above the first queued prompt, %s, while the model works", async (_kind, file) => {
   const owner = createApprovedActionSource()
   await withApp({ width: 100, approvedAction: owner.source }, async (rig) => {
     await watched(rig, owner)
     userPrompt(rig, "msg_0005", 10, "fixture follow-up")
     streamingAnswer(rig, "msg_0006", 11, "msg_0005")
-    userPrompt(rig, "msg_0007", 12, "fixture queued one")
+    userPrompt(rig, "msg_0007", 12, "fixture queued one", file)
     userPrompt(rig, "msg_0008", 13, "fixture queued two")
     status(rig, "busy", "evt_busy")
     owner.publish(row({ sequence: 1, phase: "running", preview: "fixture line 1" }))

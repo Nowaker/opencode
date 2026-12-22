@@ -203,6 +203,15 @@ test("behind a running turn, a prompt of only a file is queued and an automatic 
     await rig.until("the menu to close", () => !rig.frame().includes("Message Actions"))
     await rig.actions("only-a-file.ts")
     expect(rig.frame()).toContain("Unqueue")
+
+    const unqueued = rig.gate(`/session/${sessionID}/message/msg_0101/unqueue`)
+    await rig.click("Unqueue")
+    unqueued.resolve(json({ parts: [] }))
+    await rig.until("the file back in the prompt box", () => rig.draft().input === "[File 1] " && rig.api.prompt.snapshot().focused)
+    // The composer drops an attachment without a placeholder on the next key.
+    await rig.press("look")
+    await rig.until("the typed text after it", () => rig.draft().input === "[File 1] look")
+    expect(rig.api.prompt.read().parts.map((part) => part.type === "file" && part.url)).toEqual(["file:///only-a-file.ts"])
   })
 })
 
