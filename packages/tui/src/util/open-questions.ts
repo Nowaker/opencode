@@ -7,21 +7,37 @@
 //     - Q2 title
 //   <!-- vibeterm-questions:end -->
 //
-// The transcript shows it as a numbered list. Only a block that ends the text counts, and one with any other line in
-// it is left as written.
-const block = /\n*<!-- vibeterm-questions:begin -->\n([\s\S]*?)\n<!-- vibeterm-questions:end -->\s*$/
+// The transcript shows it as a numbered list. Only a block that ends the text counts, so one quoted before it stays as
+// written, as does one with any line of another shape. `parseQuestionList` in opencode-tools
+// `_lib/vibeterm-questions/open-list.ts` reads the same blocks and must accept the same ones.
+const BEGIN = "<!-- vibeterm-questions:begin -->\n"
+const END = "\n<!-- vibeterm-questions:end -->"
+
+function closingLines(text: string) {
+  const trimmed = text.trimEnd()
+  const start = trimmed.lastIndexOf(BEGIN)
+  if (!trimmed.endsWith(END) || start === -1 || (start > 0 && text[start - 1] !== "\n")) return
+  let body = start
+  while (text[body - 1] === "\n") body--
+  return { body: text.slice(0, body), lines: trimmed.slice(start + BEGIN.length, -END.length).split("\n") }
+}
 
 export function splitOpenQuestions(text: string): { readonly body: string; readonly questions?: string } {
-  const found = block.exec(text)
-  if (!found) return { body: text }
-  const lines = found[1].split("\n")
-  if (!lines.every((line) => /^- qst_\w+/.test(line) || /^ {2}- Q\d+ /.test(line))) return { body: text }
-  const width = String(lines.filter((line) => line.startsWith("- ")).length).length
+  const block = closingLines(text)
+  if (!block) return { body: text }
+  // A request that asked one question has its title on its own line; only one that asked several has numbered lines.
+  let numbered = false
+  for (const line of block.lines) {
+    const request = /^- qst_\w+(?: (.*))?$/.exec(line)
+    if (request) numbered = /^ ?(?:\((?:subagent: )?ses_\w+\))?$/.test(request[1] ?? "")
+    else if (!numbered || !/^ {2}- Q\d+ /.test(line)) return { body: text }
+  }
+  const width = String(block.lines.filter((line) => line.startsWith("- ")).length).length
   let count = 0
-  const questions = lines.map((line) =>
+  const questions = block.lines.map((line) =>
     line.startsWith("- ") ? `${String(++count).padStart(width)}. ${line.slice(2)}` : `${" ".repeat(width + 2)}${line.slice(4)}`,
   )
-  return { body: text.slice(0, found.index), questions: questions.join("\n") }
+  return { body: block.body, questions: questions.join("\n") }
 }
 
 /** The text as the transcript shows it, for copies and exports. */

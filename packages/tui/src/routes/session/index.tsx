@@ -3139,12 +3139,13 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
           {(questions) => (
             <box marginTop={text() ? 1 : 0} flexShrink={0}>
               <text fg={theme.textMuted}>Questions:</text>
-              <text
+              <LocalizedText
                 fg={theme.text}
+                text={questions()}
+                createdAt={props.message.time.created}
+                format={ctx.tui.datetime_format}
                 ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:questions`, findBodyOrdinal(props.findOrdinal, 1))}
-              >
-                {questions()}
-              </text>
+              />
             </box>
           )}
         </Show>

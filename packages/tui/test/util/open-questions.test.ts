@@ -26,6 +26,28 @@ test("numbers line up once there are ten", () => {
 })
 
 test("anything else stays as written", () => {
-  for (const text of ["Done.", `${block}\nmore`, block.replace("- qst_a Which port", "a line of prose")])
+  const lines = (...items: string[]) =>
+    ["<!-- vibeterm-questions:begin -->", ...items, "<!-- vibeterm-questions:end -->"].join("\n")
+  for (const text of [
+    "Done.",
+    `${block}\nmore`,
+    `Quoted: ${block}`,
+    block.replace("- qst_a Which port", "a line of prose"),
+    lines(),
+    lines("  - Q1 Scope"),
+    lines("- qst_a Port", "  - Q1 Scope"),
+    lines("- qst_a<anything> prose"),
+  ])
     expect(shownOpenQuestions(text)).toBe(text)
+})
+
+test("a request someone else asked can still have several questions", () => {
+  const text = block.replace("- qst_b\n", "- qst_b (subagent: ses_child)\n")
+  expect(splitOpenQuestions(text).questions).toContain("2. qst_b (subagent: ses_child)\n   Q1 Scope")
+})
+
+test("only the last block is the list, whatever block comes before it", () => {
+  expect(splitOpenQuestions(`${block}\n\n${block}`)).toEqual({ body: block, questions: list })
+  const quoted = `Earlier I listed:\n${block}\nand now:`
+  expect(splitOpenQuestions(`${quoted}\n\n${block}`)).toEqual({ body: quoted, questions: list })
 })
