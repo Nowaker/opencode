@@ -208,7 +208,10 @@ export const {
             const messages = store.message[id] ?? []
             if (!messages.length && !buckets.size) return
             const loaded = new Set(messages.map((message) => message.id))
-            for (const messageID of buckets) if (!loaded.has(messageID)) return
+            // Finished parts of a message the gap hides are updates to hidden history, not a turn still
+            // arriving: they do not keep the session; releasing it drops them with the rest.
+            for (const messageID of buckets)
+              if (!loaded.has(messageID) && !(store.hidden[id]?.count && (store.part[messageID] ?? []).every(settledPart))) return
             if (!settledHistory(messages.map((info) => ({ info, parts: store.part[info.id] ?? [] })))) return
             return route
           },
@@ -615,10 +618,6 @@ export const {
           residency?.changed(part.sessionID, { directory, workspace })
           touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
-          // A finished part of a message the gap hides is an update to hidden history: storing it would
-          // leave a part without its message, which keeps the session from ever being released.
-          if (residency && store.hidden[part.sessionID]?.count && settledPart(part) &&
-            !store.message[part.sessionID]?.some((message) => message.id === part.messageID)) break
           upsertPart(part)
           break
         }
