@@ -1127,7 +1127,7 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
   }
   const settled = new Set(
     [...newest].flatMap(([request, attempt]) =>
-      !succeeded.has(request) && attempt.error && !AbortedError.isInstance(attempt.error) &&
+      !succeeded.has(request) && attempt.error && !isCanceled(attempt) &&
       (attempt.finish || (finished && isAfter(finished, attempt)))
         ? [request]
         : [],
@@ -1135,6 +1135,11 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
   )
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
+}
+
+/** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
+export function isCanceled(info: Assistant) {
+  return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
 
 export function filterCompacted(msgs: Iterable<WithParts>) {

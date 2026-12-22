@@ -149,7 +149,7 @@ export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefi
 // The compaction a cancel stopped before it could be stamped: the one whose attempt was aborted, or one requested
 // while the aborted step still ran.
 function canceledBy(messages: SessionV1.WithParts[], last: SessionV1.Assistant | undefined) {
-  if (last?.error?.name !== "MessageAbortedError" || last.error.data.cause !== "cancel") return
+  if (!last || !MessageV2.isCanceled(last)) return
   if (last.summary) return messages.find((msg) => msg.info.id === last.parentID)
   const request = messages.findLast((msg) => msg.info.role === "user" && compareMessageTime(msg.info, last) > 0 &&
     msg.info.time.created <= (last.time.completed ?? last.time.created) && compactionRequest(msg))

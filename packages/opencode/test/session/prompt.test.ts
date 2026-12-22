@@ -2752,6 +2752,29 @@ it.instance("two compactions canceled in a row are settled by one continuation",
   30_000,
 )
 
+it.instance("two compactions a full conversation needed, canceled in a row, are settled by one continuation", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, ask, wake, requests } = yield* canceledCompaction({ usage: 95_000 })
+    yield* llm.push(reply().hang())
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* prompt.cancel(sessionID, { requester: "tui" })
+    yield* Fiber.await(machine)
+    yield* llm.text("summary of everything")
+    yield* llm.text("first answer")
+    yield* llm.text("second answer")
+
+    yield* ask("the person's prompt")
+    yield* ask("the prompt after it")
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(4)
+    expect(sent[2]).toContain("the person's prompt")
+    for (const body of sent.slice(2)) expect(occurrences(body, goOn)).toBe(1)
+  }),
+  30_000,
+)
+
 it.instance("canceling again before the recovered continuation's first step keeps one continuation", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
@@ -2833,6 +2856,125 @@ it.instance("a machine turn compacted between its tools goes on with its own req
     expect(sent[2]).toContain("machine wake")
     expect(sent[2]).not.toContain(goOn)
     expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
+
+const receipt = Effect.fn("test.receipt")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const { id: messageID } = yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, time: { created: Date.now() },
+  })
+  yield* sessions.updatePart({
+    id: PartID.ascending(), messageID, sessionID, type: "text", text: "approved action outcome",
+    metadata: { vibetermApprovedAction: { version: 1, sessionID, actionID: "act_1", messageID } },
+  })
+})
+
+const command = Effect.fn("test.command")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const { id } = yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, time: { created: Date.now() },
+  })
+  yield* addSubtask(sessionID, id)
+})
+
+for (const [name, store] of [["an approved action's outcome", receipt], ["a command", command]] as const) {
+  it.instance(`${name} whose turn is compacted while canceled work is owed is still answered`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, compaction, sessionID, step, requests, continuations } = yield* canceledCompaction({})
+      const gate = yield* Deferred.make<void>()
+      yield* store(sessionID)
+      if (store === command) yield* llm.text("subagent answer")
+      yield* llm.push(step(gate))
+      yield* llm.text("summary of everything")
+      yield* llm.text("the answer")
+      const calls = store === command ? 4 : 3
+      const turn = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
+      yield* llm.wait(calls)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+      yield* Deferred.succeed(gate, undefined)
+      const result = yield* Fiber.join(turn)
+
+      // It cannot move behind the summary, so the turn goes on at once instead of waiting for a person.
+      expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+      const last = (yield* requests).at(-1)!
+      expect(last).toContain("summary of everything")
+      expect(occurrences(last, goOn)).toBe(1)
+      expect(yield* continuations).toHaveLength(1)
+    }),
+    30_000,
+  )
+}
+
+it.instance("an approved action's outcome that arrives when the conversation is full is answered after the summary", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ usage: 95_000 })
+    yield* receipt(sessionID)
+    yield* llm.text("summary of everything")
+    yield* llm.text("the answer")
+
+    const result = yield* prompt.loop({ sessionID })
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect(yield* requests).toHaveLength(2)
+  }),
+  30_000,
+)
+
+it.instance("a turn that read two wakes and is compacted answers both after the summary", () =>
+  Effect.gen(function* () {
+    const { llm, ask, compaction, sessionID, wake, step, requests } = yield* canceledCompaction({})
+    const first = yield* Deferred.make<void>()
+    const second = yield* Deferred.make<void>()
+    yield* llm.push(step(first), step(second))
+    yield* llm.text("summary of everything")
+    yield* llm.text("both answered")
+    const one = yield* wake("the first wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    const messageID = MessageID.ascending()
+    const two = yield* ask("the second wake <!-- OMO_INTERNAL_INITIATOR -->", { messageID }).pipe(Effect.forkChild)
+    yield* stored(sessionID, messageID)
+    yield* Deferred.succeed(first, undefined)
+    yield* llm.wait(4)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(second, undefined)
+    yield* Fiber.join(one)
+    yield* Fiber.join(two)
+
+    const last = (yield* requests).at(-1)!
+    expect(last).toContain("summary of everything")
+    expect(last).toContain("the first wake")
+    expect(last).toContain("the second wake")
+    expect(last).not.toContain(goOn)
+  }),
+  30_000,
+)
+
+it.instance("a prompt behind a compaction that ended aborted, though nobody canceled it, is answered", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, chat } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    yield* prompt.prompt({
+      sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "please answer" }],
+    })
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    const request = (yield* sessions.messages({ sessionID: chat.id })).findLast((msg) => msg.info.role === "user")
+    if (!request) throw new Error("no compaction request")
+    yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID: chat.id, role: "assistant", parentID: request.info.id, summary: true, finish: "error",
+      mode: "compaction", agent: "compaction", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: chat.directory, root: chat.directory },
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now(), completed: Date.now() },
+      error: new SessionV1.AbortedError({ message: "The operation was aborted" }).toObject(),
+    })
+    yield* llm.text("the answer")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
   }),
   30_000,
 )
