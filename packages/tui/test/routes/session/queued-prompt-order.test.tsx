@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import { directory } from "../../fixture/tui-sdk"
 
 setDefaultTimeout(60_000)
@@ -111,5 +111,28 @@ test("without prompt times the badge stands alone and only a mid-turn read is na
     await rig.until("both prompts", () => shownInOrder(rig, ["one more thing", "read mid-turn", "step two", "step three", "and another", "QUEUED"]))
     expect(rig.frame()).not.toContain("turn started")
     expect(rig.frame()).not.toContain("12:00")
+  })
+})
+
+test("Find steps through a moved prompt where it is drawn, not where it is stored", async () => {
+  await withApp({ width: 100, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "tool-calls")
+    prompt(rig, "msg_0012", 10, "needle in the prompt")
+    step(rig, "msg_0013", "msg_0010", 20, "needle in the step", "tool-calls")
+    await rig.until("the queued prompt below the step", () => shownInOrder(rig, ["needle in the step", "needle in the prompt"]))
+    await rig.press("\x06")
+    await rig.until("Find to take focus", () => rig.filterFocused() && rig.frame().includes("Find in chat"))
+    await rig.press("needle")
+    await rig.until("both matches", () => rig.frame().includes("2 matches"))
+    const active = (row: string) => () => rig.hasBackground("needle", row, rig.theme().primary)
+    await rig.press(ENTER)
+    await rig.until("the step's match first", active("needle in the step"))
+    await rig.press(ENTER)
+    await rig.until("the prompt's match after it", active("needle in the prompt"))
+    await rig.click("Prev")
+    await rig.until("the step's match before it", active("needle in the step"))
   })
 })
