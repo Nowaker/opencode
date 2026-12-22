@@ -105,7 +105,7 @@ test.each(["enabled", "default", "wrong scope"] as const)("settled durable resid
   const { sync, app } = harness
   const events = stream(harness)
   try {
-    const leaveInitial = mode === "enabled" ? sync.session.hold?.(sessionID) ?? (() => {}) : sync.session.hold(sessionID)
+    const leaveInitial = sync.session.hold(sessionID)
     await sync.session.sync(sessionID)
     expectHistory(harness, sessionID, [initial])
     await harness.delivered(() => events.status(sessionID, "idle"))
@@ -119,7 +119,7 @@ test.each(["enabled", "default", "wrong scope"] as const)("settled durable resid
       return
     }
 
-    if (sync.session.hold) await wait(() => sync.data.message[sessionID] === undefined)
+    await wait(() => sync.data.message[sessionID] === undefined)
     expect(sync.data.message[sessionID]).toBeUndefined()
     expect(sync.data.part[initial.info.id]).toBeUndefined()
     expect(reads).toBe(1)
@@ -252,7 +252,7 @@ test("revisiting during reread keeps the final route's history and its newer liv
   }
 })
 
-test("paging explicitly keeps the widened window after leaving its session", async () => {
+test("explicitly paged history is released once its session is left", async () => {
   await using tmp = await tmpdir()
   const sessionID = "ses_paged"
   const rows = [1, 3, 5, 7].map((created) => row(sessionID, created))
@@ -274,25 +274,104 @@ test("paging explicitly keeps the widened window after leaving its session", asy
     expectHistory(harness, sessionID, rows.slice(-3))
     await sync.session.load(sessionID, "all")
     expectHistory(harness, sessionID, rows)
-    events.status(sessionID, "idle")
+    await harness.delivered(() => events.status(sessionID, "idle"))
     leave()
-
-    const cold = row("ses_paging_sweep_witness")
-    await harness.delivered(() => {
-      events.message(cold.info)
-      events.part(cold.parts[0])
-      return events.status(cold.info.sessionID, "idle")
-    })
-    await Promise.resolve()
-    expectHistory(harness, cold.info.sessionID, [cold])
-    expectHistory(harness, sessionID, rows)
+    await wait(() => sync.data.message[sessionID] === undefined)
+    for (const { info } of rows) expect(sync.data.part[info.id]).toBeUndefined()
 
     const leaveReopened = sync.session.hold(sessionID)
     await sync.session.sync(sessionID)
-    expect(reads).toBe(2)
-    expectHistory(harness, sessionID, rows)
+    expect(reads).toBe(3)
+    expectHistory(harness, sessionID, rows.slice(-3))
     leaveReopened()
   } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("history that ran live is released once settled: a turn on screen and a subagent never opened", async () => {
+  await using tmp = await tmpdir()
+  const routeID = "ses_live_route"
+  const stored = row(routeID, 1)
+  const turn = row(routeID, 3)
+  const child = row("ses_live_child", 1)
+  let reads = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${routeID}`) return json(fixtureSession(routeID))
+    if (url.pathname === `/session/${routeID}/message`) {
+      reads++
+      return json([stored])
+    }
+    if (url.pathname === `/session/${routeID}/todo` || url.pathname === `/session/${routeID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    const leave = sync.session.hold(routeID)
+    await sync.session.sync(routeID)
+    // Both turns stream first; the subagent's session is never synced and is unknown to the session list.
+    await harness.delivered(() => {
+      events.status(routeID, "busy")
+      events.status(child.info.sessionID, "busy")
+      events.message({ ...turn.info, time: { created: 3 } })
+      events.part({ ...turn.parts[0], time: { start: 3 } })
+      events.message({ ...child.info, time: { created: 1 } })
+      return events.part({ ...child.parts[0], time: { start: 1 } })
+    })
+    await harness.delivered(() => {
+      events.part(turn.parts[0])
+      events.message(turn.info)
+      events.part(child.parts[0])
+      events.message(child.info)
+      events.status(routeID, "idle")
+      return events.status(child.info.sessionID, "idle")
+    })
+    await wait(() => sync.data.message[child.info.sessionID] === undefined)
+    expect(sync.data.part[child.info.id]).toBeUndefined()
+    expectHistory(harness, routeID, [stored, turn])
+
+    leave()
+    await wait(() => sync.data.message[routeID] === undefined)
+    expect(sync.data.part[turn.info.id]).toBeUndefined()
+    expect(sync.session.hydrated(routeID)).toBe(false)
+    expect(reads).toBe(1)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("a disposal during the first read reads again instead of leaving the session blank", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_reread"
+  const stored = row(sessionID)
+  const first = Promise.withResolvers<Response>()
+  let reads = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) return ++reads === 1 ? first.promise : json([stored])
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app, emit } = harness
+  const leave = sync.session.hold(sessionID)
+  try {
+    const opening = sync.session.sync(sessionID)
+    await wait(() => reads === 1)
+    // Another directory's instance going away still invalidates every read in flight.
+    await harness.delivered(() => {
+      const other = `${directory}/other`
+      emit({ directory: other, project: "proj_test", payload: { id: "evt_disposed_other", type: "server.instance.disposed", properties: { directory: other } } })
+      return "evt_disposed_other"
+    })
+    first.resolve(json([stored]))
+    await opening
+    expect(reads).toBe(2)
+    expectHistory(harness, sessionID, [stored])
+    expect(sync.session.hydrated(sessionID)).toBe(true)
+  } finally {
+    first.resolve(json([stored]))
+    leave()
     app.renderer.destroy()
   }
 })

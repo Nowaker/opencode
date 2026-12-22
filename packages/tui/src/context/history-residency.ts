@@ -1,7 +1,6 @@
 import type { Message, Part, SessionStatus } from "@opencode-ai/sdk/v2"
 
 type Route = { readonly directory: string; readonly workspace?: string }
-type Candidate = { readonly epoch: number; readonly route: Route }
 type History = {
   readonly buckets: Set<string>
   holds: number
@@ -10,52 +9,68 @@ type History = {
   widened: boolean
   revision: number
   moved: number
-  candidate: Candidate | undefined
+  // Where this session's last event came from: the route for a session the store does not list yet.
+  seen: Route | undefined
 }
 
+/*
+ * Tracks which sessions' transcripts the TUI may drop from memory. Eligibility is decided when a
+ * sweep runs, from what the store holds at that moment (`releasable`), never from how the history
+ * got there: a session that ran live on screen or as a subagent is released as soon as its history
+ * is settled. A sweep then asks the engine for the session's status and drops the history only if
+ * nothing changed meanwhile: no hold, no new event, no reconnect or move, and the same route.
+ */
 export function createHistoryResidency(input: {
-  readonly blocked: (id: string, route: Route) => boolean
+  readonly releasable: (id: string, buckets: ReadonlySet<string>, seen: Route | undefined) => Route | undefined
   readonly confirm: (route: Route) => Promise<Record<string, SessionStatus> | undefined>
   readonly drop: (id: string, buckets: ReadonlySet<string>) => void
 }) {
   const histories = new Map<string, History>()
+  // One status request per route answers every session swept on that route at the same time.
+  const confirming = new Map<string, Promise<Record<string, SessionStatus> | undefined>>()
   let epoch = 0
 
   function entry(id: string): History {
     const existing = histories.get(id)
     if (existing) return existing
-    const next: History = {
-      buckets: new Set(),
-      holds: 0,
-      queued: false,
-      checking: false,
-      widened: false,
-      revision: 0,
-      moved: 0,
-      candidate: undefined,
-    }
+    const next: History = { buckets: new Set(), holds: 0, queued: false, checking: false, widened: false, revision: 0, moved: 0, seen: undefined }
     histories.set(id, next)
     return next
   }
 
-  function eligible(id: string, history: History, candidate: Candidate) {
-    return histories.get(id) === history && history.candidate === candidate && epoch === candidate.epoch &&
-      !history.holds && !history.widened && !input.blocked(id, candidate.route)
+  function confirm(route: Route) {
+    const key = `${route.directory}\0${route.workspace ?? ""}`
+    const pending = confirming.get(key)
+    if (pending) return pending
+    const next = input.confirm(route).finally(() => {
+      if (confirming.get(key) === next) confirming.delete(key)
+    })
+    confirming.set(key, next)
+    return next
   }
 
   function sweep(id: string) {
     const history = histories.get(id)
-    if (!history?.candidate || history.queued || history.checking) return
+    if (!history || history.queued || history.checking) return
     history.queued = true
     queueMicrotask(() => {
       history.queued = false
-      const candidate = history.candidate
-      if (!candidate || !eligible(id, history, candidate)) return
+      if (histories.get(id) !== history || history.holds) return
+      const route = input.releasable(id, history.buckets, history.seen)
+      if (!route) return
       const revision = history.revision
+      const moved = history.moved
+      const started = epoch
+      const unchanged = () => {
+        if (histories.get(id) !== history || history.holds || history.revision !== revision ||
+          history.moved !== moved || epoch !== started) return false
+        const now = input.releasable(id, history.buckets, history.seen)
+        return now?.directory === route.directory && now.workspace === route.workspace
+      }
       history.checking = true
-      void input.confirm(candidate.route).then((statuses) => {
+      void confirm(route).then((statuses) => {
         history.checking = false
-        if (history.revision !== revision || !eligible(id, history, candidate)) return
+        if (!unchanged()) return
         const status = statuses?.[id]
         if (!statuses || (status && (status.type !== "idle" || status.paused))) return
         histories.delete(id)
@@ -70,6 +85,7 @@ export function createHistoryResidency(input: {
     entry,
     widened: (id: string) => histories.get(id)?.widened === true,
     current: (id: string, history: History) => histories.get(id) === history,
+    held: () => [...histories].filter(([, history]) => history.holds > 0).map(([id]) => id),
     hold(id: string) {
       const history = entry(id)
       history.holds++
@@ -81,19 +97,17 @@ export function createHistoryResidency(input: {
         if (!history.holds) sweep(id)
       }
     },
-    changed(id: string) {
+    changed(id: string, seen?: Route) {
       const history = entry(id)
       history.revision++
-      history.candidate = undefined
+      if (seen) history.seen = seen
     },
     status(id: string) {
       const history = histories.get(id)
       if (history) history.revision++
     },
     move(id: string) {
-      const history = entry(id)
-      history.moved++
-      history.candidate = undefined
+      entry(id).moved++
     },
     get epoch() { return epoch },
     invalidate() { epoch++ },
@@ -107,8 +121,9 @@ export function createHistoryResidency(input: {
   }
 }
 
+// Whether every message is complete and every part finished. A trailing user message counts as
+// settled: the engine's idle status, confirmed before release, rules out a turn still starting.
 export function settledHistory(rows: readonly { readonly info: Message; readonly parts: readonly Part[] }[]) {
-  if (rows.at(-1)?.info.role === "user") return false
   return rows.every(({ info, parts }) =>
     (info.role === "user" || info.time.completed !== undefined) &&
     parts.every((part) => part.sessionID === info.sessionID && part.messageID === info.id && settledPart(part)),
