@@ -992,4 +992,47 @@ describe("revert + compact workflow", () => {
       { git: true },
     ),
   )
+
+  it.live(
+    "an exact revert with files undoes the steps from there on, and redo puts their files back",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+          const { id: sessionID } = yield* session.create({})
+          const prompt = yield* user(sessionID)
+          yield* text(sessionID, prompt.id, "do it")
+          const contents = () => Effect.forEach(["a.txt", "b.txt"], (file) => read(path.join(dir, file)))
+          const step = Effect.fnUntraced(function* (file: string) {
+            const message = yield* assistant(sessionID, prompt.id, dir)
+            yield* write(path.join(dir, file), "before")
+            const before = yield* snapshot.track()
+            if (!before) throw new Error("expected snapshot")
+            yield* write(path.join(dir, file), "after")
+            const part = { messageID: message.id, sessionID }
+            yield* session.updatePart({ ...part, id: PartID.ascending(), type: "step-start", snapshot: before })
+            yield* session.updatePart({
+              ...part,
+              ...(yield* snapshot.patch(before)),
+              id: PartID.ascending(),
+              type: "patch",
+            })
+            return message.id
+          })
+          const first = yield* step("a.txt")
+          const second = yield* step("b.txt")
+
+          const reverted = yield* revert.revert({ sessionID, messageID: second, exact: true })
+          expect(reverted.revert).toMatchObject({ messageID: second, snapshot: expect.any(String) })
+          expect(yield* contents()).toEqual(["after", "before"])
+
+          expect((yield* revert.unrevert({ sessionID })).revert).toBeUndefined()
+          expect(yield* contents()).toEqual(["after", "after"])
+          expect((yield* session.messages({ sessionID })).map((msg) => msg.info.id)).toEqual([prompt.id, first, second])
+        }),
+      { git: true },
+    ),
+  )
 })
