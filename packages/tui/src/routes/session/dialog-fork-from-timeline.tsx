@@ -1,14 +1,12 @@
 import { createMemo, onMount } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
-import type { TextPart } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
 import { useTuiConfig } from "../../config"
 import { useSDK } from "../../context/sdk"
 import { useRoute } from "../../context/route"
 import { useDialog, type DialogContext } from "../../ui/dialog"
-import type { PromptInfo } from "../../component/prompt/history"
-import { stripPromptPartIDs as strip } from "../../prompt/part"
+import { holdsPrompt, messagePrompt } from "./revert"
 
 export function DialogForkFromTimeline(props: { sessionID: string; onMove: (messageID?: string) => void }) {
   const sync = useSync()
@@ -38,12 +36,10 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
     const result = [] as DialogSelectOption<string | undefined>[]
     for (const message of messages) {
       if (message.role !== "user") continue
-      const part = (sync.data.part[message.id] ?? []).find(
-        (x) => x.type === "text" && !x.synthetic && !x.ignored,
-      ) as TextPart
-      if (!part) continue
+      const parts = sync.data.part[message.id] ?? []
+      if (!holdsPrompt(parts)) continue
       result.push({
-        title: part.text.replace(/\n/g, " "),
+        title: messagePrompt(parts).input.replace(/\n/g, " "),
         value: message.id,
         footer: Locale.time(message.time.created, tuiConfig.datetime_format),
         onSelect: async (dialog) => {
@@ -51,21 +47,10 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
             sessionID: props.sessionID,
             messageID: message.id,
           })
-          const parts = sync.data.part[message.id] ?? []
-          const prompt = parts.reduce(
-            (agg, part) => {
-              if (part.type === "text") {
-                if (!part.synthetic) agg.input += part.text
-              }
-              if (part.type === "file") agg.parts.push(strip(part))
-              return agg
-            },
-            { input: "", parts: [] as PromptInfo["parts"] },
-          )
           route.navigate({
             sessionID: forked.data!.id,
             type: "session",
-            prompt,
+            prompt: messagePrompt(sync.data.part[message.id] ?? []),
           })
           dialog.clear()
         },

@@ -1,5 +1,5 @@
 import { Identifier } from "@opencode-ai/core/id/id"
-import type { Part, UserMessage } from "@opencode-ai/sdk/v2"
+import type { UserMessage } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
 import { useSync } from "../../context/sync"
 import { useTuiPaths } from "../../context/runtime"
@@ -7,9 +7,8 @@ import { useDialog } from "../../ui/dialog"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { saveDraft } from "../../component/prompt/draft-stash"
-import type { PromptInfo } from "../../component/prompt/history"
-import { stripPromptPartIDs as strip } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
+import { holdsPrompt, messagePrompt } from "./revert"
 
 // Where a background fork cuts the session. "message" keeps an assistant message that is still streaming,
 // settled; "last-message" leaves it out; "last-prompt" stops before the newest prompt and hands it to the
@@ -37,7 +36,7 @@ export function useBackgroundFork() {
     const messages = sync.data.message[sessionID] ?? []
     const prompts = messages.filter(
       (message): message is UserMessage =>
-        message.role === "user" && (sync.data.part[message.id] ?? []).some(isPromptText),
+        message.role === "user" && holdsPrompt(sync.data.part[message.id] ?? []),
     )
     const prompt = prompts.at(-1)
     if (point === "last-prompt" && !prompt) {
@@ -66,7 +65,7 @@ export function useBackgroundFork() {
       return
     }
     if (point === "last-prompt") {
-      const draft = promptDraft(sync.data.part[prompt!.id] ?? [])
+      const draft = messagePrompt(sync.data.part[prompt!.id] ?? [])
       await saveDraft(paths.state, id, { prompt: draft, cursor: draft.input.length }).catch((error: unknown) =>
         toast.show({ variant: "warning", message: `Prompt not kept for ${id}: ${errorMessage(error)}` }),
       )
@@ -89,19 +88,4 @@ export function useBackgroundFork() {
         toast.show({ variant: "warning", message: `Fork notice not posted: ${errorMessage(error)}` }),
       )
   }
-}
-
-function isPromptText(part: Part) {
-  return part.type === "text" && !part.synthetic && !part.ignored
-}
-
-function promptDraft(parts: Part[]) {
-  return parts.reduce(
-    (draft, part) => {
-      if (part.type === "text" && !part.synthetic) draft.input += part.text
-      if (part.type === "file") draft.parts.push(strip(part))
-      return draft
-    },
-    { input: "", parts: [] as PromptInfo["parts"] },
-  )
 }

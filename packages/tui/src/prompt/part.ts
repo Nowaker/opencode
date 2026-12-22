@@ -5,6 +5,14 @@ export function stripPromptPartIDs<Part extends { id: string; messageID: string;
   return rest
 }
 
+/** The first `[Image 1]`, `[PDF 1]` or `[File 1]` that the prompt's text does not hold yet. */
+export function freePlaceholder(input: string, mime: string) {
+  const kind = mime.startsWith("image/") ? "Image" : mime === "application/pdf" ? "PDF" : "File"
+  let number = 1
+  while (input.includes(`[${kind} ${number}]`)) number++
+  return `[${kind} ${number}]`
+}
+
 export function expandPastedTextPlaceholders(text: string, parts: readonly unknown[]) {
   return parts.reduce<string>((result, part) => {
     if (!isPastedTextPart(part)) return result

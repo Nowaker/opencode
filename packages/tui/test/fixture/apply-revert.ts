@@ -52,6 +52,8 @@ const transcript = [
   message("msg_0003", 4, "second question"),
   message("msg_0004", 5, "second answer", "msg_0003"),
 ]
+export const forkID = "ses_fork"
+export const forkPath = `/session/${sessionID}/fork`
 export const revertPath = `/session/${sessionID}/revert`
 export const summarizePath = `/session/${sessionID}/summarize`
 export const applyPath = `/session/${sessionID}/revert/apply`
@@ -129,6 +131,9 @@ export async function withApp(
   const calls = createFetch((url) => {
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
+    // The empty session a fork leaves for.
+    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID })
+    if (url.pathname === `/session/${forkID}/message` || url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
       if (options.unreadable && url.pathname.endsWith(`/${options.unreadable}`)) return json({}, { status: 500 })

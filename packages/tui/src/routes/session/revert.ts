@@ -4,7 +4,7 @@ import type { useSDK } from "../../context/sdk"
 import type { useToast } from "../../ui/toast"
 import type { PromptInfo } from "../../component/prompt/history"
 import { promptOffsetWidth } from "../../prompt/display"
-import { stripPromptPartIDs } from "../../prompt/part"
+import { freePlaceholder, stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { AutomaticInput } from "./automatic-input"
@@ -54,11 +54,9 @@ export function messagePrompt(parts: readonly Part[]) {
   return { input, parts: files as PromptInfo["parts"] }
 }
 
-function freePlaceholder(input: string, mime: string) {
-  const kind = mime.startsWith("image/") ? "Image" : mime === "application/pdf" ? "PDF" : "File"
-  let number = 1
-  while (input.includes(`[${kind} ${number}]`)) number++
-  return `[${kind} ${number}]`
+/** Whether a user message asks for something: a text its author typed, or a file. */
+export function holdsPrompt(parts: readonly Part[]) {
+  return parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored))
 }
 
 /**
