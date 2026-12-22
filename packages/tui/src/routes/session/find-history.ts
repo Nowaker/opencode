@@ -4,6 +4,7 @@ import { SessionV1 } from "@opencode-ai/schema/v1/session"
 import { Schema } from "effect"
 
 const pageSize = 25
+const readTimeoutMs = 5_000
 const validRecords = Schema.is(Schema.Array(SessionV1.WithParts))
 const validBoundary = Schema.is(Schema.Struct({ id: Schema.String, time: Schema.Finite }))
 
@@ -37,7 +38,7 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
     controller.abort()
   }
   options.signal.addEventListener("abort", stop, { once: true })
-  const timer = setTimeout(stop, options.timeoutMs ?? 5_000)
+  const timer = setTimeout(stop, options.timeoutMs ?? readTimeoutMs)
   try {
     const response = await Promise.race([
       stopped.promise,
@@ -59,18 +60,22 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
   }
 }
 
-/** One message by its ID, wherever in the history it is; nothing when the session has none or it cannot be read. */
+/** One message by its ID, wherever in the history it is; nothing when the session has none or the read was cancelled. */
 export async function readFindMessage(options: {
   readonly session: Pick<OpencodeClient["session"], "message">
   readonly sessionID: string
   readonly messageID: string
   readonly signal: AbortSignal
-}): Promise<Record | undefined> {
-  const { sessionID, messageID, signal } = options
+}): Promise<Record | "request" | "timeout" | undefined> {
+  const { sessionID, messageID } = options
+  const deadline = AbortSignal.timeout(readTimeoutMs)
+  const signal = AbortSignal.any([options.signal, deadline])
   const response = await options.session.message({ sessionID, messageID }, { signal }).catch(() => undefined)
-  if (signal.aborted || !response?.data?.info || !Array.isArray(response.data.parts)) return
+  if (options.signal.aborted || response?.response?.status === 404) return
+  if (deadline.aborted) return "timeout"
+  if (!response?.data?.info || !Array.isArray(response.data.parts)) return "request"
   const record = readRecord(response.data)
-  return validRecords([record]) && belongs(record, sessionID) && record.info.id === messageID ? record : undefined
+  return validRecords([record]) && belongs(record, sessionID) && record.info.id === messageID ? record : "request"
 }
 
 function readRecord({ info, parts }: Record): Record {

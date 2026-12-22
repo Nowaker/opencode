@@ -58,14 +58,20 @@ export function createFindOlder(options: Options) {
   const [selection, select] = createSignal<{ readonly owner: Context; readonly page: Window }>()
   // The message whose ID is the query, read at once: paging back to one far up can take hundreds of pages.
   const [named, setNamed] = createSignal<{ readonly owner: Context; readonly hit: FindHistorySnapshot; readonly record: Page["records"][number] }>()
+  const [unread, setUnread] = createSignal<{ readonly owner: Context; readonly status: Status }>()
   createEffect(on(context, (owner) => {
     setNamed(undefined)
+    setUnread(undefined)
     const messageID = owner && namedMessageID(owner.query)
     if (!owner || !messageID) return
     const abort = new AbortController()
     onCleanup(() => abort.abort())
     void readFindMessage({ session: options.session, sessionID: owner.sessionID, messageID, signal: abort.signal }).then((record) => {
       if (!record || abort.signal.aborted) return
+      if (typeof record === "string") {
+        setUnread({ owner, status: { kind: "incomplete", reason: record } })
+        return
+      }
       const { id, text, ordinal } = messageIDLeaf(messageID)
       const match = { id, start: 0, end: text.length, messageID, messageTime: record.info.time.created, leafOrdinal: ordinal, before: owner.gap.before }
       setNamed({ owner, hit: { match, text }, record })
@@ -169,7 +175,10 @@ export function createFindOlder(options: Options) {
   return {
     matches,
     coverage: () => state()?.coverage,
-    status: (): Status => state()?.status ?? { kind: "idle" },
+    status: (): Status => {
+      const failed = unread()
+      return state()?.status ?? (failed?.owner === context() ? failed?.status : undefined) ?? { kind: "idle" }
+    },
     window: () => {
       const selected = selection()
       if (selected?.owner === context()) return selected?.page

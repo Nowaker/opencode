@@ -213,7 +213,7 @@ On Windows, `terminal_suspend` is forced to `none`, because native Windows termi
 
 Find starts in case-insensitive text mode. Toggle regular expressions, case sensitivity, and whole words independently. The **Older** button searches another page when earlier history has not been searched yet. A partial result is not a search of the entire chat.
 
-Search for a full message ID, such as one copied from a footer, to go to that message, whether or not the footer shows IDs. A message in earlier history opens at once, without **Older**. Other places that mention the ID match like any text.
+Search for a full message ID, such as one copied from a footer, to go to that message, whether or not the footer shows IDs. A message in earlier history that is not loaded opens in a preview, without paging back to it with **Older**. Other places that mention the ID match like any text, and those in earlier history still need **Older**.
 
 Find searches rendered chat text, including Markdown code and table cells, displayed tool URLs and queries, and formatted tool paths. A tool call shown on one line leaves out nested values, such as the text of a question; Find searches those too and shows them under the call while a match in them is selected. It does not search the draft, concealed or redacted text, attachment contents, or the contents of diff widgets. Some tool text, including diagnostics and nested execution summaries, is not searchable yet; Find reports partial coverage when such text is present. A selected match can temporarily open a fold; closing Find does not change the visibility settings. For terminals that cannot distinguish Shift+Enter, use **Prev** or the Up arrow in the Find field.
 

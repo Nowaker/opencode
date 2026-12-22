@@ -1917,11 +1917,17 @@ export function Session(props: {
         : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
     },
     messageAnchor: (messageID) => {
-      const message = bodyMessages().find(({ info }) => info.id === messageID)
-      if (!message || message.info.role === "user") return message?.info.id
-      const shown = message.parts.find((part) =>
-        part.type === "tool" || ((part.type === "text" || part.type === "reasoning") && part.text.trim()))
-      return shown?.id ?? `${messageID}:error`
+      const records = bodyMessages()
+      const drawnAt = ({ info, parts }: (typeof records)[number]) => {
+        if (info.role === "user") return info.id
+        const shown = parts.find((part) =>
+          part.type === "tool" || ((part.type === "text" || part.type === "reasoning") && part.text.trim()))
+        return shown?.id ?? (info.error && info.error.name !== "MessageAbortedError" ? `${info.id}:error` : undefined)
+      }
+      // A message can draw nothing, such as a step that only started. It stands after the one drawn before it.
+      const until = records.slice(0, records.findIndex(({ info }) => info.id === messageID) + 1)
+      const drawn = until.findLast((record) => drawnAt(record))
+      return drawn && drawnAt(drawn)
     },
     onJump: () => { scrollReturn = undefined },
   })
