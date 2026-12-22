@@ -411,7 +411,9 @@ export function install(options: Options) {
       const { rethrowing } = shared()
       process.on("uncaughtExceptionMonitor", (error, origin) => {
         if (rethrowing.has(error)) return
-        capture(error, origin === "unhandledRejection" ? "onunhandledrejection" : "onuncaughtexception", false)
+        // The monitor only observes: an uncaughtException listener (serve has one) means the process survives it.
+        const survives = origin !== "unhandledRejection" && process.listenerCount("uncaughtException") > 0
+        capture(error, origin === "unhandledRejection" ? "onunhandledrejection" : "onuncaughtexception", survives)
       })
       const onRejection = Object.assign(
         (reason: unknown) => {

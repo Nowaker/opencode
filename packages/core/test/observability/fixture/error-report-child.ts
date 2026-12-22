@@ -40,6 +40,13 @@ switch (scenario) {
   case "other-reporter-after":
     void Promise.reject(new TypeError("rejected", { cause: new Error("root cause") }))
     break
+  case "handled-uncaught":
+    process.on("uncaughtException", () => {})
+    setTimeout(() => {
+      throw new Error("survived uncaught")
+    }, 1)
+    setTimeout(() => process.exit(0), 50)
+    break
   case "handled-rejection":
     process.on("unhandledRejection", () => {})
     void Promise.reject(new Error("survived"))

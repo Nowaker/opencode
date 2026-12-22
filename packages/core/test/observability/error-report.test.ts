@@ -137,6 +137,14 @@ describe("ErrorReport process hooks", () => {
     expect(JSON.stringify(records[0])).not.toContain(os.homedir())
   })
 
+  test("an uncaught exception the process survives (serve has a handler) is reported as an error, not fatal", async () => {
+    const dir = await scratch()
+    const result = await run("handled-uncaught", dir, true)
+
+    expect(result.code).toBe(0)
+    expect((await spooled(dir)).map((record) => [record.event.level, record.event.exception.values[0]?.mechanism.handled])).toEqual([["error", true]])
+  })
+
   test("a rejection the process handles itself is reported and survived", async () => {
     const dir = await scratch()
     const result = await run("handled-rejection", dir, true)
