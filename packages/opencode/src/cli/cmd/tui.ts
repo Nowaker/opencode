@@ -23,7 +23,10 @@ declare global {
 
 type RpcClient = ReturnType<typeof Rpc.client<typeof rpc>>
 
-function createWorkerFetch(client: RpcClient): typeof fetch {
+function createWorkerFetch(
+  client: RpcClient,
+  humanSubmission?: Parameters<typeof rpc.fetch>[0]["humanSubmission"],
+): typeof fetch {
   const fn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init)
     const body = request.body ? await request.text() : undefined
@@ -32,6 +35,7 @@ function createWorkerFetch(client: RpcClient): typeof fetch {
       method: request.method,
       headers: Object.fromEntries(request.headers.entries()),
       body,
+      humanSubmission,
     })
     return new Response(result.body, {
       status: result.status,
@@ -331,6 +335,7 @@ export const TuiThreadCommand = cmd({
           async bindSessionOwner(sessionID) {
             return await client.call("bindSessionOwner", { sessionID })
           },
+          humanSubmissionFetch: external ? undefined : (submission) => createWorkerFetch(client, submission),
           bashBackground: {
             available: async (target) => await client.call("bashBackgroundAvailable", target),
             move: async (target) => await client.call("bashBackgroundMove", target),

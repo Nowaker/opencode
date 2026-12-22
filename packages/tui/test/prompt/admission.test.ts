@@ -1,6 +1,7 @@
 import { describe, expect, jest, test } from "bun:test"
 import { createRoot } from "solid-js"
 import { createPromptAdmission, type AdmissionLookup, type AdmissionSend } from "../../src/prompt/admission"
+import type { SubmitKey } from "../../src/prompt/human-submission"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 
 type Body = { messageID: string; textPartID: string; text: string }
@@ -10,12 +11,15 @@ type Body = { messageID: string; textPartID: string; text: string }
 function createServer() {
   const messages = new Map<string, string[]>()
   const sends: Body[] = []
+  const keys: (SubmitKey | undefined)[] = []
   const behaviors: ((body: Body) => Promise<AdmissionSend>)[] = []
   const lookups: (() => Promise<AdmissionLookup> | undefined)[] = []
   const store = (body: Body) => messages.set(body.messageID, [body.textPartID])
   return {
     messages,
     sends,
+    /** The key press each send was given. */
+    keys,
     /** Next send stores the message and answers ok. */
     accept: () => behaviors.push(async (body) => (store(body), { type: "ok" })),
     /** Next send stores nothing; the server answers with an error. */
@@ -44,8 +48,9 @@ function createServer() {
       pollMs: 10,
       pollLimit: 50,
       slowMs: 5,
-      async send(body: Body) {
+      async send(body: Body, key?: SubmitKey) {
         sends.push(body)
+        keys.push(key)
         const next = behaviors.shift()
         if (!next) throw new Error("unexpected send")
         return next(body)
@@ -64,7 +69,7 @@ function setup() {
   const server = createServer()
   const { admission, dispose } = createRoot((dispose) => ({ admission: createPromptAdmission(server.io), dispose }))
   let count = 0
-  const submit = (text: string, delivery?: boolean) => {
+  const submit = (text: string, delivery?: boolean, key?: SubmitKey) => {
     count += 1
     const messageID = `msg_${count}`
     const body = { messageID, textPartID: `prt_${count}`, text }
@@ -75,7 +80,7 @@ function setup() {
       prompt: { input: text, parts: [], mode: "normal" },
       body,
       ...(delivery ? { delivery } : {}),
-    })
+    }, key)
     return messageID
   }
   const state = (messageID: string) => admission.entries().find((entry) => entry.messageID === messageID)?.state
@@ -160,6 +165,19 @@ describe("prompt admission", () => {
     await until(() => t.state(id) === undefined)
     expect(t.server.sends.map((body) => body.messageID)).toEqual([id, id])
     expect(t.server.messages.size).toBe(1)
+    t.dispose()
+  })
+
+  test("the key that submitted a prompt goes with its first send only", async () => {
+    const t = setup()
+    const key = { start: 0, end: 1, reading: 0 }
+    t.server.drop()
+    t.server.unreachable()
+    const id = t.submit("did it land?", false, key)
+    await until(() => t.state(id) === "unknown")
+    t.server.accept()
+    await t.admission.resend(id)
+    expect(t.server.keys).toEqual([key, undefined])
     t.dispose()
   })
 

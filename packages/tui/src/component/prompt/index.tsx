@@ -47,6 +47,7 @@ import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
 import { usePromptAdmission } from "../../prompt/admission"
+import type { SubmitKey } from "../../prompt/human-submission"
 import { mergeFailedPrompt } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogStash } from "../dialog-stash"
@@ -660,6 +661,7 @@ export function Prompt(props: PromptProps) {
   }
 
   const paused = createMemo(() => status().paused)
+  createEffect(on(() => !!paused(), (active) => void admission.watchSubmitKeys(active)))
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -1962,7 +1964,8 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit(options: PromptSubmission = {}) {
+  // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
+  async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -1973,13 +1976,13 @@ export function Prompt(props: PromptProps) {
     submitting = true
     const timeMs = Date.now()
     try {
-      return await submitInner(options, timeMs)
+      return await submitInner(options, timeMs, key)
     } finally {
       submitting = false
     }
   }
 
-  async function submitInner(options: PromptSubmission, timeMs: number) {
+  async function submitInner(options: PromptSubmission, timeMs: number, key?: SubmitKey) {
     const { expected, unarchive = false, initialSessionTitle, retry, startupGuard } = options
     if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
@@ -2236,7 +2239,7 @@ export function Prompt(props: PromptProps) {
         },
         claim: admissionRequest,
         typed: options.typed,
-      })
+      }, key)
       if (editorParts.length > 0) editor.markSelectionSent()
     }
     setUnsent(undefined)
@@ -2706,7 +2709,7 @@ export function Prompt(props: PromptProps) {
   }
 
   function submitTyped() {
-    return queueStartupEnter() || submit({ typed: true })
+    return queueStartupEnter() || submit({ typed: true }, admission.submitKey())
   }
 
   const startupNoticeView = () => (
@@ -2949,12 +2952,13 @@ export function Prompt(props: PromptProps) {
             onSubmit={() => {
               if (disabled()) return
               if (queueStartupEnter()) return
+              const key = admission.submitKey()
               // IME: double-defer so the last composed character (e.g. Korean
               // hangul) is flushed to plainText before we read it for submission.
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
-                await submit({ typed: true })
+                await submit({ typed: true }, key)
               })
             }}
             onPaste={async (event: PasteEvent) => {

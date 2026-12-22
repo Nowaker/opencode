@@ -37,7 +37,7 @@ import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { ProjectProvider, useProject } from "./context/project"
 import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
-import { SDKProvider, useSDK, type BindSessionOwner, type EventSource } from "./context/sdk"
+import { SDKProvider, useSDK, type BindSessionOwner, type EventSource, type HumanSubmissionFetch } from "./context/sdk"
 import type { BashBackgroundOwner } from "./routes/session/bash-background-action"
 import type { ApprovedActivitySource } from "./routes/session/approved-action"
 import type { NextTurnSource } from "./component/prompt/next-turn"
@@ -169,6 +169,8 @@ export type TuiInput = {
   events?: EventSource
   bashBackground?: BashBackgroundOwner
   bindSessionOwner?: BindSessionOwner
+  /** Only for an engine in this process: a claim that a person submitted a prompt must not travel in a request. */
+  humanSubmissionFetch?: HumanSubmissionFetch
   approvedAction?: ApprovedActivitySource
   /** Replaces the engine's own next-turn override source (`engineNextTurn`). */
   nextTurn?: NextTurnSource
@@ -360,6 +362,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                           <SDKProvider
                                             bashBackground={input.bashBackground}
                                             bindSessionOwner={input.bindSessionOwner}
+                                            humanSubmissionFetch={input.humanSubmissionFetch}
                                             approvedAction={input.approvedAction}
                                             nextTurn={input.nextTurn}
                                             url={input.url}

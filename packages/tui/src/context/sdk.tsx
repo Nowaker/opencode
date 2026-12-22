@@ -13,6 +13,9 @@ export type EventSource = {
 
 export type BindSessionOwner = (sessionID: string) => Promise<boolean>
 
+/** A fetch that vouches, for one prompt and only beside its request, that a person submitted it. */
+export type HumanSubmissionFetch = (submission: { sessionID: string; messageID: string }) => typeof fetch
+
 export const EVENT_BATCH_INTERVAL_MS = 100
 
 type PartDeltaEvent = GlobalEvent & {
@@ -107,6 +110,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     events?: EventSource
     bashBackground?: BashBackgroundOwner
     bindSessionOwner?: BindSessionOwner
+    humanSubmissionFetch?: HumanSubmissionFetch
     approvedAction?: ApprovedActivitySource
     nextTurn?: NextTurnSource
   }) => {
@@ -221,6 +225,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       nextTurn,
       bashBackground: props.bashBackground,
       bindSessionOwner: props.bindSessionOwner,
+      humanSubmissionFetch: props.humanSubmissionFetch,
       get client() {
         return sdk
       },
