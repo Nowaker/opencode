@@ -50,6 +50,9 @@ export const patient: Deadline = { until: (started) => started + PATIENT_WAIT_MS
 const RETRY_MS = { min: 2, max: 8 }
 const LONG_WAIT_RETRY_MS = { min: 10, max: 40 }
 
+/** Between the transactions of a long write: longer than a waiting BEGIN sleeps, so every waiter gets a free writer. */
+export const leaveWriterFree = Effect.sleep(10)
+
 const waitObservers = new Set<(context: Context.Context<never>) => () => void>()
 
 /** `observer` runs when a transaction starts to wait for the writer, and what it returns when that wait is over. */

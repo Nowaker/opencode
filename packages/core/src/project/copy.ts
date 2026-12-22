@@ -101,8 +101,6 @@ export { Event }
 
 const UPDATE_BATCH = 100
 const REMOVE_BATCH = 500
-// Longer than a waiting transaction sleeps between two attempts, so each of them gets one while the lock is free.
-const WRITE_GAP = "10 millis"
 
 export interface Interface {
   readonly register: (strategy: Strategy) => Effect.Effect<void, DuplicateStrategyError>
@@ -265,7 +263,7 @@ const layer = Layer.effect(
         DatabaseTransaction.boundedBatch(
           db,
           work.pipe(Effect.tap((result) => DatabaseTransaction.afterCommit(Effect.sync(() => record(result))))),
-        ).pipe(Effect.orDie, Effect.andThen(Effect.sleep(WRITE_GAP)))
+        ).pipe(Effect.orDie, Effect.andThen(DatabaseTransaction.leaveWriterFree))
       yield* Effect.gen(function* () {
         for (const batch of Array.chunksOf(differing, UPDATE_BATCH))
           yield* write(
