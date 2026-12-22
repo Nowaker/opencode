@@ -2,6 +2,7 @@ import { createMemo } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect } from "../../ui/dialog-select"
 import { useSDK } from "../../context/sdk"
+import { useLocal } from "../../context/local"
 import { useRoute } from "../../context/route"
 import { useClipboard } from "../../context/clipboard"
 import type { PromptInfo } from "../../component/prompt/history"
@@ -10,6 +11,7 @@ import { TuiConfig, useTuiConfig } from "../../config"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
+import { compactSides } from "./compact-cut"
 import {
   messageProvenance,
   provenanceExpanded,
@@ -20,6 +22,8 @@ import {
 
 export function DialogMessage(props: {
   messageID: string
+  /** The tool call the menu was opened from, for what concerns that call alone. */
+  partID?: string
   sessionID: string
   queued?: boolean
   sendable?: boolean
@@ -33,6 +37,7 @@ export function DialogMessage(props: {
   const clipboard = useClipboard()
   const toast = useToast()
   const tuiConfig = useTuiConfig()
+  const local = useLocal()
 
   const revertOptions = revertChoices(TuiConfig.revertFiles(tuiConfig.revert)).map((choice) => ({
     title: choice.title,
@@ -41,6 +46,19 @@ export function DialogMessage(props: {
     onSelect: (dialog: DialogContext) => {
       const msg = message()
       if (!msg) return
+      if (msg.role === "assistant") {
+        void revertSession({
+          sync,
+          sdk,
+          toast,
+          sessionID: props.sessionID,
+          messageID: msg.id,
+          files: choice.files,
+          exact: true,
+        })
+        dialog.clear()
+        return
+      }
       const draft = messagePrompt(sync.data.part[msg.id] ?? [])
       const busy = (sync.data.session_status?.[props.sessionID]?.type ?? "idle") !== "idle"
       const done = revertSession({ sync, sdk, toast, sessionID: props.sessionID, messageID: msg.id, files: choice.files })
@@ -50,6 +68,57 @@ export function DialogMessage(props: {
       dialog.clear()
     },
   }))
+
+  const compactOptions = () => {
+    const sides = compactSides(sync.data.message[props.sessionID] ?? [], sync.data.part, props.messageID)
+    return (["before", "after"] as const).flatMap((side) =>
+      sides[side]
+        ? [
+            {
+              title: `Compact ${side} this message`,
+              value: `session.compact.${side}`,
+              description: side === "before" ? "summarize what is older" : "summarize this and older",
+              onSelect: (dialog: DialogContext) => {
+                dialog.clear()
+                const model = local.model.current()
+                if (!model) {
+                  toast.show({ variant: "warning", message: "Connect a provider to compact this session" })
+                  return
+                }
+                void sdk.client.session
+                  .summarize(
+                    {
+                      sessionID: props.sessionID,
+                      modelID: model.modelID,
+                      providerID: model.providerID,
+                      cut: { messageID: props.messageID, side },
+                    },
+                    { throwOnError: true },
+                  )
+                  .catch((error: unknown) =>
+                    toast.show({
+                      title: "Failed to compact session",
+                      message: errorMessage(error),
+                      variant: "error",
+                    }),
+                  )
+              },
+            },
+          ]
+        : [],
+    )
+  }
+
+  const toolOutput = () => {
+    const part = (sync.data.part[props.messageID] ?? []).find((part) => part.id === props.partID)
+    if (part?.type !== "tool") return
+    if (part.state.status === "completed") return part.state.output
+    if (part.state.status === "error") return part.state.error
+  }
+  const text = () =>
+    (sync.data.part[props.messageID] ?? []).flatMap((part) =>
+      part.type === "text" && !part.synthetic ? [part.text] : [],
+    ).join("")
 
   const unqueueOption = {
     title: "Unqueue",
@@ -142,27 +211,33 @@ export function DialogMessage(props: {
       title="Message Actions"
       options={[
         ...(props.sendable ? [sendNowOption] : []),
-        ...(props.queued ? [unqueueOption] : revertOptions),
-        {
-          title: "Copy",
-          value: "message.copy",
-          description: "message text to clipboard",
-          onSelect: async (dialog) => {
-            const msg = message()
-            if (!msg) return
-
-            const parts = sync.data.part[msg.id]
-            const text = parts.reduce((agg, part) => {
-              if (part.type === "text" && !part.synthetic) {
-                agg += part.text
-              }
-              return agg
-            }, "")
-
-            await clipboard.write?.(text)
-            dialog.clear()
-          },
-        },
+        ...(props.queued ? [unqueueOption] : [...revertOptions, ...compactOptions()]),
+        ...(toolOutput()
+          ? [
+              {
+                title: "Copy output",
+                value: "message.copy.output",
+                description: "this tool call's output to clipboard",
+                onSelect: async (dialog: DialogContext) => {
+                  await clipboard.write?.(toolOutput() ?? "")
+                  dialog.clear()
+                },
+              },
+            ]
+          : []),
+        ...(message()?.role === "user" || text().trim()
+          ? [
+              {
+                title: "Copy",
+                value: "message.copy",
+                description: "message text to clipboard",
+                onSelect: async (dialog: DialogContext) => {
+                  await clipboard.write?.(text())
+                  dialog.clear()
+                },
+              },
+            ]
+          : []),
         ...provenanceOptions(),
         {
           title: "Fork",
@@ -174,7 +249,7 @@ export function DialogMessage(props: {
               messageID: props.messageID,
             })
             const msg = message()
-            const prompt = msg
+            const prompt = msg?.role === "user"
               ? sync.data.part[msg.id].reduce(
                   (agg, part) => {
                     if (part.type === "text") {

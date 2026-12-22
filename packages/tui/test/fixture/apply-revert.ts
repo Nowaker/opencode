@@ -53,6 +53,7 @@ const transcript = [
   message("msg_0004", 5, "second answer", "msg_0003"),
 ]
 export const revertPath = `/session/${sessionID}/revert`
+export const summarizePath = `/session/${sessionID}/summarize`
 export const applyPath = `/session/${sessionID}/revert/apply`
 export const unrevertPath = `/session/${sessionID}/unrevert`
 export const autoSwitchPath = `/session/${sessionID}/auto-switch`
@@ -351,6 +352,15 @@ function createRig(input: {
       const y = lines.findIndex((line) => line.includes(label) && (row === undefined || line.includes(row)))
       if (y === -1) throw new Error(`"${label}" is not on screen:\n${frame()}`)
       await input.setup.mockMouse.click(lines[y].indexOf(label) + 1, y, undefined, { delayMs: 0 })
+    },
+    /** Opens Message Actions from the button in the footer of the message or tool call `text` belongs to. */
+    async actions(text: string) {
+      const lines = frame().split("\n")
+      const start = lines.findIndex((line) => line.includes(text))
+      const y = lines.findIndex((line, index) => index >= start && line.includes("[ actions ]"))
+      if (start === -1 || y === -1) throw new Error(`no actions button under "${text}":\n${frame()}`)
+      await input.setup.mockMouse.click(lines[y].indexOf("[ actions ]") + 2, y, undefined, { delayMs: 0 })
+      await until("the message menu", () => frame().includes("Message Actions"))
     },
     draft() {
       const snapshot = input.api.prompt.snapshot()

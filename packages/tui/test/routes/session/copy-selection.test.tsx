@@ -381,7 +381,7 @@ test("in the model dialog, a drag that ends on a footer action copies and does n
 })
 
 test("a ctrl click that extends a selection over a user message copies it and opens no message actions", async () => {
-  await withApp({ width: 100 }, async (rig) => {
+  await withApp({ width: 100, config: { message_actions: { prompt_button: false } } }, async (rig) => {
     await rig.ready("second answer")
     const lines = rig.frame().split("\n")
     const y = lines.findIndex((line) => line.includes("first question"))

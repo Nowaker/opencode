@@ -138,6 +138,8 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     const waiting = shown.findIndex((line) => line.includes("waiting for the next turn"))
     expect(waiting).toBeGreaterThan(shown.findIndex((line) => line.includes("second answer")))
     expect(shown[waiting + 1]).toContain("Plan · test/other max")
+    // The transcript stays dimmed for a frame after the dialog's text is gone.
+    await rig.until("the dimming to lift", () => rig.fg("Plan", "Plan · test/other max")?.join() === planColor(rig).join())
     expect(rig.fg("Plan", "Plan · test/other max")).toEqual(planColor(rig))
 
     fake.use(rig, "msg_0101")

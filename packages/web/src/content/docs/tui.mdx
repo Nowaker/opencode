@@ -53,22 +53,31 @@ The plugin's `check` and `claim` must answer synchronously with `{ status: "allo
 
 ### Message actions
 
-Click a prompt in the conversation to act on it:
+Click **[ actions ]** in the footer of a prompt, a tool block or an answer to act on it:
 
 | Action | What it does |
 |---|---|
-| **Revert messages** | Removes this prompt and everything after it, and puts the prompt back in the prompt box. Files stay as they are. |
+| **Revert messages** | Removes this message and everything after it. A prompt goes back in the prompt box. Files stay as they are. |
 | **Revert messages and files** | The same, and also reverts the file changes those messages made. |
-| **Copy** | Copies the prompt's text. |
+| **Compact before this message** | Summarizes everything older. This message and everything after it stay in the conversation unchanged. |
+| **Compact after this message** | Summarizes everything up to and including this message. Everything after it stays unchanged. |
+| **Copy** | Copies the message's text. |
+| **Copy output** | On a tool block, copies that call's full output. |
 | **Expand provenance** / **Collapse provenance** | Opens or closes the prompt's [delivery provenance](#delivery-provenance) when the full record reveals more than the inline section already shows. |
 | **Copy provenance** | Copies the prompt's full delivery text when it has a valid stored record, even if there is nothing to expand. |
-| **Fork** | Starts a new session from the conversation before this prompt. |
+| **Fork** | Starts a new session from the conversation before this message. |
+
+Set [`message_actions.prompt_button`](#options) to `false` to open a prompt's menu by clicking anywhere on the prompt instead. Tool blocks and answers keep their button either way, because clicking them expands or opens something else.
+
+A model's step is one message, whatever number of tools it called at once, so an action on one of its tool calls covers the whole step: a tool call is never parted from its result. Reverting from a step or an answer keeps the prompt and the steps before it.
+
+The two Compact actions show only for messages the model still sees in full, and are refused while a turn is running. After the summary the model gets a note naming the messages that were held back, then those messages as they were, thinking included. If the session had stopped with work left to do, such as after a compaction that failed, it carries on. Compactions that failed are no longer sent to the model.
 
 The two Revert actions are listed with [`revert.files`](#options)'s choice first. The conversation shows the revert at once; if the server refuses it, for example because a turn is running, it comes back and a notice says why.
 
-A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**. A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Click a queued prompt and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
+A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**. A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Open a queued prompt's actions and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
 
-A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Click it and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
+A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Open its actions and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
 
 ### When session history does not load
 
@@ -374,7 +383,7 @@ be a Git repository**.
 
 ### Apply revert
 
-Make a pending revert permanent. Select **Revert messages** or **Revert messages and files** from a user message's action dialog, or use `/undo`. The revert card at the end of the transcript has an **Apply revert** action. It is also in the command palette (`ctrl+p`, printed `fn`+p on Mac) as **Apply revert**. It has no slash command and no default keybind.
+Make a pending revert permanent. Select **Revert messages** or **Revert messages and files** from a message's [actions](#message-actions), or use `/undo`. The revert card at the end of the transcript has an **Apply revert** action. It is also in the command palette (`ctrl+p`, printed `fn`+p on Mac) as **Apply revert**. It has no slash command and no default keybind.
 
 - The reverted messages are removed for good; `/redo` can no longer bring them back.
 - Files stay as the revert left them, whether it kept or reverted them.
@@ -677,6 +686,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `sidebar.todo_summary` - Shows todo counts after the sidebar Todo heading: `"never"` (default), `"collapsed"` (only while the list is collapsed; lists of two or fewer items never collapse), or `"always"`. `sidebar.todo_summary_style` picks the format: `"progress"` (default) is completed+in progress/total, e.g. `10+1/12`; `"icons"` is a count per status, e.g. `✓10 •1 ○1`.
 - `sidebar.todo_completed` - What the sidebar Todo section does once every item is completed: `"hide"` (default) removes it, `"collapsed"` keeps the heading and collapses the list (lists of two or fewer items never collapse), `"show"` keeps the list open.
 - `revert.files` - Whether `/undo`, its keybind and the first Revert action in [message actions](#message-actions) also revert the file changes the reverted messages made (default: `false`). The other choice is always one row down in message actions, or `/undo-messages` and `/undo-files`, which you can bind with `messages_undo_keep_files` and `messages_undo_with_files`.
+- `message_actions.prompt_button` - Open a prompt's [message actions](#message-actions) from an **[ actions ]** button in its footer instead of by clicking anywhere on the prompt (default: `true`).
 - `mouse` - Enable or disable mouse capture in the TUI (default: `true`). When disabled, the terminal's native mouse selection/scrolling behavior is preserved.
 - `keep_scroll_on_submit` - Keep the session scroll position when a prompt is submitted instead of jumping to the bottom (default: `false`). Toggle it at runtime with `/keep-scroll`. See [Settings with a toggle](#settings-with-a-toggle).
 - `sidebar.pin_title` - Keep the session title at the top of the sidebar while the rest of the sidebar scrolls (default: `false`). The `/pin-title` command toggles it. See [Settings with a toggle](#settings-with-a-toggle).

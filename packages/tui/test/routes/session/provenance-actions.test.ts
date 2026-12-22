@@ -63,8 +63,7 @@ function arrive(rig: Rig, id: string, parts: { text: string; block?: string }[])
 
 async function openActions(rig: Rig, label: string) {
   await rig.until(`"${label}" on screen`, () => rig.frame().includes(label))
-  await rig.click(label)
-  await rig.until("the message menu", () => rig.frame().includes("Message Actions"))
+  await rig.actions(label)
   return rig.frame()
 }
 

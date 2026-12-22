@@ -310,6 +310,7 @@ const context = createContext<{
   providers: () => ReadonlyMap<string, Provider>
   sync: ReturnType<typeof useSync>
   tui: ReturnType<typeof useTuiConfig>
+  messageActions: (messageID: string, partID?: string) => void
 }>()
 
 function use() {
@@ -1046,7 +1047,8 @@ export function Session(props: {
         const message = messages().find((x) => x.role === "user" && x.id > revert.messageID)
         if (!message) {
           void unrevertSession({ sync, sdk, toast, sessionID: route.sessionID })
-          prompt?.set({ input: "", parts: [] })
+          // Only a reverted prompt was put in the composer; after a step revert, what is there is the user's own.
+          if (messages().find((x) => x.id === revert.messageID)?.role === "user") prompt?.set({ input: "", parts: [] })
           return
         }
         void revertSession({
@@ -1757,6 +1759,14 @@ export function Session(props: {
 
   const revertDiffFiles = createMemo(() => getRevertDiffFiles(revertInfo()?.diff ?? ""))
 
+  // A revert that starts at a step can leave every prompt in place, so it counts the steps it took instead.
+  const revertedLabel = () => {
+    const prompts = revertRevertedMessages().length
+    if (prompts) return Locale.pluralize(prompts, "{} message reverted", "{} messages reverted")
+    const steps = messages().length - revertMessageIndex()
+    return Locale.pluralize(steps, "{} step reverted", "{} steps reverted")
+  }
+
   const revertRevertedMessages = createMemo(() => {
     const messageID = revertMessageID()
     if (!messageID) return []
@@ -1908,6 +1918,37 @@ export function Session(props: {
     find.find.step(direction)
   }
 
+  const messageActions = (messageID: string, partID?: string) => {
+    const message = messages().find((x) => x.id === messageID)
+    if (!message) return
+    const idle = () => (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle"
+    // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
+    const humanPrompt = () => {
+      const parts = sync.data.part[messageID] ?? []
+      return message.role === "user" && TranscriptFilter.userKind(parts) === "prompts" && !parts.some(isReceipt)
+    }
+    dialog.replace(() => (
+      <DialogMessage
+        messageID={messageID}
+        partID={partID}
+        sessionID={route.sessionID}
+        queued={
+          // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
+          (deliveries().get(messageID)?.state === "queued" ||
+            (deliveries().get(messageID)?.state === "paused" && !idle())) &&
+          humanPrompt()
+        }
+        sendable={
+          idle() &&
+          messages().findLastIndex((x) => x.role === "assistant") < messages().findIndex((x) => x.id === messageID) &&
+          humanPrompt()
+        }
+        setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+        restorePrompt={restorePrompt}
+      />
+    ))
+  }
+
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
 
@@ -1932,6 +1973,7 @@ export function Session(props: {
           providers,
           sync,
           tui: tuiConfig,
+          messageActions,
         }}
       >
         <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -2053,7 +2095,7 @@ export function Session(props: {
                                     hover() && !applyHover() ? theme.backgroundElement : theme.backgroundPanel
                                   }
                                 >
-                                  <text fg={theme.textMuted}>{revert()!.reverted.length} message reverted</text>
+                                  <text fg={theme.textMuted}>{revertedLabel()}</text>
                                   <text fg={theme.textMuted}>
                                     <span style={{ fg: theme.text }}>{redoShortcut()}</span> or /redo to restore
                                   </text>
@@ -2136,32 +2178,7 @@ export function Session(props: {
                               if (textClick.onMouseUp(event)) return
                               if (!isClick(event)) return
                               if (idUnder(renderer.currentRenderBuffer, event)) return
-                              // A stored approved-action outcome is the owner's record, never a prompt to unqueue or resend.
-                              const humanPrompt = () => {
-                                const parts = sync.data.part[message.id] ?? []
-                                return TranscriptFilter.userKind(parts) === "prompts" && !parts.some(isReceipt)
-                              }
-                              dialog.replace(() => (
-                                <DialogMessage
-                                  messageID={message.id}
-                                  sessionID={route.sessionID}
-                                  queued={
-                                    // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
-                                    (deliveries().get(message.id)?.state === "queued" ||
-                                      (deliveries().get(message.id)?.state === "paused" &&
-                                        (sync.data.session_status?.[route.sessionID]?.type ?? "idle") !== "idle")) &&
-                                    humanPrompt()
-                                  }
-                                  sendable={
-                                    (sync.data.session_status?.[route.sessionID]?.type ?? "idle") === "idle" &&
-                                    messages().findLastIndex((x) => x.role === "assistant") <
-                                      messages().findIndex((x) => x.id === message.id) &&
-                                    humanPrompt()
-                                  }
-                                  setPrompt={(promptInfo) => prompt?.set(promptInfo)}
-                                  restorePrompt={restorePrompt}
-                                />
-                              ))
+                              if (!TuiConfig.promptActionsButton(tuiConfig.message_actions)) messageActions(message.id)
                             }}
                             message={message as UserMessage}
                             parts={sync.data.part[message.id] ?? []}
@@ -2441,6 +2458,7 @@ function UserMessage(props: {
     ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
   )
   const metadataVisible = createMemo(() => badge() || midTurn() || time() || machine() || messageID())
+  const actionsButton = () => TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
   const continuation = createMemo(() => TranscriptFilter.compactionContinue(props.parts))
@@ -2529,43 +2547,53 @@ function UserMessage(props: {
                     </For>
                   </box>
                 </Show>
-                <Show when={metadataVisible()}>
-                  <text
-                    ref={markOwnIds}
+                <Show when={metadataVisible() || actionsButton()}>
+                  <box
+                    flexDirection="row"
+                    gap={2}
                     marginTop={
-                      body() && userFooterGap(body(), files().length, time() || midTurn() || !!machine() || messageID())
+                      body() &&
+                      userFooterGap(
+                        body(),
+                        files().length,
+                        actionsButton() || time() || midTurn() || !!machine() || messageID(),
+                      )
                         ? 1
                         : 0
                     }
-                    fg={theme.textMuted}
                   >
-                    <Show
-                      when={badge()}
-                      fallback={
-                        <Show when={time()}>
-                          <span style={{ fg: theme.textMuted }}>
-                            {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
-                          </span>
-                        </Show>
-                      }
-                    >
-                      <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                    <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+                      <Show
+                        when={badge()}
+                        fallback={
+                          <Show when={time()}>
+                            <span style={{ fg: theme.textMuted }}>
+                              {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
+                            </span>
+                          </Show>
+                        }
+                      >
+                        <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                      </Show>
+                      <Show when={midTurn()}>
+                        <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
+                      </Show>
+                      <Show when={machine()}>
+                        <span style={{ fg: theme.textMuted }}>
+                          {badge() || midTurn() || time() ? " · " : ""}@{machine()}
+                        </span>
+                      </Show>
+                      <Show when={messageID()}>
+                        <span style={{ fg: theme.textMuted }}>
+                          {badge() || midTurn() || time() || machine() ? " · " : ""}
+                          {props.message.id}
+                        </span>
+                      </Show>
+                    </text>
+                    <Show when={actionsButton()}>
+                      <ActionsButton messageID={props.message.id} />
                     </Show>
-                    <Show when={midTurn()}>
-                      <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
-                    </Show>
-                    <Show when={machine()}>
-                      <span style={{ fg: theme.textMuted }}>
-                        {badge() || midTurn() || time() ? " · " : ""}@{machine()}
-                      </span>
-                    </Show>
-                    <Show when={messageID()}>
-                      <span style={{ fg: theme.textMuted }}>
-                        {badge() || midTurn() || time() || machine() ? " · " : ""}
-                        {props.message.id}
-                      </span>
-                    </Show>
-                  </text>
+                  </box>
                 </Show>
               </box>
             </box>
@@ -2781,28 +2809,34 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
         <Match when={props.last || final() || props.message.error?.name === "MessageAbortedError" || completed()}>
           <TranscriptDisclosure compact={!ctx.filter().footers.shown} label="Turn footer">
             <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
-              <text ref={markOwnIds} marginTop={1} {...onClick(openModel)}>
-                <span
-                  style={{
-                    fg:
-                      props.message.error?.name === "MessageAbortedError"
-                        ? theme.textMuted
-                        : local.agent.color(props.message.agent),
-                  }}
-                >
-                  ▣{" "}
-                </span>{" "}
-                <For each={details()}>
-                  {(detail, index) => (
-                    <>
-                      <Show when={index() > 0}>
-                        <span style={{ fg: theme.textMuted }}> · </span>
-                      </Show>
-                      <span style={{ fg: detail.fg }}>{detail.text}</span>
-                    </>
-                  )}
-                </For>
-              </text>
+              <box flexDirection="row" gap={2} marginTop={1}>
+                <text ref={markOwnIds} flexGrow={1} flexShrink={1} {...onClick(openModel)}>
+                  <span
+                    style={{
+                      fg:
+                        props.message.error?.name === "MessageAbortedError"
+                          ? theme.textMuted
+                          : local.agent.color(props.message.agent),
+                    }}
+                  >
+                    ▣{" "}
+                  </span>{" "}
+                  <For each={details()}>
+                    {(detail, index) => (
+                      <>
+                        <Show when={index() > 0}>
+                          <span style={{ fg: theme.textMuted }}> · </span>
+                        </Show>
+                        <span style={{ fg: detail.fg }}>{detail.text}</span>
+                      </>
+                    )}
+                  </For>
+                </text>
+                {/* Reverting a summary alone would leave its request pending, so the next prompt would compact again. */}
+                <Show when={props.message.time.completed && !props.message.summary}>
+                  <ActionsButton messageID={props.message.id} />
+                </Show>
+              </box>
             </box>
           </TranscriptDisclosure>
         </Match>
@@ -2812,6 +2846,30 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
 }
 
 const INLINE_TOOL_ICON_WIDTH = 2
+
+function ActionsButton(props: { messageID: string; partID?: string }) {
+  const { theme } = useTheme()
+  const ctx = use()
+  const [hover, setHover] = createSignal(false)
+  const click = onClick(() => ctx.messageActions(props.messageID, props.partID))
+  return (
+    <box
+      flexShrink={0}
+      onMouseOver={() => setHover(true)}
+      onMouseOut={() => setHover(false)}
+      onMouseDown={click.onMouseDown}
+      onMouseUp={(event: MouseEvent) => {
+        // The row around it expands, collapses or opens something of its own on click.
+        event.stopPropagation()
+        click.onMouseUp(event)
+      }}
+    >
+      <text selectable={false} fg={hover() ? theme.text : theme.textMuted}>
+        [ actions ]
+      </text>
+    </box>
+  )
+}
 
 function ReasoningPart(props: { active: boolean; part: ReasoningPart; message: AssistantMessage; findOrdinal: number }) {
   const { theme } = useTheme()
@@ -3901,6 +3959,13 @@ function BlockTool(props: {
   const timestamp = createMemo(() =>
     props.part ? formatToolTimestamp(props.part.state, toolFooter(ctx, props.part)) : undefined,
   )
+  // A step still running has no boundary after its tool calls to cut or revert at.
+  const settled = createMemo(() => props.part?.state.status === "completed" || props.part?.state.status === "error")
+  const actions = () => (
+    <Show when={settled() && props.part}>
+      {(part) => <ActionsButton messageID={part().messageID} partID={part().id} />}
+    </Show>
+  )
   return (
     <box
       id={call?.compact() ? undefined : props.part?.id}
@@ -3928,9 +3993,12 @@ function BlockTool(props: {
           <Show
             when={props.spinner}
             fallback={
-              <text paddingLeft={3} fg={theme.textMuted} ref={props.titleRef}>
-                {title()}
-              </text>
+              <box flexDirection="row" gap={2} paddingLeft={3}>
+                <text flexGrow={1} flexShrink={1} fg={theme.textMuted} ref={props.titleRef}>
+                  {title()}
+                </text>
+                <Show when={!props.hint && !timestamp()}>{actions()}</Show>
+              </box>
             }
           >
             <Spinner color={theme.textMuted}>{title().replace(/^# /, "")}</Spinner>
@@ -3940,18 +4008,24 @@ function BlockTool(props: {
       {props.children}
       <Show when={props.hint}>
         {(hint) => (
-          <text ref={markOwnIds} fg={theme.textMuted}>
-            {timestamp() ? `${hint()} · ${timestamp()}` : hint()}
-          </text>
+          <box flexDirection="row" gap={2}>
+            <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+              {timestamp() ? `${hint()} · ${timestamp()}` : hint()}
+            </text>
+            {actions()}
+          </box>
         )}
       </Show>
       <Show when={error()}>
         <text fg={theme.error} ref={errorRef}>{error()}</text>
       </Show>
-      <Show when={!props.hint && timestamp()}>
-        <text ref={markOwnIds} paddingLeft={props.title ? 3 : 0} fg={theme.textMuted}>
-          {timestamp()}
-        </text>
+      <Show when={!props.hint && (timestamp() || (settled() && !props.title))}>
+        <box flexDirection="row" gap={2} paddingLeft={props.title ? 3 : 0}>
+          <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
+            {timestamp()}
+          </text>
+          {actions()}
+        </box>
       </Show>
       {props.action}
     </box>

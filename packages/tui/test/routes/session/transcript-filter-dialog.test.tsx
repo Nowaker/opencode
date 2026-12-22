@@ -319,7 +319,7 @@ test("unticking thinking, keeping only bash and hiding file actions update the t
       expect(frame).toContain("first todo")
       expect(frame).toContain("All done final answer")
     },
-    { width: 160 },
+    { width: 160, height: 60 },
   )
 })
 
@@ -335,7 +335,7 @@ test("a long tool name is cut in the middle, so tools sharing a prefix stay apar
       expect(row).toContain("io_github_")
       expect(row).toContain("…")
     },
-    { width: 80 },
+    { width: 80, height: 60 },
   )
 })
 
@@ -401,8 +401,9 @@ test("clicking a compact prompt restores its message and keeps the draft caret",
       await rig.press("X")
       expect(rig.frame()).toContain("drafXt")
       await rig.click("▸ Prompt")
-      await rig.click("inspect the repo")
-      expect(rig.frame()).toContain("Copy")
+      expect(rig.frame()).toContain("inspect the repo")
+      await rig.click("[ actions ]")
+      expect(rig.frame()).toContain("Message Actions")
     },
     { width: 120, height: 60, until: "▸ Prompt", config: { transcript: { show: { prompts: false } } } },
   )

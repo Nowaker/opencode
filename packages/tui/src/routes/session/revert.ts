@@ -52,13 +52,19 @@ export function revertSession(input: {
   sessionID: string
   messageID: string
   files: boolean
+  exact?: boolean
 }) {
   const rollback = showRevert(input.sync, input.sessionID, { messageID: input.messageID })
   return trackRevert(
     input.sync,
     input.sessionID,
     settle(
-      input.sdk.client.session.revert({ sessionID: input.sessionID, messageID: input.messageID, files: input.files }),
+      input.sdk.client.session.revert({
+        sessionID: input.sessionID,
+        messageID: input.messageID,
+        files: input.files,
+        ...(input.exact ? { exact: true } : {}),
+      }),
       rollback,
       input.toast,
       "Failed to revert",

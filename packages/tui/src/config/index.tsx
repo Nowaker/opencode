@@ -653,6 +653,17 @@ export const Revert = Schema.Struct({
   }),
 }).annotate({ description: "Message revert settings" })
 
+export const MessageActions = Schema.Struct({
+  prompt_button: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Open a prompt's Message Actions from an [ actions ] button in its footer, as on tool calls and answers, instead of by clicking anywhere on the prompt (default: true)",
+  }),
+}).annotate({ description: "Message Actions menu settings" })
+
+export function promptActionsButton(value: Info["message_actions"]) {
+  return value?.prompt_button ?? true
+}
+
 export function revertFiles(value: Info["revert"]) {
   return value?.files ?? RevertFilesDefault
 }
@@ -851,6 +862,7 @@ export const Info = Schema.Struct({
   usage: Schema.optional(Usage),
   transcript: Schema.optional(Transcript),
   revert: Schema.optional(Revert),
+  message_actions: Schema.optional(MessageActions),
   mouse: Schema.optional(Schema.Boolean).annotate({ description: "Enable or disable mouse capture (default: true)" }),
 })
 export type Info = Schema.Schema.Type<typeof Info>

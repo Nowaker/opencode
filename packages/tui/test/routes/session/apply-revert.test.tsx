@@ -18,8 +18,7 @@ setDefaultTimeout(60_000)
 test("Revert messages from the message menu, then Apply revert from the keyboard palette", async () => {
   const rig = await withApp({ width: 80, mode: "dark" }, async (rig: Rig) => {
     await rig.ready("second answer")
-    await rig.click("second question")
-    await rig.until("the message menu", () => rig.frame().includes("Message Actions"))
+    await rig.actions("second question")
     const reverted = rig.gate(revertPath)
     await rig.click("Revert messages")
     await rig.until("the optimistic revert card", () => rig.frame().includes("1 message reverted"))
