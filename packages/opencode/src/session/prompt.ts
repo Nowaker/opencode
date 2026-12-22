@@ -2620,7 +2620,7 @@ const layer = Layer.effect(
       if (!(yield* stopForPause(sessionID, pause))) return
       const signal = yield* Deferred.make<void>()
       const run = runs.get(sessionID)
-      const localOwner = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+      const localOwner = ParkedChildRecovery.localOwner()
       const registered = {
         id: crypto.randomUUID(),
         signal,

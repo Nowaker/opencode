@@ -1,17 +1,22 @@
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
+import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { SessionTable } from "@opencode-ai/core/session/sql"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
+import { eq, sql } from "drizzle-orm"
 import { Context, Deferred, Effect, Fiber, Latch, Schema } from "effect"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { ParkedChildRecovery } from "@/session/parked-child-recovery"
+import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
 import { MessageID } from "@/session/schema"
@@ -22,7 +27,7 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
 const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, SessionPause.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node]),
+  LayerNode.group([SessionPrompt.node, SessionPause.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node]),
   [
     [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
     [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
@@ -84,6 +89,73 @@ const request = (sessionID: ParkedChildResubmissionInput["sessionID"], retryUser
       }
     })), "child never parked on the exact input", "10 seconds")
   })
+
+// A child admitted through a handoff whose loop then stopped before dispatch: a pending receipt and no pause.
+const lostBeforeDispatch = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
+  const sessions = yield* Session.Service
+  const prompts = yield* SessionPrompt.Service
+  const parent = yield* sessions.create({ title: "Parent" })
+  const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+  const originalID = MessageID.ascending()
+  fixture.enqueue("openai", { refusal: "quota_exhausted" })
+  const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+    variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+  const handoff = yield* request(child.id, originalID, { model: target, operationID })
+  const events = yield* EventV2Bridge.Service
+  const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+  const off = yield* events.listen((event) => {
+    if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+    const update = decode(event.data)
+    return update.sessionID === child.id && update.pause === null ? prompts.cancel(child.id) : Effect.void
+  })
+  expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", dispatch: "pending" })
+  yield* Fiber.await(waiter)
+  yield* off
+  return { child, handoff, originalID }
+})
+
+test("a receipt owner is identified by machine and process start, never by hostname", async () => {
+  const previous = process.env.VIBETERM_MACHINE_ID
+  process.env.VIBETERM_MACHINE_ID = machineId
+  try {
+    const owner = { owner: "replaced-owner", host: "a-hostname-from-another-boot", machineId }
+    const exited = Bun.spawnSync(["true"]).pid
+    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, startedAt: Date.now() })).toBe(true)
+    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, machineId: "another-machine", startedAt: Date.now() })).toBe(false)
+    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: 1, startedAt: Date.now() })).toBe(true)
+    const running = Bun.spawn(["sleep", "30"])
+    const startedAt = Date.now()
+    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(false)
+    running.kill()
+    await running.exited
+    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(true)
+    expect(ParkedChildRecovery.ownerGone({ owner: "legacy", host: "a-hostname-from-another-boot", pid: exited })).toBe(false)
+  } finally {
+    if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = previous
+  }
+})
+
+it.instance("settles a receipt fenced by a replaced execution authority as outcome unknown", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { db } = yield* Database.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "before-takeover")
+    const home = { sessionId: child.id, jobId: "takeover-fixture", machineId, machine: "mini", sourceMachineId: "previous-home",
+      source: "previous", at: Date.now(), epoch: 1 }
+    yield* db.update(SessionTable).set({
+      metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferHome', json(${JSON.stringify(home)}))`,
+    }).where(eq(SessionTable.id, child.id)).run()
+
+    expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
+    expect((yield* pauses.get(child.id))?.reason).toContain("may already have run")
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+      .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+  })),
+)
 
 it.instance("resubmits a parked child twice through its original waiter and replays the receipt without another send", () =>
   withFixture((fixture) => Effect.gen(function* () {

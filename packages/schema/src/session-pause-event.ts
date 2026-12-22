@@ -73,7 +73,15 @@ export const Info = Schema.Struct({
    * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
    * that engine while it lives, and resumes it itself once that engine is gone.
    */
-  waiter: optional(Schema.Struct({ owner: Schema.String, pid: NonNegativeInt, host: Schema.String })),
+  waiter: optional(Schema.Struct({
+    owner: Schema.String,
+    pid: NonNegativeInt,
+    host: Schema.String,
+    /** The waiting engine's Vibeterm machine identity, which survives hostname changes. */
+    machineId: optional(Schema.String),
+    /** The waiting engine's process start time (epoch ms): a reused pid started at another time is another process. */
+    startedAt: optional(NonNegativeInt),
+  })),
 }).annotate({ identifier: "SessionPause" })
 
 export const Updated = define({

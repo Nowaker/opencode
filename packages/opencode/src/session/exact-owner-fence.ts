@@ -119,6 +119,33 @@ const exactOwner = Effect.fnUntraced(function* <A, E, R>(
     db.transaction(() => work, { behavior: "immediate" })
 })
 
+/** The fence this machine holds over the session now, read from the same proof an exact claim checks. */
+export const currentFence = Effect.fnUntraced(function* (db: Database.Interface["db"], sessionID: SessionID, deadlineMs: number) {
+  const machineId = process.env.VIBETERM_MACHINE_ID
+  if (!machineId?.trim()) return undefined
+  const row = yield* db
+    .select(authorityColumns)
+    .from(SessionTable)
+    .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.workspace_id)))
+    .get()
+  const fields = row?.metadata?.vibeterm
+  if (!row || !isRecord(fields)) return undefined
+  const home = Option.getOrUndefined(decodeTransfer(fields.transferHome))
+  const candidates: ExactOwnerFence[] = [
+    ...(home?.machineId === machineId
+      ? [{ machineId, authority: { kind: "transfer", epoch: home.epoch ?? 0, jobId: home.jobId }, deadlineMs } as const]
+      : []),
+    { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs },
+  ]
+  return candidates.find((fence) => matchesAuthority(fields, row.lastExecutionBound, sessionID, fence))
+})
+
+export function sameAuthority(left: ExactOwnerFence, right: ExactOwnerFence) {
+  if (left.machineId !== right.machineId || left.authority.epoch !== right.authority.epoch) return false
+  if (left.authority.kind === "execution") return right.authority.kind === "execution"
+  return right.authority.kind === "transfer" && left.authority.jobId === right.authority.jobId
+}
+
 function matchesAuthority(
   fields: unknown,
   lastExecutionBound: number | null,
