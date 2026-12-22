@@ -636,6 +636,9 @@ export const TranscriptShow = Schema.Struct({
 export const TranscriptMaxMessagesDefault = 100
 export const Transcript = Schema.Struct({
   show: Schema.optional(TranscriptShow),
+  bound_offscreen_history: Schema.optional(Schema.Boolean).annotate({
+    description: "Bound resident offscreen transcript history (default: false outside Vibeterm)",
+  }),
   max_messages: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
     description:
       "Most recent messages kept loaded per session; older ones are hidden behind a divider that loads them back (default: 100)",
@@ -867,7 +870,8 @@ export const Info = Schema.Struct({
 })
 export type Info = Schema.Schema.Type<typeof Info>
 
-export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor"> & {
+export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor" | "transcript"> & {
+  transcript: Schema.Schema.Type<typeof Transcript> & { bound_offscreen_history: boolean }
   attention: {
     enabled: boolean
     notifications: boolean
@@ -904,6 +908,11 @@ export function resolve(input: Info, options: ResolveOptions): Resolved {
 
   return {
     ...input,
+    transcript: {
+      ...input.transcript,
+      bound_offscreen_history:
+        input.transcript?.bound_offscreen_history ?? (process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY === "1"),
+    },
     attention: {
       enabled: input.attention?.enabled ?? false,
       notifications: input.attention?.notifications ?? true,
