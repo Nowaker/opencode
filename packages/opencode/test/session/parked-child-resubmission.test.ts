@@ -508,3 +508,56 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
     })),
   )
 }
+
+for (const ending of ["provider error", "abort"] as const) {
+  it.instance(`settles a handoff step that ends by ${ending} while a late caller waits`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Later queued result")
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), claudeFailure: "invalid-request" })
+      const originalWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source,
+        variant: source.variant, agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `ending-${ending}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      const later = MessageID.ascending()
+      const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const laterWaiter = yield* prompts.prompt({ sessionID: child.id, messageID: later, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "Late competing explicit input" }] }, admitted).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(admitted), "late input was not admitted", "10 seconds")
+      const receipt = () => sessions.get(child.id).pipe(Effect.map((session) =>
+        ParkedChildResubmission.receipts(session)?.find(({ messageID }) => messageID === handoff.messageID)))
+
+      if (ending === "abort") {
+        yield* prompts.cancel(child.id)
+        yield* awaitWithTimeout(Fiber.await(originalWaiter), "the cancelled waiter never ended", "10 seconds")
+        yield* awaitWithTimeout(Fiber.await(laterWaiter), "the cancelled late caller never ended", "10 seconds")
+        yield* boundary.open
+        const pause = yield* pollWithTimeout(pauses.get(child.id), "an aborted handoff left its receipt open with no pause", "5 seconds")
+        expect(pause).toMatchObject({ recovery: "outcome-unknown", source: { kind: "api", client: "parked-child-recovery" } })
+        expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+        return
+      }
+
+      yield* boundary.open
+      const result = yield* awaitWithTimeout(Fiber.join(originalWaiter), "the waiter of the failed step was stranded", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID,
+        error: expect.anything() })
+      expect(yield* receipt()).toMatchObject({ state: "settled" })
+      const laterResult = yield* awaitWithTimeout(Fiber.join(laterWaiter), "the later waiter was stranded", "10 seconds")
+      expect(laterResult.info).toMatchObject({ role: "assistant", parentID: later, providerID: source.providerID })
+      expect(laterResult.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Later queued result" }))
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+    })),
+  )
+}

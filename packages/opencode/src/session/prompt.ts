@@ -1786,11 +1786,16 @@ const layer = Layer.effect(
         const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
         return work(run).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (runs.get(sessionID) === run) runs.delete(sessionID)
-            }),
-          ),
+          Effect.onExit((exit) => Effect.gen(function* () {
+            if (runs.get(sessionID) === run) runs.delete(sessionID)
+            // A run cut short (an abort, a lost owner claim) may leave the handoff it claimed open with nobody to settle it.
+            if (Exit.isFailure(exit))
+              yield* reconcileChild(sessionID).pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("parked child not recovered after its run ended", { "session.id": sessionID, cause: Cause.pretty(cause) })),
+                (work) => OwnerQuiescence.fork(work, scope, false, true),
+              )
+          })),
         )
       })
 
