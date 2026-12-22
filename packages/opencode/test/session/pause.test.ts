@@ -11,6 +11,7 @@ import { expect } from "bun:test"
 import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
 import os from "os"
+import { pathToFileURL } from "node:url"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
@@ -1298,6 +1299,46 @@ it.instance(
   { git: true },
   120_000,
 )
+
+for (const origin of ["human", "machine", undefined] as const) {
+  it.instance(`automatic API unpause records ${origin ?? "unknown"} prompt origin in the ignored notice`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const messageID = MessageID.ascending()
+      const plugin = path.join(directory, "prompt-origin.js")
+      const fs = yield* FSUtil.Service
+      yield* fs.writeWithDirs(plugin, `export default async () => ({
+        "chat.message": async (input, output) => {
+          if (input.messageID === ${JSON.stringify(messageID)}) {
+            output.vibetermPausePromptOrigin = ${JSON.stringify(origin)}
+          }
+        },
+      })`)
+      const ctx = yield* setup({ plugin: [pathToFileURL(plugin).href] })
+      const sessionID = ctx.chat.id
+      yield* ctx.prompt.pause({ sessionID })
+      yield* ctx.llm.text("answer to the unpausing prompt")
+      const input = {
+        ...text(sessionID, "unpausing prompt", { messageID, unpause: true }),
+        vibetermPausePromptOrigin: "machine",
+        parts: [{ type: "text" as const, text: "unpausing prompt", metadata: { vibetermPausePromptOrigin: "machine" } }],
+      }
+
+      yield* ctx.prompt.prompt(input)
+
+      const notices = (yield* ctx.sessions.messages({ sessionID })).flatMap((message) =>
+        message.parts.filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+        ),
+      )
+      expect(notices).toHaveLength(1)
+      const [notice] = notices
+      expect(notice?.ignored).toBe(true)
+      expect(notice?.text).toEndWith("Unpaused by the API (prompt).")
+      expect(notice?.metadata?.pause.source).toStrictEqual({ kind: "api", client: "prompt", ...(origin && { origin }) })
+    }),
+  )
+}
 
 it.instance("a transfer during prompt preparation leaves the pause and armed revert unchanged", () =>
   Effect.gen(function* () {

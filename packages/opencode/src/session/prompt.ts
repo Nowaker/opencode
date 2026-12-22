@@ -53,6 +53,7 @@ import { SessionStatus } from "./status"
 import { SessionPause } from "./pause"
 import { SessionArchive } from "./archive"
 import { Unarchive } from "@opencode-ai/schema/session-archive"
+import type { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 import { EffectBridge } from "@/effect/bridge"
 import { LLM } from "./llm"
 import { Shell } from "@opencode-ai/core/shell"
@@ -452,7 +453,7 @@ function isDeferredToolPart(part: SessionV1.Part): part is DeferredToolPart {
   return part.type === "tool" && SessionPause.isDeferred(part)
 }
 
-function sourceOf(source: SessionPause.Source | undefined): SessionPause.Source {
+function sourceOf(source: SessionPauseEvent.NoticeSource | undefined): SessionPauseEvent.NoticeSource {
   const value = source ?? { kind: "api" as const }
   // The TUI asks for its own session, so the machine it runs on is this one.
   if (value.kind !== "tui" || value.machine || !process.env.VIBETERM_MACHINE_NAME) return value
@@ -1544,7 +1545,8 @@ const layer = Layer.effect(
         }
       }
 
-      yield* plugin.trigger(
+      // The owner stamps the fresh hook envelope, never prompt input or part metadata.
+      const hookOutput = yield* plugin.trigger(
         "chat.message",
         {
           sessionID: input.sessionID,
@@ -1555,6 +1557,7 @@ const layer = Layer.effect(
         },
         { message: info, parts: resolvedParts },
       )
+      const origin = "vibetermPausePromptOrigin" in hookOutput ? hookOutput.vibetermPausePromptOrigin : undefined
 
       // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).
       info.agent = yield* effectivePrimaryAgent(info)
@@ -1636,7 +1639,14 @@ const layer = Layer.effect(
           }
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
-          const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
+          const releaseInput = {
+            sessionID: input.sessionID,
+            source: {
+              kind: "api",
+              client: "prompt",
+              ...(origin === "human" || origin === "machine" ? { origin } : {}),
+            } satisfies SessionPauseEvent.NoticeSource,
+          }
           const escape = pause && liftedByRoute(pause, admittedInfo)
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
@@ -1687,7 +1697,7 @@ const layer = Layer.effect(
             yield* sessions.updatePart(receipt.part)
           }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
-          return { message, held, cleared }
+          return { message, held, release: cleared && { input: releaseInput, pause: cleared } }
         }).pipe((write) =>
           expectedPause
             ? pauses.mutate(
@@ -1829,7 +1839,7 @@ const layer = Layer.effect(
     const notice = Effect.fnUntraced(function* (
       sessionID: SessionID,
       text: string,
-      pause: { action: SessionPause.Action; source: SessionPause.Source; at: number },
+      pause: { action: SessionPause.Action; source: SessionPauseEvent.NoticeSource; at: number },
     ) {
       // Keep the notice visually associated with the last prompt without changing the session's selection.
       const latest = yield* sessions
@@ -2116,7 +2126,10 @@ const layer = Layer.effect(
     })
 
     // Wake readers only after the transaction committed, outside its inherited connection context.
-    const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
+    const finishRelease = Effect.fnUntraced(function* (
+      input: UnpauseInput & { readonly source?: SessionPauseEvent.NoticeSource },
+      root: SessionPause.Info | undefined,
+    ) {
       const cleared = [
         ...(root ? [{ sessionID: input.sessionID, pause: root }] : []),
         ...(yield* releaseInherited(input.sessionID, hasPauseExpectation(input))),
@@ -2807,12 +2820,12 @@ const layer = Layer.effect(
       admission: Deferred.Deferred<void, AdmissionError>,
       expectedPause?: PauseIdentity,
     ) {
-      const { message, held, cleared } = yield* createUserMessage(input, expectedPause).pipe(
+      const { message, held, release } = yield* createUserMessage(input, expectedPause).pipe(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
       yield* Deferred.succeed(admission, undefined)
-      if (cleared) {
-        const orphans = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
+      if (release) {
+        const orphans = yield* finishRelease(release.input, release.pause)
         yield* resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])
       }
       const permissions: PermissionV1.Rule[] = []
