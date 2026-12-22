@@ -3,6 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { WriteHold } from "@opencode-ai/core/database/write-hold"
+import { writerDispatches } from "../../../core/test/fixture/writer-dispatch"
 import { eq, sql } from "drizzle-orm"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
@@ -2632,6 +2633,8 @@ it.instance(
       yield* bounded(ctx.prompt.prompt({ ...text(sessionID, "note"), noReply: true }))
       yield* ctx.llm.text("resumed")
       yield* bounded(ctx.prompt.unpause({ sessionID }))
+      // Unpause forks the loop and returns while the session still reads idle; the model call proves the loop ran.
+      yield* ctx.llm.wait(1)
       yield* idle(sessionID)
       for (const child of children) expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
 
@@ -2645,6 +2648,7 @@ it.instance(
         expectedPauseSource: selectedPause.pause.source,
         selection: { agent: "plan", model: other },
       }))
+      yield* ctx.llm.wait(2)
       yield* idle(sessionID)
       expect((yield* MessageV2.get({ sessionID, messageID: again.messageID })).info).toMatchObject({
         agent: "plan",
@@ -2660,4 +2664,41 @@ it.instance(
     }),
   { git: true },
   120_000,
+)
+
+/*
+ * Admission and unpause each run a few dozen statements under the machine's write lock. A transaction that hands the
+ * event loop to other fibers between them holds the lock for as long as that other work takes: on a swapping m2pro
+ * (2026-12-21/22) admission held it 56 s over 56 statements and an unpause 62 s over 45.
+ */
+fileBacked.instance("prompt admission and unpause do not give the event loop away while they hold the writer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const { db } = yield* Database.Service
+    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
+      (entry) => entry.name === "main",
+    )?.file
+    if (!filename) throw new Error("expected a file-backed admission database")
+
+    const { holds } = yield* writerDispatches(
+      filename,
+      Effect.gen(function* () {
+        yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+        yield* ctx.prompt.prompt(text(sessionID, "held"))
+        yield* ctx.llm.text("resumed")
+        yield* ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } })
+        yield* ctx.llm.wait(1)
+        yield* idle(sessionID)
+        yield* ctx.prompt.prompt({ ...text(sessionID, "note"), noReply: true })
+      }),
+    )
+
+    const admission = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.createUserMessage"))
+    const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
+    expect(admission.length).toBeGreaterThan(0)
+    expect(unpause.length).toBeGreaterThan(0)
+    expect([...admission, ...unpause].map((hold) => hold.dispatches)).toEqual([...admission, ...unpause].map(() => 0))
+  }),
+  60_000,
 )

@@ -1709,7 +1709,7 @@ const layer = Layer.effect(
                   Effect.fail(new SupersededPauseNotice({ message: "The pause no longer owns its notice" })),
                 ),
               )
-            : DatabaseTransaction.batch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)),
+            : DatabaseTransaction.boundedBatch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)),
         ),
       )
     }, Effect.scoped)
@@ -2161,7 +2161,7 @@ const layer = Layer.effect(
       const holding = (yield* config.get()).queued_prompts === "turn_end"
       return yield* live.guard(
         input.sessionID,
-        DatabaseTransaction.batch(db, clearPause({ ...input, selection }, { kind: "selection", committed, holding, observed })).pipe(
+        DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, holding, observed })).pipe(
           Effect.catchTag("SqlError", Effect.die),
           Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
         ),
