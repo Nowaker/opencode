@@ -28,12 +28,13 @@ import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
-import { batch, createSignal, onMount } from "solid-js"
+import { batch, createSignal, onCleanup, onMount } from "solid-js"
 import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
 import { errorMessage } from "../util/error"
+import { createHistoryResidency, settledHistory } from "./history-residency"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -189,10 +190,37 @@ export const {
 
     const fullSyncedSessions = new Set<string>()
     const hydrationRevision = startup.progress ? createSignal(0) : undefined
-    const syncingSessions = new Map<string, Promise<void>>()
+    const syncingSessions = new Map<string, { task: Promise<void>; current: () => boolean }>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     const pagingTextChanges = new Map<string, Set<string>>()
     const promptReads = new Set<{ sessionID: string; messageID: string; removed: boolean; parts: Set<string>; removedParts: Set<string> }>()
+    const residency = config.transcript?.bound_offscreen_history === true
+      ? createHistoryResidency({
+          blocked: (id, route) => {
+            const match = search(store.session, id, (session) => session.id)
+            const session = match.found ? store.session[match.index] : undefined
+            const status = store.session_status[id]
+            return !session || session.directory !== route.directory ||
+              session.workspaceID !== route.workspace || Boolean(
+                session.time.compacting || status?.paused || (status && status.type !== "idle") || store.permission[id]?.length ||
+                  store.question[id]?.length || store.history_error[id],
+              )
+          },
+          confirm: (route) => sdk.client.session.status(route, { signal: AbortSignal.timeout(5000) }).then((x) => x.data),
+          drop: (id, buckets) => {
+            fullSyncedSessions.delete(id)
+            hydrationRevision?.[1]((value) => value + 1)
+            setStore(
+              produce((draft) => {
+                delete draft.message[id]
+                delete draft.hidden[id]
+                for (const messageID of buckets) delete draft.part[messageID]
+              }),
+            )
+          },
+        })
+      : undefined
+    if (residency) onCleanup(residency.dispose)
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
@@ -264,6 +292,7 @@ export const {
             "part",
             produce((draft) => {
               delete draft[oldest.id]
+              residency?.entry(sessionID).buckets.delete(oldest.id)
             }),
           )
           setStore("hidden", sessionID, { head, count: hidden.count + 1, limit: hidden.limit })
@@ -274,6 +303,7 @@ export const {
     }
 
     function upsertPart(part: Part) {
+      residency?.entry(part.sessionID).buckets.add(part.messageID)
       const parts = store.part[part.messageID]
       if (!parts) {
         setStore("part", part.messageID, [part])
@@ -309,12 +339,29 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
+    let connected = false
+    let statusRevision = 0
+    let bootstrapStatusRequest = 0
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
+        case "server.connected":
+          if (residency) {
+            if (connected) {
+              residency.invalidate()
+              fullSyncedSessions.clear()
+            }
+            connected = true
+          }
+          break
         case "server.instance.disposed":
+          if (residency) {
+            residency.invalidate()
+            fullSyncedSessions.clear()
+          }
           void bootstrap()
           break
         case "permission.replied": {
+          residency?.sweep(event.properties.sessionID)
           const requests = store.permission[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -331,6 +378,7 @@ export const {
 
         case "permission.asked": {
           const request = event.properties
+          residency?.status(request.sessionID)
           if (permission.mode === "auto") {
             void sdk.client.permission.reply({
               requestID: request.id,
@@ -362,6 +410,7 @@ export const {
 
         case "question.replied":
         case "question.rejected": {
+          residency?.sweep(event.properties.sessionID)
           const requests = store.question[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -378,6 +427,7 @@ export const {
 
         case "question.asked": {
           const request = event.properties
+          residency?.status(request.sessionID)
           const requests = store.question[request.sessionID]
           if (!requests) {
             setStore("question", request.sessionID, [request])
@@ -409,6 +459,7 @@ export const {
         case "session.deleted": {
           for (const read of promptReads)
             if (read.sessionID === event.properties.info.id) read.removed = true
+          residency?.delete(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore(
@@ -421,8 +472,15 @@ export const {
           break
         }
         case "session.updated": {
+          residency?.sweep(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
+            const previous = store.session[result.index]
+            if (residency && (previous.directory !== event.properties.info.directory ||
+              previous.workspaceID !== event.properties.info.workspaceID)) {
+              residency.move(previous.id)
+              fullSyncedSessions.delete(previous.id)
+            }
             setStore("session", result.index, reconcile(event.properties.info))
             break
           }
@@ -436,6 +494,8 @@ export const {
         }
 
         case "session.next.moved": {
+          residency?.move(event.properties.sessionID)
+          if (residency) fullSyncedSessions.delete(event.properties.sessionID)
           const result = search(store.session, event.properties.sessionID, (s) => s.id)
           if (!result.found) break
           setStore(
@@ -452,16 +512,22 @@ export const {
         }
 
         case "session.status": {
+          if (residency) statusRevision++
+          residency?.status(event.properties.sessionID)
           // reconcile: a plain set merges objects, so a status without `paused` would keep the previous pause.
           setStore("session_status", event.properties.sessionID, reconcile(event.properties.status))
+          if (event.properties.status.type === "idle" && !event.properties.status.paused)
+            residency?.sweep(event.properties.sessionID)
           break
         }
 
         case "message.updated": {
+          residency?.changed(event.properties.info.sessionID)
           upsertMessage(event.properties.info)
           break
         }
         case "message.removed": {
+          residency?.changed(event.properties.sessionID)
           touchMessage(event.properties.sessionID, event.properties.messageID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
@@ -490,6 +556,7 @@ export const {
         }
         case "message.part.updated": {
           const part = event.properties.part
+          residency?.changed(part.sessionID)
           touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
           upsertPart(part)
@@ -497,6 +564,7 @@ export const {
         }
 
         case "message.part.delta": {
+          residency?.changed(event.properties.sessionID)
           touchPromptRead(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
           if (!parts) break
@@ -520,6 +588,7 @@ export const {
         }
 
         case "message.part.removed": {
+          residency?.changed(event.properties.sessionID)
           touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
@@ -561,6 +630,7 @@ export const {
       const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
       const workspace = project.workspace.current()
+      const statusRequest = residency ? ++bootstrapStatusRequest : 0
       const projectPromise = project.sync()
       const sessionListPromise = projectPromise.then(() => listSessions())
 
@@ -621,6 +691,8 @@ export const {
         .then(() => {
           if (store.status !== "complete") setStore("status", "partial")
           finish?.()
+          const revision = statusRevision
+          const epoch = residency?.epoch
           // non-blocking
           void Promise.all([
             // Every known provider and model (megabytes); only the connect dialog reads it.
@@ -637,6 +709,10 @@ export const {
               .then((x) => setStore("mcp_resource", reconcile(x.data ?? {}))),
             sdk.client.formatter.status({ workspace }).then((x) => setStore("formatter", reconcile(x.data ?? []))),
             sdk.client.session.status({ workspace }).then((x) => {
+              if (residency && (
+                statusRequest !== bootstrapStatusRequest || revision !== statusRevision || epoch !== residency.epoch ||
+                workspace !== project.workspace.current() || !x.data
+              )) return
               setStore("session_status", reconcile(x.data ?? {}))
             }),
             sdk.client.provider.auth({ workspace }).then((x) => setStore("provider_auth", reconcile(x.data ?? {}))),
@@ -684,6 +760,13 @@ export const {
           hydrationRevision?.[0]()
           return fullSyncedSessions.has(sessionID) && store.history_error[sessionID] === undefined
         },
+        hold(sessionID: string) {
+          return residency?.hold(sessionID) ?? (() => {})
+        },
+        resident(sessionID: string) {
+          return store.hidden[sessionID] !== undefined &&
+            (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID) === true)
+        },
         get(sessionID: string) {
           const match = search(store.session, sessionID, (s) => s.id)
           if (match.found) return store.session[match.index]
@@ -707,9 +790,17 @@ export const {
           return last.time.completed ? "idle" : "working"
         },
         async sync(sessionID: string) {
-          if (fullSyncedSessions.has(sessionID)) return
+          if (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID)) return
           const syncing = syncingSessions.get(sessionID)
-          if (syncing) return syncing
+          if (syncing?.current()) return syncing.task
+          const entry = residency?.entry(sessionID)
+          const release = residency?.hold(sessionID)
+          const residencyEpoch = residency?.epoch
+          const moved = entry?.moved
+          const current = () => !entry || (residency?.current(sessionID, entry) === true &&
+            residencyEpoch === residency.epoch && moved === entry.moved)
+          const revision = entry?.revision
+          const clean = entry && !store.message[sessionID]?.length && !entry.buckets.size
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
           hydratingSessions.set(sessionID, tracker)
           const task = (async () => {
@@ -725,6 +816,7 @@ export const {
               progress ? progress.track("Load todos", readTodo, (result) => result.data !== undefined) : readTodo(),
               progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
+            if (!current()) return
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
@@ -738,7 +830,24 @@ export const {
                 ? oldest
                 : undefined
             const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
+            if (!current() || entry?.widened) return
             const committed = progress?.start("Apply session history")
+            if (entry && cropped && keepFirstPrompt() && !oldest) {
+              setStore("history_error", sessionID, errorMessage(first?.error))
+              committed?.("error")
+              return
+            }
+            if (history && entry && session.data) {
+              if (clean && revision === entry.revision && residencyEpoch !== undefined &&
+                loaded.every(({ info }) => info.sessionID === sessionID) &&
+                settledHistory(loaded.toSorted((a, b) => compareMessage(a.info, b.info)))) {
+                entry.candidate = {
+                  epoch: residencyEpoch,
+                  route: { directory: session.data.directory, workspace: session.data.workspaceID },
+                }
+              }
+              fullSyncedSessions.add(sessionID)
+            }
             setStore(
               produce((draft) => {
                 const match = search(draft.session, sessionID, (s) => s.id)
@@ -778,6 +887,7 @@ export const {
                 for (const message of loaded) {
                   if (!visibleIDs.has(message.info.id)) {
                     delete draft.part[message.info.id]
+                    entry?.buckets.delete(message.info.id)
                     continue
                   }
                   const currentParts = draft.part[message.info.id] ?? []
@@ -801,30 +911,47 @@ export const {
                     ),
                   )
                   draft.part[message.info.id] = parts
+                  entry?.buckets.add(message.info.id)
                 }
-                for (const message of removed) delete draft.part[message.id]
+                for (const message of removed) {
+                  delete draft.part[message.id]
+                  entry?.buckets.delete(message.id)
+                }
                 draft.message[sessionID] = visible
               }),
             )
             if (history) {
-              fullSyncedSessions.add(sessionID)
+              if (!entry) fullSyncedSessions.add(sessionID)
               hydrationRevision?.[1]((value) => value + 1)
             }
             committed?.(history ? "ok" : "error")
-          })().finally(() => {
-            syncingSessions.delete(sessionID)
-            hydratingSessions.delete(sessionID)
+          })()
+          const guarded = entry ? task.catch((error: unknown) => {
+            if (current()) throw error
+          }) : task
+          const pending = guarded.finally(() => {
+            if (hydratingSessions.get(sessionID) === tracker) {
+              syncingSessions.delete(sessionID)
+              hydratingSessions.delete(sessionID)
+            }
+            release?.()
           })
-          syncingSessions.set(sessionID, task)
-          return task
+          syncingSessions.set(sessionID, { task: pending, current })
+          return pending
         },
         async readPrompt(input: { sessionID: string; messageID: string; textPartID: string }, pending: () => boolean) {
           const { sessionID, messageID, textPartID } = input
           const read = { sessionID, messageID, removed: false, parts: new Set<string>(), removedParts: new Set<string>() }
+          const entry = residency?.entry(sessionID)
+          const epoch = residency?.epoch
+          const moved = entry?.moved
+          const release = residency?.hold(sessionID)
           promptReads.add(read)
           try {
             const result = await sdk.client.session.message({ sessionID, messageID }, { signal: AbortSignal.timeout(5000) })
             if (read.removed || read.removedParts.has(textPartID) || !pending()) return { type: "superseded" } as const
+            if (entry && (epoch !== residency?.epoch || moved !== entry.moved))
+              return { type: "error", message: "Session route changed during prompt readback" } as const
             if (result.response?.status === 404) return { type: "missing" } as const
             const message = result.data
             if (!message) return { type: "error", message: errorMessage(result.error) } as const
@@ -837,6 +964,7 @@ export const {
               if (read.parts.has(textPartID) && !known.some((part) => isPromptText(part, textPartID)))
                 return { type: "error", message: "Prompt changed during readback" } as const
               return batch(() => {
+                residency?.changed(sessionID)
                 const placement = store.message[sessionID]?.some((item) => item.id === messageID)
                   ? "visible" : upsertMessage(message.info)
                 if (placement === "paged-out") return { type: "paged-out" } as const
@@ -858,6 +986,7 @@ export const {
             return { type: "error", message: errorMessage(error) } as const
           } finally {
             promptReads.delete(read)
+            release?.()
           }
         },
         hidden(sessionID: string) {
@@ -868,66 +997,80 @@ export const {
         async load(sessionID: string, edge: HiddenEdge, size: number = HIDDEN_PAGE_SIZES[0]) {
           const hidden = store.hidden[sessionID]
           if (!hidden || hidden.count === 0 || hidden.loading) return
-          const messages = store.message[sessionID] ?? []
-          const before = messages[hidden.head]?.id
-          const after = hidden.head > 0 ? messages[hidden.head - 1]?.id : undefined
-          const changed = new Set<string>()
-          pagingTextChanges.set(sessionID, changed)
-          setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
-          const result = await (
-            edge === "all"
-              ? sdk.client.session.messages({ sessionID })
-              : edge === "below"
-                ? sdk.client.session.messages({ sessionID, limit: size, before })
-                : after
-                  ? sdk.client.session.messages({ sessionID, limit: size, after })
-                  : sdk.client.session.messages({ sessionID, limit: size, order: "asc" })
-          ).finally(() => {
-            if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
-            setStore("hidden", sessionID, "loading", undefined)
-          })
-          if (!result.data) return
-          const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
-          setStore(
-            produce((draft) => {
-              const list = draft.message[sessionID] ?? []
-              const known = new Set(list.map((message) => message.id))
-              const fresh = result.data.filter((message) => !known.has(message.info.id))
-              for (const message of fresh) {
-                list.splice(findPosition(list, (item) => compareMessage(item, message.info)).index, 0, message.info)
-                const live = draft.part[message.info.id]
-                draft.part[message.info.id] =
-                  live && changed.size > 0
-                    ? message.parts.map((part) => {
-                        if (!changed.has(part.id) || (part.type !== "text" && part.type !== "reasoning")) return part
-                        if (part.text !== "" || part.time?.start === undefined || part.time.end !== undefined) return part
-                        const current = live.find((item) => item.id === part.id && item.type === part.type)
-                        if (!current || (current.type !== "text" && current.type !== "reasoning")) return part
-                        if (current.text === "" || current.time?.start !== part.time.start || current.time.end !== undefined)
-                          return part
-                        return { ...part, text: current.text }
-                      })
-                    : message.parts
-              }
-              draft.message[sessionID] = list
-              const current = draft.hidden[sessionID] ?? hidden
-              const head = edge === "above" ? current.head + fresh.length : current.head
-              const count =
-                edge === "all"
-                  ? 0
-                  : Number.isFinite(total)
-                    ? Math.max(0, total - list.length)
-                    : Math.max(0, current.count - fresh.length)
-              draft.hidden[sessionID] = {
-                head: count > 0 ? head : 0,
-                count,
-                limit:
+          const entry = residency?.entry(sessionID)
+          const epoch = residency?.epoch
+          const moved = entry?.moved
+          const release = residency?.hold(sessionID)
+          try {
+            const messages = store.message[sessionID] ?? []
+            const before = messages[hidden.head]?.id
+            const after = hidden.head > 0 ? messages[hidden.head - 1]?.id : undefined
+            const changed = new Set<string>()
+            pagingTextChanges.set(sessionID, changed)
+            setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
+            const result = await (
+              edge === "all"
+                ? sdk.client.session.messages({ sessionID })
+                : edge === "below"
+                  ? sdk.client.session.messages({ sessionID, limit: size, before })
+                  : after
+                    ? sdk.client.session.messages({ sessionID, limit: size, after })
+                    : sdk.client.session.messages({ sessionID, limit: size, order: "asc" })
+            ).finally(() => {
+              if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
+              if (entry && residency && !residency.current(sessionID, entry)) return
+              setStore("hidden", sessionID, "loading", undefined)
+            })
+            if (entry && residency && (
+              !residency.current(sessionID, entry) || epoch !== residency.epoch || moved !== entry.moved
+            )) return
+            if (!result.data) return
+            if (entry) entry.widened = true
+            const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
+            setStore(
+              produce((draft) => {
+                const list = draft.message[sessionID] ?? []
+                const known = new Set(list.map((message) => message.id))
+                const fresh = result.data.filter((message) => !known.has(message.info.id))
+                for (const message of fresh) {
+                  list.splice(findPosition(list, (item) => compareMessage(item, message.info)).index, 0, message.info)
+                  const live = draft.part[message.info.id]
+                  draft.part[message.info.id] =
+                    live && changed.size > 0
+                      ? message.parts.map((part) => {
+                          if (!changed.has(part.id) || (part.type !== "text" && part.type !== "reasoning")) return part
+                          if (part.text !== "" || part.time?.start === undefined || part.time.end !== undefined) return part
+                          const current = live.find((item) => item.id === part.id && item.type === part.type)
+                          if (!current || (current.type !== "text" && current.type !== "reasoning")) return part
+                          if (current.text === "" || current.time?.start !== part.time.start || current.time.end !== undefined)
+                            return part
+                          return { ...part, text: current.text }
+                        })
+                      : message.parts
+                  entry?.buckets.add(message.info.id)
+                }
+                draft.message[sessionID] = list
+                const current = draft.hidden[sessionID] ?? hidden
+                const head = edge === "above" ? current.head + fresh.length : current.head
+                const count =
                   edge === "all"
-                    ? Number.POSITIVE_INFINITY
-                    : Math.max(current.limit, list.length - (count > 0 ? head : 0)),
-              }
-            }),
-          )
+                    ? 0
+                    : Number.isFinite(total)
+                      ? Math.max(0, total - list.length)
+                      : Math.max(0, current.count - fresh.length)
+                draft.hidden[sessionID] = {
+                  head: count > 0 ? head : 0,
+                  count,
+                  limit:
+                    edge === "all"
+                      ? Number.POSITIVE_INFINITY
+                      : Math.max(current.limit, list.length - (count > 0 ? head : 0)),
+                }
+              }),
+            )
+          } finally {
+            release?.()
+          }
         },
       },
       bootstrap,
