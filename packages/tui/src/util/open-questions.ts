@@ -15,8 +15,9 @@ const END = "\n<!-- vibeterm-questions:end -->"
 
 function closingLines(text: string) {
   const trimmed = text.trimEnd()
-  const start = trimmed.lastIndexOf(BEGIN)
-  if (!trimmed.endsWith(END) || start === -1 || (start > 0 && text[start - 1] !== "\n")) return
+  // A title can end with the begin marker too, so only one that starts its line opens the list.
+  const start = trimmed.lastIndexOf(`\n${BEGIN}`) + 1
+  if (!trimmed.endsWith(END) || !trimmed.startsWith(BEGIN, start)) return
   let body = start
   while (text[body - 1] === "\n") body--
   return { body: text.slice(0, body), lines: trimmed.slice(start + BEGIN.length, -END.length).split("\n") }
@@ -35,7 +36,9 @@ export function splitOpenQuestions(text: string): { readonly body: string; reado
   const width = String(block.lines.filter((line) => line.startsWith("- ")).length).length
   let count = 0
   const questions = block.lines.map((line) =>
-    line.startsWith("- ") ? `${String(++count).padStart(width)}. ${line.slice(2)}` : `${" ".repeat(width + 2)}${line.slice(4)}`,
+    line.startsWith("- ")
+      ? `${String(++count).padStart(width)}. ${line.slice(2)}`
+      : `${" ".repeat(width + 2)}${line.slice(4)}`,
   )
   return { body: block.body, questions: questions.join("\n") }
 }

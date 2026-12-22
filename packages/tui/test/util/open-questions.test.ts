@@ -20,7 +20,9 @@ test("a block that ends the answer becomes a numbered list", () => {
 
 test("numbers line up once there are ten", () => {
   const many = Array.from({ length: 10 }, (_, index) => `- qst_${index} T`).join("\n")
-  const shown = splitOpenQuestions(`<!-- vibeterm-questions:begin -->\n${many}\n<!-- vibeterm-questions:end -->`).questions
+  const shown = splitOpenQuestions(
+    `<!-- vibeterm-questions:begin -->\n${many}\n<!-- vibeterm-questions:end -->`,
+  ).questions
   expect(shown?.split("\n")[0]).toBe(" 1. qst_0 T")
   expect(shown?.split("\n")[9]).toBe("10. qst_9 T")
 })
@@ -44,6 +46,16 @@ test("anything else stays as written", () => {
 test("a request someone else asked can still have several questions", () => {
   const text = block.replace("- qst_b\n", "- qst_b (subagent: ses_child)\n")
   expect(splitOpenQuestions(text).questions).toContain("2. qst_b (subagent: ses_child)\n   Q1 Scope")
+})
+
+test("a title that ends with the begin marker does not hide the list", () => {
+  const marked = block
+    .replace("Which port", "Drop <!-- vibeterm-questions:begin -->")
+    .replace(/\n- qst_b[^]*(?=\n<!-- vibeterm-questions:end)/, "")
+  expect(splitOpenQuestions(`Done.\n\n${marked}`)).toEqual({
+    body: "Done.",
+    questions: "1. qst_a Drop <!-- vibeterm-questions:begin -->",
+  })
 })
 
 test("only the last block is the list, whatever block comes before it", () => {
