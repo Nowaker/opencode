@@ -813,6 +813,10 @@ function isPromptRefusal(error: unknown): error is { promptRefusal: true; messag
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
+export const InboxPromptAttempt = Context.Reference<{
+  readonly admission: Deferred.Deferred<void, AdmissionError>
+  readonly value: string
+} | undefined>("@opencode/SessionPrompt.InboxPromptAttempt", { defaultValue: () => undefined })
 type PromptError = Image.Error | AdmissionError | MachineProvenance.ExecutionHomeChangedAfterAdmission
 
 const layer = Layer.effect(
@@ -1565,6 +1569,7 @@ const layer = Layer.effect(
       input: PromptInput,
       expectedPause?: PauseIdentity,
       retryID?: MessageID,
+      vibetermInboxPromptAttempt?: string,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
       const nextTurn = yield* takeNextTurn(input)
@@ -1963,6 +1968,7 @@ const layer = Layer.effect(
           model: counterpartModel,
           messageID: input.messageID,
           variant: once?.variant ?? input.variant,
+          ...(vibetermInboxPromptAttempt !== undefined && { vibetermInboxPromptAttempt }),
         },
         { message: info, parts: resolvedParts },
       ).pipe(
@@ -4127,8 +4133,14 @@ const layer = Layer.effect(
       readonly admission: Deferred.Deferred<void, AdmissionError>
       readonly expectedPause?: PauseIdentity
     }) {
+      const attempt = yield* InboxPromptAttempt
       while (true) {
-        const result = yield* createUserMessage({ ...input, messageID }, expectedPause, input.messageID).pipe(
+        const result = yield* createUserMessage(
+          { ...input, messageID },
+          expectedPause,
+          input.messageID,
+          attempt?.admission === admission ? attempt.value : undefined,
+        ).pipe(
           Busy.track("prompt.admit", { session: input.sessionID, root: true }),
         )
         if (input.unpause === true) yield* letGoOn(input.sessionID)
