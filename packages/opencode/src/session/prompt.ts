@@ -2159,7 +2159,8 @@ const layer = Layer.effect(
           if (!current) return undefined
           if (claimedRetry(session, current) || !(yield* reopenRecovered(session, current)))
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
-          const selection = input.selection
+          // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
+          const selection = ParkedChildRecovery.unpausable(current) ? undefined : input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
@@ -2378,10 +2379,12 @@ const layer = Layer.effect(
 
     const releaseGuarded = Effect.fnUntraced(function* (input: UnpauseInput) {
       const { sessionID } = input
-      const selection = input.selection && { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
-      const holding = (yield* config.get()).queued_prompts === "turn_end"
       const sequence = yield* EventV2.latestSequence(db, sessionID)
       const observed = yield* pauses.get(sessionID)
+      // The transaction below proceeds only on this exact pause, so dropping the selection for it is safe.
+      const chosen = ParkedChildRecovery.unpausable(observed) ? undefined : input.selection
+      const selection = chosen && { ...chosen, agent: yield* effectivePrimaryAgent(chosen) }
+      const holding = (yield* config.get()).queued_prompts === "turn_end"
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       const deferred = history.reduce((count, message) => count + message.parts.filter(isDeferredToolPart).length, 0)
       const resume = yield* Effect.gen(function* () {

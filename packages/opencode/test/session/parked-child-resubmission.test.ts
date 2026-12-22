@@ -312,7 +312,9 @@ it.instance("an unpause sends a re-refused linked input once more on the route t
       "the re-refused handoff never re-parked", "10 seconds")
     expect(pause).toMatchObject({ recovery: "never-dispatched", error: { model: { providerID: target.providerID } } })
 
-    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+      selection: { agent: "general", model: { providerID: source.providerID, modelID: source.modelID, variant: source.variant } } }))
+      .toMatchObject({ changed: true })
     const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked input never answered", "10 seconds")
     expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
     expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer once the route recovered" }))
@@ -562,7 +564,9 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
           error: { resubmissionEvidence: { kind: "never-dispatched", retryUserID: handoff.messageID } } })
         expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
         yield* boundary.open
-        expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+        // The TUI sends its current agent and model with every unpause.
+        const tui = { agent: "general", model: { providerID: source.providerID, modelID: source.modelID, variant: source.variant } }
+        expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" }, selection: tui })).toMatchObject({ changed: true })
         const reply = yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
           messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.time.completed))),
           "the unpaused linked input never answered", "10 seconds")
