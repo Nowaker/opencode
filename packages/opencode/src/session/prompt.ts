@@ -3849,7 +3849,7 @@ const layer = Layer.effect(
                 if (!handle.message.finish && lastUser.resubmittedFrom) {
                   handle.message.error = new SessionV1.ContextOverflowError({
                     message: "This resubmitted input was not answered: the model rejected the conversation as too large. " +
-                      "Resubmit it on a model with a larger context, or cancel and relaunch the subagent.",
+                      "Relaunch the subagent on a model with a larger context.",
                   }).toObject()
                   yield* sessions.updateMessage(handle.message)
                   yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
