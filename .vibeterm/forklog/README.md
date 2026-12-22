@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
 - [Find goes to a message by its ID](./features/2026-12-22-find-message-id.md)
 - [A TUI plugin can observe the person's own typing and scrolling](./features/2026-12-21-native-activity-observer.md)
 - [A waiting prompt stays at the bottom, and its footer says when it was read](./features/2026-12-22-queued-prompt-order.md)
