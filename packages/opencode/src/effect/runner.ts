@@ -31,7 +31,8 @@ interface InputSelection {
   readonly select: (messageID: MessageID, reset?: boolean) => void
   readonly selecting: () => boolean
   readonly selected: (messageID: MessageID) => boolean
-  readonly finishBeforeRerun: () => void
+  /** The run's callers get its result even when it goes again; `rerun` makes it go again with no caller asking. */
+  readonly finishBeforeRerun: (rerun: boolean) => void
 }
 
 export const CurrentInput = Context.Reference<InputSelection | undefined>("~opencode/Runner/CurrentInput", {
@@ -48,7 +49,8 @@ type Selection =
 // A fiber may serve several successive inputs. Selection and exact claim update this per-fiber cell synchronously;
 // the claim must not wait on the runner lock (which can span effects) while holding SQLite's writer reservation.
 function makeInputSelection() {
-  const cell: { value: Selection; finishBeforeRerun: boolean } = { value: { kind: "selecting" }, finishBeforeRerun: false }
+  const cell: { value: Selection; finishBeforeRerun: boolean; rerun: boolean } =
+    { value: { kind: "selecting" }, finishBeforeRerun: false, rerun: false }
   const advance = (reset = false): Effect.Effect<void> =>
     Effect.suspend(() => {
       const current = cell.value
@@ -77,7 +79,10 @@ function makeInputSelection() {
   }
   const selecting = () => cell.value.kind === "selecting"
   const selected = (messageID: MessageID) => cell.value.kind === "selected" && cell.value.target.messageID === messageID
-  const finishBeforeRerun = () => { cell.finishBeforeRerun = true }
+  const finishBeforeRerun = (rerun: boolean) => {
+    cell.finishBeforeRerun = true
+    cell.rerun = rerun
+  }
   return { cell, advance, select, selecting, selected, finishBeforeRerun }
 }
 
@@ -174,7 +179,7 @@ export const make = <A, E = never>(
           const current = st._tag === "Running" && st.run.id === id
           if (current) {
             const joined = st.run.again.map((entry) => ({ ...entry, reopen: Exit.isSuccess(exit) && entry.unread() }))
-            if (joined.some((entry) => entry.reopen)) {
+            if ((selection.rerun && Exit.isSuccess(exit)) || joined.some((entry) => entry.reopen)) {
               const next = selection.finishBeforeRerun ? yield* Deferred.make<A, E | Cancelled>() : done
               const run = yield* startRun(work, next)
               for (const entry of joined) yield* Deferred.succeed(entry.destination, entry.reopen ? next : done)

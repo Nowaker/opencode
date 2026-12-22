@@ -243,10 +243,13 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
 
 // Raw row order can differ from model order after compaction. Select each cohort by its stored chronology,
 // then move its waiting inputs behind the turn they were held by without changing their stored IDs.
-function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID, chosen?: Profile) {
+// A linked turn (`linked`, its input) answers its own waiter first: everything a person, or a machine that chose a
+// profile, stored after it waits for it to end, and with `turnEnd` all other input does too. Machine input that chose
+// none is read on the linked route.
+function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact?: MessageID, chosen?: Profile, linked?: SessionV1.User) {
   const target = exact && msgs.find((msg) => msg.info.id === exact)?.info
   const pinned = target?.role === "user" ? target : undefined
-  if (!pinned && turnEnd) return answerAfterTurn(holdForTurnEnd(msgs))
+  if (!pinned && turnEnd && !linked) return answerAfterTurn(holdForTurnEnd(msgs))
 
   const last = MessageV2.latest(msgs).assistant
   const parentMsg = last && msgs.find((msg) => msg.info.id === last.parentID)
@@ -278,22 +281,25 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   // A turn that such input opened keeps the profile chosen when it started for every later step of its tool chain;
   // a choice admitted since would switch it mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0,
   // then GPT).
-  const steer = !active && !pinned ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
-  const first = active ? parent : steer ?? oldestAfter(parent, () => true)
+  const steer = !active && !pinned && !linked ? oldestAfter(parent, (_, msg) => !isMachineInput(msg)) : undefined
+  const first = active ? parent
+    : linked && (!parent || compareMessageTime(parent, linked) < 0) ? linked
+    : steer ?? oldestAfter(parent, () => true)
   const firstMsg = !pinned && !steer && first?.role === "user" ? msgs.find((msg) => msg.info.id === first.id) : undefined
   const turnStart = active ? msgs.find((msg) => msg.info.role === "assistant" && msg.info.parentID === parent?.id)?.info : undefined
   const governing: Profile | undefined =
     steer ??
-    (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
-      ? active
+    (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg, linked && chosen)
+      ? linked ? linked : active
         ? newestUser(msgs, (msg) => wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
         : chosen ?? newestUser(msgs, wroteRow)
       : undefined)
   const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
   // Inputs that chose another profile wait for a turn of their own.
   const cutoff = !pinned && first?.role === "user" && profile
-    ? oldestAfter(first, (user, msg) =>
-        !sameProfile(user, profile) && (!isMachineInput(msg) || (!steer && choseProfile(msgs, msg))))
+    ? oldestAfter(first, (user, msg) => linked
+        ? !isCompactionContinuation(msg) && (turnEnd || !isMachineInput(msg) || choseProfile(msgs, msg, chosen))
+        : !sameProfile(user, profile) && (!isMachineInput(msg) || (!steer && choseProfile(msgs, msg))))
     : undefined
   const kept = pinned || cutoff
     ? msgs.filter((msg) => {
@@ -363,12 +369,14 @@ function wroteRow(msg: SessionV1.WithParts) {
  * Machine input whose sender named its profile. A delivery always arrives stamped: the inbox fills a plain one from the
  * session row, so only a stamp that differs from the row it was admitted over, which is the newest input that wrote
  * that row, was an explicit agent, model or variant. With that input out of view the row decides. A one-turn profile
- * (MessageV2.isOneTurn) is always explicit and never wrote the row.
+ * (MessageV2.isOneTurn) is always explicit and never wrote the row. Neither do a linked turn's input and
+ * continuations, which run on another route than the row's: there `own`, the row's profile, decides as well.
  */
-function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts) {
+function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts, own?: Profile) {
   if (msg.info.role !== "user" || isDerivedInput(msg.parts)) return false
   if (MessageV2.isOneTurn(msg.info)) return true
   const info = msg.info
+  if (own && sameProfile(info, own)) return false
   const previous = newestUser(msgs, (other) => wroteRow(other) && compareMessageTime(other.info, info) < 0)
   return !!previous && !sameProfile(previous, info)
 }
@@ -470,10 +478,11 @@ function sameProfile(left: Profile, right: Profile) {
  * that prompt runs (ses_e13fbe595ffeLpn236oxJ7OIZe, 2026-11-19: a prompt pinned to an account with allowance
  * waited behind a park on the cybersec route until a person unpaused it).
  */
-function liftedByRoute(pause: SessionPause.Info, prompt: SessionV1.User) {
-  // Only a pause opencode wrote for a refusal holds just its route. A person's or a parent's pause may carry a refusal's
-  // evidence, but it still holds the whole session.
-  const own = pause.source.kind === "api" && (pause.source.client === SessionPause.REFUSAL_CODE || ParkedChildRecovery.isRecovery(pause))
+function liftedByRoute(session: Session.Info, pause: SessionPause.Info, prompt: SessionV1.User) {
+  // Only opencode's own park holds just its route. A person's or a parent's pause may carry a refusal's evidence, but it
+  // still holds the whole session, and a pause over an unsent linked input (a recovery, or a park that proves it) holds
+  // that input: lifting it has to send the input, which only an unpause or a resubmission asks for.
+  const own = pause.source.kind === "api" && pause.source.client === SessionPause.REFUSAL_CODE && !ParkedChildRecovery.reopensReceipt(session, pause)
   const refused = pause.error?.model
   return own && refused !== undefined && pause.root === undefined && !sameRoute(refused, prompt.model)
 }
@@ -1684,7 +1693,7 @@ const layer = Layer.effect(
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
-          const escape = pause && liftedByRoute(pause, admittedInfo)
+          const escape = pause && (yield* escapesPark(current, pause, admittedInfo))
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
                 .pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
@@ -1821,36 +1830,51 @@ const layer = Layer.effect(
         .pipe(Effect.provideService(Database.Service, database))
 
     /*
-     * The linked resubmission a turn answers, read from the turn itself, from `from` (the compaction request being
-     * processed) or the newest message back: its newest user message past notices, a compaction's automatic
-     * continuations and machine input that did not choose its own profile, which a running turn reads on its own
-     * profile (projectTurnHistory). A compaction request stands for the message it continues, which a summary may have
-     * taken out of `msgs`, so that one is read from the database. Every compaction and continuation of the turn runs on
-     * the linked route, however many parks, compactions or notes came before; a person's prompt, and machine input
-     * that arrived after the linked turn ended, start an ordinary turn.
+     * The linked resubmission whose turn is still running, read from the turn itself, from `from` (the compaction
+     * request being processed) or the newest message back. Notices, a compaction's automatic continuations and input
+     * no step has taken up are passed over: what a person or a machine stored meanwhile waits for the turn or is read
+     * by it (projectTurnHistory). A step that ended a turn, or input a step did take up, means the linked turn is over.
+     * A compaction request stands for the message it continues, which a summary may have taken out of `msgs`, so that
+     * one is read from the database. Every step, compaction and continuation of the turn runs on the linked route,
+     * however many parks, compactions or notes came before.
      */
-    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: SessionV1.WithParts[], from?: MessageID) {
+    const linkedTurn = Effect.fnUntraced(function* (session: Session.Info, msgs: SessionV1.WithParts[], from?: MessageID) {
       const start = from === undefined ? -1 : msgs.findIndex(({ info }) => info.id === from)
-      let note = false
       for (let index = start < 0 ? msgs.length - 1 : start; index >= 0; index--) {
         const msg = msgs[index]
-        if (note && msg.info.role === "assistant" && !msg.info.summary && (!!msg.info.error ||
-            (!!msg.info.finish && !["tool-calls", "unknown"].includes(msg.info.finish)))) return undefined
-        if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isCompactionContinuation(msg)) continue
-        if (isMachineInput(msg) && !choseProfile(msgs, msg)) {
-          note = true
+        if (msg.info.role === "assistant") {
+          if (!msg.info.summary && (msg.info.error || !hasOutstandingTurn(msg))) return undefined
           continue
         }
+        if (MessageV2.isNotice(msg) || isCompactionContinuation(msg)) continue
         const request = msg.parts.find((part) => part.type === "compaction")
-        if (!request) return msg.info.resubmittedFrom ? msg.info : undefined
+        if (!request) {
+          if (msg.info.resubmittedFrom) return msg.info
+          if (isMachineInput(msg) && !choseProfile(msgs, msg, chosenProfile(session))) continue
+          if (msgs.some(({ info }) => info.role === "assistant" && info.parentID === msg.info.id)) return undefined
+          continue
+        }
         const continued = request.continuation_message_id
         if (!continued) continue
         const target = msgs.find(({ info }) => info.id === continued) ?? Option.getOrUndefined(
-          yield* MessageV2.get({ sessionID, messageID: continued }).pipe(Effect.provideService(Database.Service, database), Effect.option))
+          yield* MessageV2.get({ sessionID: session.id, messageID: continued }).pipe(Effect.provideService(Database.Service, database), Effect.option))
         if (target?.info.role !== "user" || MessageV2.isNotice(target) || isCompactionContinuation(target)) continue
         return target.info.resubmittedFrom ? target.info : undefined
       }
       return undefined
+    })
+
+    // The linked turn still running in a stored session; only a session with receipts can have one.
+    const storedLinkedTurn = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      if (!ParkedChildResubmission.receipts(session)?.length) return undefined
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+      return yield* linkedTurn(session, MessageV2.withoutSettledCompactions(history))
+    })
+
+    // A prompt on another route escapes opencode's park, but not one a linked turn waits in: that turn goes first.
+    const escapesPark = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, prompt: SessionV1.User) {
+      return liftedByRoute(session, pause, prompt) && !(yield* storedLinkedTurn(session.id))
     })
 
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
@@ -2522,8 +2546,10 @@ const layer = Layer.effect(
       )).pipe(Effect.ensuring(resume ? Deferred.succeed(resume.committed, false) : Effect.void))
     })
 
-    const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
-      yield* retireMoved(input.sessionID)
+    const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput) {
+      yield* retireMoved(request.sessionID)
+      // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
+      const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
       const orphans = yield* finishRelease(input, current)
@@ -2588,8 +2614,8 @@ const layer = Layer.effect(
       if (!current) return false
       if (
         message.info.role === "user" &&
-        liftedByRoute(current, message.info) &&
-        !message.parts.some(ApprovedActionReceiptPart.ownsPart)
+        !message.parts.some(ApprovedActionReceiptPart.ownsPart) &&
+        (yield* escapesPark(yield* sessions.get(sessionID).pipe(Effect.orDie), current, message.info))
       ) return false
       const text = message.parts.find((part) => part.type === "text")
       const delivery = text?.type === "text" ? text.metadata?.vibeterm : undefined
@@ -3139,6 +3165,8 @@ const layer = Layer.effect(
         : touch).pipe(Effect.mapError(MachineProvenance.afterAdmission))
 
       if (input.noReply === true || held) return message
+      // A linked turn this prompt unpaused goes first; the prompt's caller waits for its own answer.
+      if (cleared && (yield* storedLinkedTurn(input.sessionID))) yield* drive(input.sessionID).pipe(Effect.exit)
       return yield* drive(input.sessionID, message.info.id).pipe(Effect.mapError(MachineProvenance.afterAdmission))
     })
 
@@ -3166,6 +3194,10 @@ const layer = Layer.effect(
         let childHandoff: ParkedChildResubmission.Receipt | undefined
         let handoffSent = false
         let handoffResult: SessionV1.WithParts | undefined
+        // Whether this run works on a linked turn: it then ends with that turn's own answer and goes again for the input
+        // that waited behind it, `behind` naming what its compactions stored again under new IDs.
+        let carriesLinked = false
+        const behind = new Set<MessageID>()
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -3212,11 +3244,11 @@ const layer = Layer.effect(
           }
           if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
-          // While a linked turn runs, machine input it reads, or that a compaction moved behind its summary to carry it
-          // on, runs on the route the parent chose rather than the session's own.
-          const linked = journal.length > 0 ? yield* linkedTurn(sessionID, history) : undefined
+          const linked = journal.length > 0 ? yield* linkedTurn(currentSession, history) : undefined
+          if (linked) carriesLinked = true
+          else if (carriesLinked && !handoff) break
           const msgs = projectTurnHistory(history, holding, handoff?.messageID ?? released ?? nextInput ?? paused?.error?.retryMessageID,
-            linked ?? chosen)
+            chosen, linked)
           if (!paused && !resume) pickUp(run, msgs)
 
           const turn = turnAt(msgs)
@@ -3481,7 +3513,9 @@ const layer = Layer.effect(
                 resume,
               },
             })
-            const visible = !holding && msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
+            const visible = (!holding || linked) && msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
+            if (linked) for (const { info } of history) if (!visible?.has(info.id) && visible) behind.add(info.id)
+            const compacted = yield* linkedTurn(currentSession, history, task.messageID)
             const result = yield* compaction.process({
               messages: holding || visible ? history : msgs,
               profileDeferred: visible && new Set(history.flatMap((msg) => visible.has(msg.info.id) ? [] : [msg.info.id])),
@@ -3490,7 +3524,7 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume,
-              route: (yield* linkedTurn(sessionID, history, task.messageID)) ?? chosen,
+              route: compacted ?? chosen,
             })
             yield* compactionDebug({
               event: "compaction_task_end",
@@ -3602,7 +3636,7 @@ const layer = Layer.effect(
               agent: lastUser.agent,
               model: lastUser.model,
               auto: true,
-              continuationMessageID: (yield* linkedTurn(sessionID, msgs))?.id ?? (promptOrigin ? lastUser.id : undefined),
+              continuationMessageID: linked?.id ?? (promptOrigin ? lastUser.id : undefined),
             })
             continue
           }
@@ -3936,7 +3970,7 @@ const layer = Layer.effect(
                   model: user.model,
                   auto: true,
                   overflow: !handle.message.finish && !linkedOverflow,
-                  continuationMessageID: (yield* linkedTurn(sessionID, msgs))?.id ?? (promptOrigin ? lastUser.id : undefined),
+                  continuationMessageID: linked?.id ?? (promptOrigin ? lastUser.id : undefined),
                 })
               }
               return "continue" as const
@@ -4070,7 +4104,7 @@ const layer = Layer.effect(
             break
           }
           if (outcome === "park" && handle.refusal) {
-            const newer = handoff ? undefined : yield* promptOnAnotherRoute(sessionID, lastUser)
+            const newer = handoff || linked ? undefined : yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {
               yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
               // The refused turn ends here; holding prompts for its end would hide the one to answer.
@@ -4260,7 +4294,7 @@ const layer = Layer.effect(
               }
               }
             }
-            const newerBeforePark = switchState?.policy?.enabled ? yield* promptOnAnotherRoute(sessionID, lastUser) : undefined
+            const newerBeforePark = switchState?.policy?.enabled && !linked ? yield* promptOnAnotherRoute(sessionID, lastUser) : undefined
             if (newerBeforePark && !handle.hasEffects) {
               yield* dropRefused({
                 sessionID,
@@ -4312,8 +4346,15 @@ const layer = Layer.effect(
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         yield* processor.settle(sessionID)
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
-        if (handoffResult) input?.finishBeforeRerun()
         const result = handoffResult ?? (yield* lastAssistant(sessionID))
+        if (handoffResult || (carriesLinked && result.info.role === "assistant" && (result.info.error || !hasOutstandingTurn(result)))) {
+          const waits = !pending && result.info.role === "assistant" && !result.info.error &&
+            (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database), Effect.map((history) =>
+              history.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
+                !run.withdrawn.has(msg.info.id) && !MessageV2.answered(history, msg.info.id)))))
+          for (const id of behind) run.seen.delete(id)
+          input?.finishBeforeRerun(waits)
+        }
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
           const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
             Effect.provideService(Database.Service, database),
