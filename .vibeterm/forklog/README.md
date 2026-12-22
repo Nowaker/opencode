@@ -34,6 +34,8 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A waiting prompt stays at the bottom, and its footer says when it was read](./features/2026-12-22-queued-prompt-order.md)
+- [Open questions at the end of an answer are drawn as a list](./features/2026-12-22-open-question-list.md)
 - [A turn goes on when its compaction fails](./features/2026-12-21-failed-compaction-turn.md)
 - [Message actions button, compaction at a chosen message, and revert from a step](./features/2026-12-21-message-actions-compaction-cut.md)
 - [A held SQLite writer no longer ends a run at a step's completion write](./features/2026-12-14-cleanup-lock-timeout.md)
