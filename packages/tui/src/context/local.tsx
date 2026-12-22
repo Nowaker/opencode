@@ -89,7 +89,8 @@ export const {
         current: undefined as string | undefined,
       })
       const display = AgentDisplay.resolve(tuiConfig.agent_display)
-      const catalog = createMemo(() => visibleAgents().map((agent) => agent.name))
+      // Hidden agents too: a hidden subagent can still be named in a task card or a subagent footer.
+      const catalog = createMemo(() => sync.data.agent.map((agent) => agent.name))
       const colors = createMemo(() => [
         theme.secondary,
         theme.accent,
