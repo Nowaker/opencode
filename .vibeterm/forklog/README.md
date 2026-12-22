@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
 - [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
 - [Find goes to a message by its ID](./features/2026-12-22-find-message-id.md)
 - [A TUI plugin can observe the person's own typing and scrolling](./features/2026-12-21-native-activity-observer.md)
