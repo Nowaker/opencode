@@ -2,17 +2,15 @@ import { expect } from "bun:test"
 import { Database } from "bun:sqlite"
 import { Effect } from "effect"
 import { createServer, type Socket } from "node:net"
-import { mkdir, realpath } from "node:fs/promises"
+import { realpath } from "node:fs/promises"
 import path from "node:path"
-import { cliIt, testModelID } from "../../lib/cli-process"
-import { pollWithTimeout } from "../../lib/effect"
+import { cliIt } from "../../lib/cli-process"
 import { reply } from "../../lib/llm-server"
-import { testProviderConfig } from "../../lib/test-provider"
+import { tmuxTui } from "../../lib/tmux-tui"
 
 // Real-entry witness: a real TUI in a throwaway tmux server (so TMUX/TMUX_PANE are real), the
 // viewer zone delivered over the production socket protocol, and the process itself on UTC, so
 // only the wire can make a written UTC time show on the viewer's clock.
-const opencode = path.resolve(import.meta.dir, "../../..")
 const full = "2026-11-29T05:57Z"
 const short = "05:57Z"
 const fullInstant = Date.parse("2026-11-29T05:57:00Z")
@@ -94,55 +92,20 @@ const viewerWire = Effect.fnUntraced(function* (socketPath: string) {
   }
 })
 
-const tmuxSession = Effect.fnUntraced(function* (home: string, env: Record<string, string>) {
-  const socket = path.join(home, "tmux.sock")
-  const config = path.join(home, "tmux.conf")
-  const launcher = path.join(home, "launch.sh")
-  const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
-  const command = [process.execPath, "--no-env-file", "run", "src/boot.ts", home, "--model", testModelID, "--prompt", "Show the times"]
-  yield* Effect.promise(() => Promise.all([
-    Bun.write(config, "set -g default-terminal tmux-256color\nset -s set-clipboard on\nset -g status off\n"),
-    Bun.write(launcher, [
-      ...Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}`),
-      `cd ${quote(opencode)}`,
-      `exec ${command.map(quote).join(" ")}`,
-      "",
-    ].join("\n")),
-  ]))
-  const tmux = (...args: string[]) => {
-    const result = Bun.spawnSync(["tmux", "-S", socket, "-f", config, ...args], {
-      env: { PATH: process.env.PATH ?? "/usr/bin", HOME: home },
-    })
-    if (result.exitCode !== 0) throw new Error(`tmux ${args[0]} failed: ${result.stderr.toString()}`)
-    return result.stdout.toString()
-  }
-  yield* Effect.acquireRelease(
-    Effect.sync(() => tmux("new-session", "-d", "-s", "witness", "-x", "120", "-y", "40", "sh", launcher)),
-    () => Effect.sync(() => Bun.spawnSync(["tmux", "-S", socket, "kill-server"])),
-  )
-  const [pane, pid] = tmux("display-message", "-p", "-t", "witness", "#{pane_id} #{pid}").trim().split(" ")
-  const screen = () => tmux("capture-pane", "-p", "-t", "witness")
-  const until = <A>(probe: (text: string) => A | undefined, what: string) =>
-    pollWithTimeout(Effect.sync(() => probe(screen())), `TUI did not show ${what}`, "45 seconds").pipe(
-      Effect.mapError((error) => new Error(`${error.message}:\n${screen()}`)),
-    )
+const tmuxSession = Effect.fnUntraced(function* (input: Parameters<typeof tmuxTui>[0]) {
+  const tui = yield* tmuxTui(input)
   // SGR mouse reports, 1-based cells, written into the pane's input.
   const mouse = (code: number, x: number, y: number, release = false) =>
-    tmux("send-keys", "-t", "witness", "-l", `\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`)
+    tui.tmux("send-keys", "-t", tui.pane, "-l", `\x1b[<${code};${x + 1};${y + 1}${release ? "m" : "M"}`)
   return {
-    socket,
-    pane,
-    pid: Number(pid),
-    screen,
-    until,
+    ...tui,
     click: (x: number, y: number) => (mouse(0, x, y), mouse(0, x, y, true)),
     drag: (from: [number, number], to: [number, number]) => (
       mouse(0, ...from), mouse(32, ...to), mouse(0, ...to, true)
     ),
-    key: (name: string) => tmux("send-keys", "-t", "witness", name),
     // OSC 52 from the app lands in a tmux paste buffer (set-clipboard on): an isolated clipboard.
-    buffers: () => tmux("list-buffers").trim(),
-    buffer: () => tmux("show-buffer"),
+    buffers: () => tui.tmux("list-buffers").trim(),
+    buffer: () => tui.tmux("show-buffer"),
   }
 })
 
@@ -169,40 +132,16 @@ if (process.platform !== "win32") {
       Effect.gen(function* () {
         const directory = yield* Effect.promise(() => realpath(home))
         const database = path.join(directory, "opencode.db")
-        const tuiConfig = path.join(directory, "tui.json")
-        yield* Effect.promise(() => mkdir(path.join(directory, "tmp")))
-        yield* Effect.promise(() => Bun.write(tuiConfig, JSON.stringify({ datetime_format: format })))
+        yield* Effect.promise(() => Bun.write(path.join(directory, "tui.json"), JSON.stringify({ datetime_format: format })))
         const wire = yield* viewerWire(path.join(directory, "viewer.sock"))
 
         yield* llm.push(reply().text(prose).tool("question", { questions: [question] }))
         yield* llm.text("Answer received")
-        const tui = yield* tmuxSession(directory, {
-          PATH: process.env.PATH ?? "/usr/bin",
-          HOME: directory,
-          PWD: directory,
-          TMPDIR: path.join(directory, "tmp"),
-          TZ: "UTC",
-          LANG: "en_US.UTF-8",
-          LC_ALL: "en_US.UTF-8",
-          XDG_CONFIG_HOME: path.join(directory, "config"),
-          XDG_CACHE_HOME: path.join(directory, "cache"),
-          XDG_DATA_HOME: path.join(directory, "data"),
-          XDG_STATE_HOME: path.join(directory, "state"),
-          OPENCODE_TEST_HOME: directory,
-          OPENCODE_DB: database,
-          OPENCODE_TOOLS_DATA_DIR: path.join(directory, "tools"),
-          OPENCODE_PLUGINS_DATA_DIR: path.join(directory, "plugins"),
-          OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...testProviderConfig(llm.url), share: "disabled", snapshot: false }),
-          OPENCODE_TUI_CONFIG: tuiConfig,
-          OPENCODE_AUTH_CONTENT: "{}",
-          OPENCODE_PURE: "1",
-          OPENCODE_DISABLE_PROJECT_CONFIG: "1",
-          OPENCODE_DISABLE_AUTOUPDATE: "1",
-          OPENCODE_DISABLE_MODELS_FETCH: "1",
-          OPENCODE_MODELS_PATH: path.join(opencode, "test/tool/fixtures/models-api.json"),
-          BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(directory, "bun-cache"),
-          npm_config_offline: "true",
-          VIBETERM_VIEWER_TIME_ZONE_SOCKET: path.join(directory, "viewer.sock"),
+        const tui = yield* tmuxSession({
+          directory,
+          llmURL: llm.url,
+          prompt: "Show the times",
+          env: { VIBETERM_VIEWER_TIME_ZONE_SOCKET: path.join(directory, "viewer.sock") },
         })
 
         // The seated viewer subscribed for this pane of this tmux server.
