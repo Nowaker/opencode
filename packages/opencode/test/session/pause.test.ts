@@ -3391,7 +3391,7 @@ it.instance(
  * event loop to other fibers between them holds the lock for as long as that other work takes: on a swapping m2pro
  * (2026-12-21/22) admission held it 56 s over 56 statements and an unpause 62 s over 45.
  */
-fileBacked.instance("prompt admission and unpause do not give the event loop away while they hold the writer", () =>
+fileBacked.instance("pause, unpause, prompt admission and run start do not give the event loop away while they hold the writer", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
@@ -3412,9 +3412,12 @@ fileBacked.instance("prompt admission and unpause do not give the event loop awa
 
     const admission = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.createUserMessage"))
     const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
-    expect(admission.length).toBeGreaterThan(0)
-    expect(unpause.length).toBeGreaterThan(0)
-    expect([...admission, ...unpause].map((hold) => hold.dispatches)).toEqual([...admission, ...unpause].map(() => 0))
+    const pause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.pause"))
+    const execution = holds.filter((hold) => hold.operation?.startsWith("Session.recordExecution"))
+    for (const operation of [admission, unpause, pause, execution]) {
+      expect(operation.length).toBeGreaterThan(0)
+      expect(operation.map((hold) => hold.dispatches)).toEqual(operation.map(() => 0))
+    }
   }),
   60_000,
 )
