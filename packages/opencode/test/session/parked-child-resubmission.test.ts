@@ -10,6 +10,7 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { eq, sql } from "drizzle-orm"
+import { execFileSync } from "node:child_process"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect"
 import { Config } from "@/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
@@ -208,6 +209,22 @@ it.instance("recovery leaves a receipt whose owner still runs on this machine al
     expect(yield* pauses.get(child.id)).toBeUndefined()
   })),
 )
+
+test("an owner started in a worker records its process start, not the worker's", async () => {
+  const elapsed = execFileSync("ps", ["-o", "etime=", "-p", String(process.pid)], { encoding: "utf8" }).trim().split(/[-:]/).map(Number)
+  const seconds = elapsed.reduce((total, part, index) => total * (elapsed.length === 4 && index === 1 ? 24 : 60) + part, 0)
+  const processStart = Date.now() - seconds * 1000
+  const worker = new Worker(new URL("../fixture/owner-start-worker.ts", import.meta.url).href)
+  try {
+    const reported = await new Promise<number>((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data)
+      worker.onerror = reject
+    })
+    expect(Math.abs(reported - processStart)).toBeLessThan(2_000)
+  } finally {
+    worker.terminate()
+  }
+})
 
 it.instance("settles a receipt fenced by a replaced execution authority as outcome unknown", () =>
   withFixture((fixture) => Effect.gen(function* () {
