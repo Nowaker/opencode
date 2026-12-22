@@ -288,7 +288,7 @@ export type QuestionReject = Parameters<OpencodeClient["question"]["reject"]>[0]
 
 export type RunTuiConfig = Pick<
   TuiConfig.Resolved,
-  "keybinds" | "leader_timeout" | "diff_style" | "input" | "busy_indicator"
+  "keybinds" | "leader_timeout" | "diff_style" | "input" | "busy_indicator" | "agent_display"
 >
 
 // Lifecycle phase of a scrollback entry. "start" opens the entry, "progress"

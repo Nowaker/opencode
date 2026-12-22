@@ -30,6 +30,8 @@ export type Settings = {
   optionsSummary?: "always" | "changed" | "never"
   lineDiscard?: LineDiscard
   mouse: boolean
+  // agent_display.prompt: how the prompt row draws the agent; unset fields keep the full name and no square.
+  agentPrompt?: { name: "full" | "shortened" | "none"; square: boolean }
   cursor?: { style: "block" | "underline" | "line" | "default"; blinking: boolean }
 }
 
@@ -81,6 +83,7 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
   const prompt = isRecord(raw.prompt) ? raw.prompt : {}
   const home = isRecord(raw.home) ? raw.home : {}
   const cursor = isRecord(raw.cursor) ? raw.cursor : undefined
+  const agentPrompt = isRecord(raw.agent_display) && isRecord(raw.agent_display.prompt) ? raw.agent_display.prompt : {}
   const disableMouse = env.OPENCODE_DISABLE_MOUSE?.toLowerCase()
   const size = (value: unknown): TuiLayout.Size | undefined => {
     if (isPercent(value)) return value
@@ -106,6 +109,10 @@ export function read(env: NodeJS.ProcessEnv = process.env): Settings {
       prompt.options_summary === "always" || prompt.options_summary === "never" ? prompt.options_summary : undefined,
     lineDiscard: isRecord(raw.input) && raw.input.line_discard === "zsh" ? "zsh" : undefined,
     mouse: raw.mouse !== false && disableMouse !== "1" && disableMouse !== "true",
+    agentPrompt: {
+      name: agentPrompt.name === "shortened" || agentPrompt.name === "none" ? agentPrompt.name : "full",
+      square: agentPrompt.square === true,
+    },
     cursor: cursor
       ? {
           style:

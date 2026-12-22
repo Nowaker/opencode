@@ -65,6 +65,8 @@ async function setup(
     wrote?: boolean
     theme?: RunTheme
     onThemeRelease?: (theme: RunTheme) => void
+    agentDisplay?: { name: "full" | "shortened" | "none"; square: boolean }
+    agents?: string[]
   } = {},
 ) {
   const out = await createTestRenderer({
@@ -85,6 +87,8 @@ async function setup(
       treeSitterClient,
       wrote: input.wrote ?? false,
       onThemeRelease: input.onThemeRelease,
+      agentDisplay: input.agentDisplay,
+      agents: input.agents && (() => input.agents ?? []),
     }),
   }
 }
@@ -126,6 +130,31 @@ test("turn summary starts at the left edge", async () => {
   } finally {
     out.scrollback.destroy()
   }
+})
+
+test("turn summary names the agent as tui.json agent_display.footer says", async () => {
+  const row = async (agentDisplay: { name: "full" | "shortened" | "none"; square: boolean }, agents: string[]) => {
+    const out = await setup({ agentDisplay, agents })
+    try {
+      await out.scrollback.writeTurnSummary({ agent: "Sisyphus - Ultraworker", model: "Little Frank", duration: "2.2s" })
+      const commits = claim(out.renderer)
+      try {
+        return renderRows(commits.at(-1)!)[0]
+      } finally {
+        destroy(commits)
+      }
+    } finally {
+      out.scrollback.destroy()
+    }
+  }
+  const agents = ["Sisyphus - ultraworker", "build"]
+  expect(await row({ name: "full", square: true }, agents)).toBe("▣ Sisyphus - Ultraworker · Little Frank · 2.2s")
+  expect(await row({ name: "shortened", square: true }, agents)).toBe("▣ Sisyphus · Little Frank · 2.2s")
+  expect(await row({ name: "none", square: true }, agents)).toBe("▣ Little Frank · 2.2s")
+  expect(await row({ name: "none", square: false }, agents)).toBe("Little Frank · 2.2s")
+  expect(await row({ name: "shortened", square: false }, [...agents, "sisyphus - other"])).toBe(
+    "Sisyphus - Ultraworker · Little Frank · 2.2s",
+  )
 })
 
 test("theme swaps restyle active reasoning without resetting the stream", async () => {

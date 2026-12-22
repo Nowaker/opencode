@@ -4,6 +4,8 @@
 // keeps the retained-surface machinery needed for streaming assistant,
 // reasoning, and tool progress entries that need stable markdown/code layout
 // while content is still arriving.
+import { AgentDisplay } from "@opencode-ai/tui/util/agent-display"
+import * as Locale from "@/util/locale"
 import {
   CodeRenderable,
   MarkdownRenderable,
@@ -101,8 +103,13 @@ export class RunScrollbackStream {
       sessionID?: () => string | undefined
       treeSitterClient?: TreeSitterClient
       onThemeRelease?: (theme: RunTheme) => void
+      // tui.json agent_display.footer, and the agent names its shortening checks for names that would look alike.
+      agentDisplay?: AgentDisplay.Settings["footer"]
+      agents?: () => string[]
     } = {},
   ) {
+    this.agentDisplay = options.agentDisplay ?? AgentDisplay.resolve(undefined).footer
+    this.agents = options.agents ?? (() => [])
     this.diffStyle = options.diffStyle
     this.sessionID = options.sessionID
     this.treeSitterClient = options.treeSitterClient ?? getTreeSitterClient()
@@ -111,6 +118,8 @@ export class RunScrollbackStream {
   }
 
   private onThemeRelease: ((theme: RunTheme) => void) | undefined
+  private agentDisplay: AgentDisplay.Settings["footer"]
+  private agents: () => string[]
 
   private releasePendingThemes(): void {
     if (this.pendingThemes.length === 0) {
@@ -353,7 +362,11 @@ export class RunScrollbackStream {
 
     if (commit.summary) {
       this.writeSpacer(1)
-      this.renderer.writeToScrollback(turnSummaryWriter({ ...commit.summary, theme: this.theme }))
+      // Summaries carry the titlecased name, so the catalog is titlecased to compare like with like.
+      const agent = AgentDisplay.name(commit.summary.agent, this.agentDisplay.name, this.agents().map(Locale.titlecase))
+      this.renderer.writeToScrollback(
+        turnSummaryWriter({ ...commit.summary, agent, square: this.agentDisplay.square, theme: this.theme }),
+      )
       this.markRendered(commit)
       this.tail = commit
       return

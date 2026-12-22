@@ -8,6 +8,14 @@ const agent = { name: "build", label: "Build", color: "#5c9cf5ff" }
 const model = { providerID: "p", modelID: "m", label: "M", provider: "P" }
 
 describe("instant startup cache", () => {
+  test("keeps an agent's short name next to its label", async () => {
+    await using dir = await tmpdir()
+    const file = path.join(dir.path, "opencode.tui-startup.json")
+    const named = { name: "Sisyphus - ultraworker", label: "Sisyphus - Ultraworker", short: "Sisyphus", color: "#5c9cf5ff" }
+    fs.writeFileSync(file, JSON.stringify({ version: 1, directories: { "/a": { agent: named, at: 1 }, "/b": { agent, at: 1 } } }))
+    expect(InstantCache.read(file)?.directories).toEqual({ "/a": { agent: named, at: 1 }, "/b": { agent, at: 1 } })
+  })
+
   test("keeps well-typed fields and drops the rest", async () => {
     await using dir = await tmpdir()
     const file = path.join(dir.path, "opencode.tui-startup.json")

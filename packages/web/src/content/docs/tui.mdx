@@ -680,6 +680,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `vibeterm_color` - The left bar of the [Vibeterm section](#delivery-provenance) a delivered prompt starts with: `"#rrggbb"`, or an ANSI color number from 0 to 255, which your terminal's own palette draws. Defaults to `13`, bright magenta, the color of `VIBETERM` in Vibeterm's top bar. Vibeterm sets it from its brand color.
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
+- `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
@@ -857,6 +858,32 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Agent names
+
+`agent_display` chooses how the agent is named in three places. Each place has a `name`: `"full"` (default) shows the agent's whole name, `"shortened"` the part before the first ` - `, so `Sisyphus - ultraworker` shows as `Sisyphus` while `build` stays `build`, and `"none"` shows no name. When two agents would shorten to the same text, ignoring case, both keep their full names, so two agents never look alike.
+
+| Key       | Where                                                                                                                                                  | `name` default | `square`                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
+| `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
+| `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice and the auto-continue line after compaction | `"full"`       | None                                                             |
+
+```json title="tui.json"
+{
+  "agent_display": {
+    "prompt": { "name": "shortened", "square": true },
+    "footer": { "name": "none", "square": true },
+    "notices": { "name": "shortened" }
+  }
+}
+```
+
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, and an agent in the next-turn override shows as `Agent changed`.
+
+A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
+
+This only changes what is drawn. The agent picker, `@agent` mentions, the advanced options, `/export` and the agent a prompt runs on keep exact agent names, and so do plugins: `api.prompt.profile()` names the exact agent, and `api.prompt.agentDisplay` reports the resolved `agent_display` (present only on builds that support the setting).
 
 ### Date and time format
 

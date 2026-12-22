@@ -112,6 +112,14 @@ test("validates config constraints", () => {
   expect(() => decodeInfo({ model_label: "provider" })).toThrow()
   expect(decodeInfo({ footer_variant: true })).toEqual({ footer_variant: true })
   expect(() => decodeInfo({ footer_variant: "high" })).toThrow()
+  const agentDisplay = {
+    prompt: { name: "shortened", square: true },
+    footer: { name: "none", square: true },
+    notices: { name: "shortened" },
+  } as const
+  expect(decodeInfo({ agent_display: agentDisplay })).toEqual({ agent_display: agentDisplay })
+  expect(() => decodeInfo({ agent_display: { prompt: { name: "short" } } })).toThrow()
+  expect(() => decodeInfo({ agent_display: { footer: { square: "yes" } } })).toThrow()
   expect(decodeInfo({ datetime_format: { date: "YYYY-MM-DD", time: "HH:mm:ss" } })).toEqual({
     datetime_format: { date: "YYYY-MM-DD", time: "HH:mm:ss" },
   })

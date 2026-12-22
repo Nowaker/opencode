@@ -333,16 +333,23 @@ export function spacerWriter(): ScrollbackWriter {
   })
 }
 
-export function turnSummaryWriter(input: { agent: string; model: string; duration: string; theme: RunTheme }) {
+// `agent` is undefined and `square` false where tui.json agent_display.footer hides them.
+export function turnSummaryWriter(input: {
+  agent: string | undefined
+  square: boolean
+  model: string
+  duration: string
+  theme: RunTheme
+}) {
   return createScrollbackWriter(
     () => (
       <box width="100%" height={1}>
         <text wrapMode="none" truncate>
-          <span style={{ fg: input.theme.block.highlight }}>▣ </span>
-          <span style={{ fg: input.theme.block.text }}>{input.agent}</span>
+          {input.square ? <span style={{ fg: input.theme.block.highlight }}>▣ </span> : null}
+          {input.agent ? <span style={{ fg: input.theme.block.text }}>{input.agent}</span> : null}
           <span style={{ fg: input.theme.block.muted }}>
-            {" "}
-            · {input.model} · {input.duration}
+            {input.agent ? " · " : ""}
+            {input.model} · {input.duration}
           </span>
         </text>
       </box>

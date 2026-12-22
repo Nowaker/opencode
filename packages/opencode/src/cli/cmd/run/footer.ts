@@ -24,6 +24,7 @@
 // Ctrl-c clears a live prompt draft first; otherwise interrupt and exit use a
 // two-press pattern where the first press shows a hint and the second press
 // within 5 seconds actually fires the action.
+import { AgentDisplay } from "@opencode-ai/tui/util/agent-display"
 import { CliRenderEvents, type CliRenderer, type KeyEvent, type Renderable, type TreeSitterClient } from "@opentui/core"
 import type { Keymap } from "@opentui/keymap"
 import { render } from "@opentui/solid"
@@ -223,6 +224,8 @@ export class RunFooter implements FooterApi {
       wrote,
       sessionID: this.options.sessionID,
       treeSitterClient: this.options.treeSitterClient,
+      agentDisplay: AgentDisplay.resolve(this.options.tuiConfig.agent_display).footer,
+      agents: () => this.agents().map((agent) => agent.name),
       onThemeRelease: (theme) => {
         void this.renderer
           .idle()

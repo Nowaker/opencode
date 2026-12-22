@@ -29,7 +29,8 @@ export type Theme = Record<(typeof THEME_KEYS)[number], string>
 // Labels are stored as the prompt displayed them, so the instant prompt never
 // formats anything itself.
 export type Selected = {
-  agent?: { name: string; label: string; color: string }
+  // `short` is the name agent_display's 'shortened' shows; caches written before it have none.
+  agent?: { name: string; label: string; short?: string; color: string }
   model?: { providerID: string; modelID: string; label: string; provider: string }
   variant?: string
   auto?: boolean
@@ -173,9 +174,15 @@ function theme(value: unknown) {
   ) as Partial<Theme>
 }
 
+function agent(value: unknown): Selected["agent"] {
+  const picked = pick<{ name: string; label: string; color: string }>(value, { name: text, label: text, color })
+  const short = text(record(value)?.short)
+  return picked && short ? { ...picked, short } : picked
+}
+
 function selected(input: Record<string, unknown>): Selected {
   return {
-    agent: pick<NonNullable<Selected["agent"]>>(input.agent, { name: text, label: text, color }),
+    agent: agent(input.agent),
     model: pick<NonNullable<Selected["model"]>>(input.model, {
       providerID: text,
       modelID: text,

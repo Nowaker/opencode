@@ -6,6 +6,7 @@ import { abbreviateHome } from "../runtime"
 import { InstantEditor } from "./editor"
 import { fitStartupProgress } from "./progress-label"
 import { optionsSummary, showsOptionsSummary } from "../component/prompt/prompt-options"
+import { AgentDisplay } from "../util/agent-display"
 import type { InstantCache } from "./cache"
 import type { InstantConfig } from "./config"
 
@@ -295,11 +296,23 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
   }
 
   if (selected?.agent) {
-    let x = c.put(prompt.textX, metaY, selected.agent.label, { fg: border, bg: element })
-    c.target(prompt.textX, metaY, x, "agent.list")
-    if (selected.auto) x = c.put(x + 1, metaY, "auto", { fg: muted, bg: element })
+    // As the TUI's row draws it under tui.json agent_display.prompt: square, name, both or nothing.
+    const agentDisplay = input.config.agentPrompt ?? AgentDisplay.resolve(undefined).prompt
+    const agentText = [
+      agentDisplay.square ? AgentDisplay.SQUARE : undefined,
+      agentDisplay.name === "none"
+        ? undefined
+        : agentDisplay.name === "shortened"
+          ? (selected.agent.short ?? selected.agent.label)
+          : selected.agent.label,
+    ]
+      .filter(Boolean)
+      .join(" ")
+    let x = agentText ? c.put(prompt.textX, metaY, agentText, { fg: border, bg: element }) : prompt.textX - P.metaGap
+    if (agentText) c.target(prompt.textX, metaY, x, "agent.list")
+    if (selected.auto) x = c.put(x + P.metaGap, metaY, "auto", { fg: muted, bg: element })
     if (selected.model) {
-      x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
+      if (agentText || selected.auto) x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
       const modelX = x + P.metaGap
       x = c.put(modelX, metaY, selected.model.label, { fg: text, bg: element })
       x = c.put(x + P.metaGap, metaY, selected.model.provider, { fg: muted, bg: element })

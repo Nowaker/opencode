@@ -13,6 +13,9 @@ import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
+import { useTuiConfig } from "../config"
+import { AgentDisplay } from "../util/agent-display"
+import { Locale } from "../util/locale"
 
 export type LocalTheme = {
   secondary: RGBA
@@ -64,6 +67,7 @@ export const {
     const args = useArgs()
     const event = useEvent()
     const permission = usePermission()
+    const tuiConfig = useTuiConfig()
 
     function isModelValid(model: { providerID: string; modelID: string }) {
       const provider = sync.data.provider.find((item) => item.id === model.providerID)
@@ -84,6 +88,8 @@ export const {
       const [agentStore, setAgentStore] = createStore({
         current: undefined as string | undefined,
       })
+      const display = AgentDisplay.resolve(tuiConfig.agent_display)
+      const catalog = createMemo(() => visibleAgents().map((agent) => agent.name))
       const colors = createMemo(() => [
         theme.secondary,
         theme.accent,
@@ -119,6 +125,19 @@ export const {
             const value = agents()[next]
             setAgentStore("current", value.name)
           })
+        },
+        // How tui.json agent_display draws agents on a surface.
+        display<Surface extends AgentDisplay.Surface>(surface: Surface) {
+          return display[surface]
+        },
+        // Every agent name the TUI knows: what agent_display's shortening checks for names that would look alike.
+        names() {
+          return catalog()
+        },
+        // The text an agent shows as on a surface, undefined when that surface names no agent.
+        label(name: string, surface: AgentDisplay.Surface) {
+          const shown = AgentDisplay.name(name, display[surface].name, catalog())
+          return shown === undefined ? undefined : Locale.titlecase(shown)
         },
         color(name: string) {
           const index = visibleAgents().findIndex((x) => x.name === name)

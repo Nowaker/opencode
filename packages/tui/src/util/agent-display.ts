@@ -1,0 +1,47 @@
+// No imports: the instant startup screen loads this before the TUI.
+// How tui.json `agent_display` draws an agent where it is named. Presentation only: agent IDs in
+// selection, routing, profiles, pickers and mentions stay the exact names.
+
+export type Name = "full" | "shortened" | "none"
+export type Surface = "prompt" | "footer" | "notices"
+export type Settings = {
+  prompt: { name: Name; square: boolean }
+  footer: { name: Name; square: boolean }
+  notices: { name: Name }
+}
+
+// The square drawn in the agent's colour before its name. The assistant footer keeps its own `▣`.
+export const SQUARE = "■"
+
+// Unset fields keep the look opencode has without the setting: full names everywhere, the footer's
+// `▣` and no square in the prompt.
+export function resolve(value: Partial<{ [Key in keyof Settings]: Partial<Settings[Key]> }> | undefined): Settings {
+  return {
+    prompt: { name: value?.prompt?.name ?? "full", square: value?.prompt?.square ?? false },
+    footer: { name: value?.footer?.name ?? "full", square: value?.footer?.square ?? true },
+    notices: { name: value?.notices?.name ?? "full" },
+  }
+}
+
+// `Sisyphus - ultraworker` -> `Sisyphus`; a name without " - " is unchanged. The short form is used only
+// when no other name in `catalog` shortens to the same text, ignoring case, so two agents never look alike.
+export function shortenAgentName(name: string, catalog: readonly string[]) {
+  const short = shortForm(name)
+  if (short === name) return name
+  const key = short.toLowerCase()
+  return catalog.some((other) => other !== name && shortForm(other).toLowerCase() === key) ? name : short
+}
+
+// The name an agent shows as, before the caller titlecases it; undefined for `none`.
+export function name(agent: string, mode: Name, catalog: readonly string[]) {
+  if (mode === "none") return
+  return mode === "shortened" ? shortenAgentName(agent, catalog) : agent
+}
+
+function shortForm(name: string) {
+  const index = name.indexOf(" - ")
+  if (index < 0) return name
+  return name.slice(0, index).trim() || name
+}
+
+export * as AgentDisplay from "./agent-display"

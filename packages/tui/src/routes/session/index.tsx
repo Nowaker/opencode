@@ -2586,12 +2586,12 @@ function UserMessage(props: {
       ...segment.sources,
       ...(kind() === "compaction"
         ? [
-            Locale.titlecase(props.message.agent),
+            local.agent.label(props.message.agent, "notices"),
             Model.label(ctx.providers(), props.message.model.providerID, props.message.model.modelID, ctx.tui.model_label),
             ...(props.message.model.variant ? [props.message.model.variant] : []),
           ]
         : []),
-    ].join(" · ")
+    ].filter(Boolean).join(" · ")
   const leave = (key: string) => setHover((current) => (current === key ? undefined : current))
 
   return (
@@ -2796,9 +2796,10 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   )
   const details = createMemo(() => {
     const aborted = props.message.error?.name === "MessageAbortedError"
+    const agent = shows("agent") ? local.agent.label(props.message.mode, "footer") : undefined
     const end = props.message.time.completed
     return [
-      shows("agent") && { text: Locale.titlecase(props.message.mode), fg: theme.text },
+      agent && { text: agent, fg: theme.text },
       shows("model") && { text: model(), fg: theme.textMuted },
       shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
       shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
@@ -2936,16 +2937,18 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
             <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
               <box flexDirection="row" gap={2} marginTop={1}>
                 <text ref={markOwnIds} flexGrow={1} flexShrink={1} {...onClick(openModel)}>
-                  <span
-                    style={{
-                      fg:
-                        props.message.error?.name === "MessageAbortedError"
-                          ? theme.textMuted
-                          : local.agent.color(props.message.agent),
-                    }}
-                  >
-                    ▣{" "}
-                  </span>{" "}
+                  <Show when={local.agent.display("footer").square}>
+                    <span
+                      style={{
+                        fg:
+                          props.message.error?.name === "MessageAbortedError"
+                            ? theme.textMuted
+                            : local.agent.color(props.message.agent),
+                      }}
+                    >
+                      ▣{" "}
+                    </span>{" "}
+                  </Show>
                   <For each={details()}>
                     {(detail, index) => (
                       <>
@@ -4634,10 +4637,13 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
 function Task(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
+  const local = useLocal()
+  // tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
+  const kind = () => local.agent.label(stringValue(props.input.subagent_type) ?? "general", "notices") ?? "Subagent"
   const descriptionRef = findAffixedRef({
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
-  }, () => stringValue(props.input.description) ?? "", () => `${Locale.titlecase(stringValue(props.input.subagent_type) ?? "General")} Task${props.metadata.background === true ? " (background)" : ""} — `)
+  }, () => stringValue(props.input.description) ?? "", () => `${kind()} Task${props.metadata.background === true ? " (background)" : ""} — `)
   const { theme } = useTheme()
   const { navigate, data: route } = useRoute()
   const boundHistory = useTuiConfig().transcript.bound_offscreen_history
@@ -4684,7 +4690,7 @@ function Task(props: ToolProps) {
     if (!description) return ""
     let content = [
       formatSubagentTitle(
-        Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
+        kind(),
         description,
         props.metadata.background === true,
       ),

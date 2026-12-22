@@ -65,6 +65,7 @@ import type {
   UserMessage,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
+import { AgentDisplay } from "../../util/agent-display"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
 import { formatStage } from "../../prompt/stage"
@@ -2811,6 +2812,8 @@ export function Prompt(props: PromptProps) {
       agent: {
         name: agent.name,
         label: Locale.titlecase(agent.name),
+        // The startup screen picks between these by tui.json agent_display.prompt.
+        short: Locale.titlecase(AgentDisplay.shortenAgentName(agent.name, local.agent.names())),
         color: InstantRecord.hex(local.agent.color(agent.name)),
       },
       model: {
@@ -2855,6 +2858,13 @@ export function Prompt(props: PromptProps) {
   })
 
   const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
+  // The agent in the row under the prompt as tui.json agent_display.prompt draws it: its square, its name, both or
+  // nothing. Whatever is drawn opens the agent list on a click.
+  const agentMeta = (name: string) => {
+    if (store.mode === "shell") return "Shell"
+    const square = local.agent.display("prompt").square ? AgentDisplay.SQUARE : undefined
+    return [square, local.agent.label(name, "prompt")].filter(Boolean).join(" ")
+  }
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
     () => !!local.agent.current() && store.mode === "normal" && showVariant(),
@@ -3063,18 +3073,24 @@ export function Prompt(props: PromptProps) {
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
-                    <text
-                      fg={fadeColor(highlight(), agentMetaAlpha())}
-                      {...onClick(() => keymap.dispatchCommand("agent.list"))}
-                    >
-                      {store.mode === "shell" ? "Shell" : Locale.titlecase(agent().name)}
-                    </text>
+                    <Show when={agentMeta(agent().name)}>
+                      {(text) => (
+                        <text
+                          fg={fadeColor(highlight(), agentMetaAlpha())}
+                          {...onClick(() => keymap.dispatchCommand("agent.list"))}
+                        >
+                          {text()}
+                        </text>
+                      )}
+                    </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
                       <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1}>
-                        <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                        <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
+                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                        </Show>
                         <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
                             flexShrink={0}

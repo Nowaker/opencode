@@ -135,6 +135,35 @@ describe("instant session", () => {
     expect(session.input(bytes("\x03"))).toBe("quit")
   })
 
+  test("agent_display.prompt draws the agent's square, full, short or no name, and keeps a click target", () => {
+    const paint = (agentPrompt: InstantSession.Init["config"]["agentPrompt"]) => {
+      const frame = InstantSession.create({
+        screen: true,
+        config: { instantPrompt: true, earlyInput: true, keybinds: {}, mouse: true, agentPrompt },
+        entry: {
+          agent: { name: "Sisyphus - ultraworker", label: "Sisyphus - Ultraworker", short: "Sisyphus", color: "#5c9cf5" },
+          model: { providerID: "p", modelID: "m", label: "M", provider: "P" },
+          at: 0,
+        },
+        cwd: "/work",
+        home: "/home/user",
+        version: "1.0.0",
+        placeholder: 0,
+      }).compute(120, 40)
+      const model = frame.targets.find((target) => target.command === "model.list")!
+      const agent = frame.targets.find((target) => target.command === "agent.list")
+      const row = frame.grid[model.y].map((cell) => cell.ch).join("")
+      return { meta: row.slice(frame.text.x, model.x + model.width).trim(), agent }
+    }
+    expect(paint(undefined).meta).toBe("Sisyphus - Ultraworker · M P")
+    expect(paint({ name: "full", square: false }).meta).toBe("Sisyphus - Ultraworker · M P")
+    expect(paint({ name: "shortened", square: true }).meta).toBe("■ Sisyphus · M P")
+    expect(paint({ name: "shortened", square: true }).agent?.width).toBe("■ Sisyphus".length)
+    expect(paint({ name: "none", square: true }).meta).toBe("■ · M P")
+    expect(paint({ name: "none", square: false }).meta).toBe("M P")
+    expect(paint({ name: "none", square: false }).agent).toBeUndefined()
+  })
+
   test("a click on the agent, model, hints or session title queues the command the TUI runs for it", () => {
     const click = (x: number, y: number) => `\x1b[<0;${x + 1};${y + 1}M\x1b[<0;${x + 1};${y + 1}m`
     const home = create()

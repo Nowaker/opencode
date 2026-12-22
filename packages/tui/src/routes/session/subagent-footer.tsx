@@ -1,6 +1,7 @@
 import { createMemo, createSignal, Show } from "solid-js"
 import { useRouteData } from "../../context/route"
 import { useSync } from "../../context/sync"
+import { useLocal } from "../../context/local"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
 import type { AssistantMessage } from "@opencode-ai/sdk/v2"
@@ -12,14 +13,16 @@ import { isClick } from "../../ui/click"
 export function SubagentFooter() {
   const route = useRouteData("session")
   const sync = useSync()
+  const local = useLocal()
   const messages = createMemo(() => sync.data.message[route.sessionID] ?? [])
   const session = createMemo(() => sync.session.get(route.sessionID))
 
   const subagentInfo = createMemo(() => {
     const s = session()
     if (!s) return { label: "Subagent", index: 0, total: 0 }
-    const agentMatch = s.title.match(/@(\w+) subagent/)
-    const label = agentMatch ? Locale.titlecase(agentMatch[1]) : "Subagent"
+    // The task tool titles a child `<description> (@<agent> subagent)`, and agent names may hold spaces.
+    const agentMatch = s.title.match(/\(@(.+) subagent\)$/)
+    const label = (agentMatch && local.agent.label(agentMatch[1], "notices")) || "Subagent"
 
     if (!s.parentID) return { label, index: 0, total: 0 }
 

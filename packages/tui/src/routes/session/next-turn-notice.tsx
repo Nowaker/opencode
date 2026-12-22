@@ -3,7 +3,6 @@ import { useLocal } from "../../context/local"
 import { useTheme } from "../../context/theme"
 import { profileParts, type NextTurnProfile } from "../../component/prompt/next-turn"
 import { SplitBorder } from "../../ui/border"
-import { Locale } from "../../util/locale"
 
 // The next-turn override in the transcript, for the person only: never part of what the model reads. `pending` is
 // drawn below the last entry from the owner's state while the override waits, and goes when the owner drops it;
@@ -11,7 +10,9 @@ import { Locale } from "../../util/locale"
 export function NextTurnNotice(props: { kind: "pending" | "applied"; profile: NextTurnProfile; id?: string; visible?: boolean }) {
   const local = useLocal()
   const { theme } = useTheme()
-  const parts = () => profileParts(props.profile, Locale.titlecase)
+  // tui.json agent_display.notices names the agent; with 'none' an agent override shows as 'Agent changed'.
+  const parts = () =>
+    profileParts(props.profile, (agent) => local.agent.label(agent, "notices") ?? "Agent changed")
   const color = () => (props.profile.agent ? local.agent.color(props.profile.agent) : theme.textMuted)
 
   return (
