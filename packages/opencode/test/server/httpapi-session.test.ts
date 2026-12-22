@@ -1185,6 +1185,54 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
+    "refuses a compaction cut and an exact revert while busy, storing nothing",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const state = yield* SessionRunState.Service
+        const session = yield* createSession({ title: "busy cut" })
+        const first = yield* createTextMessage(session.id, "first")
+        const second = yield* createTextMessage(session.id, "second")
+        const ready = Latch.makeUnsafe()
+        const running = yield* state
+          .ensureRunning(
+            session.id,
+            Effect.succeed({ info: second.info, parts: [second.part] }),
+            ready.open.pipe(Effect.andThen(Effect.never)),
+          )
+          .pipe(Effect.forkChild)
+        yield* ready.await
+        const post = (route: string, body: unknown) =>
+          request(pathFor(route, { sessionID: session.id }), {
+            method: "POST",
+            headers: { "x-opencode-directory": test.directory, "content-type": "application/json" },
+            body: JSON.stringify(body),
+          })
+
+        for (const refused of [
+          yield* post(SessionPaths.summarize, {
+            providerID: "test",
+            modelID: "test",
+            cut: { messageID: second.info.id, side: "before" },
+          }),
+          yield* post(SessionPaths.revert, { messageID: second.info.id, files: false, exact: true }),
+        ]) {
+          expect(refused.status).toBe(409)
+          expect(yield* responseJson(refused)).toMatchObject({ _tag: "SessionBusyError", sessionID: session.id })
+        }
+        expect((yield* svc.get(session.id)).revert).toBeUndefined()
+        expect((yield* svc.messages({ sessionID: session.id })).map((message) => message.info.id)).toEqual([
+          first.info.id,
+          second.info.id,
+        ])
+        yield* Fiber.interrupt(running)
+        yield* state.cancel(session.id)
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
     "unqueue answers 404 for an unknown message and 409 when no turn is running",
     () =>
       Effect.gen(function* () {
