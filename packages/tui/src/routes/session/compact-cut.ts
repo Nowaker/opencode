@@ -5,7 +5,7 @@ import type { Message, OpencodeClient, Part } from "@opencode-ai/sdk/v2"
  * it, and would summarize the whole conversation or revert the whole turn instead.
  */
 export async function requireMessageCut(client: OpencodeClient) {
-  const health = await client.global.health()
+  const health = await client.global.health({ signal: AbortSignal.timeout(10_000) })
   if (!health.data) throw new Error("Could not ask the server whether it can stop at a chosen message")
   if (health.data.messageCut !== 1) throw new Error("This server cannot stop at a chosen message. Nothing was changed")
 }
