@@ -405,7 +405,7 @@ function leftUnfinished(msgs: SessionV1.WithParts[]) {
 
 function promptWaits(msgs: SessionV1.WithParts[]) {
   const { assistant, user } = latestWork(msgs)
-  return user !== undefined && (!assistant || user.time.created > assistant.time.created)
+  return user !== undefined && MessageV2.isAfter(user, assistant)
 }
 
 function latestWork(msgs: SessionV1.WithParts[]) {
@@ -2076,8 +2076,10 @@ const layer = Layer.effect(
                 eligible: new Set(ids.flatMap((row) => (run.withdrawn.has(row.id) ? [] : [row.id]))),
               }
             } else {
-              const history = (yield* currentHistory(input.sessionID, current, resume.observed)).filter(
-                (msg) => !run?.withdrawn.has(msg.info.id),
+              const history = MessageV2.withoutSettledCompactions(
+                (yield* currentHistory(input.sessionID, current, resume.observed)).filter(
+                  (msg) => !run?.withdrawn.has(msg.info.id),
+                ),
               )
               if (
                 exact ||
@@ -2293,7 +2295,11 @@ const layer = Layer.effect(
       })
       const retry = observed?.error?.retryMessageID
       const turn = selection && observed && (needsResume(observed, deferred) || observed.state === "pending")
-        ? turnAt(projectTurnHistory(history.filter((msg) => !withdrawals.get(sessionID)?.has(msg.info.id)), holding, retry))
+        ? turnAt(projectTurnHistory(
+            MessageV2.withoutSettledCompactions(history.filter((msg) => !withdrawals.get(sessionID)?.has(msg.info.id))),
+            holding,
+            retry,
+          ))
         : undefined
       const target = turn && !turn.finished ? turn.latest.user : undefined
       const user = target && (yield* MessageV2.get({ sessionID, messageID: target.id }).pipe(
@@ -2883,9 +2889,8 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
-        // The compactions that failed in this run, by request, and how full the conversation must be for another one on
-        // the model that failed. Another model has its own limit.
-        const failedCompactions = new Set<MessageID>()
+        // After a compaction failed in this run, how full the conversation must be for another one on the same model.
+        // Another model has its own limit.
         let compactAgain: { readonly at: number; readonly model: Route } | undefined
         const mayCompact = (tokens: SessionV1.Assistant["tokens"], route: Route) =>
           !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
@@ -2908,11 +2913,8 @@ const layer = Layer.effect(
           const holding = (yield* config.get()).queued_prompts === "turn_end"
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          const history = storedHistory.filter(
-            (msg) =>
-              !run?.withdrawn.has(msg.info.id) &&
-              !failedCompactions.has(msg.info.role === "assistant" && msg.info.summary ? msg.info.parentID : msg.info.id),
-          )
+          const unwithdrawn = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
+          const history = MessageV2.withoutSettledCompactions(unwithdrawn)
           const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
@@ -3154,6 +3156,7 @@ const layer = Layer.effect(
             const result = yield* compaction.process({
               messages: holding || visible ? history : msgs,
               profileDeferred: visible && new Set(history.flatMap((msg) => visible.has(msg.info.id) ? [] : [msg.info.id])),
+              settled: unwithdrawn.filter((msg) => !history.includes(msg)),
               part: task,
               sessionID,
               deferQueued: inflight,
@@ -3173,7 +3176,13 @@ const layer = Layer.effect(
               // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest, a manual one is over
               // unless a prompt waits behind it, and an automatic one unless its turn was unfinished.
               if (!inflight && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
-              failedCompactions.add(task.messageID)
+              // Stored, so a run that an unpause or a restart starts goes on without it too.
+              const attempt = yield* sessions
+                .findMessage(sessionID, ({ info }) =>
+                  info.role === "assistant" && info.summary === true && info.parentID === task.messageID)
+                .pipe(Effect.orDie)
+              if (Option.isNone(attempt) || attempt.value.info.role !== "assistant" || !attempt.value.info.error) break
+              if (!attempt.value.info.finish) yield* sessions.updateMessage({ ...attempt.value.info, finish: "error" })
               if (!task.overflow) {
                 if (lastFinished && !lastFinished.summary)
                   compactAgain = {

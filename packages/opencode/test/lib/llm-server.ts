@@ -47,6 +47,7 @@ type HttpError = {
   type: "http-error"
   status: number
   body: unknown
+  wait?: PromiseLike<unknown>
 }
 
 export type Item = Sse | HttpError
@@ -443,12 +444,13 @@ const reset = Effect.fn("TestLLMServer.reset")(function* (item: Sse) {
   return yield* Effect.never
 })
 
-function fail(item: HttpError) {
+const fail = Effect.fnUntraced(function* (item: HttpError) {
+  if (item.wait) yield* Effect.promise(async () => item.wait)
   return HttpServerResponse.text(JSON.stringify(item.body), {
     status: item.status,
     contentType: "application/json",
   })
-}
+})
 
 export class Reply {
   #head: unknown[] = [role()]
@@ -569,11 +571,12 @@ export function reply() {
   return new Reply()
 }
 
-export function httpError(status: number, body: unknown): Item {
+export function httpError(status: number, body: unknown, wait?: PromiseLike<unknown>): Item {
   return {
     type: "http-error",
     status,
     body,
+    wait,
   }
 }
 
@@ -697,7 +700,7 @@ export class TestLLMServer extends Context.Service<TestLLMServer, TestLLMServer.
         }
         hits = [...hits, current]
         yield* notify()
-        if (next.type !== "sse") return fail(next)
+        if (next.type !== "sse") return yield* fail(next)
         if (mode === "responses") return send(responses(next, modelFrom(body)))
         if (next.reset) {
           yield* reset(next)
