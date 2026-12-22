@@ -2,6 +2,7 @@ import {
   batch,
   children,
   createContext,
+  createComputed,
   createEffect,
   createMemo,
   createSignal,
@@ -628,11 +629,18 @@ export function Session(props: {
   const toast = useToast()
   // Disclosure may remount a Task renderer, but it must not retry child history in the same view.
   const requestedTaskHistory = new Set<string>()
+  const boundHistory = tuiConfig.transcript.bound_offscreen_history
+  const routeTaskHistory = createMemo(on(() => route.sessionID, () => new Set<string>()))
   const hydrateTaskHistory = (sessionID: string) => {
-    if (sync.data.message[sessionID] !== undefined || requestedTaskHistory.has(sessionID)) return
-    requestedTaskHistory.add(sessionID)
+    const requested = boundHistory ? routeTaskHistory() : requestedTaskHistory
+    if (boundHistory ? sync.session.resident(sessionID) : sync.data.message[sessionID] !== undefined) return
+    if (requested.has(sessionID)) return
+    requested.add(sessionID)
     void sync.session
       .sync(sessionID)
+      .then(() => {
+        if (boundHistory) requested.delete(sessionID)
+      })
       .catch((error: unknown) =>
         toast.show({ message: `Subagent ${sessionID} not loaded: ${errorMessage(error)}`, variant: "error" }),
       )
@@ -640,11 +648,16 @@ export function Session(props: {
   const sdk = useSDK()
   const editor = useEditorContext()
 
+  createComputed(on(() => route.sessionID, (id) => onCleanup(sync.session.hold(id))))
   createEffect(() => {
     const sessionID = route.sessionID
+    let disposed = false
+    onCleanup(() => { disposed = true })
+    const stale = () => boundHistory && (disposed || route.sessionID !== sessionID)
     void (async () => {
       const previousWorkspace = untrack(() => project.workspace.current())
       const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
+      if (stale()) return
       if (!result.data) {
         if (route.sessionID === sessionID) props.onStartupFailure?.(sessionID)
         toast.show({
@@ -666,12 +679,13 @@ export function Session(props: {
         try {
           await sync.bootstrap({ fatal: false })
         } catch {}
+        if (stale()) return
       }
       editor.reconnect(result.data.directory)
       await sync.session.sync(sessionID)
-      if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
+      if (!stale() && route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
     })().catch((error) => {
-      if (route.sessionID !== sessionID) return
+      if (stale() || route.sessionID !== sessionID) return
       props.onStartupFailure?.(sessionID)
       toast.show({
         message: errorMessage(error),
@@ -939,6 +953,7 @@ export function Session(props: {
         name: "timeline",
       },
       run: () => {
+        const sessionID = route.sessionID
         dialog.replace(() => (
           <DialogTimeline
             onMove={(messageID) => {
@@ -947,7 +962,7 @@ export function Session(props: {
               })
               if (child) scroll.scrollBy(child.y - scroll.y - 1)
             }}
-            sessionID={route.sessionID}
+            sessionID={boundHistory ? sessionID : route.sessionID}
             setPrompt={(promptInfo) => prompt?.set(promptInfo)}
           />
         ))
@@ -961,6 +976,7 @@ export function Session(props: {
         name: "fork",
       },
       run: () => {
+        const sessionID = route.sessionID
         dialog.replace(() => (
           <DialogForkFromTimeline
             onMove={(messageID) => {
@@ -970,7 +986,7 @@ export function Session(props: {
               })
               if (child) scroll.scrollBy(child.y - scroll.y - 1)
             }}
-            sessionID={route.sessionID}
+            sessionID={boundHistory ? sessionID : route.sessionID}
           />
         ))
       },
@@ -1558,9 +1574,11 @@ export function Session(props: {
         name: "export",
       },
       run: async () => {
+        let release: (() => void) | undefined
         try {
           const sessionData = session()
           if (!sessionData) return
+          release = sync.session.hold(sessionData.id)
           const sessionMessages = messages()
 
           const defaultFilename = `session-${sessionData.id.slice(0, 8)}.md`
@@ -1586,6 +1604,8 @@ export function Session(props: {
               providers: sync.data.provider,
             },
           )
+          release()
+          release = undefined
 
           if (options.openWithoutSaving) {
             // Just open in editor without saving
@@ -1621,6 +1641,8 @@ export function Session(props: {
           }
         } catch {
           toast.show({ message: "Failed to export session", variant: "error" })
+        } finally {
+          release?.()
         }
         dialog.clear()
       },
@@ -1974,7 +1996,7 @@ export function Session(props: {
       <DialogMessage
         messageID={messageID}
         partID={partID}
-        sessionID={route.sessionID}
+        sessionID={boundHistory ? message.sessionID : route.sessionID}
         queued={
           // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
           (deliveries().get(messageID)?.state === "queued" ||
@@ -4617,11 +4639,15 @@ function Task(props: ToolProps) {
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
   }, () => stringValue(props.input.description) ?? "", () => `${Locale.titlecase(stringValue(props.input.subagent_type) ?? "General")} Task${props.metadata.background === true ? " (background)" : ""} — `)
   const { theme } = useTheme()
-  const { navigate } = useRoute()
+  const { navigate, data: route } = useRoute()
+  const boundHistory = useTuiConfig().transcript.bound_offscreen_history
   const sync = useSync()
   const dialog = useDialog()
   const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
-  createEffect(on(sessionID, (id) => {
+  createComputed(on(sessionID, (id) => {
+    if (id) onCleanup(sync.session.hold(id))
+  }))
+  createEffect(on([sessionID, () => boundHistory && route.type === "session" ? route.sessionID : undefined], ([id]) => {
     if (id) ctx.hydrateTaskHistory(id)
   }))
   const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])

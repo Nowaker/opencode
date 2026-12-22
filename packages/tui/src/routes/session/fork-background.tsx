@@ -33,6 +33,15 @@ export function useBackgroundFork() {
   const paths = useTuiPaths()
 
   return async (sessionID: string, point: ForkPoint) => {
+    const release = sync.session.hold(sessionID)
+    try {
+      await fork(sessionID, point)
+    } finally {
+      release()
+    }
+  }
+
+  async function fork(sessionID: string, point: ForkPoint) {
     const messages = sync.data.message[sessionID] ?? []
     const prompts = messages.filter(
       (message): message is UserMessage =>

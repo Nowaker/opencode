@@ -1,4 +1,4 @@
-import { createMemo, onMount } from "solid-js"
+import { createComputed, createMemo, on, onCleanup, onMount } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
 import { Locale } from "../../util/locale"
@@ -10,6 +10,7 @@ import { holdsPrompt, messagePrompt } from "./revert"
 
 export function DialogForkFromTimeline(props: { sessionID: string; onMove: (messageID?: string) => void }) {
   const sync = useSync()
+  createComputed(on(() => props.sessionID, (id) => onCleanup(sync.session.hold(id))))
   const dialog = useDialog()
   const tuiConfig = useTuiConfig()
   const sdk = useSDK()
@@ -43,14 +44,16 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
         value: message.id,
         footer: Locale.time(message.time.created, tuiConfig.datetime_format),
         onSelect: async (dialog) => {
-          const forked = await sdk.client.session.fork({
-            sessionID: props.sessionID,
+          const sessionID = props.sessionID
+          const release = sync.session.hold(sessionID)
+          const { forked, prompt } = await sdk.client.session.fork({
+            sessionID,
             messageID: message.id,
-          })
+          }).then((forked) => ({ forked, prompt: messagePrompt(sync.data.part[message.id] ?? []) })).finally(release)
           route.navigate({
             sessionID: forked.data!.id,
             type: "session",
-            prompt: messagePrompt(sync.data.part[message.id] ?? []),
+            prompt,
           })
           dialog.clear()
         },
