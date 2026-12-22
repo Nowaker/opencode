@@ -860,7 +860,7 @@ export const AgentDisplay = Schema.Struct({
   notices: Schema.optional(
     Schema.Struct({
       name: AgentDisplayName(
-        "a notice or tool card ('Explore Task — ...', the subagent footer, the next-turn override, auto-continue)",
+        "a notice or tool card ('Explore Task — ...', the subagent footer, the next-turn override, the after-compaction label)",
         "'full'",
       ),
     }),

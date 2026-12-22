@@ -72,3 +72,23 @@ test("the continuation after an automatic compaction shows its profile and text 
     expect(frame).toContain("plugin note")
   })
 })
+
+test.each([
+  ["shortened", "automatic · after compaction · Hephaestus · Model"],
+  ["none", "automatic · after compaction · Model"],
+] as const)("agent_display.notices %s decides the agent in the continuation's label", async (name, label) => {
+  await withApp({ width: 160, config: { agent_display: { notices: { name } } } }, async (rig) => {
+    await rig.ready("second answer")
+    user(rig, "msg_0103", "Hephaestus - Deep Agent", { providerID: "test", modelID: "model" })
+    part(rig, {
+      id: "prt_0103",
+      sessionID,
+      messageID: "msg_0103",
+      type: "text",
+      text: "Continue if you have next steps",
+      synthetic: true,
+      metadata: { compaction_continue: true },
+    })
+    await rig.until("the continuation's label", () => rig.frame().includes(label))
+  })
+})
