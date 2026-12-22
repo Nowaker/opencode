@@ -1789,11 +1789,15 @@ const layer = Layer.effect(
           Effect.onExit((exit) => Effect.gen(function* () {
             if (runs.get(sessionID) === run) runs.delete(sessionID)
             // A run cut short (an abort, a lost owner claim) may leave the handoff it claimed open with nobody to settle it.
+            // A sealed owner admits no fork; its replacement's startup scan recovers the child instead.
+            const unrecovered = (cause: Cause.Cause<unknown>) =>
+              Effect.logWarning("parked child not recovered after its run ended", { "session.id": sessionID, cause: Cause.pretty(cause) })
             if (Exit.isFailure(exit))
               yield* reconcileChild(sessionID).pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("parked child not recovered after its run ended", { "session.id": sessionID, cause: Cause.pretty(cause) })),
+                Effect.catchCause(unrecovered),
                 (work) => OwnerQuiescence.fork(work, scope, false, true),
+                Effect.asVoid,
+                Effect.catchCause(unrecovered),
               )
           })),
         )
@@ -4577,9 +4581,13 @@ const layer = Layer.effect(
     })
 
     // A crashed engine left its children's open receipts with no pause, waiter or parent call to settle them.
+    const scanFailed = (cause: Cause.Cause<unknown>) =>
+      Effect.logWarning("parked child recovery scan failed", { cause: Cause.pretty(cause) })
     yield* recoverParkedChildren().pipe(
-      Effect.catchCause((cause) => Effect.logWarning("parked child recovery scan failed", { cause: Cause.pretty(cause) })),
+      Effect.catchCause(scanFailed),
       (work) => OwnerQuiescence.fork(work, scope, false, true),
+      Effect.asVoid,
+      Effect.catchCause(scanFailed),
     )
 
     return Service.of({

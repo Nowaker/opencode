@@ -10,8 +10,9 @@ import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { eq, sql } from "drizzle-orm"
-import { Context, Deferred, Effect, Fiber, Latch, Schema } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect"
 import { Config } from "@/config/config"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
@@ -166,6 +167,28 @@ for (const state of ["pending", "claimed"] as const) {
     })),
   )
 }
+
+it.instance("cancelling a parked child while its owner is sealed ends the run without a defect", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    yield* request(child.id, originalID, { model: target, operationID: "sealed-cancel" })
+    const lease = OwnerQuiescence.acquire()
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (OwnerQuiescence.status().sealed) OwnerQuiescence.release(lease)
+    }))
+    yield* prompts.cancel(child.id)
+    const exit = yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled child never ended", "10 seconds")
+    expect(Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "").not.toContain("OwnerSealed")
+    OwnerQuiescence.release(lease)
+  })),
+)
 
 it.instance("recovery leaves a receipt whose owner still runs on this machine alone", () =>
   withFixture((fixture) => Effect.gen(function* () {
