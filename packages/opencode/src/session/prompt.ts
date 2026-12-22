@@ -714,9 +714,9 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 }) {}
 
 class SupersededPauseNotice extends AdmissionRejected {}
-// The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
+// The history moved between its read and the write lock (`withObservedHistory`).
 class HistoryMoved extends SessionPause.ChangedError {}
-const HISTORY_OBSERVATIONS = 3
+const HISTORY_OBSERVATIONS = 5
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
 const RELEASE_STALL_MS = 60_000
@@ -2349,18 +2349,29 @@ const layer = Layer.effect(
 
     /*
      * A long session's history takes seconds to read: one unpause on m4max held the machine's shared write lock for
-     * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. History is
-     * read before the lock and only checked inside it (`currentHistory`). A caller that can retry reads it again
-     * outside the lock (`rereadUnderLock: false`) when it moved in between.
+     * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. These
+     * transactions no longer yield either, so such a read would also stop this whole engine. History is therefore
+     * only ever read before the lock and checked inside it (`currentHistory`).
      */
-    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID, rereadUnderLock = true) {
+    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID) {
       const pause = yield* pauses.get(sessionID)
       const mark = yield* historyMark(sessionID)
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
       )
-      return { pause, mark, history, rereadUnderLock }
+      return { pause, mark, history }
     })
+
+    // Runs `work`, a write transaction, on a history read before it. When the history moved in between, `work` rolls
+    // back and gets a new read. One that moves every time fails as PauseChangedError with nothing changed.
+    const withObservedHistory = <A, E, R>(
+      sessionID: SessionID,
+      work: (observed: Effect.Success<ReturnType<typeof observeHistory>>) => Effect.Effect<A, E, R>,
+    ) =>
+      observeHistory(sessionID).pipe(
+        Effect.flatMap(work),
+        Effect.retry({ while: (error) => error instanceof HistoryMoved, times: HISTORY_OBSERVATIONS - 1 }),
+      )
 
     // The newest message and its parts, from indexes: a written or removed tail changes it.
     const historyMark = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -2382,7 +2393,7 @@ const layer = Layer.effect(
       return `${newest.id}:${newest.updated}:${parts?.count ?? 0}:${parts?.updated ?? 0}`
     })
 
-    // Inside the write lock: the observed history while its pause and newest message are unchanged, else a fresh read.
+    // Inside the write lock: the observed history, once its pause and newest message are known to be unchanged.
     const currentHistory = Effect.fnUntraced(function* (
       sessionID: SessionID,
       pause: SessionPause.Info | undefined,
@@ -2390,11 +2401,7 @@ const layer = Layer.effect(
     ) {
       if (JSON.stringify(observed.pause) === JSON.stringify(pause) && observed.mark === (yield* historyMark(sessionID)))
         return observed.history
-      if (!observed.rereadUnderLock) return yield* new HistoryMoved({ sessionID })
-      yield* Effect.logInfo("history changed after it was observed; reading it under the write lock", {
-        "session.id": sessionID,
-      })
-      return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+      return yield* new HistoryMoved({ sessionID })
     })
 
     // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
@@ -2706,22 +2713,18 @@ const layer = Layer.effect(
       if (!input.selection) return yield* clearPause(input)
       const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
       const rule = queueRule(yield* config.get())
-      // The last attempt reads a moved history under the lock, so a session written to constantly still unpauses.
-      for (let attempt = 1; ; attempt++) {
-        const observed = yield* observeHistory(input.sessionID, attempt >= HISTORY_OBSERVATIONS)
-        const committed = yield* Deferred.make<boolean>()
-        const cleared = yield* live.guard(
-          input.sessionID,
-          DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
-            Effect.catchTag("SqlError", Effect.die),
-            Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
-          ),
-        ).pipe(
-          Effect.map((pause) => ({ pause })),
-          Effect.catchIf((error) => error instanceof HistoryMoved, () => Effect.succeed(undefined)),
-        )
-        if (cleared) return cleared.pause
-      }
+      return yield* withObservedHistory(input.sessionID, (observed) =>
+        Effect.gen(function* () {
+          const committed = yield* Deferred.make<boolean>()
+          return yield* live.guard(
+            input.sessionID,
+            DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, rule, observed })).pipe(
+              Effect.catchTag("SqlError", Effect.die),
+              Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
+            ),
+          )
+        }),
+      )
     })
 
     /*
@@ -2922,28 +2925,29 @@ const layer = Layer.effect(
     })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
-      const observed = yield* observeHistory(input.sessionID)
-      const { count, at } = yield* pauses.mutate(input, (current) =>
-        Effect.gen(function* () {
-          if (runs.has(input.sessionID)) return yield* new Session.BusyError({ sessionID: input.sessionID })
-          const parts = (yield* currentHistory(input.sessionID, current, observed)).flatMap((msg) =>
-            msg.parts.filter(isDeferredToolPart),
-          )
-          const at = Date.now()
-          for (const part of parts) {
-            yield* sessions.updatePart({
-              ...part,
-              state: {
-                status: "error",
-                input: part.state.input,
-                error: "not run: discarded by /discard",
-                metadata: { ...part.state.metadata, discarded: true },
-                time: { start: at, end: at },
-              },
-            } satisfies SessionV1.ToolPart)
-          }
-          return { count: parts.length, at }
-        }),
+      const { count, at } = yield* withObservedHistory(input.sessionID, (observed) =>
+        pauses.mutate(input, (current) =>
+          Effect.gen(function* () {
+            if (runs.has(input.sessionID)) return yield* new Session.BusyError({ sessionID: input.sessionID })
+            const parts = (yield* currentHistory(input.sessionID, current, observed)).flatMap((msg) =>
+              msg.parts.filter(isDeferredToolPart),
+            )
+            const at = Date.now()
+            for (const part of parts) {
+              yield* sessions.updatePart({
+                ...part,
+                state: {
+                  status: "error",
+                  input: part.state.input,
+                  error: "not run: discarded by /discard",
+                  metadata: { ...part.state.metadata, discarded: true },
+                  time: { start: at, end: at },
+                },
+              } satisfies SessionV1.ToolPart)
+            }
+            return { count: parts.length, at }
+          }),
+        ),
       )
       const source = sourceOf(input.source)
       yield* notice(

@@ -766,7 +766,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.unpause",
             summary: "Unpause session",
             description:
-              "Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause is unchanged.",
+              "Run the deferred tool calls in order through the normal permission path, then continue the turn with no new user message and answer the prompts held while paused. With expectedPauseAt or expectedPauseSource, the archive check, pause clear, and turn admission share one write transaction. A selection rewrite shares that transaction unless a step is still streaming; then the selection applies only to a continuation after commit. A changed or missing pause, stale history, or a session archived before admission returns 409 PauseChangedError without changing the pause or starting the turn. Without either expectation, unpause returns 409 PauseChangedError only when it has a selection and the history kept changing while it was read; the pause then stays.",
           }),
         ),
         HttpApiEndpoint.post("discard", SessionPaths.discard, {
@@ -787,7 +787,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.discard",
             summary: "Discard deferred tool calls",
             description:
-              "Give every tool call a pause deferred the result 'not run: discarded by /discard' instead of running it. The session stays paused. Fails with 409 while the paused step is still running. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause returns 409 PauseChangedError without changing state or tool parts.",
+              "Give every tool call a pause deferred the result 'not run: discarded by /discard' instead of running it. The session stays paused. Fails with 409 while the paused step is still running. Optional expectedPauseAt and expectedPauseSource are checked atomically before changes; a changed or missing pause, or a history that kept changing while it was read, returns 409 PauseChangedError without changing state or tool parts.",
           }),
         ),
         HttpApiEndpoint.delete("deletePart", SessionPaths.deletePart, {

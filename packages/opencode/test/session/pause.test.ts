@@ -2411,9 +2411,7 @@ fileBacked.instance("unpaused inbox guard refuses a pause committed while admiss
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
     const { db } = yield* Database.Service
-    const paths = yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
-    const filename = paths.find((entry) => entry.name === "main")?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
+    const filename = yield* databaseFile
     // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
     yield* db.run("PRAGMA busy_timeout = 0")
     const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
@@ -3397,11 +3395,7 @@ fileBacked.instance("prompt admission and unpause do not give the event loop awa
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
-    const { db } = yield* Database.Service
-    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
-      (entry) => entry.name === "main",
-    )?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
+    const filename = yield* databaseFile
 
     const { holds } = yield* writerDispatches(
       filename,
@@ -3426,61 +3420,211 @@ fileBacked.instance("prompt admission and unpause do not give the event loop awa
 )
 
 /*
- * An unpause with a selection reads the history before it takes the writer. When the history moves on in between,
- * reading it again under the lock held the writer for as long as a long session takes to read; it is read again
- * outside the lock instead.
+ * Runs `work` against a second connection, standing in for another engine, that holds the writer whenever `work` asks
+ * for it. Each time the engine waits, the next of `moves` changes the session and lets the writer go; it is taken
+ * again the moment the engine's own transaction ends, so every retry meets the next move.
  */
-fileBacked.instance("unpause rereads a history that changed while it waited for the writer outside the lock", () =>
+const whileMoving = <A, E, R>(
+  moves: readonly ((writer: import("bun:sqlite").Database) => Effect.Effect<void>)[],
+  work: Effect.Effect<A, E, R>,
+) =>
   Effect.gen(function* () {
-    const ctx = yield* setup()
-    const sessionID = ctx.chat.id
     const { db } = yield* Database.Service
-    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
-      (entry) => entry.name === "main",
-    )?.file
-    if (!filename) throw new Error("expected a file-backed admission database")
-    yield* longHistory(sessionID, 1500, 100)
-    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
-    const held = text(sessionID, "held")
-    yield* ctx.prompt.prompt(held)
-    yield* ctx.llm.text("resumed")
+    const filename = yield* databaseFile
     // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
     yield* db.run("PRAGMA busy_timeout = 0")
     const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
     using writer = new SqliteDatabase(filename, { create: false })
     const clock = yield* Clock.Clock
-    writer.run("BEGIN IMMEDIATE")
-
-    const { holds } = yield* underLock(
-      ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } }).pipe(
-        Effect.provideService(Clock.Clock, {
-          currentTimeMillis: clock.currentTimeMillis,
-          currentTimeNanos: clock.currentTimeNanos,
-          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
-          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-          sleep: (duration) =>
-            Effect.sync(() => {
-              if (!writer.inTransaction) return
-              writer.run("UPDATE message SET time_updated = time_updated + 1 WHERE id = ?", [held.messageID])
-              writer.run("COMMIT")
-            }).pipe(Effect.andThen(clock.sleep(duration))),
-        }),
-      ),
-    )
-    yield* ctx.llm.wait(1)
-    yield* idle(sessionID)
-
-    expect(writer.inTransaction).toBe(false)
-    const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
-    expect(unpause.length).toBeGreaterThan(0)
-    expect(Math.max(...unpause.map((hold) => hold.statements))).toBeLessThanOrEqual(80)
-    expect((yield* MessageV2.get({ sessionID, messageID: held.messageID })).info).toMatchObject({
-      agent: "plan",
-      model: other,
+    const holds: WriteHold.Released[] = []
+    let moved = 0
+    const stop = WriteHold.observe((hold) => {
+      holds.push(hold)
+      if (moved < moves.length && !writer.inTransaction) writer.run("BEGIN IMMEDIATE")
     })
-  }),
+    writer.run("BEGIN IMMEDIATE")
+    const result = yield* work.pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: clock.currentTimeMillis,
+        currentTimeNanos: clock.currentTimeNanos,
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        // A refused BEGIN backs off for some milliseconds; Effect.retry's own sleep between attempts lasts zero.
+        sleep: (duration) =>
+          Effect.suspend(() =>
+            writer.inTransaction && Duration.toMillis(duration) > 0 ? moves[moved++](writer) : Effect.void,
+          ).pipe(
+            Effect.provideService(Clock.Clock, clock),
+            Effect.andThen(clock.sleep(duration)),
+          ),
+      }),
+      Effect.result,
+      Effect.ensuring(Effect.sync(stop)),
+    )
+    return { result, holds, moved }
+  })
+
+// Another engine writes the session's newest message, so a history read before that is out of date.
+const touchNewest = (sessionID: SessionID) => (writer: import("bun:sqlite").Database) =>
+  Effect.sync(() => {
+    writer.run(
+      `UPDATE message SET time_updated = time_updated + 1 WHERE id =
+        (SELECT id FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 1)`,
+      [sessionID],
+    )
+    writer.run("COMMIT")
+  })
+
+const heldBy = (holds: readonly WriteHold.Released[], operation: string) =>
+  holds.filter((hold) => hold.operation?.startsWith(operation)).map((hold) => hold.statements)
+
+const pausedLongSession = Effect.gen(function* () {
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  yield* longHistory(sessionID, 1500, 100)
+  yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+  const held = text(sessionID, "held")
+  yield* ctx.prompt.prompt(held)
+  return { ...ctx, sessionID, held, selection: { agent: "plan", model: other } }
+})
+
+/*
+ * An unpause with a selection reads the history before it takes the writer. When the history moves on in between,
+ * reading it again under the lock held the writer, and since those transactions stopped yielding the whole engine,
+ * for as long as a long session takes to read. It is read again outside the lock, however many times it moves.
+ */
+for (const moves of [1, 3])
+  fileBacked.instance(
+    `unpause rereads a history that moved ${moves}x before it got the writer outside the lock`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedLongSession
+        yield* ctx.llm.text("resumed")
+
+        const { result, holds, moved } = yield* whileMoving(
+          Array.from({ length: moves }, () => touchNewest(ctx.sessionID)),
+          ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }),
+        )
+        yield* ctx.llm.wait(1)
+        yield* idle(ctx.sessionID)
+
+        expect(result).toMatchObject({ _tag: "Success", success: { changed: true } })
+        expect(moved).toBe(moves)
+        const unpause = heldBy(holds, "SessionPrompt.unpause")
+        // One rolled-back transaction per move, then the one that released the pause.
+        expect(unpause).toHaveLength(moves + 1)
+        expect(Math.max(...unpause)).toBeLessThanOrEqual(80)
+        expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject(
+          ctx.selection,
+        )
+      }),
+    120_000,
+  )
+
+fileBacked.instance(
+  "unpause gives up on a history that never stops moving and leaves the pause in place",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedLongSession
+      const pause = yield* ctx.pauses.get(ctx.sessionID)
+
+      const { result, holds, moved } = yield* whileMoving(
+        Array.from({ length: 50 }, () => touchNewest(ctx.sessionID)),
+        ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }),
+      )
+
+      expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+      expect(moved).toBeLessThan(50)
+      expect(Math.max(...heldBy(holds, "SessionPrompt.unpause"))).toBeLessThanOrEqual(80)
+      expect(yield* ctx.pauses.get(ctx.sessionID)).toEqual(pause)
+      expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject({
+        agent: "build",
+        model: ref,
+      })
+      expect(yield* ctx.llm.calls).toBe(0)
+    }),
   120_000,
 )
+
+fileBacked.instance(
+  "an unpause that lands between another's attempts is the only one that resumes the turn",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* pausedLongSession
+      yield* ctx.llm.text("resumed")
+      const competing = yield* Deferred.make<SessionPrompt.UnpauseResult>()
+
+      const { result, moved } = yield* whileMoving(
+        [
+          touchNewest(ctx.sessionID),
+          (writer) =>
+            Effect.gen(function* () {
+              writer.run("COMMIT")
+              yield* Deferred.succeed(
+                competing,
+                yield* ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: ctx.selection }).pipe(Effect.orDie),
+              )
+            }),
+        ],
+        ctx.prompt.unpause({ sessionID: ctx.sessionID, selection: { agent: "build", model: ref } }),
+      )
+      yield* ctx.llm.wait(1)
+      yield* idle(ctx.sessionID)
+
+      expect(moved).toBe(2)
+      expect(yield* Deferred.await(competing)).toMatchObject({ changed: true })
+      expect(result).toMatchObject({ _tag: "Success", success: { changed: false, deferred: 0 } })
+      expect(yield* ctx.pauses.get(ctx.sessionID)).toBeUndefined()
+      expect((yield* MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.held.messageID })).info).toMatchObject(
+        ctx.selection,
+      )
+      expect(yield* ctx.llm.calls).toBe(1)
+    }),
+  120_000,
+)
+
+for (const moves of [1, 50])
+  fileBacked.instance(
+    `discard never reads a history that moved ${moves}x under the lock`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* pausedLongSession
+        const answer = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID, limit: 10 })).findLast(
+          (msg) => msg.info.role === "assistant",
+        )
+        if (!answer) throw new Error("expected an assistant message")
+        const part = {
+          id: PartID.ascending(),
+          sessionID: ctx.sessionID,
+          messageID: answer.info.id,
+          type: "tool" as const,
+          tool: "bash",
+          callID: "call_deferred",
+          state: { status: "pending" as const, input: {}, raw: "", metadata: SessionPause.deferredResult(1).metadata },
+        }
+        yield* ctx.sessions.updatePart(part)
+
+        const { result, holds, moved } = yield* whileMoving(
+          Array.from({ length: moves }, () => touchNewest(ctx.sessionID)),
+          ctx.prompt.discard({ sessionID: ctx.sessionID }),
+        )
+
+        const discard = heldBy(holds, "SessionPrompt.discard")
+        expect(Math.max(...discard)).toBeLessThanOrEqual(80)
+        const stored = (yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).flatMap((msg) => msg.parts)
+          .find((item) => item.id === part.id)
+        if (moves > 1) {
+          expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+          expect(moved).toBeLessThan(moves)
+          expect(stored).toMatchObject({ state: { status: "pending" } })
+          return
+        }
+        expect(result).toMatchObject({ _tag: "Success", success: { discarded: 1 } })
+        expect(discard).toHaveLength(2)
+        expect(stored).toMatchObject({ state: { status: "error", error: "not run: discarded by /discard" } })
+      }),
+    120_000,
+  )
 
 const databaseFile = Effect.gen(function* () {
   const { db } = yield* Database.Service
