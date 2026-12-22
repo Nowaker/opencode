@@ -5,7 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream } from "effect"
+import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream, Tracer } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -323,6 +323,46 @@ describe("session HttpApi", () => {
       }).pipe(Effect.provide(TestLLMServer.layer)),
     )
   }
+
+  it.live("request traces redact the inbox prompt attempt header", () =>
+    Effect.gen(function* () {
+      const ended = Promise.withResolvers<ReadonlyMap<string, unknown>>()
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options)
+          if (options.kind !== "server") return span
+          const end = span.end.bind(span)
+          span.end = (time, exit) => {
+            end(time, exit)
+            ended.resolve(span.attributes)
+          }
+          return span
+        },
+      })
+      const web = HttpRouter.toWebHandler(
+        HttpApiApp.createRoutes().pipe(Layer.provideMerge(Layer.succeed(Tracer.Tracer, tracer))),
+        { disableLogger: true },
+      )
+      yield* Effect.addFinalizer(() => Effect.promise(web.dispose))
+      const attempt = crypto.randomUUID()
+      const response = yield* Effect.promise(() =>
+        web.handler(
+          new Request("http://localhost/global/health", {
+            headers: { "x-vibeterm-inbox-prompt-attempt": attempt, "x-api-key": "fixture-key", "x-visible": "shown" },
+          }),
+          HttpApiApp.context,
+        ),
+      )
+      expect(response.status).toBe(200)
+      const attributes = yield* awaitWithTimeout(
+        Effect.promise(() => ended.promise),
+        "the request span did not end",
+      )
+      expect(attributes.get("http.request.header.x-visible")).toBe("shown")
+      expect(attributes.get("http.request.header.x-vibeterm-inbox-prompt-attempt")).toBe("<redacted>")
+      expect(attributes.get("http.request.header.x-api-key")).toBe("<redacted>")
+    }),
+  )
 
   for (const authority of ["transferHome", "lastExecution", "duplicate lastExecution"] as const) {
     it.instance(
