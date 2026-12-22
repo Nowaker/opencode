@@ -3493,7 +3493,11 @@ const layer = Layer.effect(
                 .pipe(Effect.orDie)
               if (Option.isNone(attempt) || attempt.value.info.role !== "assistant" || !attempt.value.info.error) break
               if (!attempt.value.info.finish) yield* sessions.updateMessage({ ...attempt.value.info, finish: "error" })
-              if (!task.overflow) {
+              // The provider refused the step itself, so there is nothing left to go on with. A linked turn compacts a
+              // step refused as too large without replaying it, and that compaction failing ends it too.
+              const refused = latestWork(msgs).assistant
+              const rejected = task.auto && !!refused && !refused.finish && !refused.error
+              if (!task.overflow && !rejected) {
                 if (lastFinished && !lastFinished.summary)
                   compactAgain = {
                     at: compactAgainAt(lastFinished.tokens, model),
@@ -3501,8 +3505,6 @@ const layer = Layer.effect(
                   }
                 continue
               }
-              // The provider refused the step itself, so there is nothing left to go on with.
-              const refused = latestWork(msgs).assistant
               if (!refused) break
               const error = new SessionV1.ContextOverflowError({
                 message:
@@ -3878,9 +3880,12 @@ const layer = Layer.effect(
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
-                // A linked input the provider rejected as too large fails here, handoff or not: the overflow replay
-                // after a summary would resend it with no parts of its own.
-                if (!handle.message.finish && lastUser.resubmittedFrom) {
+                // A linked input the provider rejected as too large before any of its steps finished fails here,
+                // handoff or not: the overflow replay after a summary would resend it with no parts of its own. Once
+                // a step finished, the turn compacts without that replay and goes on, as an ordinary turn does.
+                const linkedOverflow = !handle.message.finish && !!lastUser.resubmittedFrom
+                if (linkedOverflow && !history.some(({ info }) => info.role === "assistant" && info.parentID === lastUser.id &&
+                    info.id !== handle.message.id && !info.error && !!info.finish)) {
                   handle.message.error = new SessionV1.ContextOverflowError({
                     message: "This resubmitted input was not answered: the model rejected the conversation as too large. " +
                       "Relaunch the subagent on a model with a larger context.",
@@ -3911,7 +3916,7 @@ const layer = Layer.effect(
                   agent: lastUser.agent,
                   model: user.model,
                   auto: true,
-                  overflow: !handle.message.finish,
+                  overflow: !handle.message.finish && !linkedOverflow,
                   continuationMessageID: (yield* linkedTurn(sessionID, msgs))?.id ?? (promptOrigin ? lastUser.id : undefined),
                 })
               }

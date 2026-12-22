@@ -608,6 +608,8 @@ const compactionScenarios: readonly CompactionScenario[] = [
   "two compactions",
   "three compactions",
   "a machine note mid-turn",
+  "below the limit, then too large",
+  "below the limit, too large, and the compaction fails",
 ]
 for (const scenario of compactionScenarios) {
   it.instance(`every compaction of a linked turn keeps the chosen route: ${scenario}`, () =>
@@ -624,7 +626,7 @@ for (const scenario of compactionScenarios) {
       yield* Effect.addFinalizer(() => noteRead.open)
       const replies = {
         "park, unpause, over the limit": [glob(), { refusal: "quota_exhausted" as const }, glob(99_000), "Summary after the park", "Answer"],
-        "park, unpause, too large": [glob(), { refusal: "quota_exhausted" as const }, tooLarge],
+        "park, unpause, too large": [glob(), { refusal: "quota_exhausted" as const }, tooLarge, "Summary after the rejection", "Answer"],
         "two compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", "Answer"],
         "three compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", glob(99_000), "Third summary", "Answer"],
         "a machine note mid-turn": [glob(99_000), "First summary", { ...glob(99_000), wait: Effect.runPromise(noteRead.await) },
@@ -663,11 +665,6 @@ for (const scenario of compactionScenarios) {
       expect(sentEmpty(posts)).toBe(false)
       expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
         .toMatchObject({ state: "settled" })
-      if (scenario === "park, unpause, too large") {
-        expect(exit.value.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, error: expect.anything() })
-        expect(wires).toHaveLength(4)
-        return
-      }
       if (scenario === "below the limit, too large, and the compaction fails") {
         // The compaction was the turn's only way on: it ends with the error instead of trying again.
         expect(exit.value.info).toMatchObject({ role: "assistant", error: expect.anything() })
