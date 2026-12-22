@@ -409,11 +409,13 @@ function promptWaits(msgs: SessionV1.WithParts[]) {
 }
 
 function latestWork(msgs: SessionV1.WithParts[]) {
-  // A killed process leaves a summary with neither an error nor a finish, and no summary is a step of the work.
+  // A summary that failed is not a step of the work, nor is one a killed process left with neither an error nor a finish.
+  // One that succeeded is: what it interrupted was settled with it.
   return MessageV2.latest(
     msgs.filter(
-      (msg) =>
-        !(msg.info.role === "assistant" && msg.info.summary) && !msg.parts.some((part) => part.type === "compaction"),
+      ({ info, parts }) =>
+        !(info.role === "assistant" && info.summary && (info.error || !info.finish)) &&
+        !parts.some((part) => part.type === "compaction"),
     ),
   )
 }
