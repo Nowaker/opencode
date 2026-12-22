@@ -95,6 +95,7 @@ const setup = Effect.fnUntraced(function* () {
     Effect.provideService(MeridianRouting.Trust, {
       claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
       chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
+      availabilityTimeoutMs: 30_000,
     }),
   )
   const send = (parts: SessionPrompt.PromptInput["parts"]) => provide(prompts.prompt({

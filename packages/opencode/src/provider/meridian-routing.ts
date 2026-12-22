@@ -11,6 +11,8 @@ export type TrustConfig = {
   readonly claudeInferenceURL?: string
   readonly chatgptAvailabilityURL?: string
   readonly availabilityAPIKey?: string
+  /** How long a route may take to say whether it is available before it counts as unavailable. */
+  readonly availabilityTimeoutMs?: number
   readonly dataProxy?: typeof dataProxy.Type
   readonly claudeBaseURL?: string
   readonly chatgptBaseURL?: string
@@ -131,7 +133,7 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
         cache: "no-store",
         credentials: "omit",
         redirect: "error",
-        signal: AbortSignal.any([signal, AbortSignal.timeout(AVAILABILITY_TIMEOUT_MS)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(trust.availabilityTimeoutMs ?? AVAILABILITY_TIMEOUT_MS)]),
       })
       if (!isJSONResponse(response, url, 200)) {
         await response.body?.cancel()
