@@ -2303,6 +2303,10 @@ describe("session.compaction with a chosen cut", () => {
       expect(yield* check(step.id, "before")).toBe("ok")
       yield* ssn.setRevert({ sessionID: session.id, revert: { messageID: old.id }, summary: undefined })
       expect(yield* check(cut.id, "after")).toBe("CompactionCutUnavailable")
+
+      // Applying a revert whose message is gone removes nothing.
+      yield* ssn.setRevert({ sessionID: session.id, revert: { messageID: MessageID.ascending() }, summary: undefined })
+      expect(yield* check(typed.id, "before")).toBe("ok")
     }).pipe(withCompaction()),
   )
 })

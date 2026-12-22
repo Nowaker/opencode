@@ -816,7 +816,16 @@ const layer = Layer.effect(
       )
       const hidden = new Set(completedCompactions(active).flatMap((item) => [item.userIndex, item.assistantIndex]))
       const stored = active.filter((_, index) => !hidden.has(index))
-      const reverted = revert ? stored.findIndex((msg) => msg.info.id === revert.messageID) : stored.length
+      // Applying a revert whose message is gone removes nothing, so the whole conversation stays.
+      const target =
+        revert &&
+        Option.getOrUndefined(
+          yield* MessageV2.get({ sessionID: input.sessionID, messageID: revert.messageID }).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.option,
+          ),
+        )
+      const reverted = target ? stored.findIndex((msg) => msg.info.id === target.info.id) : stored.length
       if (reverted === -1)
         return yield* new CutUnavailable({
           message: "Cannot compact here while a revert reaches into what is already summarized: redo or apply it first",
