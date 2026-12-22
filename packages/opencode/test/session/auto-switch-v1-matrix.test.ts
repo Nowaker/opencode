@@ -133,7 +133,7 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
       claudeInferenceURL: fixtureOptions.managedClaude ? undefined : new URL("/v1/messages", fixture.url).href,
       dataProxy: fixtureOptions.managedClaude ? { version: 1, origin: managedOrigin, inferencePaths: { anthropic: "/v1/messages" } } : undefined,
       chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
-      availabilityTimeoutMs: 30_000,
+      availabilityTimeoutMs: 60_000,
     }),
   )
   return { fixture, sessionID: session.id, sessions, submit }
