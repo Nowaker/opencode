@@ -1210,11 +1210,12 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         })
         yield* Effect.addFinalizer(() => off)
       }
+      let cancelling = true
       if (outcome === "lost before dispatch") {
         const events = yield* EventV2Bridge.Service
         const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
         const off = yield* events.listen((event) => {
-          if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+          if (!cancelling || event.type !== SessionPause.Event.Updated.type) return Effect.void
           const update = decode(event.data)
           return update.sessionID === child.id && update.pause === null ? prompts.cancel(child.id) : Effect.void
         })
@@ -1247,6 +1248,8 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
       }
       if (outcome === "lost before dispatch") {
         yield* Fiber.await(originalWaiter)
+        // Only the handoff is cut short; the unpause below clears a pause too and must run.
+        cancelling = false
         expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "pending" })
         const pauses = yield* SessionPause.Service

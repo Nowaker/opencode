@@ -1919,6 +1919,9 @@ const layer = Layer.effect(
     // Prompts an unpause let through, announced when the loop that answers them reaches its next model call.
     const releasing = new Map<SessionID, SessionPause.Held[]>()
     const releasedInput = new Map<SessionID, MessageID>()
+    // The waiter IDs of the receipts a run here took. An unpause commits the receipt it reopens before `releasedInput`
+    // names it, and a recovery check in between must not take that receipt for one a run lost.
+    const takenReceipts = new Set<string>()
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, {
       readonly id: string
@@ -1987,7 +1990,8 @@ const layer = Layer.effect(
     const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
       // An input an unpause released is about to be adopted by the next loop here, not orphaned.
       ParkedChildRecovery.reconcile({ sessionID, fence,
-        current: () => !runs.has(sessionID) && !waiting.has(sessionID) && !releasedInput.has(sessionID) },
+        current: () => !runs.has(sessionID) && !waiting.has(sessionID) && !releasedInput.has(sessionID),
+        awaitsRun: (receipt) => ParkedChildRecovery.reopenedHere(receipt) && !takenReceipts.has(receipt.waiterID) },
         { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
     const notice = Effect.fnUntraced(function* (
@@ -3193,6 +3197,7 @@ const layer = Layer.effect(
           const unwithdrawn = storedHistory.filter((msg) => !run?.withdrawn.has(msg.info.id))
           const history = MessageV2.withoutSettledCompactions(unwithdrawn)
           const handoff = childHandoff
+          if (handoff) takenReceipts.add(handoff.waiterID)
           const handoffTarget = handoff && history.find(({ info }) => info.id === handoff.messageID)?.info
           if (handoff && (handoffTarget?.role !== "user" || !handoffTarget.resubmittedFrom))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff lost its exact input" }))

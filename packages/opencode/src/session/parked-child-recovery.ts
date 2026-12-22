@@ -191,6 +191,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly sessionID: SessionID
   readonly fence?: ExactOwnerFence
   readonly current: () => boolean
+  /** Whether an unpause here reopened the receipt and no run has taken it yet: it is about to be sent, not lost. */
+  readonly awaitsRun?: (receipt: ParkedChildResubmission.Receipt) => boolean
   readonly changedSource?: ParkedChildResubmission.Receipt
   readonly refused?: Refused
 }, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
@@ -206,6 +208,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     if (!before) return "none" as Outcome
     const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
     if (!candidate) return (yield* retireMoved(input.sessionID, deps)) ? "reconciled" as Outcome : "none" as Outcome
+    if (input.awaitsRun?.(candidate)) return "busy" as Outcome
     const fence = input.fence ?? (yield* currentFence(db, input.sessionID, Date.now() + 10_000).pipe(Effect.orDie))
     if (!fence) return "wrong-home" as Outcome
     // The receipt's own fence no longer holds after a takeover: the old home may have claimed and sent it unseen here.
