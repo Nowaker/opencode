@@ -1048,7 +1048,7 @@ it.instance("recovery takes no write lock for a session it has nothing to change
     )
     // What a prompt, an unpause and a loop start run before their own work.
     const checks = (sessionID: Session.Info["id"]) => Effect.gen(function* () {
-      yield* ParkedChildRecovery.retireMoved(sessionID, { sessions, pauses })
+      yield* ParkedChildRecovery.retireUnsendable(sessionID, { sessions, pauses })
       yield* ParkedChildRecovery.reconcile({ sessionID, current: () => true }, { sessions, pauses })
     })
     expect(yield* locks(checks(ordinary.id))).toBe(0)
@@ -1227,6 +1227,28 @@ for (const [run, at] of [["waiting", "as the unpause commits"], ["waiting", "at 
         "the second unpause sent nothing", "10 seconds")
       expect(posts()).toBe(before + 1)
       expect(yield* pauses.get(child.id)).toBeUndefined()
+    })),
+  )
+}
+
+for (const held of ["user", "inherited"] as const) {
+  it.instance(`an unpause of a ${held} pause tells the parent to relaunch when the refused attempt is stored again`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, parentID, handoff, receipt } = yield* crashedUnderPause(fixture, `attempt-back-${held}`, held)
+      // A copy of the session on another machine still had the attempt this engine dropped, and sync brought it back.
+      yield* sessions.updateMessage({ id: MessageID.ascending(), role: "assistant", sessionID: child.id, parentID: handoff.messageID, mode: "general",
+        agent: "general", path: { cwd: "/", root: "/" }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        modelID: target.modelID, providerID: target.providerID, time: { created: Date.now() } })
+      if (held === "inherited") expect(yield* prompts.unpause({ sessionID: parentID })).toMatchObject({ changed: true })
+      else expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      const pause = yield* pauses.get(child.id)
+      expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+      expect(pause?.root).toBeUndefined()
+      expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
     })),
   )
 }

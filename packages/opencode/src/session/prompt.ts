@@ -1654,7 +1654,7 @@ const layer = Layer.effect(
 
       // Before the admission below, whose refusal rolls back: a prompt must not lift a pause whose input an old home may
       // have sent, and meets the relaunch pause instead.
-      if (input.noReply !== true) yield* retireMoved(input.sessionID)
+      if (input.noReply !== true) yield* retireUnsendable(input.sessionID)
       return yield* live.guard(
         input.sessionID,
         Effect.gen(function* () {
@@ -2251,8 +2251,8 @@ const layer = Layer.effect(
       return waiterID !== undefined
     })
 
-    const retireMoved = (sessionID: SessionID) =>
-      ParkedChildRecovery.retireMoved(sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
+    const retireUnsendable = (sessionID: SessionID) =>
+      ParkedChildRecovery.retireUnsendable(sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
@@ -2349,9 +2349,9 @@ const layer = Layer.effect(
             const child = yield* sessions.get(id).pipe(Effect.orDie)
             if (claimedRetry(child, current)) return undefined
             if (!(yield* reopenRecovered(child, current))) {
-              // Taken over under this pause, the child can never send its input from here: with the root's pause gone,
-              // only a pause that says so tells the parent to relaunch it.
-              yield* retireMoved(id)
+              // The child can never send its input from here (taken over, or a step of it is stored after all): with the
+              // root's pause gone, only a pause that says so tells the parent to relaunch it.
+              yield* retireUnsendable(id)
               return undefined
             }
             // As in clearPause: a loop started for this child after an engine replacement adopts the input it released.
@@ -2572,7 +2572,7 @@ const layer = Layer.effect(
     })
 
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput) {
-      yield* retireMoved(request.sessionID)
+      yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined

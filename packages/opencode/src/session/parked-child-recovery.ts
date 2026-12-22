@@ -111,6 +111,14 @@ export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
+/** Whether a step of the refused input is stored although the pause says it is gone: a synced copy can bring one back. */
+const attempted = (db: Database.Interface["db"], sessionID: SessionID, pause: SessionPause.Info, receipt: ParkedChildResubmission.Receipt) =>
+  db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+    eq(MessageTable.session_id, sessionID),
+    or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? receipt.messageID),
+      sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
+  )).get().pipe(Effect.orDie, Effect.map((row) => row !== undefined))
+
 /** Reopens the receipt an unpause of this pause sends, for this engine, inside the unpause's transaction. Answers its waiter ID. */
 export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"], sessions: Session.Interface,
   session: Session.Info, pause: SessionPause.Info) {
@@ -121,15 +129,7 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
   const fence = yield* currentFence(db, session.id, Date.now() + 10_000).pipe(Effect.orDie)
   // A receipt under another authority may have been sent from the old home since: it is never sent from here.
   if (!journal || !receipt || !fence || !sameAuthority(receipt.fence, fence)) return undefined
-  if (unsent) {
-    // The refused attempt must still be gone.
-    const attempt = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-      eq(MessageTable.session_id, session.id),
-      or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? unsent.messageID),
-        sql`json_extract(${MessageTable.data}, '$.parentID') = ${unsent.messageID}`),
-    )).get().pipe(Effect.orDie)
-    if (attempt) return undefined
-  }
+  if (unsent && (yield* attempted(db, session.id, pause, unsent))) return undefined
   const { recovery: _settled, ...open } = receipt
   const waiterID = `${UNPAUSE_WAITER}${randomUUID()}`
   yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
@@ -139,28 +139,30 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
 })
 
 /**
- * Turns a pause that would send a receipt's input into an outcome-unknown recovery once the session's authority has
- * moved: the old home may have sent it since, so the parent is told to relaunch instead of being refused unpause after
- * unpause. It runs before every unpause, prompt and loop start, so it takes the write lock only for a pause it will
- * replace, and checks again under it.
+ * Turns a pause that would send a receipt's input into an outcome-unknown recovery once the input can never be sent from
+ * here: the session's authority moved, so the old home may have sent it since, or a step of it is stored after all. The
+ * parent is then told to relaunch instead of being refused unpause after unpause. It runs before every unpause, prompt
+ * and loop start, so it takes the write lock only for a pause it will replace, and checks again under it.
  */
-export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
+export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionID,
   deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
   const { db } = yield* Database.Service
-  const sendable = (session: Session.Info, pause: SessionPause.Info | undefined) => reopensReceipt(session, pause)
-    ? ParkedChildResubmission.receipts(session)?.find((entry) => entry.messageID === pause?.error?.retryMessageID &&
-        (entry.state === "claimed" || (entry.state === "settled" && entry.recovery === "never-dispatched")))
-    : undefined
+  const unsendable = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info | undefined) {
+    if (!pause || !reopensReceipt(session, pause)) return undefined
+    const receipt = ParkedChildResubmission.receipts(session)?.find((entry) => entry.messageID === pause.error?.retryMessageID &&
+      (entry.state === "claimed" || (entry.state === "settled" && entry.recovery === "never-dispatched")))
+    const fence = receipt && (yield* currentFence(db, sessionID, Date.now() + 10_000).pipe(Effect.orDie))
+    if (!receipt || !fence) return undefined
+    if (!sameAuthority(receipt.fence, fence)) return receipt
+    return receipt.state === "claimed" && (yield* attempted(db, sessionID, pause, receipt)) ? receipt : undefined
+  })
   const observed = Option.getOrUndefined(yield* deps.sessions.get(sessionID).pipe(Effect.option))
-  const candidate = observed && sendable(observed, SessionPause.read(observed.metadata))
-  if (!candidate) return false
-  const fence = yield* currentFence(db, sessionID, Date.now() + 10_000).pipe(Effect.orDie)
-  if (!fence || sameAuthority(candidate.fence, fence)) return false
+  if (!observed || !(yield* unsendable(observed, SessionPause.read(observed.metadata)))) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
     const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
     const journal = ParkedChildResubmission.receipts(session)
-    const receipt = sendable(session, pause)
-    if (!journal || !receipt || sameAuthority(receipt.fence, fence)) return false
+    const receipt = yield* unsendable(session, pause)
+    if (!journal || !receipt) return false
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
     yield* deps.pauses.write(sessionID, outcomeUnknownPause(pause))
@@ -212,7 +214,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const before = Option.getOrUndefined(yield* deps.sessions.get(input.sessionID).pipe(Effect.option))
     if (!before) return "none" as Outcome
     const candidate = ParkedChildResubmission.receipts(before)?.find(({ state }) => state !== "settled")
-    if (!candidate) return (yield* retireMoved(input.sessionID, deps)) ? "reconciled" as Outcome : "none" as Outcome
+    if (!candidate) return (yield* retireUnsendable(input.sessionID, deps)) ? "reconciled" as Outcome : "none" as Outcome
     if (input.awaitsRun?.(candidate)) return "busy" as Outcome
     const fence = input.fence ?? (yield* currentFence(db, input.sessionID, Date.now() + 10_000).pipe(Effect.orDie))
     if (!fence) return "wrong-home" as Outcome
