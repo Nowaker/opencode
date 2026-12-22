@@ -1363,6 +1363,34 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "continues an interrupted turn when only a pause notice is queued behind it",
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      const ssn = yield* SessionNs.Service
+      const session = yield* ssn.create({})
+      const turn = yield* createMessageAt(session.id, 1_000, { text: "working turn" })
+      yield* createInterruptedStep(session.id, turn.id, test.directory, 2_000)
+      const compact = yield* createMessageAt(session.id, 3_000, { compaction: true })
+      const notice = yield* createMessageAt(session.id, 4_000, { text: "Unpaused by the user (TUI)." })
+      for (const part of (yield* ssn.messages({ sessionID: session.id })).find(({ info }) => info.id === notice.id)?.parts ?? [])
+        if (part.type === "text") yield* ssn.updatePart({ ...part, ignored: true })
+
+      const result = yield* SessionCompaction.use.process({
+        parentID: compact.id,
+        messages: yield* ssn.messages({ sessionID: session.id }),
+        sessionID: session.id,
+        auto: true,
+        deferQueued: true,
+      })
+
+      expect(result).toBe("continue")
+      expect((yield* ssn.messages({ sessionID: session.id })).flatMap(({ parts }) =>
+        parts.filter((part) => part.type === "text" && part.metadata?.compaction_continue === true))).toHaveLength(1)
+    }).pipe(withCompaction()),
+    { git: true },
+  )
+
+  itCompaction.instance(
     "resumes the interrupted turn after a manual compaction",
     Effect.gen(function* () {
       const test = yield* TestInstance

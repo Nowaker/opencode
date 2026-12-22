@@ -693,7 +693,9 @@ const layer = Layer.effect(
           }
         }
 
-        if (!replay && queued.every((msg) => input.profileDeferred?.has(msg.info.id))) {
+        // A queued prompt carries the turn on instead of the continuation, unless it waits for a turn of its own or is a
+        // notice, which no step reads.
+        if (!replay && queued.every((msg) => input.profileDeferred?.has(msg.info.id) || MessageV2.isNotice(msg))) {
           const info = yield* provider.getProvider(continueAs.model.providerID)
           if (
             (yield* plugin.trigger(
