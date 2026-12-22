@@ -121,7 +121,9 @@ if [ "$1" = install ]; then
   printf '%s\n' "${BUN_INSTALL_CACHE_DIR-unset}" > install-cache-seen
   exit 0
 fi
-[ "$*" = './script/build.ts --single' ]
+[ "$1 $2" = './script/build.ts --single' ]
+printf '%s\n' "$*" > ../../build-args-seen
+printf '%s\n' "${OPENCODE_WEB_DIR-unset}" > ../../web-dir-seen
 printf '%s\n' "${BUN_INSTALL_CACHE_DIR-unset}" > ../../build-cache-seen
 printf 'build changed lock\n' > ../../bun.lock
 [ ! -f ../../fail-build ] || exit 42
@@ -219,6 +221,7 @@ HOLD_DIR=""
 RACE_DEST=""
 PATCH_REPLACEMENT=""
 TAG_REMOTE_OVERRIDE=""
+WEB_DIR_OVERRIDE=""
 ERROR_FILE="$ROOT/error"
 invoke() {
   cd "$HERE"
@@ -233,7 +236,7 @@ invoke() {
     BUILD_TEST_FAIL_INSTALL="$FAIL_INSTALL" BUILD_TEST_WRONG_TARGET="$WRONG_TARGET" BUILD_TEST_DROP_MARKER="$DROP_MARKER" \
     BUN_INSTALL_CACHE_DIR="$CACHE_OVERRIDE" \
     OPENCODE_RETRY_CAP_PATCH="$RETRY_PATCH_OVERRIDE" OPENCODE_ALLOW_MISSING_RETRY_CAP="$ALLOW_MISSING_CAP" OPENCODE_TAG_REMOTE="$TAG_REMOTE_OVERRIDE" \
-    OPENCODE_UPSTREAM_REF="${UPSTREAM_REF_OVERRIDE-}" \
+    OPENCODE_UPSTREAM_REF="${UPSTREAM_REF_OVERRIDE-}" ${WEB_DIR_OVERRIDE:+"OPENCODE_WEB_DIR=$WEB_DIR_OVERRIDE"} \
     VIBETERM_V2_PROBE="$PROBE_OVERRIDE" BUILD_TEST_PROBE_FAILURE="$ROOT/fail-probe" \
     BUILD_TEST_EXPECTED_BINARY="${SRC_OVERRIDE:-$MANAGED}/packages/cli/dist/cli-native/bin/opencode" \
     XDG_DATA_HOME="$ROOT/live-data" XDG_CONFIG_HOME="$ROOT/live-config" \
@@ -265,7 +268,8 @@ done
 printf 'PASS: v2 selects reachable v2 release and github/dev fork count in either option order\n'
 
 for args in '--v2 --v2' '--print-version --print-version' '--bogus' '--v2 extra' \
-  '--help extra' '--v2 --help' '--print-version --v2 extra'; do
+  '--help extra' '--v2 --help' '--print-version --v2 extra' '--with-web-ui' '--v2 --with-web-ui --with-web-ui' \
+  '--print-version --with-web-ui'; do
   read -r -a argv <<< "$args"
   run "${argv[@]}"
   status 2
@@ -274,7 +278,7 @@ run ''
 status 2
 run --help
 status 0
-[[ "$OUT" == *'Usage: build.sh [--v2] [--print-version]'* ]]
+[[ "$OUT" == *'Usage: build.sh [--v2 [--with-web-ui]] [--print-version]'* ]]
 printf 'PASS: parser rejects duplicates, unknown flags, extras and empty arguments\n'
 
 git -C "$MANAGED" update-ref HEAD "$RELEASE"
@@ -345,6 +349,36 @@ equal "$(<"$MANAGED/install-cache-seen")" "$ROOT/shared-bun-cache"
 equal "$(<"$MANAGED/build-cache-seen")" "$ROOT/shared-bun-cache"
 CACHE_OVERRIDE=""
 printf 'PASS: v2 install and build share the caller bun cache, the explicit one first\n'
+
+equal "$(<"$MANAGED/build-args-seen")" './script/build.ts --single --skip-web-ui'
+equal "$(<"$MANAGED/web-dir-seen")" unset
+WEB_DIR_OVERRIDE="$ROOT/missing-web"
+run --v2 --with-web-ui
+status 1
+[[ "$(<"$ROOT/error")" == *'Rune web UI bundle not found'* ]]
+mkdir -p "$ROOT/prebuilt-web"
+WEB_DIR_OVERRIDE="$ROOT/prebuilt-web"
+run --with-web-ui --v2
+status 0
+equal "$(<"$MANAGED/build-args-seen")" './script/build.ts --single'
+equal "$(<"$MANAGED/web-dir-seen")" "$ROOT/prebuilt-web"
+WEB_DIR_OVERRIDE=""
+mkdir -p "$MANAGED/packages/desktop/scripts"
+cat > "$ROOT/bin/pwsh" <<PWSH
+#!/usr/bin/env bash
+printf '%s\\n' "\$PWD \$*" > "$ROOT/pwsh-seen"
+mkdir -p target/web
+PWSH
+chmod +x "$ROOT/bin/pwsh"
+run --v2 --with-web-ui
+status 0
+equal "$(<"$ROOT/pwsh-seen")" "$MANAGED/packages/desktop -NoProfile -File scripts/web.ps1 -NoServe"
+equal "$(<"$MANAGED/web-dir-seen")" "$MANAGED/packages/desktop/target/web"
+rm "$ROOT/bin/pwsh"
+run --v2
+status 0
+equal "$(<"$MANAGED/build-args-seen")" './script/build.ts --single --skip-web-ui'
+printf 'PASS: v2 builds headless by default; --with-web-ui embeds a prebuilt or freshly built Rune bundle\n'
 
 PREVIOUS_INODE="$(inode "$INSTALL_ROOT/opencode2")"
 PREVIOUS_DIGEST="$(digest "$INSTALL_ROOT/opencode2")"

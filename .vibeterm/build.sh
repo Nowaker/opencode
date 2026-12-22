@@ -88,14 +88,21 @@
 # this script does not restart the units - that aborts in-flight
 # sessions and is bound by the do-not-restart-AI-side rule).
 #
-# Usage: build.sh [--v2] [--print-version]
+# Usage: build.sh [--v2 [--with-web-ui]] [--print-version]
 #        build.sh --build-only --target <darwin-arm64|linux-x64> --output-dir <new-directory>
 #   --v2             build OPENCODE_SRC, defaulting to the primary checkout's
 #                    .vibeterm/worktrees/v2-nowaker; install bin/opencode2.
 #                    Use only v2.X.Y tags and <tag remote>/dev for the stamp.
-#                    Run the full CLI build, including the embedded app, with
+#                    Run the CLI build headless (`--skip-web-ui`: the native
+#                    TUI, API and commands, without the Rune web UI bundle) with
 #                    a scratch HOME/XDG/database/config for all child processes.
 #                    OPENCODE_INSTALL may never alias bin/opencode from v1.
+#   --with-web-ui    with --v2 only: embed the Rune web UI. Uses the bundle in
+#                    OPENCODE_WEB_DIR when set; otherwise builds it first with
+#                    `pwsh scripts/web.ps1 -NoServe` in packages/desktop, which
+#                    needs PowerShell 7 (pwsh), rustup's wasm32-unknown-unknown
+#                    target, wasm-bindgen-cli at the Cargo.lock version, and
+#                    Bun or Node.js 18+ (see packages/desktop/scripts/web.ps1).
 #   --print-version  fetch tags, print the stamp this build would use, and
 #                    exit without building or installing.
 #   --build-only     build exactly one v1 target; stage only <new-directory>/opencode.
@@ -117,6 +124,7 @@ set -euo pipefail
 
 PRINT_VERSION=0
 V2=0
+WEB_UI=0
 BUILD_ONLY=0
 TARGET=""
 OUTPUT_DIR=""
@@ -132,6 +140,7 @@ while [ "$#" -gt 0 ]; do
   case "$ARG" in
     --print-version) [ "$PRINT_VERSION" = 0 ] && { PRINT_VERSION=1; continue; } ;;
     --v2) [ "$V2" = 0 ] && { V2=1; continue; } ;;
+    --with-web-ui) [ "$WEB_UI" = 0 ] && { WEB_UI=1; continue; } ;;
     --build-only) [ "$BUILD_ONLY" = 0 ] && { BUILD_ONLY=1; continue; } ;;
     --target | --output-dir)
       if [[ -z "${1-}" || "$1" = -* ]]; then usage_error "missing value for $ARG"; fi
@@ -151,6 +160,7 @@ while [ "$#" -gt 0 ]; do
   esac
   usage_error "unknown, duplicate or extra argument: $ARG"
 done
+[ "$WEB_UI" = 0 ] || [ "$V2" = 1 ] || usage_error "--with-web-ui requires --v2"
 if [ "$BUILD_ONLY" = 1 ]; then
   [ "$V2:$PRINT_VERSION:${OPENCODE_INSTALL-}" = '0:0:' ] \
     || usage_error "--build-only cannot be combined with --v2, --print-version or OPENCODE_INSTALL"
@@ -599,7 +609,26 @@ retry_cap_source || exit 1
 echo "Building opencode @ $VERSION from $SRC ..."
 if [ "$V2" = 1 ]; then
   (cd "$SRC" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun install --frozen-lockfile)
-  (cd "$SRC/packages/cli" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" bun ./script/build.ts --single)
+  V2_BUILD_ARGS=(--single --skip-web-ui)
+  WEB_DIR=""
+  if [ "$WEB_UI" = 1 ]; then
+    V2_BUILD_ARGS=(--single)
+    if [ -n "${OPENCODE_WEB_DIR-}" ]; then
+      WEB_DIR="$OPENCODE_WEB_DIR"
+    else
+      if ! command -v pwsh >/dev/null 2>&1; then
+        echo "error: --with-web-ui needs pwsh to build the Rune web UI, or OPENCODE_WEB_DIR naming a prebuilt bundle" >&2
+        echo "       (see --help for its dependencies)" >&2
+        exit 1
+      fi
+      # The Rust/wasm build uses the caller's toolchains in HOME, not the scratch HOME of the CLI build.
+      (cd "$SRC/packages/desktop" && pwsh -NoProfile -File scripts/web.ps1 -NoServe)
+      WEB_DIR="$SRC/packages/desktop/target/web"
+    fi
+    [ -d "$WEB_DIR" ] || { echo "error: Rune web UI bundle not found: $WEB_DIR" >&2; exit 1; }
+  fi
+  (cd "$SRC/packages/cli" && run_v2 env BUN_INSTALL_CACHE_DIR="$BUN_CACHE" ${WEB_DIR:+"OPENCODE_WEB_DIR=$WEB_DIR"} \
+    bun ./script/build.ts "${V2_BUILD_ARGS[@]}")
 elif [ "$BUILD_ONLY" = 1 ]; then
   (cd "$SRC" && exec bun install --frozen-lockfile)
   (cd "$SRC/packages/opencode" && OPENCODE_RELEASE="" OPENCODE_VERSION="$VERSION" OPENCODE_INSTALL_METHOD=unknown \
