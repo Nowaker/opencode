@@ -266,7 +266,7 @@ const layer = Layer.effect(
     })
 
     const mutate: Interface["mutate"] = (input, f) =>
-      DatabaseTransaction.batch(
+      DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
           const current = yield* get(input.sessionID)

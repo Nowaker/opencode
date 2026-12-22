@@ -13,7 +13,10 @@ export const writerDispatches = <A, E, R>(filename: string, work: Effect.Effect<
     const { Database, SQLiteError } = yield* Effect.promise(() => import("bun:sqlite"))
     const probe = new Database(filename, { create: false })
     probe.run("PRAGMA busy_timeout = 0")
+    // Fibers `work` forked keep this scheduler after it returns and the probe is closed.
+    let closed = false
     const held = () => {
+      if (closed) return false
       try {
         probe.run("BEGIN IMMEDIATE")
       } catch (error) {
@@ -42,6 +45,7 @@ export const writerDispatches = <A, E, R>(filename: string, work: Effect.Effect<
       Effect.ensuring(
         Effect.sync(() => {
           stop()
+          closed = true
           probe.close()
         }),
       ),
