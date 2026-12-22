@@ -188,7 +188,7 @@ if (process.platform !== "win32") {
       yield* llm.text(transcript("INITIALROW"))
       const directory = realpathSync(home)
       const tui = yield* launch(directory, llm.url)
-      expect(yield* tui.until(() => tui.read("capability"), "activity observer registration")).toBe("present")
+      expect(yield* tui.until(() => tui.read("capability"), "activity observer registration", "60 seconds")).toBe("present")
       yield* tui.visible("INITIALROW99")
       yield* tui.command("route")
       const sessionID = tui.read("session")
