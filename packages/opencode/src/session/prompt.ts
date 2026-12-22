@@ -397,6 +397,21 @@ function adoptProfile(
   })
 }
 
+// The input that opened the running turn, whose newest step answers `parent`: back through the steps that went on to
+// another one.
+function turnOpener(msgs: SessionV1.WithParts[], parent?: SessionV1.Info) {
+  const steps = msgs
+    .filter((msg) => msg.info.role === "assistant" && !msg.info.summary)
+    .toSorted((left, right) => compareMessageTime(right.info, left.info))
+  let opener = parent
+  for (const step of steps.slice(1)) {
+    if (step.info.role !== "assistant" || step.info.error || !hasOutstandingTurn(step)) break
+    const parentID = step.info.parentID
+    opener = msgs.find((msg) => msg.info.id === parentID)?.info ?? opener
+  }
+  return opener
+}
+
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
@@ -2972,9 +2987,14 @@ const layer = Layer.effect(
               if (!debt.stored) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: true }))
             // A compaction this turn needs summarizes the canceled work. What the turn answers is not part of that: it
             // goes behind the summary and is answered there, while the canceled work goes on waiting.
-            const answering = running && history.find((msg) => msg.info.id === running.parentID)
+            const parent = running && history.find((msg) => msg.info.id === running.parentID)?.info
+            const opener = turnOpener(history, parent)
+            // The canceled work's own last step stopped at a tool call too, so its input is never part of this turn.
+            const answering = canceled && parent && opener ? history.filter((msg) => msg.info.role === "user" &&
+              !MessageV2.isNotice(msg) && compareMessageTime(msg.info, canceled.info) > 0 &&
+              compareMessageTime(msg.info, opener) >= 0 && compareMessageTime(msg.info, parent) <= 0) : []
             canceledTurn = !running
-            meanwhile = [...(answering ? [answering] : []), ...unread]
+            meanwhile = [...answering, ...unread]
           }
           const msgs = projectTurnHistory(
             history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen, canceledTurn,
@@ -3251,7 +3271,9 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume: resume || meanwhile !== undefined,
-              owes: meanwhile && owed?.owner,
+              // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
+              // goes on at once, and the canceled work with it, as nothing else would have it answered.
+              owes: meanwhile?.every(isQueuedInput) ? owed?.owner : undefined,
               route: chosen,
             })
             yield* compactionDebug({
