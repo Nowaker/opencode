@@ -2,7 +2,7 @@ import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { isRecord } from "@/util/record"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 
-export type Profile = Pick<SessionV1.User, "agent" | "model">
+export type Profile = Pick<SessionV1.User, "agent" | "model" | "promptOptions">
 export type Route = Readonly<{ providerID: string; modelID: string }>
 
 export function sameRoute(left: Route, right: Route) {

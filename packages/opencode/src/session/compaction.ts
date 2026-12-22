@@ -27,7 +27,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { isQueuedInput, settleContinuation } from "./compaction-continuation"
+import { canceledPart, isQueuedInput, settleContinuation } from "./compaction-continuation"
 import { compareMessageTime, isMachineInput } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
@@ -779,11 +779,9 @@ const layer = Layer.effect(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const abort = yield* SessionAbort.metadata
             if (!input.part || abort?.cause !== "cancel") return
-            yield* session.updatePart({
-              id: PartID.ascending(), messageID: input.part.messageID, sessionID: input.sessionID,
-              type: "text", text: "", ignored: true, synthetic: true,
-              metadata: { compaction_canceled: input.resume ? "resume" : "stop" },
-            })
+            yield* session.updatePart(canceledPart({
+              sessionID: input.sessionID, messageID: input.part.messageID, resume: input.resume === true,
+            }))
           })),
           Busy.track("compaction.run", { session: input.sessionID }),
         )),

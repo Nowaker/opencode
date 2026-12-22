@@ -26,7 +26,16 @@ import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
 import { compactAgainAt, tokenCount, usable } from "./overflow"
-import { canceledBoundary, continuationPart, isExplicitInput, recoveredHistory, settleContinuation } from "./compaction-continuation"
+import {
+  canceledPart,
+  continuationPart,
+  isExplicitInput,
+  owedContinuation,
+  recoveredHistory,
+  settleContinuation,
+  waitForPrompt,
+  withoutOwed,
+} from "./compaction-continuation"
 import { compareMessageTime, isDerivedInput, isMachineInput, sameProfile, sameRoute, type Profile, type Route } from "./prompt-profile"
 import { SystemPrompt } from "./system"
 import { Instruction } from "./instruction"
@@ -328,6 +337,10 @@ function isVibetermNotice(part: PromptInput["parts"][number]) {
   return part.type === "text" && typeof part.metadata?.source === "string" && typeof part.metadata.kind === "string"
 }
 
+function profileOf(step: SessionV1.Assistant): Profile {
+  return { agent: step.agent, model: { providerID: step.providerID, modelID: step.modelID, variant: step.variant } }
+}
+
 // Input whose stamp the session row took when it was admitted: neither a derived notice nor a one-turn profile.
 function wroteRow(msg: SessionV1.WithParts) {
   return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info)
@@ -369,9 +382,10 @@ function adoptProfile(
 ) {
   return msgs.map((msg) => {
     const info = msg.info
-    if (info.role !== "user" || sameProfile(info, steer) || !isMachineInput(msg)) return msg
+    if (info.role !== "user" || !isMachineInput(msg)) return msg
+    if (sameProfile(info, steer) && (!steer.promptOptions || info.promptOptions === steer.promptOptions)) return msg
     if (MessageV2.isNotice(msg) || isLoopTask(msg) || answered(info)) return msg
-    return { ...msg, info: { ...info, agent: steer.agent, model: steer.model } }
+    return { ...msg, info: { ...info, agent: steer.agent, model: steer.model, promptOptions: steer.promptOptions ?? info.promptOptions } }
   })
 }
 
@@ -412,12 +426,7 @@ function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.In
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {
-  const observed = MessageV2.latest(msgs)
-  const continuation = pendingContinuation(msgs, observed.assistant)
-  const latest = continuation ? {
-    ...observed,
-    user: newestUser(msgs, (msg) => compareMessageTime(msg.info, continuation) > 0 && isExplicitInput(msg)) ?? continuation,
-  } : observed
+  const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
   // A stop with tool calls still needs to send their results back to the model.
   const hasToolCalls =
@@ -429,7 +438,7 @@ function turnAt(msgs: SessionV1.WithParts[]) {
     !["tool-calls", "unknown"].includes(latest.assistant.finish) &&
     !hasToolCalls &&
     latest.assistant.parentID === latest.user?.id
-  return { latest, assistantMessage, hasToolCalls, finished, continuation }
+  return { latest, assistantMessage, hasToolCalls, finished }
 }
 
 /*
@@ -1766,7 +1775,7 @@ const layer = Layer.effect(
             yield* live.guard(sessionID, Effect.gen(function* () {
               const stored = yield* sessions.getPart({ sessionID, messageID: part.messageID, partID: part.id })
               if (stored?.type !== "text") return
-              yield* sessions.updatePart({ ...stored, metadata: { ...stored.metadata, compaction_wait_for_prompt: true } })
+              yield* sessions.updatePart(waitForPrompt(stored))
             }))
           })),
           Effect.ensuring(
@@ -2920,13 +2929,22 @@ const layer = Layer.effect(
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
-          const canceled = !paused && !resume ? canceledBoundary(filtered) : undefined
-          if (canceled?.resume) {
+          const owed = !paused && !resume ? owedContinuation(filtered) : undefined
+          const history = owed ? withoutOwed(filtered, owed) : filtered
+          if (owed?.resume) {
+            const step = history.find((msg) => msg.info.id === owed.after.id)
+            // Machine input the session answered meanwhile has a turn of its own. A person's prompt that turn cannot
+            // read waits for its end, and so does the continuation.
+            const running = step?.info.role === "assistant" && !step.info.error &&
+              compareMessageTime(step.info, owed.marker) > 0 && hasOutstandingTurn(step) ? profileOf(step.info) : undefined
             const settled = yield* settleContinuation({
-              sessionID, parent: canceled.marker, source: canceled.owner ?? canceled.marker,
-              origin: canceled.owner && MessageV2.storedPromptOrigin(canceled.owner),
+              sessionID, parent: owed.marker, source: owed.owner ?? owed.marker,
+              origin: owed.owner && MessageV2.storedPromptOrigin(owed.owner),
               claim: claimQueued(run), onContinuation: (part) => { run.continuation = part },
-              boundary: { kind: "canceled", after: canceled.after },
+              boundary: {
+                kind: "canceled", after: owed.after,
+                ready: (prompt) => !running || (!holding && sameProfile(prompt, running)),
+              },
             }).pipe(
               Effect.provideService(Database.Service, database),
               Effect.provideService(Session.Service, sessions),
@@ -2935,11 +2953,14 @@ const layer = Layer.effect(
               Effect.provideService(Plugin.Service, plugin),
               Effect.provideService(Provider.Service, provider),
             )
-            if (!settled) break
-            continue
+            if (settled) continue
+            // Nobody asked for the interrupted step to go on.
+            const unread = history.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
+              compareMessageTime(msg.info, owed.after) > 0)
+            if (!running && !unread) break
+            if (!owed.stored)
+              yield* sessions.updatePart(canceledPart({ sessionID, messageID: owed.marker.id, resume: true }))
           }
-          const history = canceled ? filtered.filter(({ info }) => info.id !== canceled.marker.id &&
-            !(info.role === "assistant" && info.summary && info.error && info.parentID === canceled.marker.id)) : filtered
           const msgs = projectTurnHistory(history, holding, released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
           if (!paused && !resume) pickUp(run, msgs)
 
@@ -3013,8 +3034,6 @@ const layer = Layer.effect(
             }
             continue
           }
-          if (turn.continuation && lastUser.id === turn.continuation.id &&
-            msgs.some((msg) => msg.info.id === lastUser.id && continuationPart(msg)?.metadata?.compaction_wait_for_prompt === true)) break
           const resumed = released !== undefined && released !== activeRelease
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
@@ -3025,10 +3044,14 @@ const layer = Layer.effect(
             continue
           }
 
-          if (turn.continuation && !sameProfile(turn.continuation, lastUser)) {
+          const continuation = pendingContinuation(msgs, lastAssistant)
+          const taker = continuation && msgs.filter((msg) => isExplicitInput(msg) && compareMessageTime(msg.info, continuation) > 0)
+            .reduce<SessionV1.User | undefined>((oldest, { info }) =>
+              info.role === "user" && (!oldest || compareMessageTime(info, oldest) < 0) ? info : oldest, undefined)
+          if (continuation && taker && !sameProfile(continuation, taker)) {
             yield* sessions.updateMessage({
-              ...turn.continuation, agent: lastUser.agent, model: lastUser.model,
-              promptOrigin: MessageV2.storedPromptOrigin(turn.continuation),
+              ...continuation, agent: taker.agent, model: taker.model, promptOptions: taker.promptOptions,
+              promptOrigin: MessageV2.storedPromptOrigin(continuation),
             })
           }
 
@@ -3188,9 +3211,7 @@ const layer = Layer.effect(
             })
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             const held = visible ? history.filter((msg) => !visible.has(msg.info.id)) : []
-            const interrupted = lastAssistant && {
-              agent: lastAssistant.agent, model: { providerID: lastAssistant.providerID, modelID: lastAssistant.modelID, variant: lastAssistant.variant },
-            }
+            const interrupted = lastAssistant && profileOf(lastAssistant)
             const override = holding && interrupted ? held.filter(isExplicitInput)
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
