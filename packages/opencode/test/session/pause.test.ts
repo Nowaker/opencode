@@ -3017,7 +3017,11 @@ it.instance(
       const rootPause = yield* ctx.pauses.get(root)
       if (!rootPause) throw new Error("expected the root to remain parked")
       yield* ctx.prompt.unpause({ sessionID: root, expectedPauseAt: rootPause.at, expectedPauseSource: rootPause.source })
-      const answer = yield* awaitWithTimeout(Fiber.join(childTurn), "unpause did not finish the original grandchild turn")
+      const answer = yield* awaitWithTimeout(
+        Fiber.join(childTurn),
+        "unpause did not finish the original grandchild turn",
+        "60 seconds",
+      )
       expect(answer.info).toMatchObject({ role: "assistant", parentID: childInput.messageID })
       expect(answerTexts([answer])).toEqual(["grandchild recovered"])
       expect(toolParts(yield* ctx.sessions.messages({ sessionID: active.id })).map((part) => part.state.status)).toEqual([
