@@ -29,7 +29,8 @@ export function shortenAgentName(name: string, catalog: readonly string[]) {
   const short = shortForm(name)
   if (short === name) return name
   const key = short.toLowerCase()
-  return catalog.some((other) => other !== name && shortForm(other).toLowerCase() === key) ? name : short
+  const self = name.toLowerCase()
+  return catalog.some((other) => other.toLowerCase() !== self && shortForm(other).toLowerCase() === key) ? name : short
 }
 
 // The name an agent shows as, before the caller titlecases it; undefined for `none`.
