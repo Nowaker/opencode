@@ -59,15 +59,36 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
   }
 }
 
+/** One message by its ID, wherever in the history it is; nothing when the session has none or it cannot be read. */
+export async function readFindMessage(options: {
+  readonly session: Pick<OpencodeClient["session"], "message">
+  readonly sessionID: string
+  readonly messageID: string
+  readonly signal: AbortSignal
+}): Promise<Record | undefined> {
+  const { sessionID, messageID, signal } = options
+  const response = await options.session.message({ sessionID, messageID }, { signal }).catch(() => undefined)
+  if (signal.aborted || !response?.data?.info || !Array.isArray(response.data.parts)) return
+  const record = readRecord(response.data)
+  return validRecords([record]) && belongs(record, sessionID) && record.info.id === messageID ? record : undefined
+}
+
+function readRecord({ info, parts }: Record): Record {
+  return { info: omitWireNulls(info), parts: parts.map(omitWireNulls) }
+}
+
+function belongs({ info, parts }: Record, sessionID: string) {
+  return info.sessionID === sessionID && parts.every((part) => part.sessionID === sessionID && part.messageID === info.id)
+}
+
 function parsePage(wire: Response["data"], headers: Headers, sessionID: string, anchor: FindHistoryBoundary): FindHistoryPage {
   const invalid = { type: "failed", reason: "invalid-page" } as const
   if (!Array.isArray(wire) || wire.length > pageSize || wire.some((row) => !row?.info || !Array.isArray(row.parts))) return invalid
-  const records = wire.map(({ info, parts }) => ({ info: omitWireNulls(info), parts: parts.map(omitWireNulls) }))
+  const records = wire.map(readRecord)
   if (!validRecords(records)) return invalid
   const boundaries = records.map(({ info }) => ({ id: info.id, time: info.time.created }))
   if (new Set(boundaries.map((item) => item.id)).size !== records.length) return invalid
-  if (records.some(({ info, parts }) => info.sessionID !== sessionID || info.id === anchor.id ||
-    parts.some((part) => part.sessionID !== sessionID || part.messageID !== info.id))) return invalid
+  if (records.some((record) => record.info.id === anchor.id || !belongs(record, sessionID))) return invalid
   if (boundaries.some((item, index) => !isBoundary(item) || !older(item, boundaries[index + 1] ?? anchor))) return invalid
 
   const count = headers.get("x-total-count")

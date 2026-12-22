@@ -125,7 +125,7 @@ import { toolInputColors } from "../../theme/tool-code"
 import type { Theme } from "../../theme"
 import {
   fitsInline,
-  formatToolInput,
+  formatToolInput, nestedToolInput,
   inlineToolInput,
   toolOutputReach,
   type ToolInputKind,
@@ -1916,6 +1916,13 @@ export function Session(props: {
       project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
         : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
     },
+    messageAnchor: (messageID) => {
+      const message = bodyMessages().find(({ info }) => info.id === messageID)
+      if (!message || message.info.role === "user") return message?.info.id
+      const shown = message.parts.find((part) =>
+        part.type === "tool" || ((part.type === "text" || part.type === "reasoning") && part.text.trim()))
+      return shown?.id ?? `${messageID}:error`
+    },
     onJump: () => { scrollReturn = undefined },
   })
   indexLoadedFindBodies({
@@ -3400,6 +3407,13 @@ function GenericTool(props: ToolProps) {
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
   }, () => input(props.input), () => `${props.tool} `)
+  const nestedKey = `${props.part.id}:input.nested`
+  const nestedRef = findTextRef(props.part.messageID, props.part.id, nestedKey, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, 1))
+  const nestedInput = createMemo(() => {
+    if (ctx.find.find.active()?.id !== findBodyKey(props.part.messageID, { key: nestedKey }, "root")) return
+    const nested = nestedToolInput(props.input)
+    return nested && formatToolInput(nested).rows
+  })
   const toggleOutput = () => setOutputExpanded((value) => !value)
   const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
@@ -3520,7 +3534,18 @@ function GenericTool(props: ToolProps) {
               part={props.part}
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
-              details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
+              details={
+                <>
+                  <Show when={nestedInput()}>
+                    {(rows) => (
+                      <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
+                        <ToolInput rows={rows()} colors={colors()} findRef={nestedRef} />
+                      </box>
+                    )}
+                  </Show>
+                  <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
+                </>
+              }
               findRef={inlineInputRef}
             >
               {props.tool} <span>{input(props.input)}</span>

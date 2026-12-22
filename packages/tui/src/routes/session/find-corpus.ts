@@ -36,6 +36,11 @@ export function findLeafID(key: {
   return JSON.stringify([key.messageID, key.partID ?? null, key.kind, key.blockKey])
 }
 
+/** A message found by its own ID, whether or not its footer shows it. */
+export function messageIDLeaf(messageID: string) {
+  return { id: findLeafID({ messageID, kind: "message-id", blockKey: 0 }), messageID, ordinal: -1, text: messageID }
+}
+
 export function createFindCorpus<Target = TextBufferRenderable>(options: {
   /** Return a new total comparator when transcript order changes. */
   readonly order: () => CompareLeaves

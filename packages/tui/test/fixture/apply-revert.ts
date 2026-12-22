@@ -98,6 +98,8 @@ export async function withApp(
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
+    /** Messages the server holds that no page of `history` returned yet. */
+    unread?: readonly { readonly info: { readonly id: string } }[]
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -126,6 +128,10 @@ export async function withApp(
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
+    if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
+      const found = [...server.messages, ...(options.unread ?? [])].find((item) => url.pathname.endsWith(`/${item.info.id}`))
+      return found ? json(found) : json({ name: "NotFoundError", data: { message: "no such message" } }, { status: 404 })
+    }
     if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
     if (url.pathname === "/global/health")
       return json({

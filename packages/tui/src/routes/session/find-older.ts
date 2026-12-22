@@ -1,9 +1,10 @@
-import { createComputed, createMemo, createSignal, onCleanup } from "solid-js"
-import { readFindHistoryPage } from "./find-history"
+import { createComputed, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
+import { messageIDLeaf } from "./find-corpus"
+import { readFindHistoryPage, readFindMessage } from "./find-history"
 import type { FindHistoryPage } from "./find-history"
 import { scanFindHistoryPage } from "./find-history-scan"
 import type { FindHistoryCoverage, FindHistoryHit, FindHistorySnapshot } from "./find-history-scan"
-import { searchRecords } from "./find-matcher"
+import { namedMessageID, searchRecords } from "./find-matcher"
 
 type Scan = Parameters<typeof scanFindHistoryPage>[0]
 type ScanResult = Awaited<ReturnType<typeof scanFindHistoryPage>>
@@ -18,7 +19,8 @@ type Status =
   | Pick<Extract<ScanResult, { kind: "incomplete" }>, "kind" | "reason">
   | Extract<ScanResult, { kind: "invalid-pattern" }>
 
-type Options = Pick<Scan, "session" | "project"> & {
+type Options = Pick<Scan, "project"> & {
+  readonly session: Scan["session"] & Parameters<typeof readFindMessage>[0]["session"]
   readonly routeID: () => string
   readonly enabled: () => boolean
   readonly query: () => Scan["query"] | undefined
@@ -54,6 +56,26 @@ export function createFindOlder(options: Options) {
     return current?.owner === context() ? current : undefined
   }
   const [selection, select] = createSignal<{ readonly owner: Context; readonly page: Window }>()
+  // The message whose ID is the query, read at once: paging back to one far up can take hundreds of pages.
+  const [named, setNamed] = createSignal<{ readonly owner: Context; readonly hit: FindHistorySnapshot; readonly record: Page["records"][number] }>()
+  createEffect(on(context, (owner) => {
+    setNamed(undefined)
+    const messageID = owner && namedMessageID(owner.query)
+    if (!owner || !messageID) return
+    const abort = new AbortController()
+    onCleanup(() => abort.abort())
+    void readFindMessage({ session: options.session, sessionID: owner.sessionID, messageID, signal: abort.signal }).then((record) => {
+      if (!record || abort.signal.aborted) return
+      const { id, text, ordinal } = messageIDLeaf(messageID)
+      const match = { id, start: 0, end: text.length, messageID, messageTime: record.info.time.created, leafOrdinal: ordinal, before: owner.gap.before }
+      setNamed({ owner, hit: { match, text }, record })
+    })
+  }))
+  const matches = createMemo(() => {
+    const found = named()
+    const scanned = state()?.matches ?? empty
+    return found?.owner === context() && found ? [found.hit, ...scanned] : scanned
+  })
   let scanning: { readonly owner: Context; readonly abort: AbortController } | undefined
   let showing: { readonly owner: Context; readonly abort: AbortController } | undefined
 
@@ -122,9 +144,14 @@ export function createFindOlder(options: Options) {
   async function show(hit: FindHistoryHit): Promise<ShowResult> {
     const owner = context()
     if (!owner) return { kind: "cancelled" }
-    const match = state()?.matches.find((item) => item.match === hit)?.match
+    const match = matches().find((item) => item.match === hit)?.match
     if (!match) return { kind: "failed", reason: "unknown-hit" }
     hide()
+    const direct = named()
+    if (direct?.hit.match === match) {
+      select({ owner, page: { hit: match, records: [direct.record] } })
+      return { kind: "shown" }
+    }
     const request = { owner, abort: new AbortController() }
     showing = request
     const page = await readFindHistoryPage({ session: options.session, sessionID: owner.sessionID,
@@ -140,7 +167,7 @@ export function createFindOlder(options: Options) {
   }
 
   return {
-    matches: () => state()?.matches ?? empty,
+    matches,
     coverage: () => state()?.coverage,
     status: (): Status => state()?.status ?? { kind: "idle" },
     window: () => {
