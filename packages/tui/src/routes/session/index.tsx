@@ -2823,7 +2823,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
     const target = event.target
     if (!shows("model") || !target) return
     const row = cellText(renderer.currentRenderBuffer, event.y, target.x, target.x + target.width)
-    const start = row.indexOf(model(), 1)
+    const start = row.indexOf(model())
     const column = event.x - target.x
     if (start < 0 || column < start || column >= start + model().length) return
     dialog.replace(() => (
