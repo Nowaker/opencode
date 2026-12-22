@@ -390,6 +390,7 @@ Mode pushes are automatically tracked by the plugin runtime. If a plugin is disa
   - `lsp()`
   - `mcp()`
 - `api.client` always reflects the current runtime client.
+- With `transcript.bound_offscreen_history` enabled, `api.state.session.messages(sessionID)` and `api.state.part(messageID)` are synchronous views of resident history. They return exact data while it is retained, but may omit settled offscreen history that is no longer resident. An absent entry does not mean it was deleted. Use the existing asynchronous session message APIs on `api.client` to read cold history.
 - `api.event.on(type, handler)` subscribes to the TUI event stream and returns an unsubscribe function.
 - `api.renderer` exposes the raw `CliRenderer`.
 
