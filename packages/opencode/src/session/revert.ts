@@ -11,6 +11,7 @@ import { Snapshot } from "../snapshot"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
+import { ParkedChildResubmission } from "./parked-child-resubmission"
 import { SessionID, MessageID, PartID } from "./schema"
 import { SessionRunState } from "./run-state"
 import { SessionSummary } from "./summary"
@@ -236,6 +237,10 @@ const layer = Layer.effect(
       for (const id of removedIDs) {
         yield* sessions.removeMessage({ sessionID, messageID: id })
       }
+      const journal = ParkedChildResubmission.receipts(session)
+      if (journal?.some(({ messageID }) => removedIDs.has(messageID)))
+        yield* ParkedChildResubmission.write(sessions, yield* sessions.get(sessionID).pipe(Effect.orDie),
+          journal.filter(({ messageID }) => !removedIDs.has(messageID)))
       if (session.revert.partID && target) {
         const partID = session.revert.partID
         const idx = target.parts.findIndex((part) => part.id === partID)
