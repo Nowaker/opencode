@@ -26,7 +26,7 @@ export type Listener = {
 }
 
 type ServerApp = {
-  fetch(request: Request): Response | Promise<Response>
+  fetch(request: Request, context?: Context.Context<never>): Response | Promise<Response>
   request(input: string | URL | Request, init?: RequestInit): Response | Promise<Response>
 }
 
@@ -58,7 +58,7 @@ class ListenerServerService extends Context.Service<ListenerServerService, Liste
 export const Default = lazy(() => {
   const handler = HttpApiApp.webHandler().handler
   const app: ServerApp = {
-    fetch: (request: Request) => handler(request, HttpApiApp.context),
+    fetch: (request, context) => handler(request, context ? Context.merge(HttpApiApp.context, context) : HttpApiApp.context),
     request(input, init) {
       return app.fetch(input instanceof Request ? input : new Request(new URL(input, "http://localhost"), init))
     },

@@ -5,7 +5,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { Cause, Config, Effect, Exit, Fiber, Latch, Layer, Schema, Stream, Tracer } from "effect"
+import { Cause, Config, Context, Effect, Exit, Fiber, Latch, Layer, Schema, Stream, Tracer } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServer } from "effect/unstable/http"
 import { layerWebSocketConstructorGlobal } from "effect/unstable/socket/Socket"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
@@ -24,7 +24,9 @@ import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import * as HttpSessionError from "../../src/server/routes/instance/httpapi/handlers/session-errors"
 import { ExperimentalPaths } from "../../src/server/routes/instance/httpapi/groups/experimental"
 import { SessionPaths } from "../../src/server/routes/instance/httpapi/groups/session"
+import { Server } from "../../src/server/server"
 import { Session } from "@/session/session"
+import { SessionPrompt } from "@/session/prompt"
 import { SessionRunState } from "@/session/run-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionPause } from "@/session/pause"
@@ -320,6 +322,58 @@ describe("session HttpApi", () => {
           })
           expect(JSON.stringify(transcript)).not.toContain(attempt)
         }).pipe(provideInstanceEffect(directory))
+      }).pipe(Effect.provide(TestLLMServer.layer)),
+    )
+  }
+
+  for (const scenario of ["proven submission", "another message's proof", "request lookalike"] as const) {
+    it.live(`a TUI submission lifts the pause as human only with this process's own proof: ${scenario}`, () =>
+      Effect.gen(function* () {
+        const llm = yield* TestLLMServer
+        const directory = yield* tmpdirScoped()
+        yield* Effect.promise(() =>
+          writeFile(path.join(directory, "opencode.json"), JSON.stringify(testProviderConfig(llm.url))),
+        )
+        const call = (path: string, init: RequestInit = {}, context?: Context.Context<never>) =>
+          Effect.promise(async () => {
+            const headers = {
+              "x-opencode-directory": directory,
+              "content-type": "application/json",
+              "x-opencode-client": "tui",
+              ...(scenario === "request lookalike" && { "human-submission": "true" }),
+            }
+            const response = await Server.Default().app.fetch(new Request(`http://localhost${path}`, { headers, ...init }), context)
+            expect(response.status).toBe(200)
+            return response.json()
+          })
+        const { id: sessionID } = yield* call("/session", { method: "POST", body: "{}" })
+        const messageID = MessageID.ascending()
+        yield* call(pathFor(SessionPaths.pause, { sessionID }), { method: "POST" })
+        yield* llm.text("completed by the fixture provider")
+        const proof = { sessionID, messageID: scenario === "proven submission" ? messageID : MessageID.ascending() }
+        yield* call(
+          pathFor(SessionPaths.prompt, { sessionID }),
+          {
+            method: "POST",
+            body: JSON.stringify({
+              messageID,
+              agent: "build",
+              model: { providerID: "test", modelID: "test-model" },
+              unpause: true,
+              humanSubmission: { sessionID, messageID },
+              vibetermPausePromptOrigin: "human",
+              parts: [{ type: "text", text: "go on" }],
+            }),
+          },
+          scenario === "request lookalike" ? undefined : Context.make(SessionPrompt.HumanSubmission, proof),
+        )
+        const transcript: SessionV1.WithParts[] = yield* call(pathFor(SessionPaths.messages, { sessionID }))
+        const notices = transcript.flatMap((message) => message.parts).filter(
+          (part): part is SessionV1.TextPart => part.type === "text" && part.metadata?.pause?.action === "unpause",
+        )
+        expect(notices.map((part) => [part.ignored, part.metadata?.pause.source])).toEqual([
+          [true, { kind: "api", client: "prompt", ...(scenario === "proven submission" && { origin: "human" }) }],
+        ])
       }).pipe(Effect.provide(TestLLMServer.layer)),
     )
   }

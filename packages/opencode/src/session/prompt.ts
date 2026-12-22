@@ -525,6 +525,15 @@ export const InboxPromptAttempt = Context.Reference<{
   readonly admission: Deferred.Deferred<void, AdmissionError>
   readonly value: string
 } | undefined>("@opencode/SessionPrompt.InboxPromptAttempt", { defaultValue: () => undefined })
+/**
+ * The one submission this process's own TUI proved a person made. It arrives beside the request over the worker's
+ * message port, never in it, so no HTTP client can claim it. A prompt nested in that request inherits the reference
+ * but has other IDs.
+ */
+export const HumanSubmission = Context.Reference<{
+  readonly sessionID: string
+  readonly messageID: string
+} | undefined>("@opencode/SessionPrompt.HumanSubmission", { defaultValue: () => undefined })
 type PromptError = Image.Error | AdmissionError | MachineProvenance.ExecutionHomeChangedAfterAdmission
 
 const layer = Layer.effect(
@@ -1564,7 +1573,12 @@ const layer = Layer.effect(
         },
         { message: info, parts: resolvedParts },
       )
-      const origin = "vibetermPausePromptOrigin" in hookOutput ? hookOutput.vibetermPausePromptOrigin : undefined
+      const submission = yield* HumanSubmission
+      const hookOrigin = "vibetermPausePromptOrigin" in hookOutput ? hookOutput.vibetermPausePromptOrigin : undefined
+      const origin =
+        submission && submission.sessionID === input.sessionID && submission.messageID === input.messageID
+          ? "human"
+          : hookOrigin
 
       // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).
       info.agent = yield* effectivePrimaryAgent(info)

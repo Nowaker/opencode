@@ -8,11 +8,12 @@ import { ServerAuth } from "@/server/auth"
 import { writeHeapSnapshot } from "node:v8"
 import { Heap } from "@/cli/heap"
 import { AppRuntime } from "@/effect/app-runtime"
-import { Effect, Option, Schema } from "effect"
+import { Context, Effect, Option, Schema } from "effect"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
 import { AutoSwitch } from "@/session/auto-switch"
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
+import { SessionPrompt } from "@/session/prompt"
 import { NotFoundError } from "@/storage/storage"
 import { Workspace } from "@/control-plane/workspace"
 import { WorkspaceAdapterRuntime } from "@/control-plane/workspace-adapter-runtime"
@@ -163,7 +164,14 @@ export const rpc = {
   bashBackgroundMove(input: BashTarget) {
     return withBashOwner(input, (control) => control.move())
   },
-  async fetch(input: { url: string; method: string; headers: Record<string, string>; body?: string }) {
+  async fetch(input: {
+    url: string
+    method: string
+    headers: Record<string, string>
+    body?: string
+    /** Set only by the TUI thread, for a composer submission it proved a person made. */
+    humanSubmission?: { sessionID: string; messageID: string }
+  }) {
     transport ??= "unconfigured"
     const headers = { ...input.headers }
     const auth = ServerAuth.header()
@@ -175,7 +183,10 @@ export const rpc = {
       headers,
       body: input.body,
     })
-    const response = await Server.Default().app.fetch(request)
+    const response = await Server.Default().app.fetch(
+      request,
+      input.humanSubmission && Context.make(SessionPrompt.HumanSubmission, input.humanSubmission),
+    )
     const body = await response.text()
     return {
       status: response.status,
