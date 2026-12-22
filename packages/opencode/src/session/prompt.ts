@@ -399,12 +399,19 @@ function adoptProfile(
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
-  const { assistant, user } = MessageV2.latest(
+  const { assistant } = latestWork(msgs)
+  return (!!assistant && !assistant.error && assistant.finish === "tool-calls") || promptWaits(msgs)
+}
+
+function promptWaits(msgs: SessionV1.WithParts[]) {
+  const { assistant, user } = latestWork(msgs)
+  return user !== undefined && (!assistant || user.time.created > assistant.time.created)
+}
+
+function latestWork(msgs: SessionV1.WithParts[]) {
+  return MessageV2.latest(
     MessageV2.withoutFailedCompactions(msgs).filter((msg) => !msg.parts.some((part) => part.type === "compaction")),
   )
-  if (!assistant) return user !== undefined
-  if (!assistant.error && assistant.finish === "tool-calls") return true
-  return user !== undefined && user.time.created > assistant.time.created
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {
@@ -2876,9 +2883,12 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
-        // The compactions that failed in this run, by request, and how full the conversation must be for another one.
+        // The compactions that failed in this run, by request, and how full the conversation must be for another one on
+        // the model that failed. Another model has its own limit.
         const failedCompactions = new Set<MessageID>()
-        let compactAgain = 0
+        let compactAgain: { readonly at: number; readonly model: Route } | undefined
+        const mayCompact = (tokens: SessionV1.Assistant["tokens"], route: Route) =>
+          !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
         const turnSpan = yield* Busy.Current
         let stepSpan: Busy.Span | undefined
 
@@ -3160,25 +3170,29 @@ const layer = Layer.effect(
             })
             if (result === "stop") {
               // A failed compaction changes nothing, so the turn it cut into goes on without it: ending the turn here
-              // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest only an automatic
-              // one had a prompt behind it; a manual one is over.
-              if (!inflight && !(task.auto && leftUnfinished(msgs))) break
+              // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest, a manual one is over
+              // unless a prompt waits behind it, and an automatic one unless its turn was unfinished.
+              if (!inflight && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
               failedCompactions.add(task.messageID)
               if (!task.overflow) {
-                if (lastFinished && !lastFinished.summary) compactAgain = compactAgainAt(lastFinished.tokens, model)
+                if (lastFinished && !lastFinished.summary)
+                  compactAgain = {
+                    at: compactAgainAt(lastFinished.tokens, model),
+                    model: { providerID: model.providerID, modelID: model.id },
+                  }
                 continue
               }
               // The provider refused the step itself, so there is nothing left to go on with.
-              if (!lastAssistant) break
-              yield* endWithError(
-                lastAssistant.parentID,
-                new SessionV1.ContextOverflowError({
-                  message:
-                    "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
-                    "Compact before an earlier message or switch to a model with a larger context, then send it again.",
-                }).toObject(),
-              )
-            }
+              const refused = latestWork(msgs).assistant
+              if (!refused) break
+              const error = new SessionV1.ContextOverflowError({
+                message:
+                  "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
+                  "Compact before an earlier message or switch to a model with a larger context, then send it again.",
+              }).toObject()
+              yield* events.publish(Session.Event.Error, { sessionID, error })
+              yield* endWithError(refused.parentID, error)
+            } else compactAgain = undefined
             continue
           }
 
@@ -3193,7 +3207,7 @@ const layer = Layer.effect(
             })
             overflowDecision =
               (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })) &&
-              tokenCount(lastFinished.tokens) >= compactAgain
+              mayCompact(lastFinished.tokens, { providerID: model.providerID, modelID: model.id })
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,
@@ -3524,7 +3538,7 @@ const layer = Layer.effect(
               if (result === "stop") return "break" as const
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
-                if (handle.message.finish && tokenCount(handle.message.tokens) < compactAgain) return "continue" as const
+                if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
                 yield* compactionDebug({
                   event: "assistant_result_compact",
                   sessionID,

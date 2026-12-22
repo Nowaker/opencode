@@ -2473,6 +2473,84 @@ it.instance("a failed automatic compaction is tried again once the conversation 
   30_000,
 )
 
+it.instance("a failed compaction of a conversation past the model's limit is not repeated", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 105_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the answer", { usage: { input: 106_000, output: 10 } })
+    yield* llm.error(413, tooLarge)
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+    expect(yield* llm.hits).toHaveLength(3)
+  }),
+  30_000,
+)
+
+it.instance("a prompt sent after a manual compaction failed is answered when compacting fails again", () =>
+  Effect.gen(function* () {
+    const { llm, chat, ask } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const broken = { error: { message: "invalid request" } }
+    yield* llm.text("worked")
+    yield* ask("do the work")
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    yield* llm.error(400, broken)
+    yield* prompt.loop({ sessionID: chat.id })
+    // Nothing waits behind it, so the failed request ends there.
+    expect(yield* llm.calls).toBe(2)
+    yield* llm.error(400, broken)
+    yield* llm.text("the answer")
+
+    const result = yield* ask("please answer")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+  }),
+  30_000,
+)
+
+it.instance("an overflow compaction left pending says the refused prompt was not answered when it fails", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, chat, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const errors: string[] = []
+    const off = yield* events.listen((event) => {
+      if (event.type !== Session.Event.Error.type) return Effect.void
+      const data = event.data as typeof Session.Event.Error.data.Type
+      if (data.sessionID === chat.id && data.error && "message" in data.error.data) errors.push(String(data.error.data.message))
+      return Effect.void
+    })
+    yield* Effect.addFinalizer(() => off)
+    const question = yield* prompt.prompt({
+      sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "too much" }],
+    })
+    yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID: chat.id, role: "assistant", parentID: question.info.id,
+      mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: chat.directory, root: chat.directory },
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now(), completed: Date.now() },
+    })
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true, overflow: true })
+    yield* llm.error(413, tooLarge)
+
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect((yield* messages).at(-1)?.info).toMatchObject({
+      role: "assistant", parentID: question.info.id, finish: "error", error: { name: "ContextOverflowError" },
+    })
+    expect(errors.at(-1)).toStartWith("This prompt was not answered")
+    expect(yield* llm.calls).toBe(1)
+  }),
+  30_000,
+)
+
 it.instance("a prompt that fits neither the model nor a compaction says it was not answered, and the next one runs", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, ask, messages } = yield* startLargeTurn()
