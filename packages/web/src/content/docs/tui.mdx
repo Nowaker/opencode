@@ -61,7 +61,8 @@ Click **[ actions ]** in the footer of a prompt, a tool block or an answer to ac
 | **Revert messages and files** | The same, and also reverts the file changes those messages made. |
 | **Compact before this message** | Summarizes everything older. This message and everything after it stay in the conversation unchanged. |
 | **Compact after this message** | Summarizes everything up to and including this message. Everything after it stays unchanged. |
-| **Copy** | Copies the message's text. |
+| **Copy** | Copies the message's text. For a message of [automatic input](#automatic-input) alone, copies that text as the model read it. |
+| **Expand automatic input** / **Collapse automatic input** | Opens or closes the message's long [automatic input](#automatic-input). |
 | **Copy output** | On a tool block, copies that call's full output. |
 | **Expand provenance** / **Collapse provenance** | Opens or closes the prompt's [delivery provenance](#delivery-provenance) when the full record reveals more than the inline section already shows. |
 | **Copy provenance** | Copies the prompt's full delivery text when it has a valid stored record, even if there is nothing to expand. |
@@ -82,6 +83,14 @@ A note delivered without starting a turn, such as a background task update or a 
 ### When session history does not load
 
 If the first history read for an open session fails, the transcript shows **History did not load** and the error instead of clearing messages already on screen. Click **retry** in the error row or choose **Retry loading the session history** in the command palette. Retrying reads history without sending your draft, starting a turn, or unpausing the session.
+
+### Automatic input
+
+OpenCode, plugins and tools add text of their own to user messages, and the model reads it as part of the prompt: the result of a background task, the contents of a file you attached, the request to go on after an automatic compaction. The transcript shows it in its own color under an **automatic** label, with its source when known, apart from what you typed.
+
+A text over six lines or 600 characters shows its first lines and a **▸ N more lines** line. Click that line to open the text. **Expand automatic input** in the message's [actions](#message-actions) opens every long one in the message, and [`/automatic`](#automatic) every one in the session.
+
+A message of automatic input alone is not a prompt: it is never marked **QUEUED**, has no **Unqueue** or **Send now**, and `/undo`, Revert and Fork do not put its text in the prompt box. Find in chat does not search automatic input.
 
 ### Delivery provenance
 
@@ -175,6 +184,16 @@ When using the OpenCode TUI, you can type `/` followed by a command name to quic
 Most commands also have keyboard shortcuts using `ctrl+x` as the default leader key. [Learn more](/docs/keybinds).
 
 Here are all available slash commands:
+
+---
+
+### automatic
+
+Open or close every long [automatic input](#automatic-input) in the session. One opened or closed on its own since is set to match. The choice lasts until OpenCode exits.
+
+```bash frame="none"
+/automatic
+```
 
 ---
 
@@ -735,7 +754,7 @@ An unchecked category normally leaves a compact label instead of showing the ful
 | --- | --- |
 | Prompts | Direct prompts and prompts without recognized delivery provenance. An unmarked historical prompt is not labeled human or inferred to be machine-written. Pasted metadata-looking text does not establish a delivery's origin. |
 | VT-forwarded prompts | Recognized Vibeterm deliveries carrying a person's words, such as a terminal paste or **Send there**. |
-| Machine messages | Recognized automated deliveries, such as scheduled wakes, agent handoffs, and answers explicitly marked AI-answered. A recognized Vibeterm reader-only notice (`vibeterm_user_message`) belongs to both **Machine messages** and **Notices**; either row can compact it. |
+| Machine messages | Recognized automated deliveries, such as scheduled wakes, agent handoffs, and answers explicitly marked AI-answered, and messages of [automatic input](#automatic-input) alone. A recognized Vibeterm reader-only notice (`vibeterm_user_message`) belongs to both **Machine messages** and **Notices**; either row can compact it. |
 | Question answers | Human answers delivered through Vibeterm and answers stored in a completed native question's answer metadata, separate from the question itself. |
 | Final answers | The assistant's finished reply after its last tool call, or its finished reply without tool calls. |
 | Progress notes | Assistant text along the way, including text before or between tool calls. |

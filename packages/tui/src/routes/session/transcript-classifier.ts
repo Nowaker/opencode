@@ -17,8 +17,7 @@ export type PromptKind = ReturnType<typeof userKind> | "forwarded_prompts" | "ma
 export function promptKind(parts: readonly Part[], message?: Pick<UserMessage, "promptOrigin">): PromptKind {
   const user = userKind(parts)
   if (user === "compaction") return user
-  if (!parts.some((part) => (part.type === "text" && !part.synthetic) || part.type === "file") && parts.some(AutomaticInput.isAutomatic))
-    return "machine_prompts"
+  if (AutomaticInput.automaticOnly(parts)) return "machine_prompts"
   const notice = user === "notices"
   const first = parts.find((part) => part.type === "text" && !part.synthetic && (notice || !part.ignored))
   const entries = first?.type === "text" ? readPartProvenance(first)?.entries : undefined

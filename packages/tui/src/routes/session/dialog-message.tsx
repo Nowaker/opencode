@@ -118,7 +118,7 @@ export function DialogMessage(props: {
     if (part.state.status === "completed") return part.state.output
     if (part.state.status === "error") return part.state.error
   }
-  const text = () => AutomaticInput.messageText(sync.data.part[props.messageID] ?? [])
+  const text = () => AutomaticInput.copyText(sync.data.part[props.messageID] ?? [])
 
   const unqueueOption = {
     title: "Unqueue",
