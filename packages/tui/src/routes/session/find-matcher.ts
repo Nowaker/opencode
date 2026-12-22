@@ -11,6 +11,11 @@ export type FindResult =
   | { readonly kind: "ok"; readonly matches: readonly FindMatch[]; readonly limited: boolean }
   | { readonly kind: "invalid-pattern"; readonly reason: string }
 
+/** The message a query names by its full ID. */
+export function namedMessageID(query: FindQuery) {
+  return !query.regex && /^msg_[0-9A-Za-z]{26}$/.test(query.text) ? query.text : undefined
+}
+
 const word = String.raw`[\p{Letter}\p{Number}\p{Mark}\p{Connector_Punctuation}]`
 
 export function searchRecords(
