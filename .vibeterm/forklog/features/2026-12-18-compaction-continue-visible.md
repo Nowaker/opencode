@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `compaction-continue-visible`
 - First local commit: `102d4e4f38`
-- Current local commit(s): `102d4e4f38`
+- Current local commit(s): `102d4e4f38`, `d174a0b681`, `a61004b34b`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none.
@@ -22,11 +22,13 @@ Damian, relayed by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal
 ## Goals
 
 - After an automatic compaction, the transcript shows the continuation prompt under the compaction divider, naming the agent, model and variant the resumed turn runs on.
+- Every other automatic input the model reads as part of a user message (background task results, file reads behind an attachment, the shell note) shows too, under an "automatic" label, so the transcript matches what the model was sent.
 
 ## Non-goals
 
 - Changing when a continuation is created or which profile it uses (`SessionCompaction` in `packages/opencode/src/session/compaction.ts` is unchanged).
-- Showing other synthetic text parts; they stay hidden.
+- Showing ignored synthetic text or approved-action receipts; they stay hidden.
+- Searching automatic text with Find; only typed text is indexed.
 - Portal; it already renders synthetic text, as an ordinary user message.
 
 ## Rationale and constraints
@@ -39,6 +41,8 @@ Damian, relayed by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `102d4e4f38` | 2026-12-18 | dim `auto-continue after compaction · <agent> · <model>[ · <variant>]` line plus the prompt text under the divider | `TranscriptFilter.compactionContinue` and its use in `anyShown` (`packages/tui/src/routes/session/transcript-filter.ts`); the `continuation()` block in `UserMessage` (`packages/tui/src/routes/session/index.tsx`); test `packages/tui/test/routes/session/compaction-continue.test.tsx` |
+| `d174a0b681` | 2026-12-18 | every non-blank, non-ignored synthetic text shows in its user message under an "automatic" label with its own bar color; long text folds after six lines or 600 characters and opens with a click, the message's actions or `/automatic`; the continuation keeps its place under the divider in the same style | `AutomaticInput` (`packages/tui/src/routes/session/automatic-input.ts`); user-message sections in `index.tsx`; tests `automatic-input.test.ts`, `automatic-input-view.test.tsx` |
+| `a61004b34b` | 2026-12-22 | undo, Revert and Fork restore typed text and files only; `AutomaticInput.automaticOnly` is the one predicate for the badge, the menu's Unqueue/Send now and `promptKind`, so a file-only prompt is QUEUED again; a head-only message shows its section; `tui.mdx` "Automatic input" | `messagePrompt` (`revert.ts`); `automaticOnly`; `packages/web/src/content/docs/tui.mdx` |
 
 ## Verification
 
@@ -47,7 +51,9 @@ See the [session record](../sessions/2026-12-18-compaction-continue-visible.md).
 ## Timeline
 
 - 2026-12-18 [`ses_d743347c3ffeDyDeXOkB6meTGG`](../sessions/2026-12-18-compaction-continue-visible.md) - initial build; vt-877 on the mini.
+- 2026-12-22 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - automatic input in every user message (`d174a0b681`, `a61004b34b`); reviewed by oracle ([`ses_d6295327dffeOnIr4gygZZHU1N`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6295327dffeOnIr4gygZZHU1N), delta [`ses_d62086b61ffe5j34uU3FEZROGA`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d62086b61ffe5j34uU3FEZROGA)); landed by the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu).
 
 ## Current maintenance notes
 
 - If upstream renames or drops the `compaction_continue` marker (the code calls it "not a stable plugin contract"), move `compactionContinue` to whatever marks the continuation part; the copilot plugin in `packages/opencode/src/plugin/github-copilot/copilot.ts` reads the same marker.
+- Known gap, from the delta review: Unqueue on a file-only prompt sent by Portal or the API loses the attachment, because the composer drops a file with no text marker (`syncExtmarksWithPromptParts`) and `mergeFailedPrompt` discards the draft (`prompt/merge.ts`). It predates this feature; `tui.mdx` still promises attachments return.
