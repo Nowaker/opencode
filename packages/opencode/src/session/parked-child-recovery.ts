@@ -211,10 +211,12 @@ const settle = Effect.fnUntraced(function* (input: {
   const open = journal?.filter(({ state }) => state !== "settled")
   const receipt = open?.length === 1 ? open[0] : undefined
   const existing = yield* deps.pauses.get(input.sessionID)
-  // A dead owner's claimed receipt under the Meridian park of its own linked step.
+  // A dead owner's claimed receipt under the Meridian park of its own linked step, or under a person's or parent's pause
+  // that took the refusal's proof that the step never ran.
   const parked = existing && !input.changedSource && !input.refused && receipt?.state === "claimed" &&
-    existing.source.kind === "api" && existing.source.client === SessionPause.REFUSAL_CODE &&
-    existing.error?.retryMessageID === receipt.messageID ? existing.error : undefined
+    existing.error?.retryMessageID === receipt.messageID &&
+    ((existing.source.kind === "api" && existing.source.client === SessionPause.REFUSAL_CODE) ||
+      refusedUnsent(session, existing)?.messageID === receipt.messageID) ? existing.error : undefined
   if (!journal || !receipt || JSON.stringify(receipt) !== JSON.stringify(candidate) ||
       !session.parentID || session.revert || (existing && !parked) ||
       Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return "none" as Outcome

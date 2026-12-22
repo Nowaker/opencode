@@ -723,6 +723,49 @@ it.instance("a linked turn refused on a later step parks as usual and carries on
   })),
 )
 
+const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
+  const { db } = yield* Database.Service
+  const home = { sessionId: sessionID, jobId: "takeover-fixture", machineId, machine: "mini", sourceMachineId: "previous-home",
+    source: "previous", at: Date.now(), epoch: 1 }
+  yield* db.update(SessionTable).set({
+    metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferHome', json(${JSON.stringify(home)}))`,
+  }).where(eq(SessionTable.id, sessionID)).run()
+})
+
+for (const [held, moved] of [["user", true], ["inherited", true], ["user", false]] as const) {
+  it.instance(`recovers a claimed receipt under a ${held} pause that took the refusal's evidence${moved ? " after a takeover" : ""}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, handoff } = yield* lostBeforeDispatch(fixture, `${held}-${moved}`)
+      const session = yield* sessions.get(child.id)
+      const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+      const journal = ParkedChildResubmission.receipts(session) ?? []
+      const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
+      if (!claimed || !session.parentID) return yield* Effect.die(new Error("missing handoff receipt"))
+      yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
+        entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: crashed } : entry))
+      const message = "No routable Claude account: fixture"
+      yield* pauses.write(child.id, { at: Date.now(), mode: "soft", state: "paused", stoppedAt: Date.now(),
+        source: { kind: "tui" }, ...(held === "inherited" && { root: session.parentID }),
+        error: { code: SessionPause.REFUSAL_CODE, message, api_error: null, model: { providerID: target.providerID, modelID: target.modelID },
+          retryMessageID: handoff.messageID, resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID,
+            refusedAssistantID: MessageID.ascending(), sourceDigest: claimed.sourceDigest } } })
+      if (moved) yield* takeOver(child.id)
+
+      expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      const pause = yield* pauses.get(child.id)
+      expect(pause?.source).toEqual({ kind: "api", client: "parked-child-recovery" })
+      expect(pause?.root).toBeUndefined()
+      expect(pause?.recovery).toBe(moved ? "outcome-unknown" : "never-dispatched")
+      expect(pause?.error?.resubmissionEvidence?.kind).toBe(moved ? undefined : "never-dispatched")
+      if (moved) expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
 for (const step of ["first", "later", "first after a takeover"] as const) {
   it.instance(`reconciles a crashed owner's claimed receipt under a park pause from a ${step} step`, () =>
     withFixture((fixture) => Effect.gen(function* () {
