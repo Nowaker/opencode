@@ -5,8 +5,10 @@ import { HttpServerRequest } from "effect/unstable/http"
 import { HttpApiError } from "effect/unstable/httpapi"
 import { SessionArchive } from "@/session/archive"
 import { MessageHistoryState } from "@/session/message-history-state"
+import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
 import { MachineProvenance } from "@/session/machine-provenance"
+import type { SessionID } from "@/session/schema"
 import * as ApiError from "../errors"
 
 export function mapExecutionHome<A, E, R>(self: Effect.Effect<A, E | MachineProvenance.ExecutionError, R>) {
@@ -85,6 +87,19 @@ export function mapBusy<A, E, R>(self: Effect.Effect<A, Session.BusyError | E, R
           })
         : error,
     ),
+  )
+}
+
+export function mapCompactionCut<A, R>(
+  sessionID: SessionID,
+  self: Effect.Effect<A, SessionCompaction.CutUnavailable | Session.BusyError | MachineProvenance.ExecutionError, R>,
+) {
+  return mapBusy(self).pipe(
+    Effect.mapError((error) => {
+      if (error instanceof SessionCompaction.CutUnavailable)
+        return new ApiError.ConflictError({ resource: sessionID, message: error.message })
+      return MachineProvenance.isExecutionError(error) ? executionConflict(error) : error
+    }),
   )
 }
 

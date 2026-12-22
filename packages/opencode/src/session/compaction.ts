@@ -11,6 +11,7 @@ import { MessageV2 } from "./message-v2"
 import { MachineProvenance } from "./machine-provenance"
 import { Token } from "@/util/token"
 import { SessionProcessor } from "./processor"
+import { SessionRunState } from "./run-state"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
@@ -219,7 +220,7 @@ function splitTurn(input: {
   })
 }
 
-/** The message a compaction was asked to cut before is not in the active context, or nothing precedes it there. */
+/** The chosen message is not in the active context, nothing precedes the cut there, or a pending revert hides it. */
 export class CutUnavailable extends Schema.TaggedErrorClass<CutUnavailable>()("CompactionCutUnavailable", {
   message: Schema.String,
 }) {}
@@ -238,6 +239,12 @@ type ProcessInput = {
   | { readonly part: SessionV1.CompactionPart }
   | { readonly part?: never; readonly parentID: MessageID; readonly auto: boolean; readonly overflow?: boolean }
 )
+
+type CutInput = {
+  readonly sessionID: SessionID
+  readonly messageID: MessageID
+  readonly side: "before" | "after"
+}
 
 export interface Interface {
   readonly isOverflow: (input: {
@@ -259,13 +266,14 @@ export interface Interface {
    * as it is. `after` cuts right behind the message; behind the newest one nothing is left to hold back, which is an
    * ordinary compaction.
    */
-  readonly cut: (input: {
-    sessionID: SessionID
-    agent: string
-    model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
-    messageID: MessageID
-    side: "before" | "after"
-  }) => Effect.Effect<void, CutUnavailable | MachineProvenance.ExecutionError>
+  readonly cut: (
+    input: CutInput & { agent: string; model: { providerID: ProviderV2.ID; modelID: ModelV2.ID } },
+  ) => Effect.Effect<void, Session.BusyError | CutUnavailable | MachineProvenance.ExecutionError>
+  /**
+   * Fails exactly when `cut` would, storing nothing. A pending revert counts as applied, so a caller checks before it
+   * applies one: a refused cut then leaves the reverted messages restorable.
+   */
+  readonly checkCut: (input: CutInput) => Effect.Effect<void, Session.BusyError | CutUnavailable>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionCompaction") {}
@@ -284,6 +292,7 @@ const layer = Layer.effect(
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const state = yield* SessionRunState.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: SessionV1.Assistant["tokens"]
@@ -787,12 +796,23 @@ const layer = Layer.effect(
       })
     })
 
-    const cut = Effect.fn("SessionCompaction.cut")(function* (input: Parameters<Interface["cut"]>[0]) {
+    /** The first message a cut holds back, or nothing for a cut behind the newest one. */
+    const cutStart = Effect.fnUntraced(function* (input: CutInput) {
+      // The cut is a point in the conversation as the user sees it now, which a running turn keeps moving.
+      yield* state.assertNotBusy(input.sessionID)
+      const { revert } = yield* session.get(input.sessionID).pipe(Effect.orDie)
       const active = MessageV2.withoutFailedCompactions(
         yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(Effect.provideService(Database.Service, database)),
       )
       const hidden = new Set(completedCompactions(active).flatMap((item) => [item.userIndex, item.assistantIndex]))
-      const visible = active.filter((_, index) => !hidden.has(index))
+      const stored = active.filter((_, index) => !hidden.has(index))
+      const reverted = revert ? stored.findIndex((msg) => msg.info.id === revert.messageID) : stored.length
+      if (reverted === -1)
+        return yield* new CutUnavailable({
+          message: "Cannot compact here while a revert reaches into what is already summarized: redo or apply it first",
+        })
+      // A revert to a part keeps the start of its message.
+      const visible = stored.slice(0, revert?.partID ? reverted + 1 : reverted)
       const index = visible.findIndex((msg) => msg.info.id === input.messageID)
       if (index === -1)
         return yield* new CutUnavailable({
@@ -801,12 +821,20 @@ const layer = Layer.effect(
       const at = input.side === "before" ? index : index + 1
       if (at === 0)
         return yield* new CutUnavailable({ message: "Nothing to compact: no message comes before this one" })
+      return visible[at]?.info.id
+    })
+
+    const checkCut = Effect.fn("SessionCompaction.checkCut")(function* (input: CutInput) {
+      yield* cutStart(input)
+    })
+
+    const cut = Effect.fn("SessionCompaction.cut")(function* (input: Parameters<Interface["cut"]>[0]) {
       yield* create({
         sessionID: input.sessionID,
         agent: input.agent,
         model: input.model,
         auto: false,
-        cut: visible[at]?.info.id,
+        cut: yield* cutStart(input),
       })
     })
 
@@ -817,6 +845,7 @@ const layer = Layer.effect(
         OwnerQuiescence.activity(processCompaction(input).pipe(Busy.track("compaction.run", { session: input.sessionID }))),
       create: (input) => OwnerQuiescence.activity(create(input)),
       cut: (input) => OwnerQuiescence.activity(cut(input)),
+      checkCut,
     })
   }),
 )
@@ -834,6 +863,7 @@ export const node = LayerNode.make({
     Provider.node,
     EventV2Bridge.node,
     RuntimeFlags.node,
+    SessionRunState.node,
   ],
 })
 

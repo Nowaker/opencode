@@ -2278,6 +2278,28 @@ describe("session.compaction with a chosen cut", () => {
       expect(request?.parts[0]).toMatchObject({ type: "compaction", cut: step.id })
     }).pipe(withCompaction()),
   )
+
+  itCompaction.instance("counts a pending revert as applied when it checks a cut", () =>
+    Effect.gen(function* () {
+      const { session, old, cut, step, typed } = yield* stuckSession()
+      const ssn = yield* SessionNs.Service
+      const check = (messageID: MessageID, side: "before" | "after") =>
+        SessionCompaction.use
+          .checkCut({ sessionID: session.id, messageID, side })
+          .pipe(Effect.match({ onSuccess: () => "ok", onFailure: (error) => error._tag }))
+      yield* ssn.setRevert({ sessionID: session.id, revert: { messageID: step.id }, summary: undefined })
+      expect(yield* check(cut.id, "after")).toBe("ok")
+      expect(yield* check(step.id, "before")).toBe("CompactionCutUnavailable")
+      expect(yield* check(typed.id, "before")).toBe("CompactionCutUnavailable")
+
+      // A revert to a part keeps the start of its message; one into summarized history leaves nothing to judge by.
+      const partID = PartID.ascending()
+      yield* ssn.setRevert({ sessionID: session.id, revert: { messageID: step.id, partID }, summary: undefined })
+      expect(yield* check(step.id, "before")).toBe("ok")
+      yield* ssn.setRevert({ sessionID: session.id, revert: { messageID: old.id }, summary: undefined })
+      expect(yield* check(cut.id, "after")).toBe("CompactionCutUnavailable")
+    }).pipe(withCompaction()),
+  )
 })
 
 describe("util.token.estimate", () => {

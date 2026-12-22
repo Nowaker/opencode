@@ -1185,6 +1185,38 @@ describe("session HttpApi", () => {
   )
 
   it.instance(
+    "leaves a pending revert restorable when it refuses a compaction cut",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        const svc = yield* Session.Service
+        const session = yield* createSession({ title: "refused cut" })
+        const first = yield* createTextMessage(session.id, "first")
+        const second = yield* createTextMessage(session.id, "second")
+        const third = yield* createTextMessage(session.id, "third")
+        yield* svc.setRevert({ sessionID: session.id, revert: { messageID: second.info.id }, summary: session.summary })
+
+        // A stale view can still offer the reverted messages; the oldest one never has anything before it.
+        for (const messageID of [third.info.id, second.info.id, first.info.id]) {
+          const refused = yield* request(pathFor(SessionPaths.summarize, { sessionID: session.id }), {
+            method: "POST",
+            headers: { "x-opencode-directory": test.directory, "content-type": "application/json" },
+            body: JSON.stringify({ providerID: "test", modelID: "test", cut: { messageID, side: "before" } }),
+          })
+          expect(refused.status).toBe(409)
+          expect(yield* responseJson(refused)).toMatchObject({ _tag: "ConflictError", resource: session.id })
+          expect((yield* svc.get(session.id)).revert).toEqual({ messageID: second.info.id })
+          expect((yield* svc.messages({ sessionID: session.id })).map((message) => message.info.id)).toEqual([
+            first.info.id,
+            second.info.id,
+            third.info.id,
+          ])
+        }
+      }),
+    { git: true, config: { formatter: false, lsp: false } },
+  )
+
+  it.instance(
     "refuses a compaction cut and an exact revert while busy, storing nothing",
     () =>
       Effect.gen(function* () {
