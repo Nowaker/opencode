@@ -86,3 +86,10 @@ test("a finished duration keeps one decimal up to 11 minutes", () => {
   expect(Locale.duration(660_000, true)).toBe("11m 0s")
   expect(Locale.duration(125_370)).toBe("2m 5s")
 })
+
+test("a time after another one leaves out the date only on the same day", () => {
+  const format = { date: "YYYY-MM-DD", time: "HH:mm" }
+  const at = (day: number, hour: number) => new Date(2023, 0, day, hour).getTime()
+  expect(Locale.timeAfter(at(5, 23), at(5, 9), format)).toBe("23:00")
+  expect(Locale.timeAfter(at(6, 1), at(5, 23), format)).toBe("2023-01-06 01:00")
+})

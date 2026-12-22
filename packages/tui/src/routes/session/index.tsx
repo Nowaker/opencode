@@ -186,7 +186,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { deliveryBadge, inboxWake, promptDeliveries, type PromptDelivery } from "./prompt-delivery"
+import { deliveryBadge, inboxWake, promptDeliveries, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -426,13 +426,36 @@ export function Session(props: {
   })
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
+  const hidden = createMemo(() => {
+    const value = sync.session.hidden(route.sessionID)
+    return value && value.count > 0 ? value : undefined
+  })
+
   const deliveries = createMemo(() => {
     const status = sync.data.session_status?.[route.sessionID]
-    return promptDeliveries(messages(), {
+    return promptDeliveries(messagesBeforeRevert(), {
+      gap: hidden()?.head,
       busy: (status?.type ?? "idle") !== "idle",
       paused: status?.paused !== undefined,
       inbox: (messageID) => inboxWake(sync.data.part[messageID] ?? []),
     })
+  })
+
+  // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
+  // revert took keeps its stored order at the end, so an index from the revert on is the same in `messages()`.
+  const transcript = createMemo(() => {
+    const kept = messagesBeforeRevert()
+    const ordered = transcriptOrder(kept, {
+      gap: hidden()?.head,
+      waits: (messageID) => {
+        const parts = sync.data.part[messageID] ?? []
+        return (
+          TranscriptFilter.userKind(parts) === "prompts" &&
+          parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic))
+        )
+      },
+    })
+    return ordered === kept ? messages() : [...ordered, ...messages().slice(kept.length)]
   })
 
   const admission = usePromptAdmission()
@@ -444,11 +467,13 @@ export function Session(props: {
     const byID = new Map(messages().map((message) => [message.id, message]))
     const position = (entry: SubmittingEntry) => byID.get(entry.messageID) ?? { id: entry.messageID, time: entry.time }
     const visible = messagesBeforeRevert()
+    const drawn = transcript().slice(0, visible.length)
     for (const entry of entries) {
       const message = byID.get(entry.messageID)
       if (message && !visible.includes(message)) continue
       const key = position(entry)
-      const before = message ?? visible.find((item) => compareMessage(key, item) < 0)
+      // No step has read it yet, so only a newer prompt goes below it.
+      const before = message ?? drawn.find((item) => item.role === "user" && compareMessage(key, item) < 0)
       const group = positions.get(before?.id)
       if (group) group.push(entry)
       if (!group) positions.set(before?.id, [entry])
@@ -584,7 +609,7 @@ export function Session(props: {
   }
   const landmarks = createMemo(() =>
     Object.values(footerSelections()).some((selection) => selection.important)
-      ? navigationTargets(messages(), (messageID) => sync.data.part[messageID] ?? [], "landmark")
+      ? navigationTargets(transcript(), (messageID) => sync.data.part[messageID] ?? [], "landmark")
       : undefined,
   )
   const footer = (element: TuiConfig.FooterElement, type: TuiConfig.TimestampType, id: string, partID?: string) =>
@@ -782,7 +807,7 @@ export function Session(props: {
   const scrollToBlock = (scope: NavigationScope, direction: "next" | "prev") => {
     dialog.clear()
     scrollReturn = undefined
-    const targets = navigationTargets(messages(), (messageID) => sync.data.part[messageID] ?? [], scope)
+    const targets = navigationTargets(transcript(), (messageID) => sync.data.part[messageID] ?? [], scope)
     const anchor = scroll.y + 1
     const target = pickNavigationTarget(
       scroll.getChildren().filter((child) => child.visible && targets.has(child.id)),
@@ -792,11 +817,6 @@ export function Session(props: {
     if (target) return scroll.scrollBy(target.y - anchor)
     scroll.scrollTo(direction === "next" ? scroll.scrollHeight : 0)
   }
-
-  const hidden = createMemo(() => {
-    const value = sync.session.hidden(route.sessionID)
-    return value && value.count > 0 ? value : undefined
-  })
 
   const historyError = () => sync.data.history_error[route.sessionID]
   const [retryingHistory, setRetryingHistory] = createSignal(false)
@@ -1744,7 +1764,7 @@ export function Session(props: {
   const approvedAnchor = createMemo(() => {
     if (!approvedActivity()) return -1
     const revertIndex = revertMessageIndex()
-    return messages().findIndex((message, index) => {
+    return transcript().findIndex((message, index) => {
       const state = deliveries().get(message.id)?.state
       const parts = sync.data.part[message.id] ?? []
       return (
@@ -1832,12 +1852,16 @@ export function Session(props: {
     return [{ info, parts }]
   }))
   const findOrder = createMemo(() => {
-    const byID = new Map(messages().map((message) => [message.id, message.time.created]))
+    const drawn = new Map(transcript().map((message, index) => [message.id, index]))
+    // A message only Find has read lies in the gap of unloaded history, in time order.
+    const place = (messageID: string) => drawn.get(messageID) ?? (hidden()?.head ?? 0) - 0.5
     return (a: { messageID: string; ordinal: number; messageTime?: number }, b: typeof a) =>
+      place(a.messageID) - place(b.messageID) ||
       compareMessage(
-        { id: a.messageID, time: { created: a.messageTime ?? byID.get(a.messageID) ?? 0 } },
-        { id: b.messageID, time: { created: b.messageTime ?? byID.get(b.messageID) ?? 0 } },
-      ) || a.ordinal - b.ordinal
+        { id: a.messageID, time: { created: a.messageTime ?? 0 } },
+        { id: b.messageID, time: { created: b.messageTime ?? 0 } },
+      ) ||
+      a.ordinal - b.ordinal
   })
   const subtleSyntax = createSyntaxStyleMemo(() => generateSubtleSyntax(theme))
   const findPreparation = createMemo(() => ({ renderer, syntax: syntax(), subtleSyntax: subtleSyntax(), conceal: conceal(), format: tuiConfig.datetime_format }))
@@ -2025,7 +2049,7 @@ export function Session(props: {
                 <Show when={historyError()}>
                   {(error) => <HistoryErrorRow error={error()} retrying={retryingHistory()} onRetry={retryHistory} />}
                 </Show>
-                <For each={messages()}>
+                <For each={transcript()}>
                   {(message, index) => (
                     <>
                       <Show when={hidden()?.head === index() ? hidden() : undefined}>
@@ -2451,7 +2475,6 @@ function UserMessage(props: {
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
-  const midTurn = createMemo(() => props.delivery?.state === "mid-turn" && prompt())
   const color = createMemo(() => local.agent.color(props.message.agent))
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
@@ -2459,7 +2482,20 @@ function UserMessage(props: {
   const machine = createMemo(() =>
     ctx.footer("machine", "user", props.message.id) ? messageMachine(props.message) : undefined,
   )
-  const metadataVisible = createMemo(() => badge() || midTurn() || time() || machine() || messageID())
+  // When it arrived, then when a step read it. Without times, only a read inside a running turn is worth a word.
+  const details = createMemo(() => {
+    const { created } = props.message.time
+    const read = prompt() && props.delivery && "readAt" in props.delivery ? props.delivery : undefined
+    const label = read && (read.state === "mid-turn" ? "read mid-turn" : "turn started")
+    return [
+      time() && Locale.todayTimeOrDateFirst(created, ctx.tui.datetime_format),
+      read && time() && `${label} ${Locale.timeAfter(read.readAt, created, ctx.tui.datetime_format)}`,
+      read?.state === "mid-turn" && !time() && label,
+      machine() && `@${machine()}`,
+      messageID() && props.message.id,
+    ].flatMap((detail) => (detail ? [detail] : []))
+  })
+  const metadataVisible = createMemo(() => badge() || details().length > 0)
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
@@ -2610,39 +2646,20 @@ function UserMessage(props: {
                           userFooterGap(
                             last()?.text ?? "",
                             0,
-                            actions() || time() || midTurn() || !!machine() || messageID(),
+                            actions() || details().length > 0,
                           ))
                           ? 1
                           : 0
                       }
                     >
                       <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
-                        <Show
-                          when={badge()}
-                          fallback={
-                            <Show when={time()}>
-                              <span style={{ fg: theme.textMuted }}>
-                                {Locale.todayTimeOrDateTime(props.message.time.created, ctx.tui.datetime_format)}
-                              </span>
-                            </Show>
-                          }
-                        >
+                        <Show when={badge()}>
                           <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
                         </Show>
-                        <Show when={midTurn()}>
-                          <span style={{ fg: theme.textMuted }}>{time() ? " · " : ""}read mid-turn</span>
-                        </Show>
-                        <Show when={machine()}>
-                          <span style={{ fg: theme.textMuted }}>
-                            {badge() || midTurn() || time() ? " · " : ""}@{machine()}
-                          </span>
-                        </Show>
-                        <Show when={messageID()}>
-                          <span style={{ fg: theme.textMuted }}>
-                            {badge() || midTurn() || time() || machine() ? " · " : ""}
-                            {props.message.id}
-                          </span>
-                        </Show>
+                        <span style={{ fg: theme.textMuted }}>
+                          {badge() && details().length ? " " : ""}
+                          {details().join(" · ")}
+                        </span>
                       </text>
                       <Show when={actions()}>
                         <ActionsButton messageID={props.message.id} />

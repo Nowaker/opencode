@@ -42,6 +42,14 @@ export function todayTimeOrDateFirst(input: number, format?: DateTimeFormat): st
   return `${date(input, format)} ${time(input, format)}`
 }
 
+// A time that follows another one on the same line: the time alone when both fall on one viewer day.
+export function timeAfter(input: number, earlier: number, format?: DateTimeFormat): string {
+  const zone = viewerTimeZone()
+  const [day, other] = [input, earlier].map((value) => wallClock(value, zone))
+  if (day.year === other.year && day.month === other.month && day.day === other.day) return time(input, format)
+  return todayTimeOrDateFirst(input, format)
+}
+
 // A time someone wrote in text, on the viewer's clock: the time and its zone on the viewer's day,
 // otherwise the date and the time. Seconds, and up to three fraction digits, show as precisely as
 // they were written, unless `datetime_format.time` is set: that pattern says what a time shows.

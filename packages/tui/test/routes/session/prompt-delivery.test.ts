@@ -7,6 +7,7 @@ import {
   inboxWake,
   promptDeliveries,
   queuedPromptBody,
+  transcriptOrder,
   type InboxWake,
 } from "../../../src/routes/session/prompt-delivery"
 
@@ -23,12 +24,12 @@ function user(id: string, created = 0): Message {
   }
 }
 
-function assistant(id: string, parentID: string, finish?: string): Message {
+function assistant(id: string, parentID: string, finish?: string, created = 0): Message {
   return {
     id,
     sessionID,
     role: "assistant",
-    time: finish ? { created: 0, completed: 1 } : { created: 0 },
+    time: finish ? { created, completed: created + 1 } : { created },
     parentID,
     modelID: "test",
     providerID: "test",
@@ -41,13 +42,22 @@ function assistant(id: string, parentID: string, finish?: string): Message {
   }
 }
 
+// A compaction's summary: finished, or failed when it carries an error, or still running without a finish.
+const summary = (id: string, parentID: string, state: "finished" | "failed" | "running" = "finished") =>
+  ({
+    ...assistant(id, parentID, state === "running" ? undefined : "stop"),
+    summary: true,
+    ...(state === "failed" ? { error: { name: "UnknownError", data: { message: "failed" } } } : {}),
+  }) as Message
+
 const deliveries = (
   messages: Message[],
   busy: boolean,
-  options: { paused?: boolean; inbox?: Record<string, InboxWake> } = {},
+  options: { paused?: boolean; inbox?: Record<string, InboxWake>; gap?: number } = {},
 ) =>
   promptDeliveries(messages, {
     busy,
+    gap: options.gap,
     paused: options.paused ?? false,
     inbox: (messageID) => options.inbox?.[messageID],
   })
@@ -64,60 +74,62 @@ const delivered = (fields: string[]) =>
 
 describe("promptDeliveries", () => {
   test("a prompt sent while a step streams is queued until a step reads it", () => {
-    expect(states([user("p"), assistant("a1", "p"), user("q")], true)).toEqual({ q: "queued" })
+    expect(states([user("p"), assistant("a1", "p"), user("q")], true)).toEqual({ p: "started", q: "queued" })
   })
 
   test("a prompt read by the next step after tool calls was read mid-turn", () => {
     const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), assistant("a2", "q")]
-    expect(states(messages, true)).toEqual({ q: "mid-turn" })
+    expect(states(messages, true)).toEqual({ p: "started", q: "mid-turn" })
   })
 
   test("two prompts read at the same tool boundary were both read mid-turn", () => {
     const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q1"), user("q2"), assistant("a2", "q2")]
-    expect(states(messages, true)).toEqual({ q1: "mid-turn", q2: "mid-turn" })
+    expect(states(messages, true)).toEqual({ p: "started", q1: "mid-turn", q2: "mid-turn" })
   })
 
   test("a prompt the turn steps past stays queued, and is not mid-turn once the next turn reads it", () => {
     const held = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), assistant("a2", "p")]
-    expect(states(held, true)).toEqual({ q: "queued" })
-    expect(states([...held.slice(0, 3), assistant("a2", "p", "stop"), assistant("a3", "q", "stop")], false)).toEqual(
-      {},
-    )
+    expect(states(held, true)).toEqual({ p: "started", q: "queued" })
+    expect(states([...held.slice(0, 3), assistant("a2", "p", "stop"), assistant("a3", "q", "stop")], false)).toEqual({
+      p: "started",
+      q: "started",
+    })
   })
 
   test("a prompt answered after the turn's final answer was not read mid-turn", () => {
     const messages = [user("p"), assistant("a1", "p", "stop"), user("q"), assistant("a2", "q", "stop")]
-    expect(states(messages, false)).toEqual({})
+    expect(states(messages, false)).toEqual({ p: "started", q: "started" })
   })
 
   test("the prompt that starts a turn is never queued, and nothing is queued while idle", () => {
-    expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], true)).toEqual({})
-    expect(states([user("p"), assistant("a1", "p"), user("q")], false)).toEqual({})
+    expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], true)).toEqual({ p: "started" })
+    expect(states([user("p"), assistant("a1", "p"), user("q")], false)).toEqual({ p: "started" })
   })
 
   test("a prompt held while the session is paused reads PAUSED, busy or idle", () => {
     const busy = [user("p"), assistant("a1", "p"), user("q")]
-    expect(states(busy, true, { paused: true })).toEqual({ q: "paused" })
+    expect(states(busy, true, { paused: true })).toEqual({ p: "started", q: "paused" })
     const stopped = [user("p"), assistant("a1", "p", "tool-calls"), user("q1"), user("q2")]
-    expect(states(stopped, false, { paused: true })).toEqual({ q1: "paused", q2: "paused" })
+    expect(states(stopped, false, { paused: true })).toEqual({ p: "started", q1: "paused", q2: "paused" })
   })
 
   test("a paused session's read prompts carry no badge", () => {
     const messages = [user("p"), assistant("a1", "p", "stop"), user("q"), assistant("a2", "q", "stop")]
-    expect(states(messages, false, { paused: true })).toEqual({})
+    expect(states(messages, false, { paused: true })).toEqual({ p: "started", q: "started" })
   })
 
   test("a note that starts no turn reads INBOX until a step reads it, busy, idle or paused", () => {
     const inbox = { q: "never" as const }
-    expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], false, { inbox })).toEqual({ q: "inbox" })
-    expect(states([user("p"), assistant("a1", "p"), user("q")], true, { inbox })).toEqual({ q: "inbox" })
+    expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], false, { inbox })).toEqual({ p: "started", q: "inbox" })
+    expect(states([user("p"), assistant("a1", "p"), user("q")], true, { inbox })).toEqual({ p: "started", q: "inbox" })
     expect(states([user("p"), assistant("a1", "p", "stop"), user("q")], false, { inbox, paused: true })).toEqual({
+      p: "started",
       q: "inbox",
     })
     const read = [user("p"), assistant("a1", "p", "stop"), user("q"), assistant("a2", "q", "stop")]
-    expect(states(read, false, { inbox })).toEqual({})
+    expect(states(read, false, { inbox })).toEqual({ p: "started", q: "started" })
     const readMidTurn = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), assistant("a2", "q", "stop")]
-    expect(states(readMidTurn, false, { inbox })).toEqual({ q: "mid-turn" })
+    expect(states(readMidTurn, false, { inbox })).toEqual({ p: "started", q: "mid-turn" })
   })
 
   test("a wake=later note wakes 30 minutes after the earliest unread wake=later note, and not while paused", () => {
@@ -128,6 +140,103 @@ describe("promptDeliveries", () => {
     expect(result.get("q2")).toEqual({ state: "inbox", wakesAt: 5_000 + LATER_WAKE_DELAY_MS })
     expect(result.get("q3")).toEqual({ state: "inbox", wakesAt: 5_000 + LATER_WAKE_DELAY_MS })
     expect(deliveries(messages, false, { inbox, paused: true }).get("q2")).toEqual({ state: "inbox" })
+  })
+
+  test("a read prompt says when the step that read it began", () => {
+    const messages = [
+      user("p", 10),
+      assistant("a1", "p", "tool-calls", 12),
+      user("q", 20),
+      assistant("a2", "p", "tool-calls", 25),
+      assistant("a3", "q", "stop", 30),
+      user("r", 40),
+      assistant("a4", "r", "stop", 45),
+    ]
+    expect([...deliveries(messages, false)]).toEqual([
+      ["p", { state: "started", readAt: 12 }],
+      ["q", { state: "mid-turn", readAt: 30 }],
+      ["r", { state: "started", readAt: 45 }],
+    ])
+  })
+
+  test("a prompt waits through a compaction that runs or fails, and the next step reads it", () => {
+    const waiting = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), user("c")]
+    expect(states([...waiting, summary("s", "c", "running")], true).q).toBe("queued")
+    const failed = [...waiting, summary("s", "c", "failed")]
+    expect(states(failed, true).q).toBe("queued")
+    expect(states([...failed, assistant("a2", "q")], true).q).toBe("mid-turn")
+    expect(states([...failed, user("r"), assistant("a2", "r")], true).r).toBe("started")
+  })
+
+  test("a prompt a finished summary took in no longer waits, and no step is named for it", () => {
+    const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), user("c"), summary("s", "c")]
+    expect(deliveries(messages, true).has("q")).toBe(false)
+    expect(deliveries([...messages, user("r"), assistant("a2", "r")], true).has("q")).toBe(false)
+  })
+
+  test("behind a gap of unloaded history, prompts before it are read at an unknown time and later ones still wait", () => {
+    // The turn's own prompt is in the gap, so its steps name a parent that is not loaded.
+    const messages = [user("p0"), assistant("a9", "hidden", "tool-calls"), user("q"), assistant("a10", "hidden")]
+    expect(states(messages, true, { gap: 1 })).toEqual({ q: "queued" })
+  })
+})
+
+describe("transcriptOrder", () => {
+  const order = (messages: Message[], options: { gap?: number; still?: string[] } = {}) =>
+    transcriptOrder(messages, { gap: options.gap, waits: (id) => !options.still?.includes(id) }).map((item) => item.id)
+
+  test("an unread prompt stays below every step that runs without it", () => {
+    const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), assistant("a2", "p", "tool-calls")]
+    expect(order(messages)).toEqual(["p", "a1", "a2", "q"])
+    expect(order([...messages, assistant("a3", "p")])).toEqual(["p", "a1", "a2", "a3", "q"])
+  })
+
+  test("a read prompt keeps its place just before the step that read it", () => {
+    const messages = [
+      user("p"),
+      assistant("a1", "p", "tool-calls"),
+      user("q"),
+      assistant("a2", "p", "tool-calls"),
+      assistant("a3", "q", "tool-calls"),
+      assistant("a4", "q", "stop"),
+    ]
+    expect(order(messages)).toEqual(["p", "a1", "a2", "q", "a3", "a4"])
+  })
+
+  test("prompts keep their arrival order, whether they wait together or one step reads them together", () => {
+    const messages = [
+      user("p"),
+      assistant("a1", "p", "tool-calls"),
+      user("q1"),
+      assistant("a2", "p", "tool-calls"),
+      user("q2"),
+    ]
+    expect(order(messages)).toEqual(["p", "a1", "a2", "q1", "q2"])
+    expect(order([...messages, assistant("a3", "q2")])).toEqual(["p", "a1", "a2", "q1", "q2", "a3"])
+    expect(order([...messages, assistant("a3", "q1")])).toEqual(["p", "a1", "a2", "q1", "a3", "q2"])
+  })
+
+  test("a prompt that waited through a failed compaction moves below it, one a summary took in stays", () => {
+    const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("q"), user("c")]
+    const failed = [...messages, summary("s", "c", "failed")]
+    expect(order(failed, { still: ["c"] })).toEqual(["p", "a1", "c", "s", "q"])
+    expect(order([...failed, assistant("a2", "q")], { still: ["c"] })).toEqual(["p", "a1", "c", "s", "q", "a2"])
+    expect(order([...messages, summary("s", "c")], { still: ["c"] })).toEqual(["p", "a1", "q", "c", "s"])
+  })
+
+  test("what never waits for a turn, such as a notice, stays where it arrived", () => {
+    const messages = [user("p"), assistant("a1", "p", "tool-calls"), user("n"), assistant("a2", "p")]
+    expect(order(messages, { still: ["n"] })).toEqual(["p", "a1", "n", "a2"])
+  })
+
+  test("nothing crosses a gap of unloaded history", () => {
+    const messages = [user("p0"), assistant("a9", "hidden", "tool-calls"), user("q"), assistant("a10", "hidden")]
+    expect(order(messages, { gap: 1 })).toEqual(["p0", "a9", "a10", "q"])
+  })
+
+  test("a history in reading order comes back as it is", () => {
+    const messages = [user("p"), assistant("a1", "p", "stop"), user("q"), assistant("a2", "q", "stop"), user("r")]
+    expect(transcriptOrder(messages, { waits: () => true })).toBe(messages)
   })
 })
 
@@ -203,6 +312,7 @@ describe("deliveryBadge", () => {
     expect(deliveryBadge({ state: "paused" }, time)).toBe(DeliveryLabel.paused)
     expect(deliveryBadge({ state: "inbox" }, time)).toBe(DeliveryLabel.inbox)
     expect(deliveryBadge({ state: "inbox", wakesAt: 42 }, time)).toBe(`${DeliveryLabel.inbox} - wakes t42`)
-    expect(deliveryBadge({ state: "mid-turn" }, time)).toBeUndefined()
+    expect(deliveryBadge({ state: "mid-turn", readAt: 1 }, time)).toBeUndefined()
+    expect(deliveryBadge({ state: "started", readAt: 1 }, time)).toBeUndefined()
   })
 })

@@ -1,7 +1,9 @@
 import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 
-export type PromptDelivery = { state: "queued" | "paused" | "inbox" | "mid-turn"; wakesAt?: number }
+export type PromptDelivery =
+  | { state: "queued" | "paused" | "inbox"; wakesAt?: number }
+  | { state: "started" | "mid-turn"; readAt: number }
 
 /** How a delivery that starts no turn by itself gets read: `later` also arms one fallback wake. */
 export type InboxWake = "later" | "never"
@@ -17,65 +19,129 @@ export const LATER_WAKE_DELAY_MS = 30 * 60_000
 // opencode-tools `_lib/session-message` QUEUED_NOTE_DELIVERY, the `delivery:` of a note that starts no turn.
 const QUEUED_NOTE_DELIVERY = "queued without starting a turn"
 
+type Read = { step: AssistantMessage; midTurn: boolean }
+
 /*
- * Where each user message stands with the turn it arrived during, keyed by message ID.
+ * The step that read each user message, keyed by message ID: undefined for one read at no step that can be named, and
+ * absent for one no step has read.
  *
- * A step reads every user message up to the one its assistant message answers, so a message is read once any later
- * assistant message answers it or a newer user message. Until then:
+ * A step reads every user message up to the one its assistant message answers, so the first step after a message that
+ * answers it or a newer one read it. A finished compaction summary took in every message stored before it, as the
+ * server's `MessageV2.answered` has it, but it answered none of them, so their read has no step. One that failed or is
+ * still running took in only its compaction request. `gap` is the index unloaded history sits before: a step after
+ * the gap whose prompt is not loaded answers one inside it, and a message before the gap was read at an unknown step.
+ * The read is mid-turn when the step before had ended on tool calls, so the turn took the message in without ending
+ * first, unless the message came in after a compaction that followed that step.
+ */
+function promptReads(messages: readonly Message[], gap?: number) {
+  const position = new Map(messages.map((message, index) => [message.id, index]))
+  const reads = new Map<string, Read | undefined>()
+  let unread: number[] = []
+  let step: AssistantMessage | undefined
+  let summary = Infinity
+  for (const [index, message] of messages.entries()) {
+    if (message.role === "user") {
+      unread.push(index)
+      continue
+    }
+    const parent = position.get(message.parentID)
+    const summarized = message.summary && message.time.completed !== undefined && !message.error
+    const reach = summarized ? index : (parent ?? (gap !== undefined && index >= gap ? gap - 1 : index))
+    const reading = unread.filter((item) => (message.summary && !summarized ? item === parent : item <= reach))
+    if (reading.length) unread = unread.filter((item) => !reading.includes(item))
+    for (const item of reading) {
+      const midTurn = summary > item && (step?.finish === "tool-calls" || step?.finish === "unknown")
+      const known = (gap === undefined || item >= gap || index < gap) && (!message.summary || item === parent)
+      reads.set(messages[item].id, known ? { step: message, midTurn } : undefined)
+    }
+    if (message.summary) {
+      summary = index
+      continue
+    }
+    step = message
+    summary = Infinity
+  }
+  return reads
+}
+
+/*
+ * The transcript's order: `messages` with every prompt that waited moved to where the conversation took it in. An
+ * unread one sits at the bottom, below the steps running without it, and a read one just before the step that read it.
+ * Prompts in one place keep their arrival order. It follows from the stored messages alone, so it is the same after a
+ * restart. Only what `waits` for a turn moves, and nothing moves across `gap`.
+ */
+export function transcriptOrder(
+  messages: readonly Message[],
+  input: { gap?: number; waits: (messageID: string) => boolean },
+): readonly Message[] {
+  const reads = promptReads(messages, input.gap)
+  const groups = new Map<string | undefined, { messages: Message[]; passed: boolean }>()
+  const position = new Map(messages.map((message, index) => [message.id, index]))
+  const steps = messages.flatMap((message, index) => (message.role === "assistant" ? [index] : []))
+  let next = 0
+  for (const [index, message] of messages.entries()) {
+    while (steps[next] < index) next++
+    if (message.role !== "user" || index < (input.gap ?? 0) || !input.waits(message.id)) continue
+    const read = reads.get(message.id)
+    if (!read && reads.has(message.id)) continue
+    const reader = read?.step.id
+    const group = groups.get(reader) ?? { messages: [], passed: false }
+    group.messages.push(message)
+    group.passed ||= next < steps.length && steps[next] < (position.get(reader ?? "") ?? messages.length)
+    groups.set(reader, group)
+  }
+  const moved = [...groups].filter(([, group]) => group.passed)
+  if (!moved.length) return messages
+  const before = new Map(moved.map(([reader, group]) => [reader, group.messages]))
+  const lifted = new Set(moved.flatMap(([, group]) => group.messages))
+  return [
+    ...messages.flatMap((message) => (lifted.has(message) ? [] : [...(before.get(message.id) ?? []), message])),
+    ...(before.get(undefined) ?? []),
+  ]
+}
+
+/*
+ * Where each user message stands with the turn it arrived during, keyed by message ID. One a step has read is
+ * "mid-turn" or, when the turn began with it, "started", with the time that step began. Until then:
  * - a delivery that starts no turn by itself is "inbox" whatever the session does, since the next turn reads it; a
  *   wake=later one carries the time its fallback wake starts that turn, unless the session is paused, which holds
  *   that wake too;
  * - any other message is "paused" while the session is paused, since unpause runs it;
  * - otherwise it is "queued" while a turn runs that it waits behind: one whose step was still streaming when it
  *   arrived, or one that kept stepping without it (the server's `queued_prompts: "turn_end"`).
- * A read message is "mid-turn" when the first step after it read it and the step before it had ended on tool calls,
- * so the turn took it in without ending first.
  */
 export function promptDeliveries(
   messages: readonly Message[],
-  input: { busy: boolean; paused: boolean; inbox: (messageID: string) => InboxWake | undefined },
+  input: { busy: boolean; paused: boolean; gap?: number; inbox: (messageID: string) => InboxWake | undefined },
 ) {
-  const position = new Map(messages.map((message, index) => [message.id, index]))
+  const reads = promptReads(messages, input.gap)
+  const lastStep = messages.findLastIndex((message) => message.role === "assistant")
   const result = new Map<string, PromptDelivery>()
-  const previous: (AssistantMessage | undefined)[] = []
-  let last: AssistantMessage | undefined
-  for (const message of messages) {
-    previous.push(last)
-    if (message.role === "assistant") last = message
-  }
-  let reader = -1
-  let next: AssistantMessage | undefined
-  let earliestLater: number | undefined
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]
+  let before: AssistantMessage | undefined
+  let wakesAt: number | undefined
+  for (const [index, message] of messages.entries()) {
     if (message.role === "assistant") {
-      reader = Math.max(reader, position.get(message.parentID) ?? -1)
-      next = message
+      before = message
       continue
     }
-    const before = previous[index]
-    if (reader < index) {
-      const wake = input.inbox(message.id)
-      if (wake) {
-        result.set(message.id, { state: "inbox" })
-        if (wake === "later") earliestLater = message.time.created
-        continue
-      }
-      if (input.paused) {
-        result.set(message.id, { state: "paused" })
-        continue
-      }
-      if (input.busy && (next || (before && !before.time.completed))) result.set(message.id, { state: "queued" })
+    if (reads.has(message.id)) {
+      const read = reads.get(message.id)
+      if (read) result.set(message.id, { state: read.midTurn ? "mid-turn" : "started", readAt: read.step.time.created })
       continue
     }
-    const readFirst = next && (position.get(next.parentID) ?? -1) >= index
-    if (readFirst && (before?.finish === "tool-calls" || before?.finish === "unknown"))
-      result.set(message.id, { state: "mid-turn" })
+    const wake = input.inbox(message.id)
+    if (wake) {
+      if (wake === "later" && !input.paused) wakesAt ??= message.time.created + LATER_WAKE_DELAY_MS
+      result.set(message.id, wake === "later" && wakesAt !== undefined ? { state: "inbox", wakesAt } : { state: "inbox" })
+      continue
+    }
+    if (input.paused) {
+      result.set(message.id, { state: "paused" })
+      continue
+    }
+    if (input.busy && (index < lastStep || (before && !before.time.completed)))
+      result.set(message.id, { state: "queued" })
   }
-  if (earliestLater === undefined || input.paused) return result
-  const wakesAt = earliestLater + LATER_WAKE_DELAY_MS
-  for (const [messageID, delivery] of result)
-    if (delivery.state === "inbox" && input.inbox(messageID) === "later") result.set(messageID, { ...delivery, wakesAt })
   return result
 }
 
@@ -113,7 +179,7 @@ export function inboxWake(parts: readonly Part[]): InboxWake | undefined {
 
 // The badge a delivery shows, or none once it was read.
 export function deliveryBadge(delivery: PromptDelivery, time: (at: number) => string) {
-  if (delivery.state === "mid-turn") return
+  if ("readAt" in delivery) return
   if (delivery.state === "inbox" && delivery.wakesAt !== undefined)
     return `${DeliveryLabel.inbox} - wakes ${time(delivery.wakesAt)}`
   return DeliveryLabel[delivery.state]
