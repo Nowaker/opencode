@@ -16,6 +16,13 @@ export const Source = Schema.Struct({
   client: optional(Schema.String),
 }).annotate({ identifier: "SessionPauseSource" })
 
+export interface NoticeSource extends Schema.Schema.Type<typeof NoticeSource> {}
+export const NoticeSource = Schema.Struct({
+  ...Source.fields,
+  /** Authorship of an automatic API prompt release, when known by the prompt owner. */
+  origin: optional(Schema.Literals(["human", "machine"])),
+}).annotate({ identifier: "SessionPauseNoticeSource" })
+
 /** A prompt that arrived while the session was paused and waits for unpause. */
 export interface Held extends Schema.Schema.Type<typeof Held> {}
 export const Held = Schema.Struct({
