@@ -2182,6 +2182,11 @@ describe("session.compaction with a chosen cut", () => {
       const note = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
         .flatMap((msg) => msg.parts)
         .find(MessageV2.isCompactionNote)
+      // Read first: bun's toMatchObject writes its matchers into the object it checks.
+      const instant = (key: string) =>
+        (note?.type === "text" && note.text.match(new RegExp(`^${key}: (\\S+)`, "m"))?.[1]) || ""
+      expect(instant("compacted_at_local")).toMatch(/[+-]\d{2}:\d{2}$/)
+      expect(Date.parse(instant("compacted_at_local"))).toBe(Date.parse(instant("compacted_at")))
       expect(note).toMatchObject({ text: expect.stringContaining("held_back_messages: 1\n") })
       expect(note).not.toMatchObject({ text: expect.stringContaining("failed_compactions_left_out") })
     }).pipe(withCompaction({ llm: stub.llmLayer }))

@@ -89,11 +89,21 @@ const serialize = (message: SessionV1.WithParts) => {
     .join("\n")
 }
 
+/** An instant in this machine's own time, in the form Vibeterm's metadata gives every datetime beside its UTC one. */
+function localInstant(at: number) {
+  const offset = -new Date(at).getTimezoneOffset()
+  const pad = (value: number) => String(value).padStart(2, "0")
+  const zone = `${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`
+  const local = new Date(at + offset * 60_000).toISOString().slice(0, -1)
+  return `${local}${zone} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`
+}
+
 function cutNote(input: { at: number; held: SessionV1.WithParts[]; failed: number }) {
   return [
     "[vibeterm_metadata]",
     "call: compaction_cut",
     `compacted_at: ${new Date(input.at).toISOString()}`,
+    `compacted_at_local: ${localInstant(input.at)}`,
     `held_back_messages: ${input.held.length}`,
     `first_held_back: ${input.held[0].info.id}`,
     `last_held_back: ${input.held.at(-1)!.info.id}`,
