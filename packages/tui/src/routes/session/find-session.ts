@@ -62,6 +62,9 @@ export function useSessionFind(input: {
       const match = findViewportMatch({ ...request, limited: request.limited || partial() }, view)
       const pinned = input.older?.gap()?.pinned
       if (!match || !pinned || older?.coverage()?.exhausted) return match
+      // What the gap may hide does not matter to a query that names this very message.
+      const named = namedMessageID(find.query())
+      if (named && match.id === messageIDLeaf(named).id) return match
       const at = position(match.id)
       if (!at) return
       const anchor = { messageID: pinned.id, anchorID: pinned.id, ordinal: Number.MAX_SAFE_INTEGER, messageTime: pinned.time }
@@ -69,9 +72,6 @@ export function useSessionFind(input: {
       const active = request.hits[request.activeIndex]
       const selected = active && position(active.id)
       if (selected) return beforeGap(selected) === beforeGap(at) ? match : undefined
-      // What the gap may hide does not matter to a query that names this very message.
-      const named = namedMessageID(find.query())
-      if (named && match.id === messageIDLeaf(named).id) return match
       const divider = view?.scroll.getChildren().find((child) => child.id === "hidden-messages")
       if (!view || !divider) return match
       return (view.scroll.viewport.y < divider.y) === beforeGap(at) ? match : undefined

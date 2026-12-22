@@ -340,6 +340,36 @@ test("a message that draws nothing is found where it stands, after the one drawn
   })
 })
 
+test("a message that draws nothing is found after what is drawn before it, not after a queued prompt stored there", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const answer = (id: string, created: number, finish?: "tool-calls") => {
+      const info = { id, sessionID, role: "assistant" as const, parentID: "msg_0003", agent: "build", mode: "build",
+        providerID: "test", modelID: "model", path: { cwd: directory, root: directory }, cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created, ...(finish ? { completed: created } : {}) }, ...(finish ? { finish } : {}) }
+      rig.emit({ id: `evt_${id}`, type: "message.updated", properties: { sessionID, info } })
+    }
+    const write = (messageID: string, text: string) => rig.emit({ id: `evt_text_${messageID}`, type: "message.part.updated", properties: {
+      sessionID, time: 1, part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text } } })
+    rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    answer("msg_0010", 1_700_000_000_010, "tool-calls")
+    write("msg_0010", "the step before")
+    const queued = namedMessage(1_700_000_000_011)
+    rig.emit({ id: "evt_queued", type: "message.updated", properties: { sessionID, info: { ...queued.info, id: "msg_0011" } } })
+    write("msg_0011", "the queued prompt")
+    answer(namedID, 1_700_000_000_012, "tool-calls")
+    answer("msg_0013", 1_700_000_000_013, "tool-calls")
+    write("msg_0013", Array.from({ length: 80 }, (_, index) => `line ${index}`).join("\n\n"))
+    await rig.until("the queued prompt at the end", () => rig.frame().includes("the queued prompt") && !rig.frame().includes("the step before"))
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the message to count", () => findStatus(rig).includes("1 match"))
+    await rig.press(ENTER)
+    await rig.until("the step drawn before it", () => findStatus(rig).includes("1 of 1") && rig.frame().includes("the step before"))
+  })
+})
+
 test("Enter goes to a match above the screen while part of the chat is not loaded", async () => {
   await withApp({
     width: 120,
