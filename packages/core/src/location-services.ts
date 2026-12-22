@@ -107,8 +107,22 @@ export function buildLocationServiceMap(
         )
       },
       { idleTimeToLive: "60 minutes" },
+    ).pipe(
+      // The map compares Refs by their keys, so { directory } and { directory, workspaceID: undefined } booted the
+      // same location twice: two file finders, watchers and plugin sets.
+      Effect.map((map) => ({
+        ...map,
+        get: (ref: Location.Ref) => map.get(canonicalRef(ref)),
+        contextEffect: (ref: Location.Ref) => map.contextEffect(canonicalRef(ref)),
+        invalidate: (ref: Location.Ref) => map.invalidate(canonicalRef(ref)),
+      })),
     ),
   )
+}
+
+function canonicalRef(ref: Location.Ref) {
+  if (ref.workspaceID === undefined) return Location.Ref.make({ directory: ref.directory })
+  return Location.Ref.make({ directory: ref.directory, workspaceID: ref.workspaceID })
 }
 
 // This is temporary for backwards compatibility

@@ -55,6 +55,10 @@ describe("LocationServiceMap", () => {
             expect(Equal.equals(constructed, decoded)).toBe(true)
             expect(Hash.hash(constructed)).toBe(Hash.hash(decoded))
             expect(yield* locations.contextEffect(constructed)).toBe(yield* locations.contextEffect(decoded))
+            // The HTTP location middleware passes workspaceID: undefined explicitly; Agent and SystemPrompt omit it.
+            expect(yield* locations.contextEffect(Location.Ref.make({ directory, workspaceID: undefined }))).toBe(
+              yield* locations.contextEffect(constructed),
+            )
           }),
         ),
       ),
