@@ -3392,6 +3392,10 @@ const layer = Layer.effect(
               },
             })
             const visible = !holding && msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
+            // A compaction cut into a linked turn continues it on the route its parent chose, not the session's own.
+            const continued = task.continuation_message_id
+              ? history.find(({ info }) => info.id === task.continuation_message_id)?.info
+              : undefined
             const result = yield* compaction.process({
               messages: holding || visible ? history : msgs,
               profileDeferred: visible && new Set(history.flatMap((msg) => visible.has(msg.info.id) ? [] : [msg.info.id])),
@@ -3400,7 +3404,7 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume,
-              route: chosen,
+              route: continued?.role === "user" && continued.resubmittedFrom ? continued : chosen,
             })
             yield* compactionDebug({
               event: "compaction_task_end",
@@ -3807,6 +3811,16 @@ const layer = Layer.effect(
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
+                if (handoff) {
+                  // A linked input the provider rejected as too large fails here: the overflow replay after a summary
+                  // would resend it with no parts of its own. One whose step finished was delivered: its receipt
+                  // settles and the turn compacts and goes on as any other.
+                  if (!handle.message.finish) return "break" as const
+                  const settled = yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: handoff, to: "settled",
+                    current: () => runs.get(sessionID) === run }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+                  if (settled !== "settled") return "break" as const
+                  childHandoff = undefined
+                }
                 yield* compactionDebug({
                   event: "assistant_result_compact",
                   sessionID,
@@ -3824,7 +3838,7 @@ const layer = Layer.effect(
                   model: user.model,
                   auto: true,
                   overflow: !handle.message.finish,
-                  continuationMessageID: promptOrigin ? lastUser.id : undefined,
+                  continuationMessageID: promptOrigin || handoff ? lastUser.id : undefined,
                 })
               }
               return "continue" as const

@@ -6,7 +6,8 @@ export type Reply = string | boolean | {
   readonly tool?: ToolReply
   readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
-  readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request"
+  readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
+  readonly inputTokens?: number
   readonly omitResponseMarker?: boolean
   readonly available?: boolean
   readonly routableAllotment?: number
@@ -33,7 +34,7 @@ function normalize(reply: Reply): StreamReply {
 
 function anthropic(reply: StreamReply, id: number) {
   const events: Record<string, unknown>[] = [
-    { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model: "claude-fixture", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 } } },
+    { type: "message_start", message: { id: `msg_${id}`, type: "message", role: "assistant", model: "claude-fixture", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: reply.inputTokens ?? 3, output_tokens: 0 } } },
   ]
   let index = 0
   if (reply.reasoning) {
@@ -168,6 +169,9 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
         id++
         if (wire === "anthropic" && reply.claudeFailure === "retryable") {
           return Response.json({ type: "error", error: { type: "api_error", message: "Inference outcome unknown" } }, { status: 500 })
+        }
+        if (wire === "anthropic" && reply.claudeFailure === "too-large") {
+          return Response.json({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }, { status: 400 })
         }
         if (wire === "anthropic" && reply.claudeFailure === "invalid-request") {
           return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Fixture rejected the request" } }, { status: 400 })

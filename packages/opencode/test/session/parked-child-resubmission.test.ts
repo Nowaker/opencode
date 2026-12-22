@@ -39,7 +39,8 @@ const source = { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.m
 const target = { providerID: ProviderV2.ID.make("anthropic"), modelID: ModelV2.ID.make("claude-opus-5-5"), variant: "high" } as const
 const machineId = "parked-child-fixture"
 
-const withFixture = <A, E, R>(scenario: (fixture: ReturnType<typeof createProviderFixture>) => Effect.Effect<A, E, R>) =>
+const withFixture = <A, E, R>(scenario: (fixture: ReturnType<typeof createProviderFixture>) => Effect.Effect<A, E, R>,
+  configure: (config: ConfigV1.Info) => ConfigV1.Info = (config) => config) =>
   Effect.gen(function* () {
     yield* Effect.acquireRelease(Effect.sync(() => {
       const previous = process.env.VIBETERM_MACHINE_ID
@@ -68,7 +69,7 @@ const withFixture = <A, E, R>(scenario: (fixture: ReturnType<typeof createProvid
     } satisfies ConfigV1.Info
 
     return yield* scenario(fixture).pipe(
-      Effect.provideService(FixtureConfig, config),
+      Effect.provideService(FixtureConfig, configure(config)),
       Effect.provideService(MeridianRouting.Trust, {
         claudeInferenceURL: new URL("/v1/messages", fixture.url).href,
         chatgptAvailabilityURL: new URL("/profiles/route-availability", fixture.url).href,
@@ -517,6 +518,43 @@ for (const failure of ["retryable", "invalid-request"] as const) {
       yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
     })),
+  )
+}
+
+const autoCompact = (config: ConfigV1.Info): ConfigV1.Info => ({ ...config, compaction: { auto: true } })
+
+for (const ending of ["finished over the limit", "rejected as too large"] as const) {
+  it.instance(`a linked input whose context fills: ${ending}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      if (ending === "finished over the limit") {
+        fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, inputTokens: 99_000 },
+          "Summary of the linked work", "Answer after compaction")
+      } else fixture.enqueue("anthropic", { claudeFailure: "too-large" })
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `context-${ending}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const exit = yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "10 seconds")
+      expect(Exit.isSuccess(exit) ? "answered" : Cause.pretty(exit.cause)).toBe("answered")
+      if (!Exit.isSuccess(exit)) return
+      const posts = fixture.captured.filter(({ method }) => method === "POST")
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+        .toMatchObject({ state: "settled" })
+      if (ending === "rejected as too large") {
+        expect(exit.value.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, error: expect.anything() })
+        expect(posts.map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+        return
+      }
+      expect(exit.value.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after compaction" }))
+      expect(posts.map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic", "anthropic"])
+      expect(JSON.stringify(posts[3]?.body)).toContain("Summary of the linked work")
+    }), autoCompact),
   )
 }
 
