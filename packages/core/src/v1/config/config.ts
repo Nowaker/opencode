@@ -160,6 +160,10 @@ export const Info = Schema.Struct({
     description:
       "When a running turn reads a prompt sent while it runs. 'next_step' (default): before its next model request, right after the current tool calls finish. 'turn_end': only after the turn ends. Applies to every prompt and note stored while the turn runs, from the TUI, the API or a plugin.",
   }),
+  queued_prompts_match: Schema.optional(Schema.Literals(["model", "profile"])).annotate({
+    description:
+      "Which prompts a running turn reads with queued_prompts 'next_step'; any other waits for the turn to end. 'model' (default): those on the turn's model, whatever their agent or variant, which the turn then goes on with. Sending one also brings in prompts on another model waiting before it, and they run on the turn's model. 'profile': only those on the same agent, model and variant.",
+  }),
   bash_background: Schema.optional(
     Schema.Struct({
       timeout: Schema.optional(Schema.Union([PositiveInt, Schema.Literal(false)])).annotate({

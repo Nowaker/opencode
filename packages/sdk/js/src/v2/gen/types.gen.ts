@@ -2261,6 +2261,7 @@ export type Config = {
     [key: string]: number | false
   }
   queued_prompts?: "next_step" | "turn_end"
+  queued_prompts_match?: "model" | "profile"
   bash_background?: {
     /**
      * Longest a bash command running in the background may run, in milliseconds counted from its start, or false for no limit; it is then stopped and reported as timed out (default: 1800000, 30 minutes).

@@ -2278,7 +2278,7 @@ const compactDuringTurn = Effect.fn("test.compactDuringTurn")(function* (input: 
   queued?: string
   config?: Partial<ConfigV1.Info>
 }) {
-  const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...input.config }))
+  const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), ...input.config }))
   const gate = yield* Deferred.make<void>()
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
@@ -5821,7 +5821,7 @@ const sendDuringStep = <R>(input: {
   config?: Partial<ConfigV1.Info>
 }) =>
   Effect.gen(function* () {
-    const { dir, llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...input.config }))
+    const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), ...input.config }))
     const gate = yield* Deferred.make<void>()
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
@@ -5907,13 +5907,14 @@ it.instance(
 
 for (const override of [{ agent: "plan" }, { variant: "high" }]) {
   it.instance(
-    `next_step steers before changing ${override.agent ? "agent" : "variant"}, then answers each profile in order`,
+    `matching by profile, next_step steers before changing ${override.agent ? "agent" : "variant"}, then answers each profile in order`,
     () =>
       Effect.gen(function* () {
         const steer = MessageID.ascending()
         const different = MessageID.ascending()
         const back = MessageID.ascending()
         const run = yield* sendDuringStep({
+          config: { queued_prompts_match: "profile" },
           first: reply().tool("first", { value: "a" }),
           then: [reply().text("first answer").stop(), reply().text("override answer").stop(), reply().text("back answer").stop()],
           send: (sessionID) =>
@@ -5963,6 +5964,109 @@ for (const override of [{ agent: "plan" }, { variant: "high" }]) {
     30_000,
   )
 }
+
+const queueInputs = (inputs: SessionPrompt.PromptInput[]) =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    return yield* Effect.forEach(inputs, (input) =>
+      Effect.gen(function* () {
+        const messageID = MessageID.ascending()
+        const fiber = yield* prompt.prompt({ ...input, messageID }).pipe(Effect.forkChild)
+        yield* stored(input.sessionID, messageID)
+        return fiber
+      }),
+    )
+  })
+
+const typedInput = (sessionID: SessionID, text: string, override: Partial<SessionPrompt.PromptInput> = {}) => ({
+  sessionID,
+  agent: "build",
+  model: ref,
+  parts: [{ type: "text" as const, text }],
+  ...override,
+})
+
+const omoNotice = (sessionID: SessionID, override: Partial<SessionPrompt.PromptInput> = {}) =>
+  typedInput(sessionID, "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->", override)
+
+const stepProfiles = (messages: SessionV1.WithParts[]) =>
+  messages.flatMap(({ info }) => (info.role === "assistant" ? [[info.agent, info.modelID, info.variant]] : []))
+
+const model = (id: string) => ModelV2.ID.make(id)
+
+for (const override of [{ agent: "plan" }, { variant: "high" }]) {
+  it.instance(
+    `a prompt on the turn's model with another ${override.agent ? "agent" : "variant"} is read at the next step, which runs on it`,
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringStep({
+          first: reply().tool("first", { value: "a" }),
+          then: [reply().tool("first", { value: "b" }), reply().text("done").stop()],
+          // The notice copied the turn's old profile; it must not take the turn back to it.
+          send: (sessionID) => queueInputs([typedInput(sessionID, "queued words", override), omoNotice(sessionID)]),
+        })
+
+        expect(run.inputs).toHaveLength(3)
+        expect(run.inputs[1]).toContain("queued words")
+        const chosen = [override.agent ?? "build", model("test-model"), override.variant]
+        expect(stepProfiles(run.messages)).toEqual([["build", model("test-model"), undefined], chosen, chosen])
+      }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance(
+  "a prompt on another model waits for the turn to end, though a notice came in on the turn's model after it",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().tool("first", { value: "a" }),
+        then: [reply().tool("first", { value: "b" }), reply().text("done").stop(), reply().text("other answer").stop()],
+        send: (sessionID) =>
+          queueInputs([
+            omoNotice(sessionID),
+            typedInput(sessionID, "for the other model", { agent: "plan", model: other }),
+            omoNotice(sessionID),
+          ]),
+      })
+
+      expect(run.inputs.map((input) => input.includes("for the other model"))).toEqual([false, false, false, true])
+      expect(occurrences(run.inputs[1], "omo notice")).toBe(1)
+      const own = ["build", model("test-model"), undefined]
+      expect(stepProfiles(run.messages)).toEqual([own, own, own, ["plan", other.modelID, undefined]])
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a later prompt back on the turn's model brings the one on another model with it, both on the turn's model",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().tool("first", { value: "a" }),
+        then: [reply().tool("first", { value: "b" }), reply().text("done").stop()],
+        send: (sessionID) =>
+          queueInputs([
+            typedInput(sessionID, "for the other model", { agent: "plan", model: other }),
+            typedInput(sessionID, "back on the first model"),
+          ]),
+      })
+
+      expect(run.inputs).toHaveLength(3)
+      const next = run.inputs[1]
+      expect(next.indexOf('"role":"tool"')).toBeLessThan(next.indexOf("for the other model"))
+      expect(next.indexOf("for the other model")).toBeLessThan(next.indexOf("back on the first model"))
+      const own = ["build", model("test-model"), undefined]
+      expect(stepProfiles(run.messages)).toEqual([own, own, own])
+      // The prompt keeps the profile it asked for, so a client can show what it ran on instead.
+      const asked = run.messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "for the other model"))
+      expect(asked?.info).toMatchObject({ agent: "plan", model: other })
+    }),
+  { git: true },
+  30_000,
+)
 
 it.instance(
   "a note sent without a reply during a turn is read at its next step and starts no turn of its own",
