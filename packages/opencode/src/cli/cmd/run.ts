@@ -687,6 +687,7 @@ export const RunCommand = effectCmd({
         async function loop(client: OpencodeClient, events: Awaited<ReturnType<typeof sdk.event.subscribe>>) {
           const toggles = new Map<string, boolean>()
           const sessions = new Set([sessionID])
+          const steps = new Set<string>()
           let error: string | undefined
 
           for await (const event of events.stream) {
@@ -732,12 +733,11 @@ export const RunCommand = effectCmd({
                 toggles.set(part.id, true)
               }
 
-              if (part.type === "step-start") {
-                if (emit("step_start", { part })) continue
-              }
-
-              if (part.type === "step-finish") {
-                if (emit("step_finish", { part })) continue
+              if (part.type === "step-start" || part.type === "step-finish") {
+                // A step part is written at once and written again when its file snapshot finishes; report each step once.
+                if (steps.has(part.id)) continue
+                steps.add(part.id)
+                if (emit(part.type === "step-start" ? "step_start" : "step_finish", { part })) continue
               }
 
               if (part.type === "text" && part.time?.end) {
