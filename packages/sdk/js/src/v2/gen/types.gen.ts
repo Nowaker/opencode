@@ -8164,6 +8164,10 @@ export type GlobalHealthResponses = {
      * Serves `cut` on summarize and `exact` on revert. A server without it ignores both fields and compacts or reverts more than was asked
      */
     messageCut?: 1
+    /**
+     * The TUI draws a `vibeterm-questions` block that ends an answer as a list. An older one shows its comment markers
+     */
+    openQuestionList?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
   }

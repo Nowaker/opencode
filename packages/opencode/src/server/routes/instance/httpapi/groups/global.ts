@@ -23,6 +23,10 @@ const GlobalHealth = Schema.Struct({
     description:
       "Serves `cut` on summarize and `exact` on revert. A server without it ignores both fields and compacts or reverts more than was asked",
   }),
+  openQuestionList: Schema.optionalKey(Schema.Literal(1)).annotate({
+    description:
+      "The TUI draws a `vibeterm-questions` block that ends an answer as a list. An older one shows its comment markers",
+  }),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
 })

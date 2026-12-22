@@ -9,6 +9,7 @@ import type { PromptInfo } from "../../component/prompt/history"
 import { AutomaticInput } from "./automatic-input"
 import { useToast } from "../../ui/toast"
 import { TuiConfig, useTuiConfig } from "../../config"
+import { shownOpenQuestions } from "../../util/open-questions"
 import { errorMessage } from "../../util/error"
 import type { DialogContext } from "../../ui/dialog"
 import { messagePrompt, revertChoices, revertSession } from "./revert"
@@ -118,7 +119,7 @@ export function DialogMessage(props: {
     if (part.state.status === "completed") return part.state.output
     if (part.state.status === "error") return part.state.error
   }
-  const text = () => AutomaticInput.copyText(sync.data.part[props.messageID] ?? [])
+  const text = () => shownOpenQuestions(AutomaticInput.copyText(sync.data.part[props.messageID] ?? []))
 
   const unqueueOption = {
     title: "Unqueue",

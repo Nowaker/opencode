@@ -196,6 +196,7 @@ import { findBarStatus } from "./find-status"
 import { findAffixedDisplay, type FindDisplay } from "./find-preview-render"
 import { findBodyKey, findBodyOrdinal, indexLoadedFindBodies, projectOlderFindBody } from "./find-body-index"
 import { userBodyKey, userBodySources } from "./find-projection"
+import { shownOpenQuestions, splitOpenQuestions } from "../../util/open-questions"
 import { toolBodySources, type ToolBodySource } from "./find-tool-body"
 import { toolCallText } from "./tool-call-text"
 import type { createSessionChatVisibility } from "./session-chat-visibility"
@@ -1503,7 +1504,7 @@ export function Session(props: {
         }
 
         const text = textParts
-          .map((part) => part.text)
+          .map((part) => shownOpenQuestions(part.text))
           .join("\n")
           .trim()
         if (!text) {
@@ -3090,17 +3091,18 @@ function ReasoningHeader(props: {
 function TextPart(props: { part: TextPart; message: AssistantMessage; id?: string; findOrdinal: number }) {
   const ctx = use()
   const { theme, syntax } = useTheme()
-  const text = createMemo(() => props.part.text.trim())
+  const written = createMemo(() => splitOpenQuestions(props.part.text))
+  const text = createMemo(() => written().body.trim())
   // Times are read in the text as written: the trim drops indentation that makes a first line code,
   // and blocks alone cannot tell the whole text is one JSON document.
   const times = localizeMarkdown({
     createdAt: () => props.message.time.created,
     format: () => ctx.tui.datetime_format,
-    written: () => props.part.text,
+    written: () => written().body,
   })
   const ordinal = findBodyOrdinal(props.findOrdinal)
   return (
-    <Show when={text()}>
+    <Show when={text() || written().questions}>
       <box
         id={props.id}
         ref={(el: BoxRenderable) => alwaysSeparate.add(el)}
@@ -3114,7 +3116,7 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
             <LocalizedText
               fg={theme.markdownText}
               text={text()}
-              source={props.part.text}
+              source={written().body}
               createdAt={props.message.time.created}
               format={ctx.tui.datetime_format}
               ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:body`, ordinal)}
@@ -3132,6 +3134,19 @@ function TextPart(props: { part: TextPart; message: AssistantMessage; id?: strin
             fg={theme.markdownText}
             bg={theme.background}
           />
+        </Show>
+        <Show when={written().questions}>
+          {(questions) => (
+            <box marginTop={text() ? 1 : 0} flexShrink={0}>
+              <text fg={theme.textMuted}>Questions:</text>
+              <text
+                fg={theme.text}
+                ref={findTextRef(props.message.id, props.part.id, `${props.part.id}:questions`, findBodyOrdinal(props.findOrdinal, 1))}
+              >
+                {questions()}
+              </text>
+            </box>
+          )}
         </Show>
         <Show when={ctx.footer("time", "text", props.message.id, props.part.id) && props.part.time?.end}>
           {(end) => <text fg={theme.textMuted}>{Locale.todayTimeOrDateFirst(end(), ctx.tui.datetime_format)}</text>}

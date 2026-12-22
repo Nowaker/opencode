@@ -2,6 +2,7 @@ import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 import type { AssistantMessage, Part, TextPart, UserMessage } from "@opencode-ai/sdk/v2"
 import { reasoningSummary } from "../../context/thinking"
 import { errorMessage } from "../../util/error"
+import { splitOpenQuestions } from "../../util/open-questions"
 import { TRANSCRIPT_MARKDOWN_LIMIT } from "../../util/user-markdown"
 import { AutomaticInput } from "./automatic-input"
 import { queuedPromptBody } from "./prompt-delivery"
@@ -56,18 +57,24 @@ export function assistantBodySources(
   const createdAt = message.time.created
   const leaves = parts.flatMap((part, index): FindBodySource[] => {
     if (part.type === "text") {
-      const text = part.text.trim()
-      return text
-        ? [{
-            kind: "speech",
-            key: `${part.id}:body`,
-            ordinal: [index, 0],
-            mode: text.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
-            text,
-            written: part.text,
-            createdAt,
-          }]
-        : []
+      const { body, questions } = splitOpenQuestions(part.text)
+      const text = body.trim()
+      const speech = { kind: "speech", createdAt } as const
+      return [
+        ...(text
+          ? [{
+              ...speech,
+              key: `${part.id}:body`,
+              ordinal: [index, 0],
+              mode: text.length <= TRANSCRIPT_MARKDOWN_LIMIT ? "markdown" : "literal",
+              text,
+              written: body,
+            } as const]
+          : []),
+        ...(questions
+          ? [{ ...speech, key: `${part.id}:questions`, ordinal: [index, 1], mode: "literal", text: questions, written: questions } as const]
+          : []),
+      ]
     }
     if (part.type !== "reasoning") return []
     // The route deletes the first marker and joins its neighbors. Do not index a synthetic
