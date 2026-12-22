@@ -409,8 +409,12 @@ function promptWaits(msgs: SessionV1.WithParts[]) {
 }
 
 function latestWork(msgs: SessionV1.WithParts[]) {
+  // A killed process leaves a summary with neither an error nor a finish, and no summary is a step of the work.
   return MessageV2.latest(
-    MessageV2.withoutFailedCompactions(msgs).filter((msg) => !msg.parts.some((part) => part.type === "compaction")),
+    msgs.filter(
+      (msg) =>
+        !(msg.info.role === "assistant" && msg.info.summary) && !msg.parts.some((part) => part.type === "compaction"),
+    ),
   )
 }
 

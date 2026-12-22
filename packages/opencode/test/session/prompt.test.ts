@@ -2557,6 +2557,70 @@ it.instance("a prompt sent after a manual compaction failed is answered when com
   30_000,
 )
 
+for (const [side, count] of [["after", 1], ["before", 0]] as const) {
+  it.instance(`compacting before a message counts a failed compaction that came ${side} it`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      yield* llm.text("ready")
+      yield* ask("get ready")
+      yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+      yield* llm.error(413, tooLarge)
+      yield* llm.text("the answer", { usage: { input: 50_000, output: 10 } })
+      yield* ask("do the work")
+      yield* llm.text("the last answer", { usage: { input: 50_000, output: 10 } })
+      yield* ask("and this")
+      const text = side === "after" ? "do the work" : "and this"
+      const cut = (yield* messages).find((msg) => msg.parts.some((part) => part.type === "text" && part.text === text))
+      if (!cut) throw new Error("no message to cut before")
+      yield* compaction.cut({ sessionID: chat.id, messageID: cut.info.id, side: "before", agent: "build", model: ref })
+      yield* llm.text("the summary")
+
+      yield* prompt.loop({ sessionID: chat.id })
+
+      const note = (yield* messages).flatMap((msg) => msg.parts).find(MessageV2.isCompactionNote)
+      const counted = note?.type === "text" ? /^failed_compactions_left_out: (\d+)$/m.exec(note.text)?.[1] : "no note"
+      expect(Number(counted ?? 0)).toBe(count)
+    }),
+    30_000,
+  )
+}
+
+it.instance("a turn whose summary a killed process left unwritten goes on when compacting again fails", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, chat, messages } = yield* startLargeTurn()
+    const prompt = yield* SessionPrompt.Service
+    const compaction = yield* SessionCompaction.Service
+    const question = yield* prompt.prompt({
+      sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "do the work" }],
+    })
+    const row = (parentID: MessageID) => ({
+      id: MessageID.ascending(), sessionID: chat.id, role: "assistant" as const, parentID,
+      agent: "build", mode: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: chat.directory, root: chat.directory },
+      tokens: { input: 95_000, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now() },
+    })
+    const step = yield* sessions.createMessage({ ...row(question.info.id), finish: "tool-calls" })
+    yield* sessions.updatePart({
+      id: PartID.ascending(), messageID: step.id, sessionID: chat.id, type: "tool", tool: "first", callID: "call-1",
+      state: { status: "completed", input: { value: "a" }, output: "a", title: "first", metadata: {}, time: { start: 1, end: 2 } },
+    })
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true })
+    const request = (yield* messages).findLast((msg) => msg.info.role === "user")
+    if (!request) throw new Error("no compaction request")
+    yield* sessions.createMessage({ ...row(request.info.id), agent: "compaction", mode: "compaction", summary: true })
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the answer")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+  }),
+  30_000,
+)
+
 it.instance("an overflow compaction left pending says the refused prompt was not answered when it fails", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, messages } = yield* startLargeTurn()

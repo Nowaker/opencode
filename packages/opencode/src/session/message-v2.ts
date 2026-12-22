@@ -1109,7 +1109,8 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
 /**
  * Drops every compaction the conversation went on without: its attempt failed and is over, having ended with a finish
  * or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt as
- * its answer. One whose attempt can still be repeated stays, as does one that succeeded later.
+ * its answer. One whose attempt can still be repeated stays, as does one that succeeded, or whose newest attempt is
+ * running. An unfinished attempt before a failed one is not: the process writing it was killed.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
   const finished = msgs.reduce<Info | undefined>(
@@ -1117,15 +1118,15 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
       info.role === "assistant" && info.finish && !info.summary && isAfter(info, newest) ? info : newest,
     undefined,
   )
-  const settled = new Set(
-    msgs.flatMap(({ info }) =>
-      info.role === "assistant" && info.summary && info.error && (info.finish || (finished && isAfter(finished, info)))
-        ? [info.parentID]
-        : [],
-    ),
-  )
+  const settled = new Map<MessageID, Assistant>()
   for (const { info } of msgs)
-    if (info.role === "assistant" && info.summary && !info.error) settled.delete(info.parentID)
+    if (info.role === "assistant" && info.summary && info.error && (info.finish || (finished && isAfter(finished, info))))
+      if (isAfter(info, settled.get(info.parentID))) settled.set(info.parentID, info)
+  for (const { info } of msgs) {
+    if (info.role !== "assistant" || !info.summary || info.error) continue
+    const failed = settled.get(info.parentID)
+    if (failed && (info.finish || isAfter(info, failed))) settled.delete(info.parentID)
+  }
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }
