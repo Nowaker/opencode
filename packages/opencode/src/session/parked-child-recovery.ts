@@ -19,9 +19,14 @@ import type { Session } from "./session"
 const client = "parked-child-recovery"
 const OUTCOME_UNKNOWN = "The engine running this subagent stopped after sending its input, so the step may already have run. " +
   "It was not sent again. Cancel and relaunch the subagent."
-/** A pause that stops a child whose linked input may already have run: nothing lifts it but a cancel and relaunch. */
-export function outcomeUnknownPause(at = Date.now()): SessionPause.Info {
-  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown" }
+/**
+ * A pause that stops a child whose linked input may already have run: nothing lifts it but a cancel and relaunch. It
+ * keeps the prompts the pause it replaces held.
+ */
+export function outcomeUnknownPause(replaced: SessionPause.Info | undefined): SessionPause.Info {
+  const at = Date.now()
+  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown",
+    ...(replaced?.held && { held: replaced.held }) }
 }
 
 export function isRecovery(pause: SessionPause.Info | undefined) {
@@ -153,7 +158,7 @@ export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
     if (!journal || !receipt || sameAuthority(receipt.fence, fence)) return false
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
-    yield* deps.pauses.write(sessionID, outcomeUnknownPause())
+    yield* deps.pauses.write(sessionID, outcomeUnknownPause(pause))
     return true
   })).pipe(Effect.orDie)
 })
@@ -297,6 +302,7 @@ const settle = Effect.fnUntraced(function* (input: {
     entry === receipt ? { ...entry, state: "settled", recovery, ...(refusedAssistantID && { refusedAssistantID }) } : entry))
   yield* deps.pauses.write(input.sessionID, {
     at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason, recovery,
+    ...(existing?.held && { held: existing.held }),
     ...(resendable && { error: {
       ...(refused ? refused.refusal : { code: SessionPause.REFUSAL_CODE, message: reason, api_error: null }),
       model: refused?.model ?? receipt.selection.model,

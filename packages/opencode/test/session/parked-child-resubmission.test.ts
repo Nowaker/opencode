@@ -830,11 +830,18 @@ for (const held of ["no pause", "a user pause"] as const) {
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
-      if (held === "a user pause") yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+      const queued = MessageID.ascending()
+      if (held === "a user pause") {
+        yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+        yield* prompts.prompt({ sessionID: child.id, messageID: queued, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: "A prompt held by the user's pause" }] })
+        expect((yield* pauses.get(child.id))?.held?.map(({ messageID }) => messageID)).toEqual([queued])
+      }
       yield* boundary.open
       const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
         pause?.state === "paused" && pause.stoppedAt !== undefined ? pause : undefined)), "the refused step never stopped", "10 seconds")
       expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+      expect(pause.held?.map(({ messageID }) => messageID)).toEqual(held === "a user pause" ? [queued] : undefined)
       expect(pause.error).toBeUndefined()
       expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
         .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
@@ -1003,6 +1010,26 @@ for (const guarded of [false, true]) {
       expect(pause?.reason).toContain("Cancel and relaunch")
       expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
+for (const replaced of ["a crash scan of opencode's own park", "a takeover scan", "an unpause after a takeover"] as const) {
+  it.instance(`a recovery pause keeps the prompts held by the pause it replaces: ${replaced}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child } = yield* crashedUnderPause(fixture, `held-${replaced}`, "user")
+      const crashed = replaced === "a crash scan of opencode's own park"
+      const current = yield* pauses.get(child.id)
+      if (!current) return yield* Effect.die(new Error("missing pause"))
+      const held = [{ messageID: MessageID.ascending(), at: Date.now() }]
+      yield* pauses.write(child.id, { ...current, held, ...(crashed && { source: { kind: "api", client: SessionPause.REFUSAL_CODE } as const }) })
+      if (!crashed) yield* takeOver(child.id)
+      if (replaced === "an unpause after a takeover") yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)
+      else expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      expect(yield* pauses.get(child.id)).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" },
+        recovery: crashed ? "never-dispatched" : "outcome-unknown", held })
     })),
   )
 }

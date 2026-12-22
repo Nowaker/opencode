@@ -2705,7 +2705,7 @@ const layer = Layer.effect(
             yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => !settles(entry) ? entry
               : earlier ? { ...entry, state: "settled" as const } : { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const }))
             if (!earlier) {
-              const next = ParkedChildRecovery.outcomeUnknownPause()
+              const next = ParkedChildRecovery.outcomeUnknownPause(current)
               yield* pauses.write(sessionID, next)
               return { pause: next, created: false }
             }
