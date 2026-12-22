@@ -1816,14 +1816,15 @@ const layer = Layer.effect(
         .pipe(Effect.provideService(Database.Service, database))
 
     /*
-     * The linked resubmission a turn answers, read from the turn itself: its newest user message past notices and a
-     * compaction's automatic continuations. A compaction request stands for the message it continues, which a summary
-     * may have taken out of `msgs`, so that one is read from the database. Every compaction and continuation of the
-     * turn runs on the linked route, however many parks or compactions came before; a person's prompt starts an
-     * ordinary turn.
+     * The linked resubmission a turn answers, read from the turn itself, from `from` (the compaction request being
+     * processed) or the newest message back: its newest user message past notices and a compaction's automatic
+     * continuations. A compaction request stands for the message it continues, which a summary may have taken out of
+     * `msgs`, so that one is read from the database. Every compaction and continuation of the turn runs on the linked
+     * route, however many parks or compactions came before; a person's prompt starts an ordinary turn.
      */
-    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: readonly SessionV1.WithParts[]) {
-      for (let index = msgs.length - 1; index >= 0; index--) {
+    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: readonly SessionV1.WithParts[], from?: MessageID) {
+      const start = from === undefined ? -1 : msgs.findIndex(({ info }) => info.id === from)
+      for (let index = start < 0 ? msgs.length - 1 : start; index >= 0; index--) {
         const msg = msgs[index]
         if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isCompactionContinuation(msg)) continue
         const request = msg.parts.find((part) => part.type === "compaction")
@@ -3457,7 +3458,7 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume,
-              route: (yield* linkedTurn(sessionID, history)) ?? chosen,
+              route: (yield* linkedTurn(sessionID, history, task.messageID)) ?? chosen,
             })
             yield* compactionDebug({
               event: "compaction_task_end",

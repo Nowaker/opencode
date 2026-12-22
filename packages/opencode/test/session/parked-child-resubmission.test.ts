@@ -18,6 +18,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { SessionCompaction } from "@/session/compaction"
 import { ParkedChildRecovery } from "@/session/parked-child-recovery"
 import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
@@ -30,7 +31,7 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
 const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, SessionPause.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node]),
+  LayerNode.group([SessionPrompt.node, SessionPause.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node]),
   [
     [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
     [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
@@ -681,6 +682,37 @@ for (const scenario of compactionScenarios) {
     }), autoCompact),
   )
 }
+
+it.instance("a compaction request continues its linked turn although a prompt was stored after it", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const compaction = yield* SessionCompaction.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the later prompt")
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } }, { refusal: "quota_exhausted" },
+      "Summary of the linked turn", "Answer to the linked turn")
+    yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "lookup-start" })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+      pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)), "the later step never parked", "10 seconds")
+    // The linked turn asked to compact, then a prompt on the session's own route was stored behind that request.
+    yield* compaction.create({ sessionID: child.id, agent: "general", model: { providerID: target.providerID, modelID: target.modelID },
+      auto: true, continuationMessageID: handoff.messageID })
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "A later prompt" }] }, admitted).pipe(Effect.forkChild)
+    // On another route than the refused one, it lifts the park and the loop goes on.
+    yield* awaitWithTimeout(Deferred.await(admitted), "the later prompt was not admitted", "10 seconds")
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(isSummary)), "the compaction never ran", "15 seconds")
+    expect(fixture.captured.find(isSummary)?.wire).toBe("anthropic")
+  }), autoCompact),
+)
 
 it.instance("a user's pause that took a refusal's evidence holds an automated prompt on another route", () =>
   withFixture((fixture) => Effect.gen(function* () {
