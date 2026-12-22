@@ -983,6 +983,29 @@ it.instance("a never-dispatched recovery is not sent after a takeover and tells 
   })),
 )
 
+it.instance("a prompt that unpauses a child whose input may have run is refused with the relaunch reason", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "unpause-outcome-unknown")
+    const session = yield* sessions.get(child.id)
+    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+      entry.messageID === handoff.messageID ? { ...entry, state: "claimed" as const } : entry))
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    const pause = yield* pauses.get(child.id)
+    expect(pause).toMatchObject({ recovery: "outcome-unknown" })
+    const messageID = MessageID.ascending()
+    const refused = yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general", unpause: true,
+      parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.flip)
+    expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
+    expect(refused).toMatchObject({ message: expect.stringContaining("Cancel and relaunch") })
+    expect(yield* pauses.get(child.id)).toEqual(pause)
+    expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === messageID)).toBe(false)
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+  })),
+)
+
 for (const unpause of [false, true]) {
   it.instance(`a prompt ${unpause ? "that unpauses" : "on another route"} meets a taken-over recovery: ${unpause ? "refused" : "held"} under the relaunch pause`, () =>
     withFixture((fixture) => Effect.gen(function* () {
