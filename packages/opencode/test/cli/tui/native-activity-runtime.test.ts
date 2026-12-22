@@ -164,13 +164,13 @@ if (process.platform !== "win32") {
           const found = rows()
           return found.length ? found : undefined
         } catch (error) {
-          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code)) return undefined
+          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code ?? "")) return undefined
           throw error
         }
       }, `first ${mode} collector row`).pipe(Effect.ensuring(Effect.gen(function* () {
         yield* tui.command("collector-stats")
         console.error(`Scratch writer diagnostics (${mode}): ${tui.read("collector-stats")}`)
-      })))
+      }).pipe(Effect.orDie)))
       using db = new Database(path.join(directory, "opencode.db"), { readonly: true })
       const stored = sessionID ? db.query<{ directory: string; projectId: string }, [string]>(
         "SELECT directory, project_id AS projectId FROM session WHERE id = ?",
@@ -272,7 +272,7 @@ if (process.platform !== "win32") {
           const current = readRows()
           return current.some(({ gesture }) => gesture.context.kind === "global") ? current : undefined
         } catch (error) {
-          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code)) return undefined
+          if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code ?? "")) return undefined
           throw error
         }
       }, "normalized Home gesture in scratch collector")
