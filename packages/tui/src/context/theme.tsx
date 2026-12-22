@@ -146,7 +146,10 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
     }
 
     onMount(() => {
-      void Promise.allSettled([resolveSystemTheme(store.mode), syncCustomThemes()]).finally(() => {
+      // Only the system theme is drawn from the terminal's own colors. A terminal that never reports them, such as tmux
+      // with no client attached, takes 5 s to time out, and any other theme can be shown before that.
+      const system = resolveSystemTheme(store.mode)
+      void Promise.allSettled([syncCustomThemes(), ...(store.active === "system" ? [system] : [])]).finally(() => {
         setStore("ready", true)
       })
     })
