@@ -34,7 +34,7 @@ import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
 import { errorMessage } from "../util/error"
-import { createHistoryResidency, settledHistory } from "./history-residency"
+import { createHistoryResidency, settledHistory, settledPart } from "./history-residency"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -346,24 +346,41 @@ export const {
     }
 
     // An invalidation forgets which sessions are hydrated; whatever is on screen reads its history again.
-    // Invalidations arrive in bursts (one per disposed instance): one reread answers a whole burst,
-    // and a burst during a reread gets exactly one more.
-    let resync: "idle" | "queued" | "running" | "again" = "idle"
-    const resyncHeld = () => {
-      if (resync === "running") resync = "again"
-      if (resync !== "idle") return
-      resync = "queued"
-      queueMicrotask(() => {
-        resync = "running"
-        void Promise.all((residency?.held() ?? []).map((sessionID) =>
-          result.session.sync(sessionID).catch((error: unknown) =>
-            console.error("tui history reread failed", { sessionID, error: errorMessage(error) })),
-        )).then(() => {
-          const again = resync === "again"
-          resync = "idle"
-          if (again) resyncHeld()
-        })
+    // Invalidations arrive in bursts (one per disposed instance): one reread per held session answers
+    // a whole flush, and a burst during a session's reread gets exactly one more for that session.
+    // Each session waits only for its own reread, so one that hangs never stalls the others.
+    const resyncing = new Map<string, { again: boolean }>()
+    let resyncQueued = false
+    const resyncOne = (sessionID: string) => {
+      const running = resyncing.get(sessionID)
+      if (running) {
+        running.again = true
+        return
+      }
+      const state = { again: false }
+      resyncing.set(sessionID, state)
+      void result.session.sync(sessionID).catch((error: unknown) =>
+        console.error("tui history reread failed", { sessionID, error: errorMessage(error) }),
+      ).then(() => {
+        resyncing.delete(sessionID)
+        if (state.again && residency?.held().includes(sessionID)) resyncOne(sessionID)
       })
+    }
+    const resyncHeld = () => {
+      if (resyncQueued) return
+      resyncQueued = true
+      queueMicrotask(() => {
+        resyncQueued = false
+        for (const sessionID of residency?.held() ?? []) resyncOne(sessionID)
+      })
+    }
+    // Writes a reread must not undo: an event, or an optimistic revert, that lands while the read runs.
+    const todoWrites = new Map<string, number>()
+    const diffWrites = new Map<string, number>()
+    const bump = (writes: Map<string, number>, sessionID: string) => writes.set(sessionID, (writes.get(sessionID) ?? 0) + 1)
+    const sessionSnapshot = (sessionID: string) => {
+      const match = search(store.session, sessionID, (session) => session.id)
+      return match.found ? JSON.stringify(store.session[match.index]) : undefined
     }
     let connected = false
     let statusRevision = 0
@@ -477,10 +494,12 @@ export const {
         }
 
         case "todo.updated":
+          bump(todoWrites, event.properties.sessionID)
           setStore("todo", event.properties.sessionID, event.properties.todos)
           break
 
         case "session.diff":
+          bump(diffWrites, event.properties.sessionID)
           setStore("session_diff", event.properties.sessionID, event.properties.diff)
           break
 
@@ -488,6 +507,8 @@ export const {
           for (const read of promptReads)
             if (read.sessionID === event.properties.info.id) read.removed = true
           residency?.delete(event.properties.info.id)
+          todoWrites.delete(event.properties.info.id)
+          diffWrites.delete(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore(
@@ -563,6 +584,10 @@ export const {
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
               read.removed = true
+          if (residency) {
+            residency.entry(event.properties.sessionID).buckets.delete(event.properties.messageID)
+            setStore("part", produce((draft) => { delete draft[event.properties.messageID] }))
+          }
           const messages = store.message[event.properties.sessionID]
           const index = messages?.findIndex((message) => message.id === event.properties.messageID) ?? -1
           const hidden = store.hidden[event.properties.sessionID]
@@ -590,6 +615,10 @@ export const {
           residency?.changed(part.sessionID, { directory, workspace })
           touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
+          // A finished part of a message the gap hides is an update to hidden history: storing it would
+          // leave a part without its message, which keeps the session from ever being released.
+          if (residency && store.hidden[part.sessionID]?.count && settledPart(part) &&
+            !store.message[part.sessionID]?.some((message) => message.id === part.messageID)) break
           upsertPart(part)
           break
         }
@@ -835,6 +864,9 @@ export const {
           const retry = (): Promise<void> | undefined =>
             entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID) : undefined
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
+          const sessionBefore = sessionSnapshot(sessionID)
+          const todoBefore = todoWrites.get(sessionID)
+          const diffBefore = diffWrites.get(sessionID)
           hydratingSessions.set(sessionID, tracker)
           const task = (async (): Promise<void> => {
             const limit = maxMessages()
@@ -875,15 +907,20 @@ export const {
             // Messages and parts are reconciled by ID, so a reread keeps every unchanged object and the
             // transcript keeps its rows (and their expanded output) instead of remounting them.
             const next: { messages?: Message[] } = {}
+            const sessionKept = sessionSnapshot(sessionID) !== sessionBefore
             const nextParts: [string, Part[]][] = []
             batch(() => {
               setStore(
                 produce((draft) => {
                   const match = search(draft.session, sessionID, (s) => s.id)
-                  if (match.found) draft.session[match.index] = session.data!
+                  if (match.found && !sessionKept) draft.session[match.index] = session.data!
                   if (!match.found) draft.session.splice(match.index, 0, session.data!)
-                  draft.todo[sessionID] = todo.data ?? []
-                  draft.session_diff[sessionID] = diff.data ?? []
+                  if (todoWrites.get(sessionID) === todoBefore) draft.todo[sessionID] = todo.data ?? []
+                  // The engine answers an empty list without a message ID, so it never replaces files
+                  // the session already lists; only events change those.
+                  const diffs = diff.data ?? []
+                  if (draft.session_diff[sessionID] === undefined ||
+                    (diffs.length > 0 && diffWrites.get(sessionID) === diffBefore)) draft.session_diff[sessionID] = diffs
                   // A failed read leaves the transcript as the live events drew it: drawing it as
                   // empty would show a session with history as one without.
                   if (!history) {
@@ -946,6 +983,13 @@ export const {
                     delete draft.part[message.id]
                     entry?.buckets.delete(message.id)
                   }
+                  // A message the store showed but the server no longer serves was removed while we missed it.
+                  if (entry)
+                    for (const message of currentMessages)
+                      if (!visibleIDs.has(message.id) && !servedIDs.has(message.id)) {
+                        delete draft.part[message.id]
+                        entry.buckets.delete(message.id)
+                      }
                   next.messages = visible
                 }),
               )

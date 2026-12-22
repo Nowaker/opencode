@@ -26,11 +26,16 @@ export function createHistoryResidency(input: {
   readonly releasable: (id: string, buckets: ReadonlySet<string>, seen: Route | undefined) => Route | undefined
   readonly confirm: (route: Route) => Promise<Record<string, SessionStatus> | undefined>
   readonly drop: (id: string, buckets: ReadonlySet<string>) => void
-  // How long to wait before asking once more after a failed or timed-out status request.
-  readonly retryDelay?: number
+  // Runs `run` once after `delay` ms and returns its cancel: the wait before asking once more after a
+  // failed or timed-out status request.
+  readonly schedule?: (run: () => void, delay: number) => () => void
 }) {
   const histories = new Map<string, History>()
-  const timers = new Set<ReturnType<typeof setTimeout>>()
+  const timers = new Set<() => void>()
+  const schedule = input.schedule ?? ((run, delay) => {
+    const timer = setTimeout(run, delay)
+    return () => clearTimeout(timer)
+  })
   // One status request per route answers every session swept on that route at the same time.
   const confirming = new Map<string, Promise<Record<string, SessionStatus> | undefined>>()
   let epoch = 0
@@ -91,11 +96,11 @@ export function createHistoryResidency(input: {
           }
         }
         if (!statuses && !retry) {
-          const timer = setTimeout(() => {
-            timers.delete(timer)
+          const cancel = schedule(() => {
+            timers.delete(cancel)
             sweep(id, true)
-          }, input.retryDelay ?? 1000)
-          timers.add(timer)
+          }, 1000)
+          timers.add(cancel)
           return
         }
         // Whatever changed during the check (an event, a released hold, a reconnect) gets its own sweep.
@@ -141,7 +146,7 @@ export function createHistoryResidency(input: {
       if (history) input.drop(id, history.buckets)
     },
     dispose() {
-      for (const timer of timers) clearTimeout(timer)
+      for (const cancel of timers) cancel()
       timers.clear()
       histories.clear()
     },
@@ -157,7 +162,7 @@ export function settledHistory(rows: readonly { readonly info: Message; readonly
   )
 }
 
-function settledPart(part: Part) {
+export function settledPart(part: Part) {
   switch (part.type) {
     case "text": return part.time === undefined || part.time.end !== undefined
     case "reasoning": return part.time?.end !== undefined
