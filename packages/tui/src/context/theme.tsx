@@ -146,7 +146,10 @@ export const { use: useTheme, provider: ThemeProvider } = createSimpleContext({
     }
 
     onMount(() => {
-      void Promise.allSettled([resolveSystemTheme(store.mode), syncCustomThemes()]).finally(() => {
+      // Only the system theme is drawn from the terminal's own colors, and those can take 5 s: inside tmux OpenTUI first
+      // waits for a version reply, up to its capability timeout. Any other theme can be shown before that.
+      const system = resolveSystemTheme(store.mode)
+      void Promise.allSettled([syncCustomThemes(), ...(store.active === "system" ? [system] : [])]).finally(() => {
         setStore("ready", true)
       })
     })
