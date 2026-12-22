@@ -879,6 +879,8 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 }
 ```
 
+The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
+
 With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, and an agent in the next-turn override shows as `Agent changed`.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
