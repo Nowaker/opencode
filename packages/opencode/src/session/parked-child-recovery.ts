@@ -1,8 +1,8 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { and, desc, isNotNull, isNull, sql } from "drizzle-orm"
+import { and, desc, eq, isNotNull, isNull, or, sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -76,21 +76,48 @@ export function unpausable(pause: SessionPause.Info | undefined) {
     pause.error?.resubmissionEvidence?.kind === "never-dispatched" && pause.error.retryMessageID !== undefined
 }
 
+/**
+ * The claimed receipt a pause proves was never sent: its linked input's first step was refused before inference on
+ * the receipt's route, and the source text then matched the one admitted. Settling it failed, so it is reopened instead.
+ */
+export function refusedUnsent(session: Session.Info, pause: SessionPause.Info | undefined) {
+  const evidence = pause?.error?.resubmissionEvidence
+  if (isRecovery(pause) || evidence?.kind !== "first-step-no-effects" || pause?.error?.retryMessageID !== evidence.retryUserID) return
+  return ParkedChildResubmission.receipts(session)?.find((receipt) => receipt.state === "claimed" &&
+    receipt.messageID === evidence.retryUserID && receipt.sourceDigest === evidence.sourceDigest)
+}
+
+/** An unpause of this pause sends the receipt's input once on the receipt's own route. */
+export function reopensReceipt(session: Session.Info, pause: SessionPause.Info | undefined) {
+  return unpausable(pause) || refusedUnsent(session, pause) !== undefined
+}
+
 export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
   return receipt.state === "pending" && receipt.waiterID.startsWith(UNPAUSE_WAITER) &&
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
-/** Reopens the never-dispatched receipt of an unpausable pause for this engine, inside the unpause's transaction. */
+/** Reopens the receipt an unpause of this pause sends, for this engine, inside the unpause's transaction. */
 export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"], sessions: Session.Interface,
   session: Session.Info, pause: SessionPause.Info) {
   const journal = ParkedChildResubmission.receipts(session)
-  const receipt = journal?.find((entry) => entry.messageID === pause.error?.retryMessageID && entry.state === "settled" &&
+  const unsent = refusedUnsent(session, pause)
+  const receipt = unsent ?? journal?.find((entry) => entry.messageID === pause.error?.retryMessageID && entry.state === "settled" &&
     entry.recovery === "never-dispatched")
   const fence = yield* currentFence(db, session.id, Date.now() + 10_000).pipe(Effect.orDie)
   if (!journal || !receipt || !fence) return false
+  if (unsent) {
+    // A claim under another authority may have been sent from the old home; the refused attempt must still be gone.
+    if (!sameAuthority(unsent.fence, fence)) return false
+    const attempt = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+      eq(MessageTable.session_id, session.id),
+      or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? unsent.messageID),
+        sql`json_extract(${MessageTable.data}, '$.parentID') = ${unsent.messageID}`),
+    )).get().pipe(Effect.orDie)
+    if (attempt) return false
+  }
   const { recovery: _settled, ...open } = receipt
-  yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => entry === receipt
+  yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
     ? { ...open, state: "pending" as const, waiterID: `${UNPAUSE_WAITER}${randomUUID()}`, waiterOwner: localOwner(), fence }
     : entry))
   return true

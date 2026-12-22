@@ -365,6 +365,133 @@ it.instance("an unpause sends a re-refused linked input once more on the route t
   })),
 )
 
+// A linked first step refused on its chosen route whose recovery write did not settle the receipt: claimed, under a
+// park that carries the refusal's proof that nothing was sent.
+const refusedUnsettled = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string,
+  during: (childID: Session.Info["id"]) => Effect.Effect<void, unknown, SessionPrompt.Service>) {
+  const sessions = yield* Session.Service
+  const prompts = yield* SessionPrompt.Service
+  const parent = yield* sessions.create({ title: "Parent" })
+  const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+  const originalID = MessageID.ascending()
+  const boundary = yield* Latch.make()
+  yield* Effect.addFinalizer(() => boundary.open)
+  fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer on the source route")
+  fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted" }, "Answer on the refusing route")
+  const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+    agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+  const handoff = yield* request(child.id, originalID, { model: target, operationID })
+  expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+  yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+    "the provider did not receive the claimed input", "10 seconds")
+  yield* during(child.id)
+  yield* boundary.open
+  const pauses = yield* SessionPause.Service
+  const parked = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+    pause?.waiter && pause.state === "paused" && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)),
+    "the refused linked step never parked", "10 seconds")
+  process.env.VIBETERM_MACHINE_ID = machineId
+  expect(parked.error?.resubmissionEvidence).toMatchObject({ kind: "first-step-no-effects", retryUserID: handoff.messageID })
+  expect(parked.recovery).toBeUndefined()
+  const receipt = () => sessions.get(child.id).pipe(Effect.map((session) =>
+    ParkedChildResubmission.receipts(session)?.find(({ messageID }) => messageID === handoff.messageID)))
+  expect((yield* receipt())?.state).toBe("claimed")
+  return { child, handoff, parked, waiter, receipt }
+})
+
+for (const escape of ["guarded unpause", "tui unpause", "resubmit", "unpause racing resubmit", "tampered evidence", "moved authority"] as const) {
+  it.instance(`a refused linked first step whose recovery write did not run: ${escape}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      // Without a machine identity the recovery write finds no fence, as an expired or contended one would leave it.
+      const { child, handoff, parked, waiter, receipt } = yield* refusedUnsettled(fixture, `fall-through-${escape}`,
+        () => Effect.sync(() => { delete process.env.VIBETERM_MACHINE_ID }))
+      const posts = () => fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
+      const guarded = { sessionID: child.id, expectedPauseAt: parked.at, expectedPauseSource: parked.source }
+
+      if (escape === "tampered evidence" || escape === "moved authority") {
+        if (escape === "tampered evidence") {
+          const error = parked.error
+          if (!error?.resubmissionEvidence) return yield* Effect.die(new Error("missing park evidence"))
+          yield* pauses.write(child.id, { ...parked, error: { ...error, resubmissionEvidence: { ...error.resubmissionEvidence, sourceDigest: "edited" } } })
+        } else {
+          const { db } = yield* Database.Service
+          const home = { sessionId: child.id, jobId: "takeover-fixture", machineId, machine: "mini", sourceMachineId: "previous-home",
+            source: "previous", at: Date.now(), epoch: 1 }
+          yield* db.update(SessionTable).set({
+            metadata: sql`json_set(${SessionTable.metadata}, '$.vibeterm.transferHome', json(${JSON.stringify(home)}))`,
+          }).where(eq(SessionTable.id, child.id)).run()
+        }
+        const current = yield* pauses.get(child.id)
+        if (!current) return yield* Effect.die(new Error("missing park"))
+        expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: current.at, expectedPauseSource: current.source })
+          .pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+        expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+        expect((yield* receipt())?.state).toBe("claimed")
+        expect(posts()).toEqual(["openai", "anthropic"])
+        return
+      }
+
+      const next = yield* request(child.id, handoff.messageID, { model: source, operationID: `after-${escape}` })
+      if (escape === "resubmit") expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
+      if (escape === "guarded unpause") expect(yield* prompts.unpause(guarded)).toMatchObject({ changed: true })
+      if (escape === "tui unpause") {
+        const tui = { agent: "general", model: { providerID: source.providerID, modelID: source.modelID, variant: source.variant } }
+        expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" }, selection: tui })).toMatchObject({ changed: true })
+      }
+      if (escape === "unpause racing resubmit") {
+        const [unpaused, resubmitted] = yield* Effect.all([prompts.unpause(guarded).pipe(Effect.result), prompts.resubmitParkedChild(next)],
+          { concurrency: "unbounded" })
+        const unpauseWon = unpaused._tag === "Success" && unpaused.success.changed
+        expect(unpauseWon !== (resubmitted.kind === "accepted")).toBe(true)
+      }
+
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the child never answered", "10 seconds")
+      const resubmitted = result.info.role === "assistant" && result.info.parentID === next.messageID
+      expect(result.info).toMatchObject(resubmitted
+        ? { role: "assistant", parentID: next.messageID, providerID: source.providerID }
+        : { role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+      if (escape !== "unpause racing resubmit") expect(resubmitted).toBe(escape === "resubmit")
+      expect((yield* receipt())?.state).toBe("settled")
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      expect(posts()).toEqual(["openai", "anthropic", resubmitted ? "openai" : "anthropic"])
+      expect((yield* sessions.messages({ sessionID: child.id })).filter(({ info }) => info.role === "assistant" && info.finish)).toHaveLength(1)
+    })),
+  )
+}
+
+for (const escape of ["unpause", "resubmit"] as const) {
+  it.instance(`a linked first step refused while a user pause is pending stays unsent and resubmittable: ${escape}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, handoff, parked, waiter, receipt } = yield* refusedUnsettled(fixture, `user-pause-${escape}`, (childID) =>
+        prompts.pause({ sessionID: childID, source: { kind: "tui" } }).pipe(Effect.asVoid))
+      expect(parked.source).toMatchObject({ kind: "tui" })
+
+      if (escape === "resubmit") {
+        const next = yield* request(child.id, handoff.messageID, { model: source, operationID: "after-user-pause" })
+        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
+      } else {
+        expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } })).toMatchObject({ changed: true })
+      }
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the child never answered", "10 seconds")
+      expect(result.info).toMatchObject(escape === "resubmit"
+        ? { role: "assistant", providerID: source.providerID }
+        : { role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+      expect(yield* receipt()).toMatchObject({ state: "settled" })
+      expect((yield* receipt())?.recovery).toBeUndefined()
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
+        .toEqual(["openai", "anthropic", escape === "resubmit" ? "openai" : "anthropic"])
+      expect((yield* sessions.messages({ sessionID: child.id })).filter(({ info }) => info.role === "assistant" && info.finish)).toHaveLength(1)
+    })),
+  )
+}
+
 it.instance("a linked turn refused on a later step parks as usual and carries on when unpaused", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

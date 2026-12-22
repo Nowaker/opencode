@@ -2136,14 +2136,16 @@ const layer = Layer.effect(
 
     const claimedRetry = (session: Session.Info, current: SessionPause.Info | undefined) => {
       if (ParkedChildRecovery.isRecovery(current)) return !ParkedChildRecovery.unpausable(current)
+      if (ParkedChildRecovery.refusedUnsent(session, current)) return false
       const retry = current?.error?.retryMessageID
       return retry !== undefined && ParkedChildResubmission.receipts(session)?.some((entry) =>
         entry.messageID === retry && entry.state !== "settled") === true
     }
 
-    // An unpaused never-dispatched recovery sends its input through the same receipt claim as a handoff.
+    // An unpaused input proven unsent (a never-dispatched recovery, or a park whose refusal proves its linked first
+    // step never ran) is sent through the same receipt claim as a handoff.
     const reopenRecovered = (session: Session.Info, current: SessionPause.Info) =>
-      ParkedChildRecovery.unpausable(current) ? ParkedChildRecovery.reopen(db, sessions, session, current) : Effect.succeed(true)
+      ParkedChildRecovery.reopensReceipt(session, current) ? ParkedChildRecovery.reopen(db, sessions, session, current) : Effect.succeed(true)
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
@@ -2164,7 +2166,7 @@ const layer = Layer.effect(
           if (claimedRetry(session, current) || !(yield* reopenRecovered(session, current)))
             return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           // A reopened recovery sends its input on the receipt's own route; the TUI's current choice must not retarget it.
-          const selection = ParkedChildRecovery.unpausable(current) ? undefined : input.selection
+          const selection = ParkedChildRecovery.reopensReceipt(session, current) ? undefined : input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
             const run = runs.get(input.sessionID)
@@ -2237,6 +2239,8 @@ const layer = Layer.effect(
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&
               !(yield* sessions.recordExecution(id, (row) => Effect.succeed(row.time.archived === undefined))))
               return undefined
+            const child = yield* sessions.get(id).pipe(Effect.orDie)
+            if (claimedRetry(child, current) || !(yield* reopenRecovered(child, current))) return undefined
             yield* pauses.write(id, undefined)
             return current
           }),
@@ -2386,7 +2390,9 @@ const layer = Layer.effect(
       const sequence = yield* EventV2.latestSequence(db, sessionID)
       const observed = yield* pauses.get(sessionID)
       // The transaction below proceeds only on this exact pause, so dropping the selection for it is safe.
-      const chosen = ParkedChildRecovery.unpausable(observed) ? undefined : input.selection
+      const observedSession = Option.getOrUndefined(yield* sessions.get(sessionID).pipe(Effect.option))
+      const reopens = observedSession ? ParkedChildRecovery.reopensReceipt(observedSession, observed) : ParkedChildRecovery.unpausable(observed)
+      const chosen = reopens ? undefined : input.selection
       const selection = chosen && { ...chosen, agent: yield* effectivePrimaryAgent(chosen) }
       const holding = (yield* config.get()).queued_prompts === "turn_end"
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
@@ -2617,7 +2623,17 @@ const layer = Layer.effect(
       if (linked && !resubmissionEvidence)
         yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: linked, to: "settled", current: () => runs.has(sessionID) })
           .pipe(Effect.provideService(Database.Service, database), Effect.orDie)
-      if (input.session.parentID) return yield* waitForUnpause(sessionID, result.pause)
+      // A pause already in place (the user's, or one inherited from the parent) keeps its source. It takes the
+      // refusal's proof that the linked input was never sent, so its unpause sends that input once.
+      const evidence = linked && resubmissionEvidence
+      const proven = evidence && !result.changed && !result.pause.error
+        ? yield* pauses.mutate({ sessionID, expectedPauseAt: result.pause.at, expectedPauseSource: result.pause.source }, (current) => {
+            if (!current || current.error) return Effect.succeed(current)
+            const marked = { ...current, error: { ...input.refusal, model: route, retryMessageID: input.parentID, resubmissionEvidence: evidence } }
+            return pauses.write(sessionID, marked).pipe(Effect.as(marked))
+          }).pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(undefined)))
+        : result.pause
+      if (input.session.parentID) return yield* waitForUnpause(sessionID, proven ?? result.pause)
     })
 
     /*
