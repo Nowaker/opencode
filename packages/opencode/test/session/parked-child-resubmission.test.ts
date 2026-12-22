@@ -11,6 +11,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { eq, sql } from "drizzle-orm"
 import { execFileSync } from "node:child_process"
+import { hostname } from "node:os"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Schema } from "effect"
 import { Config } from "@/config/config"
 import { OwnerQuiescence } from "@/owner/quiescence"
@@ -770,6 +771,41 @@ for (const held of ["no pause", "a user pause"] as const) {
     })),
   )
 }
+
+it.instance("after an engine restart a parent's unpause sends its child's proven-unsent input once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "inherited-after-restart")
+    const session = yield* sessions.get(child.id)
+    const parentID = session.parentID
+    // The engine that waited in the pause is gone: its process ended on this machine.
+    const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
+    const journal = ParkedChildResubmission.receipts(session) ?? []
+    const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
+    if (!claimed || !parentID) return yield* Effect.die(new Error("missing handoff receipt"))
+    yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
+      entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: gone } : entry))
+    const at = Date.now()
+    yield* pauses.write(parentID, { at, mode: "soft", state: "paused", source: { kind: "tui" } })
+    yield* pauses.write(child.id, { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "tui" }, root: parentID, waiter: gone,
+      error: { code: SessionPause.REFUSAL_CODE, message: "No routable Claude account: fixture", api_error: null,
+        model: { providerID: target.providerID, modelID: target.modelID }, retryMessageID: handoff.messageID,
+        resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID, refusedAssistantID: MessageID.ascending(),
+          sourceDigest: claimed.sourceDigest } } })
+    fixture.enqueue("anthropic", "Answer after the parent's unpause")
+
+    expect(yield* prompts.unpause({ sessionID: parentID, source: { kind: "tui" } })).toMatchObject({ changed: true })
+    const reply = yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+      messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.time.completed))),
+      "the parent's unpause sent nothing", "10 seconds")
+    expect(reply.info).toMatchObject({ providerID: target.providerID, modelID: target.modelID })
+    expect(reply.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the parent's unpause" }))
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+  })),
+)
 
 it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
   withFixture((fixture) => Effect.gen(function* () {

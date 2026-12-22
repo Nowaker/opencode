@@ -2283,6 +2283,9 @@ const layer = Layer.effect(
               return undefined
             const child = yield* sessions.get(id).pipe(Effect.orDie)
             if (claimedRetry(child, current) || !(yield* reopenRecovered(child, current))) return undefined
+            // As in clearPause: a loop started for this child after an engine replacement adopts the input it released.
+            const exact = current.error?.retryMessageID
+            if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => { releasedInput.set(id, exact) }))
             yield* pauses.write(id, undefined)
             return current
           }),
