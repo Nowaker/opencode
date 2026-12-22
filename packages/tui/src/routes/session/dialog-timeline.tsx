@@ -1,4 +1,4 @@
-import { createMemo, onMount } from "solid-js"
+import { createComputed, createMemo, on, onCleanup, onMount } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect, type DialogSelectOption } from "../../ui/dialog-select"
 import type { TextPart } from "@opencode-ai/sdk/v2"
@@ -14,6 +14,7 @@ export function DialogTimeline(props: {
   setPrompt?: (prompt: PromptInfo) => void
 }) {
   const sync = useSync()
+  createComputed(on(() => props.sessionID, (id) => onCleanup(sync.session.hold(id))))
   const dialog = useDialog()
   const tuiConfig = useTuiConfig()
 
