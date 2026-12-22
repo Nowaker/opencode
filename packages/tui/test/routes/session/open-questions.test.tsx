@@ -59,3 +59,24 @@ test("an ID in the list is clicked whole, and a time in a title shows and is fou
     await rig.until("the shown time to match", () => /1 match/.test(rig.frame()))
   })
 })
+
+test("copying an answer from its actions copies the list as shown, not its markers", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const text = "second answer\n\n<!-- vibeterm-questions:begin -->\n- qst_port Which port\n<!-- vibeterm-questions:end -->"
+    rig.emit({
+      id: "evt_questions",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        time: 1,
+        part: { id: "prt_msg_0004", sessionID, messageID: "msg_0004", type: "text", text, time: { start: 1, end: 2 } },
+      },
+    })
+    await rig.until("the question list", () => rig.frame().includes("1. qst_port Which port"))
+    await rig.actions("second answer")
+    await rig.click("Copy")
+    await rig.until("the answer to be copied", () => rig.copied.length > 0)
+    expect(rig.copied).toEqual(["second answer\n\nQuestions:\n1. qst_port Which port"])
+  })
+})
