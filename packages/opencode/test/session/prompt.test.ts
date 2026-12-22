@@ -5818,6 +5818,8 @@ const sendDuringStep = <R>(input: {
   first: ReturnType<typeof reply>
   then: ReturnType<typeof reply>[]
   send: (sessionID: SessionID) => Effect.Effect<Fiber.Fiber<unknown, unknown>[], unknown, R>
+  /** A second step held open the same way, and what arrives during it. */
+  second?: { reply: ReturnType<typeof reply>; send: (sessionID: SessionID) => Effect.Effect<Fiber.Fiber<unknown, unknown>[], unknown, R> }
   config?: Partial<ConfigV1.Info>
 }) =>
   Effect.gen(function* () {
@@ -5826,7 +5828,12 @@ const sendDuringStep = <R>(input: {
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
-    yield* llm.push(input.first.wait(deferredAsPromise(gate)), ...input.then)
+    const secondGate = yield* Deferred.make<void>()
+    yield* llm.push(
+      input.first.wait(deferredAsPromise(gate)),
+      ...(input.second ? [input.second.reply.wait(deferredAsPromise(secondGate))] : []),
+      ...input.then,
+    )
 
     const turn = yield* prompt
       .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
@@ -5834,6 +5841,11 @@ const sendDuringStep = <R>(input: {
     yield* llm.wait(1)
     const sent = yield* input.send(chat.id)
     yield* Deferred.succeed(gate, void 0)
+    if (input.second) {
+      yield* llm.wait(2)
+      sent.push(...(yield* input.second.send(chat.id)))
+      yield* Deferred.succeed(secondGate, void 0)
+    }
     const exits = yield* Effect.all([Fiber.await(turn), ...sent.map((fiber) => Fiber.await(fiber))])
     expect(exits.every(Exit.isSuccess)).toBe(true)
     return {
@@ -6040,6 +6052,41 @@ it.instance(
   30_000,
 )
 
+it.instance("a turn a one-turn delivery opened keeps its model after it reads a plain delivery on the session's", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const gate = yield* Deferred.make<void>()
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const delivered = (text: string) => ({
+      parts: [{ type: "text" as const, text, metadata: { vibeterm: { schema: 1, provenance: { modelText: text } } } }],
+    })
+    yield* llm.push(
+      reply().text("typed answer").stop(),
+      reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)),
+      reply().tool("first", { value: "b" }),
+      reply().text("done").stop(),
+    )
+    yield* prompt.prompt(typedInput(chat.id, "typed"))
+    const turn = yield* prompt
+      .prompt({ sessionID: chat.id, promptOptions: { agent: "plan", model: other }, ...delivered("for one turn") })
+      .pipe(Effect.forkChild)
+    yield* llm.wait(2)
+    const [plain] = yield* queueInputs([typedInput(chat.id, "", delivered("plain delivery"))])
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.join(turn)
+    yield* Fiber.join(plain)
+
+    const once = ["plan", other.modelID, undefined]
+    expect(stepProfiles(yield* sessions.messages({ sessionID: chat.id }))).toEqual([
+      ["build", model("test-model"), undefined], once, once, once,
+    ])
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance(
   "a later prompt back on the turn's model brings the one on another model with it, both on the turn's model",
   () =>
@@ -6063,6 +6110,54 @@ it.instance(
       // The prompt keeps the profile it asked for, so a client can show what it ran on instead.
       const asked = run.messages.find((msg) => msg.parts.some((part) => part.type === "text" && part.text === "for the other model"))
       expect(asked?.info).toMatchObject({ agent: "plan", model: other })
+    }),
+  { git: true },
+  30_000,
+)
+
+const requestMessages = (body: string) => (JSON.parse(body) as { messages: unknown[] }).messages
+
+it.instance(
+  "a prompt brought back after a step ran without it comes after that step, in this request and the next",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().tool("first", { value: "a" }),
+        send: (sessionID) => queueInputs([typedInput(sessionID, "for the other model", { agent: "plan", model: other })]),
+        second: {
+          reply: reply().tool("first", { value: "b" }),
+          send: (sessionID) => queueInputs([typedInput(sessionID, "back on the first model")]),
+        },
+        then: [reply().tool("first", { value: "c" }), reply().text("done").stop()],
+      })
+
+      expect(run.inputs).toHaveLength(4)
+      expect(run.inputs[1]).not.toContain("for the other model")
+      const back = run.inputs[2]
+      expect(back.lastIndexOf('"role":"tool"')).toBeLessThan(back.indexOf("for the other model"))
+      expect(back.indexOf("for the other model")).toBeLessThan(back.indexOf("back on the first model"))
+      const sent = requestMessages(back)
+      expect(requestMessages(run.inputs[3]).slice(0, sent.length)).toEqual(sent)
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a prompt that waited for the turn to end stays after that turn in every step of its own",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().tool("first", { value: "a" }),
+        send: (sessionID) => queueInputs([typedInput(sessionID, "for the other model", { model: other })]),
+        then: [reply().text("first turn done").stop(), reply().tool("first", { value: "b" }), reply().text("done").stop()],
+      })
+
+      expect(run.inputs).toHaveLength(4)
+      const own = run.inputs[2]
+      expect(own.indexOf("first turn done")).toBeLessThan(own.indexOf("for the other model"))
+      const sent = requestMessages(own)
+      expect(requestMessages(run.inputs[3]).slice(0, sent.length)).toEqual(sent)
     }),
   { git: true },
   30_000,

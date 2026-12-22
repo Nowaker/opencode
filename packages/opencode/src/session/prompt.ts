@@ -243,6 +243,34 @@ function answerAfterTurn(msgs: SessionV1.WithParts[]) {
   return [...kept.slice(0, after), ...moved, ...kept.slice(after)]
 }
 
+/*
+ * A prompt is stored where it arrived, but steps can run without it after that: it waits on its profile, or came in
+ * while a step was starting. The model gets it after the last such step, as the transcript shows it. The place comes
+ * from the steps' parents, so every later request has it there too: moved only while it is unread, a prompt went back
+ * among the older steps one step later, which rewrote the history already sent.
+ */
+function placeWhereRead(msgs: SessionV1.WithParts[]) {
+  const users = new Map(msgs.flatMap((msg) => (msg.info.role === "user" ? [[msg.info.id, msg.info] as const] : [])))
+  const after = new Map<number, SessionV1.WithParts[]>()
+  const moved = new Set<SessionV1.WithParts>()
+  for (const [position, msg] of msgs.entries()) {
+    if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isLoopTask(msg)) continue
+    let missed: number | undefined
+    for (let index = position + 1; index < msgs.length; index++) {
+      const step = msgs[index].info
+      if (step.role !== "assistant" || step.summary) continue
+      const answers = users.get(step.parentID)
+      if (!answers || compareMessageTime(answers, msg.info) >= 0) break
+      missed = index
+    }
+    if (missed === undefined) continue
+    moved.add(msg)
+    after.set(missed, [...(after.get(missed) ?? []), msg])
+  }
+  if (moved.size === 0) return msgs
+  return msgs.flatMap((msg, index) => [...(moved.has(msg) ? [] : [msg]), ...(after.get(index) ?? [])])
+}
+
 // When a running turn reads what was sent during it: `queued_prompts` and `queued_prompts_match`.
 type QueueRule = { readonly turnEnd: boolean; readonly match: "model" | "profile" }
 
@@ -272,7 +300,7 @@ function projectTurnHistory(
   const active = !pinned && !canceled && !continuation && parent?.role === "user" && !!step && !last?.error &&
     hasOutstandingTurn(step)
   if (!pinned && rule.turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
-    return answerAfterTurn(holdForTurnEnd(msgs))
+    return placeWhereRead(answerAfterTurn(holdForTurnEnd(msgs)))
   }
   const oldestAfter = (
     after: SessionV1.Info | undefined,
@@ -313,13 +341,21 @@ function projectTurnHistory(
   const earlier = turnStart && MessageV2.latest(msgs.filter((msg) => compareMessageTime(msg.info, turnStart) < 0)).assistant
   const earlierStep = earlier && !earlier.error && msgs.find((msg) => msg.info.id === earlier.id)
   const takenIn = !!earlierStep && hasOutstandingTurn(earlierStep)
+  // What the turn has read so far. A plain delivery in it chose nothing, so an input that did keeps deciding.
+  const readByTurn = () => {
+    const opener = turnOpener(msgs, parent)
+    const read = (msg: SessionV1.WithParts) =>
+      !isDerivedInput(msg.parts) && !!parent && compareMessageTime(msg.info, parent) <= 0
+    return newestUser(msgs, (msg) => read(msg) && !!opener && compareMessageTime(msg.info, opener) >= 0 &&
+      (!isMachineInput(msg) || choseProfile(msgs, msg))) ?? newestUser(msgs, read)
+  }
   const governing: Profile | undefined =
     steer ??
     (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
       ? active
-        ? newestUser(msgs, (msg) => takenIn
-            ? !isDerivedInput(msg.parts) && !!parent && compareMessageTime(msg.info, parent) <= 0
-            : wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
+        ? (takenIn
+            ? readByTurn()
+            : newestUser(msgs, (msg) => wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0)) ?? chosen
         : chosen ?? newestUser(msgs, wroteRow)
       : undefined)
   const profile: Profile | undefined = governing ?? (first?.role === "user" ? first : undefined)
@@ -353,7 +389,22 @@ function projectTurnHistory(
   const answered = profile && !pinned
     ? adoptProfile(kept, steered ?? profile, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
     : kept
-  return !active && last ? answerAfterTurn(answered) : answered
+  return placeWhereRead(!active && last ? answerAfterTurn(answered) : answered)
+}
+
+// The input that opened the running turn, whose newest step answers `parent`: back through the steps that went on to
+// another one.
+function turnOpener(msgs: SessionV1.WithParts[], parent?: SessionV1.Info) {
+  const steps = msgs
+    .filter((msg) => msg.info.role === "assistant" && !msg.info.summary)
+    .toSorted((left, right) => compareMessageTime(right.info, left.info))
+  let opener = parent
+  for (const step of steps.slice(1)) {
+    if (step.info.role !== "assistant" || step.info.error || !hasOutstandingTurn(step)) break
+    const parentID = step.info.parentID
+    opener = msgs.find((msg) => msg.info.id === parentID)?.info ?? opener
+  }
+  return opener
 }
 
 function newestUser(msgs: SessionV1.WithParts[], accept: (msg: SessionV1.WithParts) => boolean) {
