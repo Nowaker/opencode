@@ -425,12 +425,35 @@ test("resolves overrides without mutating input", () => {
 
 test("resolves transcript settings and hidden message keybinds", () => {
   const config = resolve(
-    { transcript: { max_messages: 50, keep_first_prompt: false }, keybinds: { messages_hidden_all: "ctrl+o" } },
+    {
+      transcript: { max_messages: 50, keep_first_prompt: false, bound_offscreen_history: false },
+      keybinds: { messages_hidden_all: "ctrl+o" },
+    },
     { terminalSuspend: true },
   )
 
-  expect(config.transcript).toEqual({ max_messages: 50, keep_first_prompt: false })
+  expect(config.transcript).toEqual({ max_messages: 50, keep_first_prompt: false, bound_offscreen_history: false })
   expect(config.keybinds.get("session.hidden.all")).toMatchObject([{ key: "ctrl+o" }])
+})
+
+test("resolves explicit offscreen history settings before the launch default", () => {
+  const previous = process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY
+  const options = { terminalSuspend: true }
+  try {
+    delete process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY
+    expect(resolve({}, options).transcript.bound_offscreen_history).toBe(false)
+    const enabled = decodeInfo({ transcript: { bound_offscreen_history: true } })
+    expect(resolve(enabled, options).transcript.bound_offscreen_history).toBe(true)
+
+    process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY = "1"
+    expect(resolve({}, options).transcript.bound_offscreen_history).toBe(true)
+    const disabled = decodeInfo({ transcript: { bound_offscreen_history: false } })
+    expect(resolve(disabled, options).transcript.bound_offscreen_history).toBe(false)
+    expect(() => decodeInfo({ transcript: { bound_offscreen_history: "true" } })).toThrow()
+  } finally {
+    if (previous === undefined) delete process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY
+    else process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY = previous
+  }
 })
 
 test("resolves a session move keybind", () => {
