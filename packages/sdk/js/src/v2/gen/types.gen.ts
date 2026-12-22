@@ -688,6 +688,7 @@ export type CompactionPart = {
   auto: boolean
   overflow?: boolean
   tail_start_id?: string
+  cut?: string
   continuation_message_id?: string
 }
 
@@ -3114,6 +3115,12 @@ export type SessionArchivedError = {
   }
 }
 
+export type SessionBusyError = {
+  _tag: "SessionBusyError"
+  sessionID: string
+  message: string
+}
+
 export type TextPartInput = {
   id?: string
   type: "text"
@@ -3168,12 +3175,6 @@ export type PromptAdmissionError = {
     message: string
     possiblyAccepted: false
   }
-}
-
-export type SessionBusyError = {
-  _tag: "SessionBusyError"
-  sessionID: string
-  message: string
 }
 
 export type PromptNotQueuedError = {
@@ -11634,6 +11635,10 @@ export type SessionSummarizeData = {
     providerID: string
     modelID: string
     auto?: boolean
+    cut?: {
+      messageID: string
+      side: "before" | "after"
+    }
   }
   path: {
     sessionID: string
@@ -11655,9 +11660,10 @@ export type SessionSummarizeErrors = {
    */
   404: NotFoundError
   /**
-   * OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+   * SessionBusyError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
    */
   409:
+    | SessionBusyError
     | OwnerSealed
     | ProtectedMessageHistoryError
     | ConflictError
@@ -11875,6 +11881,7 @@ export type SessionRevertData = {
   body?: {
     messageID: string
     partID?: string
+    exact?: boolean
     files?: boolean
   }
   path: {

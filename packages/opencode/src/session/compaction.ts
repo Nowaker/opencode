@@ -16,7 +16,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Layer, Context, Option } from "effect"
+import { Effect, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -86,6 +86,27 @@ const serialize = (message: SessionV1.WithParts) => {
       return [call]
     })
     .join("\n")
+}
+
+function cutNote(input: { at: number; held: SessionV1.WithParts[]; failed: number }) {
+  return [
+    "[vibeterm_metadata]",
+    "call: compaction_cut",
+    `compacted_at: ${new Date(input.at).toISOString()}`,
+    `held_back_messages: ${input.held.length}`,
+    `first_held_back: ${input.held[0].info.id}`,
+    `last_held_back: ${input.held.at(-1)!.info.id}`,
+    ...(input.failed ? [`failed_compactions_left_out: ${input.failed}`] : []),
+    "[/vibeterm_metadata]",
+    "",
+    "---",
+    "",
+    "This conversation was compacted at a chosen message. The summary above covers everything before it. " +
+      (input.held.length === 1
+        ? "The message there was held back from the summary and follows below, unchanged. "
+        : `The ${input.held.length} messages from there on were held back from the summary and follow below, unchanged. `) +
+      "Treat what follows as the live conversation and carry on from the end of it.",
+  ].join("\n")
 }
 
 function summaryText(message: SessionV1.WithParts) {
@@ -198,6 +219,11 @@ function splitTurn(input: {
   })
 }
 
+/** The message a compaction was asked to cut before is not in the active context, or nothing precedes it there. */
+export class CutUnavailable extends Schema.TaggedErrorClass<CutUnavailable>()("CompactionCutUnavailable", {
+  message: Schema.String,
+}) {}
+
 type ProcessInput = {
   readonly messages: SessionV1.WithParts[]
   readonly sessionID: SessionID
@@ -228,6 +254,18 @@ export interface Interface {
     overflow?: boolean
     continuationMessageID?: MessageID
   }) => Effect.Effect<void, MachineProvenance.ExecutionError>
+  /**
+   * Requests a compaction cut at a chosen message: everything older is summarized, everything from the cut on stays
+   * as it is. `after` cuts right behind the message; behind the newest one nothing is left to hold back, which is an
+   * ordinary compaction.
+   */
+  readonly cut: (input: {
+    sessionID: SessionID
+    agent: string
+    model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
+    messageID: MessageID
+    side: "before" | "after"
+  }) => Effect.Effect<void, CutUnavailable | MachineProvenance.ExecutionError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionCompaction") {}
@@ -411,18 +449,23 @@ const layer = Layer.effect(
       const deferred = new Set(input.deferQueued ? queuedPrompts(messages, parentID).map((msg) => msg.info.id) : [])
       for (const id of input.profileDeferred ?? []) deferred.add(id)
       const queued = input.messages.filter((msg) => deferred.has(msg.info.id))
-      const history = messages.filter(
+      const history = MessageV2.withoutFailedCompactions(messages).filter(
         (msg) => !deferred.has(msg.info.id) && !(compactionPart && msg.info.id === parentID),
       )
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
       const previousSummary = prior.at(-1)?.summary
       const visible = history.filter((_, index) => !hidden.has(index))
-      const selected = yield* select({
-        messages: visible,
-        cfg,
-        model,
-      }).pipe(Busy.track("compaction.select", { detail: `${visible.length} messages` }))
+      // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
+      const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
+      const cut = cutIndex > 0 ? compactionPart?.cut : undefined
+      const selected = cut
+        ? { head: visible.slice(0, cutIndex), tail_start_id: cut }
+        : yield* select({
+            messages: visible,
+            cfg,
+            model,
+          }).pipe(Busy.track("compaction.select", { detail: `${visible.length} messages` }))
       /*
        * What the conversation keeps verbatim after a successful compaction, in continuation order: the tail
        * past the summarized head (only when the compaction message records where it starts), the overflow
@@ -573,6 +616,24 @@ const layer = Layer.effect(
         })
       }
 
+      if (result === "continue" && cut && !processor.message.error) {
+        yield* session.updatePart({
+          id: PartID.ascending(),
+          messageID: parentID,
+          sessionID: input.sessionID,
+          type: "text",
+          synthetic: true,
+          metadata: { compaction_note: true },
+          text: cutNote({
+            at: Date.now(),
+            held: visible.slice(cutIndex),
+            failed: messages
+              .slice(messages.findIndex((msg) => msg.info.id === cut))
+              .filter((msg) => msg.info.role === "assistant" && msg.info.summary && msg.info.error).length,
+          }),
+        })
+      }
+
       if (result === "continue" && (auto || input.resume)) {
         if (replay) {
           const original = replay.info
@@ -703,6 +764,7 @@ const layer = Layer.effect(
       model: { providerID: ProviderV2.ID; modelID: ModelV2.ID }
       auto: boolean
       overflow?: boolean
+      cut?: MessageID
       continuationMessageID?: MessageID
     }) {
       const msg = yield* session.createMessage({
@@ -720,7 +782,31 @@ const layer = Layer.effect(
         type: "compaction",
         auto: input.auto,
         overflow: input.overflow,
+        ...(input.cut && { cut: input.cut }),
         ...(input.continuationMessageID && { continuation_message_id: input.continuationMessageID }),
+      })
+    })
+
+    const cut = Effect.fn("SessionCompaction.cut")(function* (input: Parameters<Interface["cut"]>[0]) {
+      const active = MessageV2.withoutFailedCompactions(
+        yield* MessageV2.filterCompactedEffect(input.sessionID).pipe(Effect.provideService(Database.Service, database)),
+      )
+      const hidden = new Set(completedCompactions(active).flatMap((item) => [item.userIndex, item.assistantIndex]))
+      const visible = active.filter((_, index) => !hidden.has(index))
+      const index = visible.findIndex((msg) => msg.info.id === input.messageID)
+      if (index === -1)
+        return yield* new CutUnavailable({
+          message: "Cannot compact here: this message is already summarized or no longer in the session",
+        })
+      const at = input.side === "before" ? index : index + 1
+      if (at === 0)
+        return yield* new CutUnavailable({ message: "Nothing to compact: no message comes before this one" })
+      yield* create({
+        sessionID: input.sessionID,
+        agent: input.agent,
+        model: input.model,
+        auto: false,
+        cut: visible[at]?.info.id,
       })
     })
 
@@ -730,6 +816,7 @@ const layer = Layer.effect(
       process: (input) =>
         OwnerQuiescence.activity(processCompaction(input).pipe(Busy.track("compaction.run", { session: input.sessionID }))),
       create: (input) => OwnerQuiescence.activity(create(input)),
+      cut: (input) => OwnerQuiescence.activity(cut(input)),
     })
   }),
 )

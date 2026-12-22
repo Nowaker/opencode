@@ -4707,6 +4707,10 @@ export class Session2 extends HeyApiClient {
       providerID?: string
       modelID?: string
       auto?: boolean
+      cut?: {
+        messageID: string
+        side: "before" | "after"
+      }
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4721,6 +4725,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "providerID" },
             { in: "body", key: "modelID" },
             { in: "body", key: "auto" },
+            { in: "body", key: "cut" },
           ],
         },
       ],
@@ -4929,6 +4934,7 @@ export class Session2 extends HeyApiClient {
       workspace?: string
       messageID?: string
       partID?: string
+      exact?: boolean
       files?: boolean
     },
     options?: Options<never, ThrowOnError>,
@@ -4943,6 +4949,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "messageID" },
             { in: "body", key: "partID" },
+            { in: "body", key: "exact" },
             { in: "body", key: "files" },
           ],
         },

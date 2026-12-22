@@ -132,6 +132,12 @@ export const SummarizePayload = Schema.Struct({
   providerID: ProviderV2.ID,
   modelID: ModelV2.ID,
   auto: Schema.optional(Schema.Boolean),
+  cut: Schema.optional(
+    Schema.Struct({ messageID: MessageID, side: Schema.Literals(["before", "after"]) }),
+  ).annotate({
+    description:
+      "Cut the compaction at this message instead of letting the engine choose: everything on the older side is summarized, everything on the newer side stays in the conversation unchanged",
+  }),
 })
 export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput.fields, ["sessionID"]))
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
@@ -510,6 +516,7 @@ export const SessionApi = HttpApi.make("session")
             HttpApiError.BadRequest,
             HttpApiError.InternalServerError,
             ApiNotFoundError,
+            SessionBusyError,
             OwnerSealedError,
             ProtectedMessageHistoryError,
             ConflictError,

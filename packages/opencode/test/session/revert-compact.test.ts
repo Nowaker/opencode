@@ -957,4 +957,39 @@ describe("revert + compact workflow", () => {
       { git: true },
     ),
   )
+
+  it.live(
+    "exact reverts from a step inside a turn, keeping the steps before it with their tool results",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const { id: sessionID } = yield* session.create({})
+          const prompt = yield* user(sessionID)
+          yield* text(sessionID, prompt.id, "do it")
+          const first = yield* assistant(sessionID, prompt.id, dir)
+          yield* tool(sessionID, first.id)
+          const second = yield* assistant(sessionID, prompt.id, dir)
+          yield* tool(sessionID, second.id)
+          const third = yield* assistant(sessionID, prompt.id, dir)
+          yield* text(sessionID, third.id, "done")
+
+          const usual = yield* revert.revert({ sessionID, messageID: second.id, files: false })
+          expect(usual.revert?.messageID).toBe(prompt.id)
+
+          for (const files of [false, true]) {
+            const exact = yield* revert.revert({ sessionID, messageID: second.id, files, exact: true })
+            expect(exact.revert).toMatchObject({ messageID: second.id })
+            expect(exact.revert?.partID).toBeUndefined()
+          }
+          yield* revert.apply({ sessionID })
+
+          const kept = yield* session.messages({ sessionID })
+          expect(kept.map((msg) => msg.info.id)).toEqual([prompt.id, first.id])
+          expect(kept[1].parts.map((part) => part.type === "tool" && part.state.status)).toEqual(["completed"])
+        }),
+      { git: true },
+    ),
+  )
 })

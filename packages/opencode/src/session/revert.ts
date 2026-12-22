@@ -23,6 +23,10 @@ export const RevertInput = Schema.Struct({
   sessionID: SessionID,
   messageID: MessageID,
   partID: Schema.optional(PartID),
+  exact: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Revert from this very message even inside a turn, keeping the turn's earlier steps (default: false, which goes back to the prompt that started the turn). A step is one message, so its tool calls and their results go together",
+  }),
   files: Schema.optional(Schema.Boolean).annotate({
     description:
       "Also revert the file changes the reverted messages made (default: true). With false, only the messages are reverted: no snapshot is taken and no file is touched, so a later unrevert restores messages only",
@@ -90,7 +94,7 @@ const layer = Layer.effect(
           Effect.provideService(Database.Service, database),
           Effect.option,
         )
-        if (Option.isSome(target) && target.value.info.role === "user")
+        if (Option.isSome(target) && (target.value.info.role === "user" || input.exact))
           return yield* revertMessages(yield* sessions.get(input.sessionID).pipe(Effect.orDie), {
             messageID: input.messageID,
           })
@@ -119,7 +123,7 @@ const layer = Layer.effect(
           if ((msg.info.id === input.messageID && !input.partID) || part.id === input.partID) {
             const partID = remaining.some((item) => ["text", "tool"].includes(item.type)) ? input.partID : undefined
             rev = {
-              messageID: !partID && lastUser ? lastUser.id : msg.info.id,
+              messageID: !partID && !input.exact && lastUser ? lastUser.id : msg.info.id,
               partID,
             }
             // File patches operate on whole steps even when the transcript cutoff is inside one.

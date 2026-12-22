@@ -54,6 +54,7 @@ import {
 import {
   AutoSwitchConflict,
   AutoSwitchUnavailable,
+  ConflictError,
   InvalidRequestError,
   NextTurnConflict,
   NextTurnUnsupported,
@@ -448,6 +449,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof SummarizePayload.Type
     }) {
       yield* requireSession(ctx.params.sessionID)
+      // The cut is a point in the conversation as the user sees it now, which a running turn keeps moving.
+      if (ctx.payload.cut) yield* SessionError.mapBusy(runState.assertNotBusy(ctx.params.sessionID))
       yield* revertSvc.cleanup(
         yield* session.requireExecutionHome(ctx.params.sessionID).pipe(Effect.mapError(SessionError.executionConflict)),
       )
@@ -457,15 +460,25 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         messages.findLast((message) => message.info.role === "user" && !MessageV2.isOneTurn(message.info))?.info.agent ??
         defaultAgent
 
-      yield* compactSvc.create({
+      const target = {
         sessionID: ctx.params.sessionID,
         agent: currentAgent,
         model: {
           providerID: ctx.payload.providerID,
           modelID: ctx.payload.modelID,
         },
-        auto: ctx.payload.auto ?? false,
-      }).pipe(Effect.mapError(SessionError.executionConflict))
+      }
+      yield* (
+        ctx.payload.cut
+          ? compactSvc.cut({ ...target, ...ctx.payload.cut })
+          : compactSvc.create({ ...target, auto: ctx.payload.auto ?? false })
+      ).pipe(
+        Effect.mapError((error) =>
+          error._tag === "CompactionCutUnavailable"
+            ? new ConflictError({ resource: ctx.params.sessionID, message: error.message })
+            : SessionError.executionConflict(error),
+        ),
+      )
       yield* promptSvc.loop({ sessionID: ctx.params.sessionID }).pipe(
         Effect.mapError((error) => MachineProvenance.isExecutionError(error) ? new HttpApiError.InternalServerError({}) : error),
         SessionError.mapProtectedHistory,

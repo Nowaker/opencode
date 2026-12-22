@@ -266,6 +266,7 @@ function buildPart(row: typeof PartTable.$inferSelect): Part {
         auto: d.auto,
         overflow: d.overflow,
         tail_start_id: d.tail_start_id,
+        cut: d.cut,
         continuation_message_id: d.continuation_message_id,
         id,
         sessionID,
@@ -534,6 +535,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 ) {
   const result: UIMessage[] = []
   const toolNames = new Set<string>()
+  const cutNotes = new Map<MessageID, string>()
   // Track media from tool results that need to be injected as user messages
   // for providers that don't support that media type in tool results.
   //
@@ -601,10 +603,12 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of input) {
+  for (const msg of withoutFailedCompactions(input)) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
+      const note = msg.parts.find(isCompactionNote)
+      if (note?.type === "text") cutNotes.set(msg.info.id, note.text)
       const userMessage: UIMessage = {
         id: msg.info.id,
         role: "user",
@@ -613,7 +617,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const texts = new Set(msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))
       for (const part of msg.parts) {
         // User message parts should never be empty
-        if (part.type === "text" && !part.ignored && part.text !== "")
+        if (part.type === "text" && !part.ignored && part.text !== "" && !isCompactionNote(part))
           userMessage.parts.push({
             type: "text",
             text: part.text,
@@ -843,6 +847,9 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             ],
           })
         }
+        // The note belongs between the summary and the messages held back from it.
+        const note = msg.info.summary ? cutNotes.get(msg.info.parentID) : undefined
+        if (note) result.push({ id: MessageID.ascending(), role: "user", parts: [{ type: "text", text: note }] })
       }
     }
   }
@@ -1080,6 +1087,23 @@ function compactionTail(parts: readonly Part[]) {
     (item): item is CompactionPart => item.type === "compaction" && item.tail_start_id !== undefined,
   )
   return part?.tail_start_id
+}
+
+/** The text a compaction with a chosen cut leaves for the model about the messages it held back. */
+export function isCompactionNote(part: Part) {
+  return part.type === "text" && part.metadata?.compaction_note === true
+}
+
+/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+export function withoutFailedCompactions(msgs: WithParts[]) {
+  const failed = new Set(
+    msgs.flatMap((msg) =>
+      msg.info.role === "assistant" && msg.info.summary && msg.info.error ? [msg.info.id, msg.info.parentID] : [],
+    ),
+  )
+  for (const msg of msgs)
+    if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
+  return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
 }
 
 export function filterCompacted(msgs: Iterable<WithParts>) {

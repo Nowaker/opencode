@@ -396,6 +396,17 @@ function adoptProfile(
   })
 }
 
+// Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
+// has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
+function leftUnfinished(msgs: SessionV1.WithParts[]) {
+  const { assistant, user } = MessageV2.latest(
+    MessageV2.withoutFailedCompactions(msgs).filter((msg) => !msg.parts.some((part) => part.type === "compaction")),
+  )
+  if (!assistant) return user !== undefined
+  if (!assistant.error && assistant.finish === "tool-calls") return true
+  return user !== undefined && user.time.created > assistant.time.created
+}
+
 function turnAt(msgs: SessionV1.WithParts[]) {
   const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
@@ -3088,9 +3099,9 @@ const layer = Layer.effect(
             // Past the first step this loop was already running a turn, which the compaction cut into between
             // two of its steps; that turn resumes afterwards unless its last step had ended it.
             const inflight = step > 1
-            const resume =
-              inflight &&
-              !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
+            const resume = inflight
+              ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
+              : task.cut !== undefined && leftUnfinished(msgs)
             yield* compactionDebug({
               event: "compaction_task_start",
               sessionID,

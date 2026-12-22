@@ -1019,6 +1019,7 @@ const layer: Layer.Layer<
           }
           if (p.type === "compaction") {
             if (p.tail_start_id) p.tail_start_id = idMap.get(p.tail_start_id)
+            if (p.cut) p.cut = idMap.get(p.cut)
             if (p.continuation_message_id) p.continuation_message_id = idMap.get(p.continuation_message_id)
           }
           if (p.type === "step-finish") {

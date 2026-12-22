@@ -2060,6 +2060,226 @@ describe("session.compaction.process", () => {
   )
 })
 
+describe("session.compaction with a chosen cut", () => {
+  const messageText = (messages: readonly { role: string; content: unknown }[]) =>
+    messages.map((message) => `${message.role}: ${JSON.stringify(message.content)}`)
+
+  // user "old" -> answer | user "cut here" -> tool step -> failed compaction -> user "typed while stuck"
+  const stuckSession = Effect.fnUntraced(function* () {
+    const ssn = yield* SessionNs.Service
+    const test = yield* TestInstance
+    const session = yield* ssn.create({})
+    const old = yield* createUserMessage(session.id, "old request")
+    const oldAnswer = yield* createAssistantMessage(session.id, old.id, test.directory)
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: oldAnswer.id,
+      sessionID: session.id,
+      type: "text",
+      text: "old answer",
+    })
+    const cut = yield* createUserMessage(session.id, "cut here")
+    const step = yield* createAssistantMessage(session.id, cut.id, test.directory)
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: step.id,
+      sessionID: session.id,
+      type: "reasoning",
+      text: "signed thought",
+      time: { start: Date.now(), end: Date.now() },
+      metadata: { anthropic: { signature: "sig-original" } },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(),
+      messageID: step.id,
+      sessionID: session.id,
+      type: "text",
+      text: "x".repeat(5_000),
+    })
+    yield* createCompactionMarker(session.id)
+    const failedRequest = (yield* ssn.messages({ sessionID: session.id })).at(-1)!.info
+    const failedAttempt = yield* createSummaryAssistantMessage(session.id, failedRequest.id, test.directory, "")
+    yield* ssn.updateMessage({
+      ...failedAttempt,
+      finish: "error",
+      error: new SessionV1.ContextOverflowError({ message: "Session too large to compact" }).toObject(),
+    } as SessionV1.Assistant)
+    const typed = yield* createUserMessage(session.id, "typed while stuck")
+    return { session, old, oldAnswer, cut, step, failedRequest, failedAttempt, typed }
+  })
+
+  const compactAt = Effect.fnUntraced(function* (sessionID: SessionID, cut: MessageID) {
+    yield* SessionCompaction.use.cut({ sessionID, agent: "build", model: ref, messageID: cut, side: "before" })
+    const messages = MessageV2.filterCompacted(yield* MessageV2.stream(sessionID))
+    const request = messages.findLast((msg) => msg.parts.some((part) => part.type === "compaction"))!
+    return yield* SessionCompaction.use.process({
+      parentID: request.info.id,
+      messages,
+      sessionID,
+      auto: false,
+    })
+  })
+
+  itCompaction.instance("summarizes what came before the cut and keeps the rest in place, however large", () => {
+    const stub = llm()
+    const prompts: string[] = []
+    stub.push(reply("the summary", (input) => prompts.push(promptText(input))))
+    return Effect.gen(function* () {
+      const { session, old, oldAnswer, cut, step, typed } = yield* stuckSession()
+      expect(yield* compactAt(session.id, cut.id)).toBe("continue")
+
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toContain("old request")
+      expect(prompts[0]).toContain("old answer")
+      expect(prompts[0]).not.toContain("cut here")
+
+      const kept = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+      const ids = kept.map((msg) => msg.info.id)
+      expect(ids).not.toContain(old.id)
+      expect(ids).not.toContain(oldAnswer.id)
+      expect(ids.indexOf(cut.id)).toBe(2)
+      expect(ids.indexOf(step.id)).toBeGreaterThan(ids.indexOf(cut.id))
+      expect(ids.indexOf(typed.id)).toBeGreaterThan(ids.indexOf(step.id))
+      expect(kept.find((msg) => msg.info.id === step.id)?.parts.find((part) => part.type === "reasoning")).toMatchObject({
+        metadata: { anthropic: { signature: "sig-original" } },
+      })
+    }).pipe(withCompaction({ llm: stub.llmLayer, config: cfg({ tail_turns: 1, preserve_recent_tokens: 10 }) }))
+  })
+
+  itCompaction.instance("tells the model what was held back, between the summary and the backlog", () => {
+    const stub = llm()
+    stub.push(reply("the summary"))
+    return Effect.gen(function* () {
+      const { session, cut, typed } = yield* stuckSession()
+      yield* compactAt(session.id, cut.id)
+
+      const model = createModel({ context: 100_000, output: 32_000 })
+      const sent = messageText(
+        yield* MessageV2.toModelMessagesEffect(MessageV2.filterCompacted(yield* MessageV2.stream(session.id)), model),
+      )
+      const at = (text: string) => sent.findIndex((message) => message.includes(text))
+      expect(at("the summary")).toBeGreaterThanOrEqual(0)
+      expect(at("[vibeterm_metadata]")).toBe(at("the summary") + 1)
+      expect(at("cut here")).toBe(at("[vibeterm_metadata]") + 1)
+      expect(at("typed while stuck")).toBeGreaterThan(at("cut here"))
+      const note = sent[at("[vibeterm_metadata]")]
+      expect(note).toStartWith("user:")
+      expect(note).toContain("held_back_messages: 3")
+      expect(note).toContain(`first_held_back: ${cut.id}`)
+      expect(note).toContain(`last_held_back: ${typed.id}`)
+      expect(note).toContain("failed_compactions_left_out: 1")
+      // The failed attempt adds nothing: only the completed compaction asks for a summary.
+      expect(sent.filter((message) => message.includes("What did we do so far?"))).toHaveLength(1)
+    }).pipe(withCompaction({ llm: stub.llmLayer }))
+  })
+
+  itCompaction.instance("counts only the failed compactions among the messages held back", () => {
+    const stub = llm()
+    stub.push(reply("the summary"))
+    return Effect.gen(function* () {
+      const { session, typed } = yield* stuckSession()
+      yield* compactAt(session.id, typed.id)
+      const note = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+        .flatMap((msg) => msg.parts)
+        .find(MessageV2.isCompactionNote)
+      expect(note).toMatchObject({ text: expect.stringContaining("held_back_messages: 1\n") })
+      expect(note).not.toMatchObject({ text: expect.stringContaining("failed_compactions_left_out") })
+    }).pipe(withCompaction({ llm: stub.llmLayer }))
+  })
+
+  itCompaction.instance("cuts between two steps of a turn without parting a tool call from its result", () => {
+    const stub = llm()
+    stub.push(reply("the summary"))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const test = yield* TestInstance
+      const session = yield* ssn.create({})
+      const prompt = yield* createUserMessage(session.id, "one long turn")
+      const steps = yield* Effect.forEach(["call-1", "call-2", "call-3"], (callID) =>
+        Effect.gen(function* () {
+          const step = yield* createAssistantMessage(session.id, prompt.id, test.directory)
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: step.id,
+            sessionID: session.id,
+            type: "tool",
+            tool: "bash",
+            callID,
+            state: {
+              status: "completed",
+              input: { command: callID },
+              output: `output of ${callID}`,
+              title: callID,
+              metadata: {},
+              time: { start: 1, end: 2 },
+            },
+          })
+          return step
+        }),
+      )
+      yield* compactAt(session.id, steps[1].id)
+
+      const sent = yield* MessageV2.toModelMessagesEffect(
+        MessageV2.filterCompacted(yield* MessageV2.stream(session.id)),
+        createModel({ context: 100_000, output: 32_000 }),
+      )
+      const ids = (type: string) =>
+        sent.flatMap((message) =>
+          Array.isArray(message.content)
+            ? message.content.flatMap((part) => (part.type === type && "toolCallId" in part ? [part.toolCallId] : []))
+            : [],
+        )
+      expect(ids("tool-call")).toEqual(["call-2", "call-3"])
+      expect(ids("tool-result")).toEqual(["call-2", "call-3"])
+    }).pipe(withCompaction({ llm: stub.llmLayer }))
+  })
+
+  itCompaction.instance("keeps an earlier compaction in force when a cut compaction fails", () => {
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const test = yield* TestInstance
+      const session = yield* ssn.create({})
+      const old = yield* createUserMessage(session.id, "old request")
+      yield* createCompactionMarker(session.id)
+      const first = (yield* ssn.messages({ sessionID: session.id })).at(-1)!.info
+      yield* createSummaryAssistantMessage(session.id, first.id, test.directory, "first summary")
+      const later = yield* createUserMessage(session.id, "later")
+      const newest = yield* createUserMessage(session.id, "newest")
+      expect(yield* compactAt(session.id, newest.id)).toBe("stop")
+
+      const ids = MessageV2.filterCompacted(yield* MessageV2.stream(session.id)).map((msg) => msg.info.id)
+      expect(ids[0]).toBe(first.id)
+      expect(ids).toContain(later.id)
+      expect(ids).not.toContain(old.id)
+    }).pipe(withCompaction({ result: "compact" }))
+  })
+
+  itCompaction.instance("refuses a cut with nothing before it or outside the active context, and stores no request", () =>
+    Effect.gen(function* () {
+      const { session, old, cut, step } = yield* stuckSession()
+      const ssn = yield* SessionNs.Service
+      const before = (yield* ssn.messages({ sessionID: session.id })).length
+      const refusal = (messageID: MessageID, side: "before" | "after") =>
+        SessionCompaction.use
+          .cut({ sessionID: session.id, agent: "build", model: ref, messageID, side })
+          .pipe(Effect.flip, Effect.map((error) => error._tag))
+      expect(yield* refusal(old.id, "before")).toBe("CompactionCutUnavailable")
+      expect(yield* refusal(MessageID.ascending(), "before")).toBe("CompactionCutUnavailable")
+      expect((yield* ssn.messages({ sessionID: session.id })).length).toBe(before)
+
+      yield* SessionCompaction.use.cut({
+        sessionID: session.id,
+        agent: "build",
+        model: ref,
+        messageID: cut.id,
+        side: "after",
+      })
+      const request = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+      expect(request?.parts[0]).toMatchObject({ type: "compaction", cut: step.id })
+    }).pipe(withCompaction()),
+  )
+})
+
 describe("util.token.estimate", () => {
   test("estimates tokens from text (4 chars per token)", () => {
     const text = "x".repeat(4000)

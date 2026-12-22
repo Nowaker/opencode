@@ -207,6 +207,10 @@ export const CompactionPart = Schema.Struct({
   auto: Schema.Boolean,
   overflow: Schema.optional(Schema.Boolean),
   tail_start_id: Schema.optional(MessageID),
+  cut: Schema.optional(MessageID).annotate({
+    description:
+      "The message this compaction was asked to cut before: everything older is summarized and it and everything after stay as they are, whatever their size",
+  }),
   continuation_message_id: Schema.optional(MessageID),
 }).annotate({ identifier: "CompactionPart" })
 export type CompactionPart = Types.DeepMutable<Schema.Schema.Type<typeof CompactionPart>>
