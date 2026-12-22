@@ -323,6 +323,82 @@ it.instance("an unpause sends a re-refused linked input once more on the route t
   })),
 )
 
+it.instance("a linked turn refused on a later step parks as usual and carries on when unpaused", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } }, { refusal: "quota_exhausted" },
+      "Answer after the later step")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "later-step" })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+      pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)),
+      "the later step never parked", "10 seconds")
+    expect(pause.source).toEqual({ kind: "api", client: SessionPause.REFUSAL_CODE })
+    expect(pause.recovery).toBeUndefined()
+    const receipt = ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
+
+    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never finished", "10 seconds")
+    expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID })
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the later step" }))
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
+      .toEqual(["openai", "anthropic", "anthropic", "anthropic"])
+  })),
+)
+
+for (const step of ["first", "later"] as const) {
+  it.instance(`reconciles a crashed owner's claimed receipt under a park pause from a ${step} step`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, handoff } = yield* lostBeforeDispatch(fixture, `parked-${step}`)
+      const session = yield* sessions.get(child.id)
+      const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+      const journal = ParkedChildResubmission.receipts(session) ?? []
+      const claimed = journal.find((entry) => entry.messageID === handoff.messageID)
+      if (!claimed) return yield* Effect.die(new Error("missing handoff receipt"))
+      yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) =>
+        entry === claimed ? { ...entry, state: "claimed" as const, waiterOwner: crashed } : entry))
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      const refusedAssistantID = MessageID.ascending()
+      const message = "No routable Claude account: fixture"
+      yield* pauses.write(child.id, { at: Date.now(), mode: "soft", state: "paused", stoppedAt: Date.now(),
+        source: { kind: "api", client: SessionPause.REFUSAL_CODE }, reason: SessionPause.parkReason(message),
+        error: { code: SessionPause.REFUSAL_CODE, message, api_error: null, model: { providerID: target.providerID, modelID: target.modelID },
+          retryMessageID: handoff.messageID,
+          ...(step === "first" && { resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: handoff.messageID,
+            refusedAssistantID, sourceDigest: claimed.sourceDigest } }) } })
+
+      expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      const pause = yield* pauses.get(child.id)
+      const settled = ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID)
+      expect(settled?.state).toBe("settled")
+      if (step === "first") {
+        expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "never-dispatched",
+          error: { model: { providerID: target.providerID }, retryMessageID: handoff.messageID,
+            resubmissionEvidence: { kind: "never-dispatched", retryUserID: handoff.messageID, refusedAssistantID } } })
+        expect(settled?.recovery).toBe("never-dispatched")
+      } else {
+        expect(pause?.source).toEqual({ kind: "api", client: SessionPause.REFUSAL_CODE })
+        expect(settled?.recovery).toBeUndefined()
+      }
+      expect(yield* prompts.recoverParkedChildren()).toBe(0)
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
 for (const mode of ["text", "json_schema", "json_schema without permission"] as const) {
 it.instance(`keeps an OMO explore input's constraints on the selected route (${mode})`, () =>
   withFixture((fixture) => Effect.gen(function* () {

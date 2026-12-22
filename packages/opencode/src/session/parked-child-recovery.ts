@@ -145,9 +145,27 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     const journal = ParkedChildResubmission.receipts(session)
     const open = journal?.filter(({ state }) => state !== "settled")
     const receipt = open?.length === 1 ? open[0] : undefined
+    const existing = yield* deps.pauses.get(input.sessionID)
+    // A dead owner's claimed receipt under the Meridian park of its own linked step.
+    const parked = existing && !input.changedSource && !input.refused && receipt?.state === "claimed" &&
+      existing.source.kind === "api" && existing.source.client === SessionPause.REFUSAL_CODE &&
+      existing.error?.retryMessageID === receipt.messageID ? existing.error : undefined
     if (!journal || !receipt || receipt.fingerprint !== candidate.fingerprint || !eligible(receipt) ||
-        !session.parentID || session.revert || (yield* deps.pauses.get(input.sessionID)) ||
+        !session.parentID || session.revert || (existing && !parked) ||
         Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return "none" as Outcome
+    const parkedEvidence = parked?.resubmissionEvidence
+    const refusedFirstStep = parkedEvidence?.kind === "first-step-no-effects" && parkedEvidence.retryUserID === receipt.messageID
+    if (parked && !refusedFirstStep) {
+      // A later step was refused after the linked input ran: the park stays and the turn goes on when it lifts.
+      if (!input.current()) return "busy" as Outcome
+      if (!deadline()) return "expired" as Outcome
+      yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) =>
+        entry === receipt ? { ...entry, state: "settled" as const } : entry))
+      return "reconciled" as Outcome
+    }
+    const refused = input.refused ?? (parked && parkedEvidence
+      ? { receipt, refusal: parked, model: parked.model ?? receipt.selection.model, refusedAssistantID: parkedEvidence.refusedAssistantID }
+      : undefined)
     const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
     const user = history.find(({ info }) => info.id === receipt.messageID)?.info
     const attempts = history.filter(({ info }) => info.role === "assistant" && info.parentID === receipt.messageID)
@@ -158,8 +176,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     if (!input.current()) return "busy" as Outcome
     if (!deadline()) return "expired" as Outcome
     const recovery = input.changedSource ? "source-changed" :
-      input.refused || (receipt.state === "pending" && !moved(receipt)) ? "never-dispatched" : "outcome-unknown"
-    const refusedAssistantID = input.refused?.refusedAssistantID ?? receipt.refusedAssistantID
+      refused || (receipt.state === "pending" && !moved(receipt)) ? "never-dispatched" : "outcome-unknown"
+    const refusedAssistantID = refused?.refusedAssistantID ?? receipt.refusedAssistantID
     const resendable = recovery !== "outcome-unknown" && user?.role === "user" && user.resubmittedFrom === receipt.sourceID &&
       refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
       (recovery === "source-changed" || digest === receipt.sourceDigest)
@@ -169,7 +187,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
         ? "The engine running this subagent stopped and its input can no longer be sent as it was. Cancel and relaunch the subagent."
         : recovery === "source-changed"
           ? "The original input changed after admission. The selected provider was not sent the request."
-          : input.refused
+          : refused
             ? "The route chosen for this subagent's resubmitted input refused it before sending. Resubmit it on another route, or unpause to try this one once more."
             : "The engine running this subagent stopped before sending its input. Unpause to send it once on its chosen route, or resubmit it on another."
     const now = Date.now()
@@ -181,8 +199,8 @@ export const reconcile = Effect.fnUntraced(function* (input: {
     yield* deps.pauses.write(input.sessionID, {
       at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason, recovery,
       ...(resendable && { error: {
-        ...(input.refused ? input.refused.refusal : { code: SessionPause.REFUSAL_CODE, message: reason, api_error: null }),
-        model: input.refused?.model ?? receipt.selection.model,
+        ...(refused ? refused.refusal : { code: SessionPause.REFUSAL_CODE, message: reason, api_error: null }),
+        model: refused?.model ?? receipt.selection.model,
         retryMessageID: receipt.messageID, resubmissionEvidence: { kind: recovery, retryUserID: receipt.messageID,
           refusedAssistantID, sourceDigest: digest },
       } }),

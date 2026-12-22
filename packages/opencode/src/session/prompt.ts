@@ -2579,12 +2579,12 @@ const layer = Layer.effect(
         incident: input.refusal.incident_id,
       })
       const route = { providerID: input.route.providerID, modelID: input.route.modelID }
-      const linked = input.session.parentID && resubmissionEvidence
+      const linked = input.session.parentID
         ? ParkedChildResubmission.receipts(yield* sessions.get(sessionID).pipe(Effect.orDie))
             ?.find((receipt) => receipt.messageID === input.parentID && receipt.state === "claimed")
         : undefined
       // The chosen route refused the linked input before running it: settle its receipt and re-park it for a new choice.
-      if (linked) {
+      if (linked && resubmissionEvidence) {
         const outcome = yield* ParkedChildRecovery.reconcile({ sessionID, current: () => runs.has(sessionID),
           refused: { receipt: linked, refusal: input.refusal, model: route, refusedAssistantID: input.messageID } },
           { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
@@ -2606,6 +2606,10 @@ const layer = Layer.effect(
         },
         input.preserveAttempt,
       )
+      // A later step was refused: the linked input itself was delivered, so the turn goes on as an ordinary park.
+      if (linked && !resubmissionEvidence)
+        yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: linked, to: "settled", current: () => runs.has(sessionID) })
+          .pipe(Effect.provideService(Database.Service, database), Effect.orDie)
       if (input.session.parentID) return yield* waitForUnpause(sessionID, result.pause)
     })
 
@@ -3111,7 +3115,10 @@ const layer = Layer.effect(
           }
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
-          if ((handoff && handoff.messageID !== lastUser.id) || (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished))
+          // A linked input whose receipt settled after it was sent continues like any other turn.
+          const delivered = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
+            receipt.recovery === undefined) && history.some(({ info }) => info.role === "assistant" && info.parentID === lastUser.id)
+          if ((handoff && handoff.messageID !== lastUser.id) || (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished && !delivered))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
 
           if (turn.finished) {
