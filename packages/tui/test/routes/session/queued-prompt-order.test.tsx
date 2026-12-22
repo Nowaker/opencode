@@ -22,7 +22,9 @@ function text(rig: Rig, messageID: string, body: string) {
   })
 }
 
-function prompt(rig: Rig, id: string, seconds: number, body: string) {
+const asked = { agent: "build", model: { providerID: "test", modelID: "model" } }
+
+function prompt(rig: Rig, id: string, seconds: number, body: string, profile: typeof asked = asked) {
   rig.emit({
     id: `evt_${id}`,
     type: "message.updated",
@@ -32,8 +34,7 @@ function prompt(rig: Rig, id: string, seconds: number, body: string) {
         id,
         sessionID,
         role: "user",
-        agent: "build",
-        model: { providerID: "test", modelID: "model" },
+        ...profile,
         time: { created: created + seconds * 1000 },
       },
     },
@@ -134,5 +135,27 @@ test("Find steps through a moved prompt where it is drawn, not where it is store
     await rig.until("the prompt's match after it", active("needle in the prompt"))
     await rig.click("Prev")
     await rig.until("the step's match before it", active("needle in the step"))
+  })
+})
+
+test("a prompt the turn answered on its own model crosses out the one it asked for", async () => {
+  await withApp({ width: 120, choices: true, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "tool-calls")
+    prompt(rig, "msg_0012", 10, "try the other model", { agent: "plan", model: { providerID: "test", modelID: "other" } })
+    prompt(rig, "msg_0013", 12, "never mind")
+    const border = (row: string) => rig.fg("┃", row)
+    await rig.until("each prompt in the color of the agent it asked for", () => {
+      const colors = [border("try the other model"), border("never mind")]
+      return colors.every(Boolean) && !Bun.deepEquals(colors[0], colors[1])
+    })
+    step(rig, "msg_0014", "msg_0013", 20, "step two", "stop")
+    const footer = "Plan · Other → Build · Model · 2023-11-16 12:00:10 · read mid-turn 12:00:20"
+    await rig.until("both profiles in the footer", () => shownInOrder(rig, ["try the other model", footer, "never mind", "step two"]))
+    expect(rig.struck()).toEqual(["Plan · Other"])
+    expect(border("try the other model")).toEqual(border("never mind"))
+    await rig.evidence("queued-prompt-overruled")
   })
 })
