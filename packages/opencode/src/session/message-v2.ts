@@ -1107,26 +1107,31 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
 }
 
 /**
- * Drops every compaction the conversation went on without: its attempt failed and is over, having ended with a finish
- * or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt as
- * its answer. One whose attempt can still be repeated stays, as does one that succeeded, or whose newest attempt is
- * running. An unfinished attempt before a failed one is not: the process writing it was killed.
+ * Drops every compaction the conversation went on without: its newest attempt failed and is over, having ended with a
+ * finish or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt
+ * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
-  const finished = msgs.reduce<Info | undefined>(
-    (newest, { info }) =>
-      info.role === "assistant" && info.finish && !info.summary && isAfter(info, newest) ? info : newest,
-    undefined,
-  )
-  const settled = new Map<MessageID, Assistant>()
-  for (const { info } of msgs)
-    if (info.role === "assistant" && info.summary && info.error && (info.finish || (finished && isAfter(finished, info))))
-      if (isAfter(info, settled.get(info.parentID))) settled.set(info.parentID, info)
+  let finished: Info | undefined
+  const newest = new Map<MessageID, Assistant>()
+  const succeeded = new Set<MessageID>()
   for (const { info } of msgs) {
-    if (info.role !== "assistant" || !info.summary || info.error) continue
-    const failed = settled.get(info.parentID)
-    if (failed && (info.finish || isAfter(info, failed))) settled.delete(info.parentID)
+    if (info.role !== "assistant") continue
+    if (!info.summary) {
+      if (info.finish && isAfter(info, finished)) finished = info
+      continue
+    }
+    if (info.finish && !info.error) succeeded.add(info.parentID)
+    if (isAfter(info, newest.get(info.parentID))) newest.set(info.parentID, info)
   }
+  const settled = new Set(
+    [...newest].flatMap(([request, attempt]) =>
+      !succeeded.has(request) && attempt.error &&
+      (attempt.finish || (finished && isAfter(finished, attempt)))
+        ? [request]
+        : [],
+    ),
+  )
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }

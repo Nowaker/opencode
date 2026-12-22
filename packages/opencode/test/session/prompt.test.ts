@@ -2587,6 +2587,46 @@ for (const [side, count] of [["after", 1], ["before", 0]] as const) {
   )
 }
 
+it.instance("compacting before a message does not restart a turn that an earlier compaction settled", () =>
+  Effect.gen(function* () {
+    // The first compaction keeps the newest turn, so its stopped step is still there for the second one to find.
+    const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), compaction: { auto: false, tail_turns: 1 } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const messages = sessions.messages({ sessionID: chat.id })
+    const request = { sessionID: chat.id, agent: "build", model: ref }
+    yield* llm.text("ready")
+    yield* prompt.prompt({ ...request, parts: [{ type: "text", text: "get ready" }] })
+    const question = yield* prompt.prompt({ ...request, noReply: true, parts: [{ type: "text", text: "do the work" }] })
+    const step = yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID: chat.id, role: "assistant", parentID: question.info.id, finish: "tool-calls",
+      agent: "build", mode: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: chat.directory, root: chat.directory },
+      tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now(), completed: Date.now() },
+    })
+    yield* sessions.updatePart({
+      id: PartID.ascending(), messageID: step.id, sessionID: chat.id, type: "tool", tool: "first", callID: "call-1",
+      state: { status: "completed", input: { value: "a" }, output: "a", title: "first", metadata: {}, time: { start: 1, end: 2 } },
+    })
+    yield* compaction.create({ ...request, auto: false })
+    yield* llm.text("the summary")
+    yield* prompt.loop({ sessionID: chat.id })
+    expect(yield* llm.calls).toBe(2)
+
+    yield* compaction.cut({ ...request, messageID: step.id, side: "before" })
+    yield* llm.text("the second summary")
+    yield* llm.text("nobody asked for this")
+    yield* prompt.loop({ sessionID: chat.id })
+
+    expect(yield* llm.calls).toBe(3)
+    expect((yield* messages).at(-1)?.info).toMatchObject({ role: "assistant", summary: true })
+  }),
+  30_000,
+)
+
 it.instance("a turn whose summary a killed process left unwritten goes on when compacting again fails", () =>
   Effect.gen(function* () {
     const { llm, sessions, chat, messages } = yield* startLargeTurn()
