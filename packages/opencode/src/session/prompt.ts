@@ -3549,7 +3549,7 @@ const layer = Layer.effect(
               // The provider refused the step itself, so there is nothing left to go on with. A linked turn compacts a
               // step refused as too large without replaying it, and that compaction failing ends it too.
               const refused = latestWork(msgs).assistant
-              const rejected = task.auto && !!refused && !refused.finish && !refused.error
+              const rejected = !!compacted && task.auto && !!refused && !refused.finish && !refused.error
               if (!task.overflow && !rejected) {
                 if (lastFinished && !lastFinished.summary)
                   compactAgain = {

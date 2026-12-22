@@ -734,6 +734,32 @@ it.instance("a compaction request continues its linked turn although a prompt wa
   }), autoCompact),
 )
 
+it.instance("an ordinary turn goes on after a failed compaction although a killed engine left a step unfinished", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const session = yield* sessions.create({ title: "Ordinary" })
+    const ask = (text: string) => prompts.prompt({ sessionID: session.id, model: target, variant: target.variant, agent: "general", parts: [{ type: "text", text }] })
+    fixture.enqueue("anthropic", "First answer")
+    const first = yield* ask("First")
+    if (first.info.role !== "assistant") return yield* Effect.die(new Error("no first answer"))
+    // The first turn filled the context, and the engine died during the second one's first step.
+    yield* sessions.updateMessage({ ...first.info, tokens: { ...first.info.tokens, input: 99_000, total: 99_002 } })
+    const cut = yield* prompts.prompt({ sessionID: session.id, noReply: true, model: target, variant: target.variant, agent: "general",
+      parts: [{ type: "text", text: "Second" }] })
+    yield* sessions.updateMessage({ ...first.info, id: MessageID.ascending(), parentID: cut.info.id, finish: undefined, time: { created: Date.now() },
+      tokens: { ...first.info.tokens, input: 0, output: 0, total: 0 } })
+    fixture.enqueue("anthropic", { claudeFailure: "too-large" }, "Third answer")
+    const third = yield* awaitWithTimeout(ask("Third"), "the third prompt was never answered", "15 seconds")
+    expect(third.info).toMatchObject({ role: "assistant", error: undefined })
+    expect(third.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Third answer" }))
+    // The failed summary keeps its own error; the prompt the killed engine left must not be told it was too large.
+    expect((yield* sessions.messages({ sessionID: session.id })).filter(({ info }) =>
+      info.role === "assistant" && !info.summary && info.error !== undefined)).toEqual([])
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(isSummary)).toEqual([false, true, false])
+  }), autoCompact),
+)
+
 it.instance("a user's pause that took a refusal's evidence holds an automated prompt on another route", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const prompts = yield* SessionPrompt.Service
