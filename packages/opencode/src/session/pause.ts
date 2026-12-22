@@ -100,7 +100,7 @@ export function deferredOf(metadata: Record<string, unknown>) {
 
 export const Refusal = SessionPauseEvent.Refusal
 const resubmissionEvidence = Schema.Struct({
-  kind: Schema.Literals(["first-step-no-effects", "orphan-no-output", "source-changed"]),
+  kind: Schema.Literals(["first-step-no-effects", "never-dispatched", "source-changed"]),
   refusedAssistantID: MessageID,
   retryUserID: MessageID,
   sourceDigest: Schema.optional(Schema.String),

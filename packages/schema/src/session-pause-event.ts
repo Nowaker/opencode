@@ -70,6 +70,11 @@ export const Info = Schema.Struct({
   /** The refusal that parked the session: its step is dropped and runs again on unpause. */
   error: optional(Refusal),
   /**
+   * Set on a pause written after a resubmitted subagent input lost its engine. `never-dispatched` and `source-changed`
+   * were never sent and can be sent again; `outcome-unknown` may already have run, so it is never sent again.
+   */
+  recovery: optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
+  /**
    * The engine whose subagent loop waits in this pause for an unpause. An unpause served elsewhere leaves the turn to
    * that engine while it lives, and resumes it itself once that engine is gone.
    */

@@ -1,6 +1,7 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Option } from "effect"
 import { execFileSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { hostname } from "node:os"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { currentFence, sameAuthority, writeExactOwner, type ExactOwnerFence } from "./exact-owner-fence"
@@ -60,6 +61,35 @@ export function ownerGone(owner: SessionPause.Info["waiter"]) {
   return running !== undefined && Math.abs(running - owner.startedAt) > START_TOLERANCE_MS
 }
 
+// A receipt an unpause reopened; the next loop of the engine that reopened it adopts it as its handoff.
+const UNPAUSE_WAITER = "unpause:"
+
+/** A recovery pause an explicit unpause may lift: its input was never sent and still matches what was admitted. */
+export function unpausable(pause: SessionPause.Info | undefined) {
+  return isRecovery(pause) && pause?.recovery === "never-dispatched" &&
+    pause.error?.resubmissionEvidence?.kind === "never-dispatched" && pause.error.retryMessageID !== undefined
+}
+
+export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
+  return receipt.state === "pending" && receipt.waiterID.startsWith(UNPAUSE_WAITER) &&
+    receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
+}
+
+/** Reopens the never-dispatched receipt of an unpausable pause for this engine, inside the unpause's transaction. */
+export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"], sessions: Session.Interface,
+  session: Session.Info, pause: SessionPause.Info) {
+  const journal = ParkedChildResubmission.receipts(session)
+  const receipt = journal?.find((entry) => entry.messageID === pause.error?.retryMessageID && entry.state === "settled" &&
+    entry.recovery === "never-dispatched")
+  const fence = yield* currentFence(db, session.id, Date.now() + 10_000).pipe(Effect.orDie)
+  if (!journal || !receipt || !fence) return false
+  const { recovery: _settled, ...open } = receipt
+  yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => entry === receipt
+    ? { ...open, state: "pending" as const, waiterID: `${UNPAUSE_WAITER}${randomUUID()}`, waiterOwner: localOwner(), fence }
+    : entry))
+  return true
+})
+
 export const mayArm = Effect.fnUntraced(function* (
   request: ParkedChildResubmission.ParkedChildResubmissionInput,
   pauses: SessionPause.Interface,
@@ -112,26 +142,32 @@ export const reconcile = Effect.fnUntraced(function* (input: {
       !info.finish && parts.every(({ type }) => type === "step-start" || type === "step-finish"))
     const source = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: receipt.sourceID }).pipe(Effect.option)
     const digest = Option.isSome(source) ? ParkedChildResubmission.sourceDigest(source.value) : undefined
-    const canRetry = !moved(receipt) && user?.role === "user" && user.resubmittedFrom === receipt.sourceID && !!receipt.refusedAssistantID &&
-      emptyAttempts && digest !== undefined && (input.changedSource || digest === receipt.sourceDigest)
     if (!input.current() || !deadline()) return
     const recovery = input.changedSource ? "source-changed" :
       receipt.state === "pending" && !moved(receipt) ? "never-dispatched" : "outcome-unknown"
-    const reason = recovery === "source-changed" ? "The original input changed after admission. The selected provider was not sent the request." :
-      recovery === "never-dispatched" ? "The previous owner stopped before dispatch." :
-        "The previous request may already have run. It was not sent again."
+    const refusedAssistantID = receipt.refusedAssistantID
+    const resendable = recovery !== "outcome-unknown" && user?.role === "user" && user.resubmittedFrom === receipt.sourceID &&
+      refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
+      (recovery === "source-changed" || digest === receipt.sourceDigest)
+    const reason = recovery === "outcome-unknown"
+      ? "The engine running this subagent stopped after sending its input, so the step may already have run. It was not sent again. Cancel and relaunch the subagent."
+      : !resendable
+        ? "The engine running this subagent stopped and its input can no longer be sent as it was. Cancel and relaunch the subagent."
+        : recovery === "source-changed"
+          ? "The original input changed after admission. The selected provider was not sent the request."
+          : "The engine running this subagent stopped before sending its input. Unpause to send it once on its chosen route, or resubmit it on another."
     const now = Date.now()
-    if (canRetry) {
+    if (resendable) {
       for (const attempt of attempts) yield* deps.sessions.removeMessage({ sessionID: input.sessionID, messageID: attempt.info.id })
     }
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) =>
       entry === receipt ? { ...entry, state: "settled", recovery } : entry))
     yield* deps.pauses.write(input.sessionID, {
-      at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason,
-      ...(canRetry && receipt.refusedAssistantID && { error: {
+      at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason, recovery,
+      ...(resendable && { error: {
         code: SessionPause.REFUSAL_CODE, message: reason, api_error: null, model: receipt.selection.model,
-        retryMessageID: receipt.messageID, resubmissionEvidence: { kind: input.changedSource ? "source-changed" : "orphan-no-output", retryUserID: receipt.messageID,
-          refusedAssistantID: receipt.refusedAssistantID, sourceDigest: digest },
+        retryMessageID: receipt.messageID, resubmissionEvidence: { kind: recovery, retryUserID: receipt.messageID,
+          refusedAssistantID, sourceDigest: digest },
       } }),
     })
   }).pipe(Effect.provideService(Database.Service, database)))

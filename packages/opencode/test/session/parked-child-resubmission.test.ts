@@ -150,7 +150,10 @@ it.instance("settles a receipt fenced by a replaced execution authority as outco
     }).where(eq(SessionTable.id, child.id)).run()
 
     expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
-    expect((yield* pauses.get(child.id))?.reason).toContain("may already have run")
+    const pause = yield* pauses.get(child.id)
+    expect(pause?.reason).toContain("may already have run")
+    expect(pause).toMatchObject({ recovery: "outcome-unknown" })
+    expect(pause?.error).toBeUndefined()
     expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
       .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
     expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
@@ -393,9 +396,19 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         expect((yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit))._tag).toBe("Failure")
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "pending" })
         const pauses = yield* SessionPause.Service
-        expect(yield* pauses.get(child.id)).toMatchObject({ reason: expect.stringContaining("before dispatch"),
-          error: { resubmissionEvidence: { retryUserID: handoff.messageID } } })
+        expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched", reason: expect.stringContaining("before sending"),
+          error: { resubmissionEvidence: { kind: "never-dispatched", retryUserID: handoff.messageID } } })
         expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+        yield* boundary.open
+        expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+        const reply = yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+          messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.time.completed))),
+          "the unpaused linked input never answered", "10 seconds")
+        expect(reply.info).toMatchObject({ providerID: target.providerID, modelID: target.modelID })
+        expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+          .toMatchObject({ state: "settled" })
+        expect(yield* pauses.get(child.id)).toBeUndefined()
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
         return
       }
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
@@ -411,19 +424,19 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
         const pauses = yield* SessionPause.Service
         const recovered = yield* pauses.get(child.id)
-        expect(recovered).toMatchObject({ reason: expect.stringContaining("may already have run"),
-          error: { resubmissionEvidence: { retryUserID: handoff.messageID } } })
+        if (!recovered) return yield* Effect.die(new Error("missing recovery pause"))
+        expect(recovered.recovery).toBe("outcome-unknown")
+        expect(recovered.reason).toContain("may already have run")
+        expect(recovered.reason).toContain("Cancel and relaunch")
+        expect(recovered.error).toBeUndefined()
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
         expect(yield* pauses.get(child.id)).toEqual(recovered)
-        const evidence = recovered?.error?.resubmissionEvidence
-        if (!evidence || !recovered) return yield* Effect.die(new Error("missing recovery pause"))
+        expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
         const next = { ...handoff, expectedPauseAt: recovered.at, expectedPauseSource: recovered.source,
-          retryUserID: evidence.retryUserID, refusedAssistantID: evidence.refusedAssistantID,
           messageID: MessageID.ascending(), operationID: "explicit-recovery", selection: { agent: "general", model: source } }
-        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "accepted", messageID: next.messageID })
-        yield* pollWithTimeout(Effect.sync(() => fixture.captured.filter(({ wire }) => wire === "openai")[1]),
-          "the new operation did not send on its selected route", "10 seconds")
-        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+        expect(yield* prompts.resubmitParkedChild(next)).toMatchObject({ kind: "refused" })
+        expect(yield* pauses.get(child.id)).toEqual(recovered)
+        expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
         return
       }
       const later = MessageID.ascending()

@@ -1898,7 +1898,9 @@ const layer = Layer.effect(
     )
 
     const reconcileChild = (sessionID: SessionID, fence?: ParkedChildResubmissionInput["fence"]) =>
-      ParkedChildRecovery.reconcile({ sessionID, fence, current: () => !runs.has(sessionID) && !waiting.has(sessionID) },
+      // An input an unpause released is about to be adopted by the next loop here, not orphaned.
+      ParkedChildRecovery.reconcile({ sessionID, fence,
+        current: () => !runs.has(sessionID) && !waiting.has(sessionID) && !releasedInput.has(sessionID) },
         { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
     const notice = Effect.fnUntraced(function* (
@@ -2096,11 +2098,15 @@ const layer = Layer.effect(
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
     const claimedRetry = (session: Session.Info, current: SessionPause.Info | undefined) => {
-      if (ParkedChildRecovery.isRecovery(current)) return true
+      if (ParkedChildRecovery.isRecovery(current)) return !ParkedChildRecovery.unpausable(current)
       const retry = current?.error?.retryMessageID
       return retry !== undefined && ParkedChildResubmission.receipts(session)?.some((entry) =>
         entry.messageID === retry && entry.state !== "settled") === true
     }
+
+    // An unpaused never-dispatched recovery sends its input through the same receipt claim as a handoff.
+    const reopenRecovered = (session: Session.Info, current: SessionPause.Info) =>
+      ParkedChildRecovery.unpausable(current) ? ParkedChildRecovery.reopen(db, sessions, session, current) : Effect.succeed(true)
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
@@ -2118,7 +2124,8 @@ const layer = Layer.effect(
         Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(input.sessionID)
           if (!current) return undefined
-          if (claimedRetry(session, current)) return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
+          if (claimedRetry(session, current) || !(yield* reopenRecovered(session, current)))
+            return yield* new SessionPause.ChangedError({ sessionID: input.sessionID })
           const selection = input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
@@ -2377,7 +2384,8 @@ const layer = Layer.effect(
           const handoff = resume && run && !run.drained ? run : undefined
           if (!current || claimedRetry(session, current) || session.time.archived !== undefined || JSON.stringify(current) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
-            (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))))
+            (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))) ||
+            !(yield* reopenRecovered(session, current)))
             return yield* new SessionPause.ChangedError({ sessionID })
 
           const exact = !handoff && !holding && user?.role === "user" ? user.id : retry
@@ -3025,6 +3033,14 @@ const layer = Layer.effect(
           if (handoff && (handoffTarget?.role !== "user" || !handoffTarget.resubmittedFrom))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff lost its exact input" }))
           const journal = ParkedChildResubmission.receipts(currentSession)
+          const reopened = !handoff && !paused && released !== undefined
+            ? journal?.find((receipt) => receipt.messageID === released && ParkedChildRecovery.reopenedHere(receipt))
+            : undefined
+          if (reopened) {
+            childHandoff = reopened
+            releasedInput.delete(sessionID)
+            continue
+          }
           if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
           const msgs = projectTurnHistory(history, holding, handoff?.messageID ?? released ?? nextInput ?? paused?.error?.retryMessageID, chosen)
