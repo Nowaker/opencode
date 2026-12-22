@@ -634,6 +634,26 @@ for (const scenario of ["park, unpause, over the limit", "park, unpause, too lar
   )
 }
 
+it.instance("a user's pause that took a refusal's evidence holds an automated prompt on another route", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, parked } = yield* refusedUnsettled(fixture, "user-pause-held", (childID) =>
+      prompts.pause({ sessionID: childID, source: { kind: "tui" } }).pipe(Effect.asVoid))
+    expect(parked.source).toMatchObject({ kind: "tui" })
+    const automated = MessageID.ascending()
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    yield* prompts.prompt({ sessionID: child.id, messageID: automated, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "An automated prompt on another route" }] }, admitted).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(admitted), "the automated prompt was not admitted", "10 seconds")
+    const held = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+      pause?.held?.some(({ messageID }) => messageID === automated) ? pause : undefined)),
+      "the user's pause did not hold the automated prompt", "10 seconds")
+    expect(held.source).toMatchObject({ kind: "tui" })
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+  })),
+)
+
 it.instance("a later-step park never shows its linked receipt still claimed", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

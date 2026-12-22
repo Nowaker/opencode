@@ -471,8 +471,11 @@ function sameProfile(left: Profile, right: Profile) {
  * waited behind a park on the cybersec route until a person unpaused it).
  */
 function liftedByRoute(pause: SessionPause.Info, prompt: SessionV1.User) {
+  // Only a pause opencode wrote for a refusal holds just its route. A person's or a parent's pause may carry a refusal's
+  // evidence, but it still holds the whole session.
+  const own = pause.source.kind === "api" && (pause.source.client === SessionPause.REFUSAL_CODE || ParkedChildRecovery.isRecovery(pause))
   const refused = pause.error?.model
-  return refused !== undefined && pause.root === undefined && !sameRoute(refused, prompt.model)
+  return own && refused !== undefined && pause.root === undefined && !sameRoute(refused, prompt.model)
 }
 
 type DeferredToolPart = SessionV1.ToolPart & { state: SessionV1.ToolStatePending }
