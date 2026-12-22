@@ -1643,6 +1643,9 @@ const layer = Layer.effect(
         })
       }
 
+      // Before the admission below, whose refusal rolls back: a prompt must not lift a pause whose input an old home may
+      // have sent, and meets the relaunch pause instead.
+      if (input.noReply !== true) yield* retireMoved(input.sessionID)
       return yield* live.guard(
         input.sessionID,
         Effect.gen(function* () {
@@ -1684,7 +1687,9 @@ const layer = Layer.effect(
           const escape = pause && liftedByRoute(pause, admittedInfo)
           const cleared = pause && (!heldWhilePaused(input) || escape)
             ? yield* clearPause(releaseInput, escape ? { kind: "escape", messageID: admittedInfo.id } : undefined)
-                .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+                .pipe(Effect.catchTag("PauseChangedError", () => Effect.fail(new AdmissionRejected({
+                  message: (ParkedChildRecovery.isRecovery(pause) && pause.reason) || "This session's pause cannot be lifted by a prompt",
+                }))))
             : undefined
           const pauseNotice =
             input.noReply === true &&

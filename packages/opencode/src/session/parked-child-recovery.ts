@@ -135,11 +135,13 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
 /**
  * Turns a pause that would send a receipt's input into an outcome-unknown recovery once the session's authority has
  * moved: the old home may have sent it since, so the parent is told to relaunch instead of being refused unpause after
- * unpause. Runs in its own transaction, before an unpause and in recovery.
+ * unpause. Runs in its own transaction, before an unpause or a prompt and in recovery.
  */
 export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
   deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
   const { db } = yield* Database.Service
+  const observed = Option.getOrUndefined(yield* deps.sessions.get(sessionID).pipe(Effect.option))
+  if (!observed || !reopensReceipt(observed, SessionPause.read(observed.metadata))) return false
   const fence = yield* currentFence(db, sessionID, Date.now() + 10_000).pipe(Effect.orDie)
   if (!fence) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {

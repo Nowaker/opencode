@@ -908,22 +908,21 @@ for (const [held, scanned] of [["inherited", false], ["inherited", true], ["user
   )
 }
 
-it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
-  withFixture((fixture) => Effect.gen(function* () {
-    const sessions = yield* Session.Service
-    const prompts = yield* SessionPrompt.Service
-    const pauses = yield* SessionPause.Service
-    const { child, handoff } = yield* lostBeforeDispatch(fixture, "never-dispatched-takeover")
-    const session = yield* sessions.get(child.id)
-    const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
-    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
-      entry.messageID === handoff.messageID ? { ...entry, waiterOwner: crashed } : entry))
-    expect(yield* prompts.recoverParkedChildren()).toBe(1)
-    expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched" })
-    fixture.enqueue("anthropic", "A second send from a stale copy")
-    yield* takeOver(child.id)
-
-    expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+// A child recovered as never dispatched on this machine, then taken over: its old home may have sent the input since.
+const takenOverRecovery = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
+  const sessions = yield* Session.Service
+  const prompts = yield* SessionPrompt.Service
+  const pauses = yield* SessionPause.Service
+  const { child, handoff } = yield* lostBeforeDispatch(fixture, operationID)
+  const session = yield* sessions.get(child.id)
+  const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+  yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+    entry.messageID === handoff.messageID ? { ...entry, waiterOwner: crashed } : entry))
+  expect(yield* prompts.recoverParkedChildren()).toBe(1)
+  expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "never-dispatched" })
+  fixture.enqueue("anthropic", "A second send from a stale copy")
+  yield* takeOver(child.id)
+  const expectRelaunch = Effect.gen(function* () {
     const pause = yield* pauses.get(child.id)
     expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
     expect(pause?.error).toBeUndefined()
@@ -931,8 +930,40 @@ it.instance("a never-dispatched recovery is not sent after a takeover and tells 
     expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
       .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
     expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    return pause
+  })
+  return { child, handoff, expectRelaunch }
+})
+
+it.instance("a never-dispatched recovery is not sent after a takeover and tells the parent to relaunch", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const prompts = yield* SessionPrompt.Service
+    const { child, expectRelaunch } = yield* takenOverRecovery(fixture, "never-dispatched-takeover")
+    expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+    yield* expectRelaunch
   })),
 )
+
+for (const unpause of [false, true]) {
+  it.instance(`a prompt ${unpause ? "that unpauses" : "on another route"} meets a taken-over recovery: ${unpause ? "refused" : "held"} under the relaunch pause`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const { child, expectRelaunch } = yield* takenOverRecovery(fixture, `prompt-after-takeover-${unpause}`)
+      const messageID = MessageID.ascending()
+      const sent = prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general", unpause,
+        parts: [{ type: "text", text: "A later prompt" }] })
+      if (unpause) {
+        const refused = yield* sent.pipe(Effect.flip)
+        expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
+        expect(refused).toMatchObject({ message: expect.stringContaining("Cancel and relaunch") })
+      } else expect((yield* sent).info.id).toBe(messageID)
+      const pause = yield* expectRelaunch
+      expect(pause?.held?.map((held) => held.messageID)).toEqual(unpause ? undefined : [messageID])
+      expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === messageID)).toBe(!unpause)
+    })),
+  )
+}
 
 for (const held of ["user", "inherited"] as const) {
   it.instance(`recovers a claimed receipt under a ${held} pause that took the refusal's evidence after a takeover`, () =>
