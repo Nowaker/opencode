@@ -1917,7 +1917,8 @@ export function Session(props: {
         : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
     },
     messageAnchor: (messageID) => {
-      const records = bodyMessages()
+      const loaded = new Map(bodyMessages().map((record) => [record.info.id, record]))
+      const records = transcript().flatMap(({ id }) => loaded.get(id) ?? [])
       const drawnAt = ({ info, parts }: (typeof records)[number]) => {
         if (info.role === "user") return info.id
         const shown = parts.find((part) =>

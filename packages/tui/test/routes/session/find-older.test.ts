@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { createRoot, createSignal } from "solid-js"
+import { readFindMessage } from "../../../src/routes/session/find-history"
 import { createFindOlder } from "../../../src/routes/session/find-older"
 
 const sessionID = "ses_find"
@@ -78,4 +79,16 @@ test("switching sessions clears old coverage and aborts a selected-page read", a
     response.resolve(page())
     dispose()
   }
+})
+
+test("reading a message by its ID ends at the deadline though the transport never answers or cancels", async () => {
+  // The TUI's worker transport drops the abort signal, so ending the read cannot be left to it.
+  const session = createOpencodeClient({ baseUrl: "http://history.invalid", fetch: Object.assign(
+    () => new Promise<Response>(() => {}), { preconnect: () => {} }) }).session
+  const read = { session, sessionID, messageID: "msg_01", timeoutMs: 10 }
+  expect(await readFindMessage({ ...read, signal: new AbortController().signal })).toBe("timeout")
+  const cancelled = new AbortController()
+  const pending = readFindMessage({ ...read, timeoutMs: 60_000, signal: cancelled.signal })
+  cancelled.abort()
+  expect(await pending).toBeUndefined()
 })
