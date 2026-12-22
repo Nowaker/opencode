@@ -7,6 +7,7 @@ import { createTuiPluginApi } from "../../fixture/tui-plugin"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 import { TuiConfig } from "../../../src/config/tui"
 import { Npm } from "@opencode-ai/core/npm"
+import { createPluginRuntime } from "@opencode-ai/tui/plugin/runtime"
 
 const { TuiPluginRuntime } = await import("../../../src/plugin/tui/runtime")
 
@@ -71,6 +72,51 @@ test("loads npm tui plugin from package ./tui export", async () => {
     install.mockRestore()
     cwd.mockRestore()
     wait.mockRestore()
+    delete process.env.OPENCODE_PLUGIN_META_FILE
+  }
+})
+
+test("a plugin host imports external plugins before the app starts it, and runs them only then", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const file = path.join(dir, "early-plugin.ts")
+      const marker = path.join(dir, "early-called.txt")
+      await Bun.write(
+        file,
+        `globalThis.earlyPluginImported()
+export default {
+  id: "demo.early",
+  tui: async () => {
+    await Bun.write(${JSON.stringify(marker)}, "called")
+  },
+}
+`,
+      )
+      return { marker, spec: pathToFileURL(file).href }
+    },
+  })
+
+  process.env.OPENCODE_PLUGIN_META_FILE = path.join(tmp.path, "plugin-meta.json")
+  const config = createTuiResolvedConfig({
+    plugin: [tmp.extra.spec],
+    plugin_origins: [{ spec: tmp.extra.spec, scope: "local", source: path.join(tmp.path, "tui.json") }],
+  })
+  const cwd = spyOn(process, "cwd").mockImplementation(() => tmp.path)
+  const imported = Promise.withResolvers<void>()
+  Object.assign(globalThis, { earlyPluginImported: imported.resolve })
+
+  try {
+    const host = TuiPluginRuntime.createLegacyTuiPluginHost(config)
+    await imported.promise
+    await expect(fs.readFile(tmp.extra.marker, "utf8")).rejects.toThrow()
+
+    await host.start({ api: createTuiPluginApi(), config, runtime: createPluginRuntime() })
+    await expect(fs.readFile(tmp.extra.marker, "utf8")).resolves.toBe("called")
+    expect(TuiPluginRuntime.list().filter((item) => item.id === "demo.early")).toHaveLength(1)
+  } finally {
+    await TuiPluginRuntime.dispose()
+    Reflect.deleteProperty(globalThis, "earlyPluginImported")
+    cwd.mockRestore()
     delete process.env.OPENCODE_PLUGIN_META_FILE
   }
 })

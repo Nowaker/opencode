@@ -1032,6 +1032,7 @@ export async function init(input: {
   api: HostPluginApi
   config: TuiConfig.Resolved & TuiConfig.HostMetadata
   runtime?: PluginRuntime
+  external?: ReturnType<typeof resolveExternalPlugins>
   dispose?: () => void
   disposeTimeoutMs?: number
 }) {
@@ -1095,6 +1096,7 @@ async function load(input: {
   api: Api
   config: TuiConfig.Resolved & TuiConfig.HostMetadata
   runtime: PluginRuntime
+  external?: ReturnType<typeof resolveExternalPlugins>
   dispose?: () => void
   disposeTimeoutMs?: number
 }) {
@@ -1146,7 +1148,7 @@ async function load(input: {
       })
     }
 
-    const ready = await resolveExternalPlugins(records, () => TuiConfig.waitForDependencies())
+    const ready = await (input.external ?? resolveExternalPlugins(records, () => TuiConfig.waitForDependencies()))
     await addExternalPluginEntries(next, ready)
 
     applyInitialPluginEnabledState(next, config)
@@ -1164,9 +1166,15 @@ async function load(input: {
   }
 }
 
-export function createLegacyTuiPluginHost(): TuiPluginHost {
+// `start` runs once the app has mounted, which waits for the server's first answers. Importing the plugin modules needs
+// neither, so it begins here and uses the seconds this thread would otherwise spend waiting.
+export function createLegacyTuiPluginHost(config: TuiConfig.Resolved & TuiConfig.HostMetadata): TuiPluginHost {
+  const external =
+    Flag.OPENCODE_PURE || !config.plugin_origins
+      ? undefined
+      : resolveExternalPlugins(config.plugin_origins, () => TuiConfig.waitForDependencies())
   return {
-    start: init,
+    start: (input) => init({ ...input, external }),
     dispose,
   }
 }

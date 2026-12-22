@@ -373,7 +373,7 @@ export const TuiThreadCommand = cmd({
           },
           config,
           startupProgress: progress,
-          pluginHost: createLegacyTuiPluginHost(),
+          pluginHost: createLegacyTuiPluginHost(config),
           directory: cwd,
           fetch: transport.fetch,
           headers: transport.headers,
