@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { AssistantMessage, GlobalEvent, Part } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, GlobalEvent, Part, UserMessage } from "@opencode-ai/sdk/v2"
 import { tmpdir } from "../../../fixture/fixture"
 import { directory, json, mount, wait } from "./sync-fixture"
 
@@ -55,7 +55,38 @@ function stream({ emit }: Harness) {
     question(request: ReturnType<typeof questionRequest>) {
       return send({ id: id(), type: "question.asked", properties: request })
     },
+    moved(sessionID: string) {
+      return send({
+        id: id(),
+        type: "session.next.moved",
+        properties: { sessionID, timestamp: 2, location: { directory }, subdirectory: "moved" },
+      })
+    },
+    disposed(other: string) {
+      return send({ id: id(), type: "server.instance.disposed", properties: { directory: other } })
+    },
   }
+}
+
+function prompt(sessionID: string, created: number) {
+  const info = {
+    id: `msg_${sessionID}_${created}`,
+    sessionID,
+    role: "user",
+    agent: "build",
+    model: { providerID: "test", modelID: "model" },
+    time: { created },
+  } satisfies UserMessage
+  const part = { id: `prt_${info.id}`, sessionID, messageID: info.id, type: "text", text: "A stored notice" } satisfies Part
+  return { info, parts: [part] }
+}
+
+// Rejects instead of hanging when the awaited request never comes.
+function within<T>(promise: Promise<T>, label: string, timeout = 2000) {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeout)),
+  ])
 }
 
 function permissionRequest(sessionID: string) {
@@ -372,6 +403,195 @@ test("a disposal during the first read reads again instead of leaving the sessio
   } finally {
     first.resolve(json([stored]))
     leave()
+    app.renderer.destroy()
+  }
+})
+
+test("a move during the first read reads again instead of leaving the session blank", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_moved_read"
+  const stored = row(sessionID)
+  const first = Promise.withResolvers<Response>()
+  const asked = Promise.withResolvers<void>()
+  let reads = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) {
+      if (++reads > 1) return json([stored])
+      asked.resolve()
+      return first.promise
+    }
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  const leave = sync.session.hold(sessionID)
+  try {
+    const opening = sync.session.sync(sessionID)
+    await within(asked.promise, "the first history read")
+    await harness.delivered(() => events.moved(sessionID))
+    first.resolve(json([stored]))
+    await opening
+    expect(reads).toBe(2)
+    expectHistory(harness, sessionID, [stored])
+    expect(sync.session.hydrated(sessionID)).toBe(true)
+  } finally {
+    first.resolve(json([stored]))
+    leave()
+    app.renderer.destroy()
+  }
+})
+
+test("a burst of disposals after loading rereads each held session at most twice and keeps its rows", async () => {
+  await using tmp = await tmpdir()
+  const sessions = ["ses_burst_a", "ses_burst_b"].map((sessionID) => {
+    const reread = Promise.withResolvers<Response>()
+    const asked = Promise.withResolvers<void>()
+    return { sessionID, stored: row(sessionID), reads: 0, reread, asked }
+  })
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    for (const session of sessions) {
+      const path = `/session/${session.sessionID}`
+      if (url.pathname === path) return json(fixtureSession(session.sessionID))
+      if (url.pathname === `${path}/message`) {
+        if (++session.reads !== 2) return json([session.stored])
+        session.asked.resolve()
+        return session.reread.promise
+      }
+      if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
+    }
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  const leaves = sessions.map(({ sessionID }) => sync.session.hold(sessionID))
+  try {
+    await Promise.all(sessions.map(({ sessionID }) => sync.session.sync(sessionID)))
+    const rows = sessions.map(({ stored }) => ({
+      message: sync.data.message[stored.info.sessionID]![0],
+      part: sync.data.part[stored.info.id]![0],
+    }))
+    // The first disposal starts one reread per held session; the rest of the burst lands while it runs,
+    // which leaves that reread stale and costs exactly one more, however long the burst is.
+    await harness.delivered(() => events.disposed(`${directory}/other-1`))
+    await within(Promise.all(sessions.map(({ asked }) => asked.promise)), "the held sessions' rereads")
+    await harness.delivered(() => {
+      events.disposed(`${directory}/other-2`)
+      events.disposed(`${directory}/other-3`)
+      return events.disposed(`${directory}/other-4`)
+    })
+    for (const session of sessions) session.reread.resolve(json([session.stored]))
+    await Promise.all(sessions.map(({ sessionID }) => sync.session.sync(sessionID)))
+    sessions.forEach(({ sessionID, stored, reads }, index) => {
+      expect(reads).toBe(3)
+      expect(sync.session.hydrated(sessionID)).toBe(true)
+      expectHistory(harness, sessionID, [stored])
+      expect(sync.data.message[sessionID]![0]).toBe(rows[index].message)
+      expect(sync.data.part[stored.info.id]![0]).toBe(rows[index].part)
+    })
+  } finally {
+    for (const session of sessions) session.reread.resolve(json([session.stored]))
+    for (const leave of leaves) leave()
+    app.renderer.destroy()
+  }
+})
+
+test("a session ending with a stored user message is released once idle", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_trailing_prompt"
+  const answer = row(sessionID, 1)
+  const notice = prompt(sessionID, 3)
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") return scopedStatus(url, request)
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) return json([answer, notice])
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    const leave = sync.session.hold(sessionID)
+    await sync.session.sync(sessionID)
+    expect(sync.data.message[sessionID]?.map((message) => message.id)).toEqual([answer.info.id, notice.info.id])
+    await harness.delivered(() => events.status(sessionID, "idle"))
+    leave()
+    await wait(() => sync.data.message[sessionID] === undefined)
+    expect(sync.data.part[notice.info.id]).toBeUndefined()
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("sessions released together on one route share one status request", async () => {
+  await using tmp = await tmpdir()
+  const rows = [row("ses_shared_a"), row("ses_shared_b")]
+  let confirmations = 0
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") {
+      confirmations++
+      return scopedStatus(url, request)
+    }
+    for (const entry of rows) {
+      const path = `/session/${entry.info.sessionID}`
+      if (url.pathname === path) return json(fixtureSession(entry.info.sessionID))
+      if (url.pathname === `${path}/message`) return json([entry])
+      if (url.pathname === `${path}/todo` || url.pathname === `${path}/diff`) return json([])
+    }
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    await wait(() => sync.status === "complete")
+    const leaves = rows.map(({ info }) => sync.session.hold(info.sessionID))
+    await Promise.all(rows.map(({ info }) => sync.session.sync(info.sessionID)))
+    await harness.delivered(() => {
+      events.status(rows[0].info.sessionID, "idle")
+      return events.status(rows[1].info.sessionID, "idle")
+    })
+    const before = confirmations
+    for (const leave of leaves) leave()
+    await wait(() => rows.every(({ info }) => sync.data.message[info.sessionID] === undefined))
+    expect(confirmations - before).toBe(1)
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("an event during the status check sweeps once more instead of keeping settled history", async () => {
+  await using tmp = await tmpdir()
+  const sessionID = "ses_swept_again"
+  const stored = row(sessionID)
+  let released = false
+  const check = Promise.withResolvers<Response>()
+  const checking = Promise.withResolvers<void>()
+  const harness = await mount((url, request) => {
+    if (url.pathname === "/session/status") {
+      if (!released) return scopedStatus(url, request)
+      released = false
+      checking.resolve()
+      return check.promise
+    }
+    if (url.pathname === `/session/${sessionID}`) return json(fixtureSession(sessionID))
+    if (url.pathname === `/session/${sessionID}/message`) return json([stored])
+    if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
+  }, tmp.path, optIn)
+  const { sync, app } = harness
+  const events = stream(harness)
+  try {
+    await wait(() => sync.status === "complete")
+    const leave = sync.session.hold(sessionID)
+    await sync.session.sync(sessionID)
+    await harness.delivered(() => events.status(sessionID, "idle"))
+    released = true
+    leave()
+    await within(checking.promise, "the release's status check")
+    await harness.delivered(() => events.status(sessionID, "idle"))
+    check.resolve(json({}))
+    await wait(() => sync.data.message[sessionID] === undefined)
+    expect(sync.data.part[stored.info.id]).toBeUndefined()
+  } finally {
+    check.resolve(json({}))
     app.renderer.destroy()
   }
 })

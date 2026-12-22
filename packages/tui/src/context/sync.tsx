@@ -346,9 +346,24 @@ export const {
     }
 
     // An invalidation forgets which sessions are hydrated; whatever is on screen reads its history again.
+    // Invalidations arrive in bursts (one per disposed instance): one reread answers a whole burst,
+    // and a burst during a reread gets exactly one more.
+    let resync: "idle" | "queued" | "running" | "again" = "idle"
     const resyncHeld = () => {
-      for (const sessionID of residency?.held() ?? []) void result.session.sync(sessionID).catch((error: unknown) =>
-          console.error("tui history reread failed", { sessionID, error: errorMessage(error) }))
+      if (resync === "running") resync = "again"
+      if (resync !== "idle") return
+      resync = "queued"
+      queueMicrotask(() => {
+        resync = "running"
+        void Promise.all((residency?.held() ?? []).map((sessionID) =>
+          result.session.sync(sessionID).catch((error: unknown) =>
+            console.error("tui history reread failed", { sessionID, error: errorMessage(error) })),
+        )).then(() => {
+          const again = resync === "again"
+          resync = "idle"
+          if (again) resyncHeld()
+        })
+      })
     }
     let connected = false
     let statusRevision = 0
@@ -857,78 +872,86 @@ export const {
               return
             }
             if (history && entry && session.data) fullSyncedSessions.add(sessionID)
-            setStore(
-              produce((draft) => {
-                const match = search(draft.session, sessionID, (s) => s.id)
-                if (match.found) draft.session[match.index] = session.data!
-                if (!match.found) draft.session.splice(match.index, 0, session.data!)
-                draft.todo[sessionID] = todo.data ?? []
-                draft.session_diff[sessionID] = diff.data ?? []
-                // A failed read leaves the transcript as the live events drew it: drawing it as
-                // empty would show a session with history as one without.
-                if (!history) {
-                  draft.history_error[sessionID] = errorMessage(messages.error)
-                  return
-                }
-                delete draft.history_error[sessionID]
-                const currentMessages = draft.message[sessionID] ?? []
-                const infos = loaded.flatMap((message) => {
-                  if (!tracker.messages.has(message.info.id)) return [message.info]
-                  const current = currentMessages.find((item) => item.id === message.info.id)
-                  return current ? [current] : []
-                })
-                infos.push(
-                  ...currentMessages.filter(
-                    (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
-                  ),
-                )
-                infos.sort(compareMessage)
-                const head = pinned && infos[0]?.id === pinned.info.id ? 1 : 0
-                const tail = infos.slice(head)
-                const removed = tail.slice(0, -limit)
-                const visible = [...infos.slice(0, head), ...tail.slice(-limit)]
-                const visibleIDs = new Set(visible.map((message) => message.id))
-                const servedIDs = new Set(loaded.map((message) => message.info.id))
-                const count = Number.isFinite(total)
-                  ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
-                  : 0
-                draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit }
-                for (const message of loaded) {
-                  if (!visibleIDs.has(message.info.id)) {
-                    delete draft.part[message.info.id]
-                    entry?.buckets.delete(message.info.id)
-                    continue
+            // Messages and parts are reconciled by ID, so a reread keeps every unchanged object and the
+            // transcript keeps its rows (and their expanded output) instead of remounting them.
+            const next: { messages?: Message[] } = {}
+            const nextParts: [string, Part[]][] = []
+            batch(() => {
+              setStore(
+                produce((draft) => {
+                  const match = search(draft.session, sessionID, (s) => s.id)
+                  if (match.found) draft.session[match.index] = session.data!
+                  if (!match.found) draft.session.splice(match.index, 0, session.data!)
+                  draft.todo[sessionID] = todo.data ?? []
+                  draft.session_diff[sessionID] = diff.data ?? []
+                  // A failed read leaves the transcript as the live events drew it: drawing it as
+                  // empty would show a session with history as one without.
+                  if (!history) {
+                    draft.history_error[sessionID] = errorMessage(messages.error)
+                    return
                   }
-                  const currentParts = draft.part[message.info.id] ?? []
-                  const parts = message.parts.flatMap((part) => {
-                    const current = currentParts.find((item) => item.id === part.id)
-                    if (tracker.parts.has(part.id)) return current ? [current] : []
-                    if (
-                      current &&
-                      (part.type === "text" || part.type === "reasoning") &&
-                      (current.type === "text" || current.type === "reasoning") &&
-                      part.text.length === 0 &&
-                      current.text.length > 0
-                    ) {
-                      return [current]
-                    }
-                    return [part]
+                  delete draft.history_error[sessionID]
+                  const currentMessages = draft.message[sessionID] ?? []
+                  const infos = loaded.flatMap((message) => {
+                    if (!tracker.messages.has(message.info.id)) return [message.info]
+                    const current = currentMessages.find((item) => item.id === message.info.id)
+                    return current ? [current] : []
                   })
-                  parts.push(
-                    ...currentParts.filter(
-                      (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
+                  infos.push(
+                    ...currentMessages.filter(
+                      (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
                     ),
                   )
-                  draft.part[message.info.id] = parts
-                  entry?.buckets.add(message.info.id)
-                }
-                for (const message of removed) {
-                  delete draft.part[message.id]
-                  entry?.buckets.delete(message.id)
-                }
-                draft.message[sessionID] = visible
-              }),
-            )
+                  infos.sort(compareMessage)
+                  const head = pinned && infos[0]?.id === pinned.info.id ? 1 : 0
+                  const tail = infos.slice(head)
+                  const removed = tail.slice(0, -limit)
+                  const visible = [...infos.slice(0, head), ...tail.slice(-limit)]
+                  const visibleIDs = new Set(visible.map((message) => message.id))
+                  const servedIDs = new Set(loaded.map((message) => message.info.id))
+                  const count = Number.isFinite(total)
+                    ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
+                    : 0
+                  draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit }
+                  for (const message of loaded) {
+                    if (!visibleIDs.has(message.info.id)) {
+                      delete draft.part[message.info.id]
+                      entry?.buckets.delete(message.info.id)
+                      continue
+                    }
+                    const currentParts = draft.part[message.info.id] ?? []
+                    const parts = message.parts.flatMap((part) => {
+                      const current = currentParts.find((item) => item.id === part.id)
+                      if (tracker.parts.has(part.id)) return current ? [current] : []
+                      if (
+                        current &&
+                        (part.type === "text" || part.type === "reasoning") &&
+                        (current.type === "text" || current.type === "reasoning") &&
+                        part.text.length === 0 &&
+                        current.text.length > 0
+                      ) {
+                        return [current]
+                      }
+                      return [part]
+                    })
+                    parts.push(
+                      ...currentParts.filter(
+                        (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
+                      ),
+                    )
+                    nextParts.push([message.info.id, parts])
+                    entry?.buckets.add(message.info.id)
+                  }
+                  for (const message of removed) {
+                    delete draft.part[message.id]
+                    entry?.buckets.delete(message.id)
+                  }
+                  next.messages = visible
+                }),
+              )
+              if (next.messages) setStore("message", sessionID, reconcile(next.messages))
+              for (const [messageID, parts] of nextParts) setStore("part", messageID, reconcile(parts))
+            })
             if (history) {
               if (!entry) fullSyncedSessions.add(sessionID)
               hydrationRevision?.[1]((value) => value + 1)
