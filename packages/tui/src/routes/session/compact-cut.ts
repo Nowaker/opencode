@@ -1,11 +1,22 @@
 import type { Message, OpencodeClient, Part } from "@opencode-ai/sdk/v2"
 
+const ANSWER_TIMEOUT_MS = 10_000
+
 /**
  * Rejects unless the server compacts and reverts at a chosen message. One that doesn't ignores the fields that ask for
  * it, and would summarize the whole conversation or revert the whole turn instead.
  */
 export async function requireMessageCut(client: OpencodeClient) {
-  const health = await client.global.health({ signal: AbortSignal.timeout(10_000) })
+  const late = Promise.withResolvers<never>()
+  const request = new AbortController()
+  // Raced as well as aborted: a TUI that reaches its server through a worker never passes the signal on.
+  const timer = setTimeout(() => {
+    late.reject(new Error("The server did not say in time whether it can stop at a chosen message. Nothing was changed"))
+    request.abort()
+  }, ANSWER_TIMEOUT_MS)
+  const health = await Promise.race([client.global.health({ signal: request.signal }), late.promise]).finally(() =>
+    clearTimeout(timer),
+  )
   if (!health.data) throw new Error("Could not ask the server whether it can stop at a chosen message")
   if (health.data.messageCut !== 1) throw new Error("This server cannot stop at a chosen message. Nothing was changed")
 }
