@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages` (worktree off `dev-nowaker`)
 - First local commit: `806dec6687`
-- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`, `bed8cd9b85`, `9c6fe1d903`, `7d9d696ef8`
+- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`, `bed8cd9b85`, `9c6fe1d903`, `7d9d696ef8`, `f61f85b6e4`, `e7697f15d5`, `96860eaf7e`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none yet. Fork-only.
@@ -59,6 +59,8 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 | `bed8cd9b85` | 2026-12-18 | plugin caller tag withdrawn: every plugin of an instance gets one SDK client again, because OMO and Vibeterm find each other's continuation registrations by that client's identity; HTTP spans name the caller's user agent, as before `b3eddebf90` | the shared `client`, `input` and `omoInput` in `packages/opencode/src/plugin/index.ts`; `CALLER_HEADER` removed from `busy/index.ts` and `middleware/busy.ts`; `test/plugin/shared-client.test.ts` |
 | `9c6fe1d903` | 2026-12-18 | a block's window starts when the writer's tick was due, not at its previous run, so a statement that ended before the thread was held is not blamed; sampled stacks keep four frames | `tick`'s `blocked(now - lag, ...)` and `describeSamples` in `busy/index.ts` |
 | `7d9d696ef8` | 2026-12-18 | a slow statement or `js.sync` span is blamed only for a block it filled at least half of; otherwise the sampled stacks name the block, followed by `· also <chain> for N ms` | `blame` in `busy/index.ts`; test `does not blame a short slow statement ...` in `test/busy/blocked.test.ts` |
+| `f61f85b6e4` | 2026-12-19 | every Meridian request carries `x-request-id` (recorded as `requestID` on `llm.request` and in the assistant's `meridianRequestIDs`); Meridian's `Server-Timing` becomes `meridian.<stage>` and `meridian-info.<name>` spans under `llm.wait`, plus `llm.model` and `llm.upstream.derived`; TUI `waiting for meridian` / `waiting for model` | `Span.requestID`, `ALWAYS_RECENT` in `busy/index.ts`; `packages/opencode/src/provider/meridian-timing.ts` (`parse`, `watch`, `observe`); `MeridianTiming.observe` around the fetch in `provider/provider.ts` `timeoutFetch` and `session/llm/native-runtime.ts`; the id rule in `wrapFetch` of `provider/meridian-routing.ts`; `StreamInput.requestID` and the header in `session/llm.ts`; `observeMeridian` and `setPhase` in `session/processor.ts`; `meridianRequestIDs` in `packages/schema/src/v1/session.ts` and `buildAssistantInfo`; `llm.wait`/`llm.model` labels in `packages/tui/src/prompt/stage.ts` |
+| `e7697f15d5` | 2026-12-19 | a Claude stream's `: meridian-server-timing` SSE comment is read as the body passes, bytes unchanged; after a `before-upstream` flush the wait stays Meridian's until it arrives | `comments` in `provider/meridian-timing.ts`; `take`/`answered` in `observeMeridian` |
 
 The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
@@ -75,11 +77,13 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 - 2026-12-18 [`ses_d753eecc6ffeciIlh4MuXxhkbG`](../sessions/2026-12-18-shared-plugin-client.md) - the per-plugin SDK client of `b3eddebf90` made Vibeterm refuse every answer to a session tab's question; `bed8cd9b85` restores one client per instance and drops the caller tag.
 - 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md) - block window and four sampled frames; the vt-863 sampled blame named `observe@index.ts` (opencode-tools' write-hold wrapper) and the `update session` boot write.
 - 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md#follow-up-statement-blame-share) - statement blame only for a block it mostly filled (on vt-876/878, 271 of 310 statement-blamed blocks had it run under a fifth of the block).
+- 2026-12-19 [`ses_d6f263205ffesodGf9EpIPBqXf`](../sessions/2026-12-19-meridian-timing.md) - the wait for a Meridian answer split into Meridian's stages (`meridian.*` from `Server-Timing` and the Claude stream comment) and the model's (`llm.model`), joined to Meridian's telemetry by `requestID`.
 
 ## Current maintenance notes
 
 - After a schema change to `Stage`, rerun `./packages/sdk/js/script/build.ts`; `packages/client` generation produced no changes for this feature.
 - `test/session/live-events-processor.test.ts` compares the busy status with `toMatchObject`, since it now carries `stage`.
+- `meridian.*`, `meridian-info.*`, `llm.model` and `llm.upstream.derived` follow the Server-Timing contract with Meridian (Nowaker/meridian `cd507fc4`); `meridian.*` entries are summed, `meridian-info.*` never. Change either side only together with the other.
 - Span names are a wire vocabulary: the TUI's `LABELS` in `prompt/stage.ts` and Vibeterm's readers key on them. Rename one only together with both.
 - Every plugin of an instance must receive the same `client` object: OMO registers its continuation consumer in `__vibetermContinuationConsumersV1` (a WeakMap keyed by client) and Vibeterm's question admission looks it up by its own client. Attributing HTTP calls per plugin needs a mechanism that keeps one client; `test/plugin/shared-client.test.ts` fails otherwise.
 
@@ -87,7 +91,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 
 - Locate every seam listed under Changes; upstream changes to `runLoop`, `SessionProcessor.process`, `Plugin.trigger`, `MessageV2.scanNewest/page` and `Snapshot.timedLocked` need their spans carried over.
 - `SlowStatement.time` must keep wrapping every bun:sqlite statement; an upstream change to `sqlite.bun.ts`/`sqlite.node.ts` `run`/`runValues` needs it carried over beside `WriteHold`.
-- Run `bun run test test/busy test/session/prompt.test.ts -t "busy stage"` in `packages/opencode`, `bun test test/database-write-hold.test.ts` in `packages/core` and `bun test test/prompt/stage.test.ts` in `packages/tui`.
+- Run `bun run test test/busy test/session/prompt.test.ts -t "busy stage"`, `test/provider/meridian-timing.test.ts` and `test/session/processor-meridian.test.ts` in `packages/opencode`, `bun test test/database-write-hold.test.ts` in `packages/core` and `bun test test/prompt/stage.test.ts` in `packages/tui`.
 - Run `bun typecheck` in `packages/core`, `packages/schema`, `packages/opencode` and `packages/tui`.
 
 ## Supersession or removal
