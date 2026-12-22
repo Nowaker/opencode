@@ -206,6 +206,30 @@ export function write(sessions: Session.Interface, session: Session.Info, update
   } })
 }
 
+/**
+ * Settles the claimed receipt of a step that has run. Unlike `transition` it has no deadline to miss: it fails only by
+ * dying, so it never leaves the receipt claimed behind a turn that went on. False when the receipt is no longer this
+ * run's claim; one already settled counts as settled.
+ */
+export const settle = Effect.fnUntraced(function* (input: {
+  readonly sessions: Session.Interface
+  readonly sessionID: SessionID
+  readonly receipt: Receipt
+  readonly current: () => boolean
+}) {
+  const { db } = yield* Database.Service
+  return yield* DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+    const session = yield* input.sessions.get(input.sessionID).pipe(Effect.orDie)
+    const journal = receipts(session)
+    const current = journal?.find((entry) => entry.waiterID === input.receipt.waiterID && entry.messageID === input.receipt.messageID)
+    if (!journal || current?.fingerprint !== input.receipt.fingerprint) return false
+    if (current.state === "settled") return true
+    if (current.state !== "claimed" || !input.current()) return false
+    yield* write(input.sessions, session, journal.map((entry) => entry === current ? { ...entry, state: "settled" as const } : entry))
+    return true
+  })).pipe(Effect.catchTag("SqlError", Effect.die))
+})
+
 export const transition = Effect.fnUntraced(function* (input: {
   readonly sessions: Session.Interface
   readonly sessionID: SessionID

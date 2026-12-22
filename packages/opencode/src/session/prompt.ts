@@ -421,6 +421,10 @@ function latestWork(msgs: SessionV1.WithParts[]) {
   )
 }
 
+function isCompactionContinuation(msg: SessionV1.WithParts) {
+  return msg.parts.some((part) => part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true)
+}
+
 function turnAt(msgs: SessionV1.WithParts[]) {
   const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
@@ -1803,6 +1807,34 @@ const layer = Layer.effect(
         )
       })
 
+    // Settles a handoff whose step ran, with no deadline: a lost settle would leave the receipt claimed.
+    const settleHandoff = (sessionID: SessionID, receipt: ParkedChildResubmission.Receipt, run: Run) =>
+      ParkedChildResubmission.settle({ sessions, sessionID, receipt, current: () => runs.get(sessionID) === run })
+        .pipe(Effect.provideService(Database.Service, database))
+
+    /*
+     * The linked resubmission a turn answers, read from the turn itself: its newest user message past notices and a
+     * compaction's automatic continuations. A compaction request stands for the message it continues, which a summary
+     * may have taken out of `msgs`, so that one is read from the database. Every compaction and continuation of the
+     * turn runs on the linked route, however many parks or compactions came before; a person's prompt starts an
+     * ordinary turn.
+     */
+    const linkedTurn = Effect.fnUntraced(function* (sessionID: SessionID, msgs: readonly SessionV1.WithParts[]) {
+      for (let index = msgs.length - 1; index >= 0; index--) {
+        const msg = msgs[index]
+        if (msg.info.role !== "user" || MessageV2.isNotice(msg) || isCompactionContinuation(msg)) continue
+        const request = msg.parts.find((part) => part.type === "compaction")
+        if (!request) return msg.info.resubmittedFrom ? msg.info : undefined
+        const continued = request.continuation_message_id
+        if (!continued) continue
+        const target = msgs.find(({ info }) => info.id === continued) ?? Option.getOrUndefined(
+          yield* MessageV2.get({ sessionID, messageID: continued }).pipe(Effect.provideService(Database.Service, database), Effect.option))
+        if (target?.info.role !== "user" || MessageV2.isNotice(target) || isCompactionContinuation(target)) continue
+        return target.info.resubmittedFrom ? target.info : undefined
+      }
+      return undefined
+    })
+
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
       for (const msg of msgs) if (msg.info.role === "user") run.seen.add(msg.info.id)
     }
@@ -3154,15 +3186,20 @@ const layer = Layer.effect(
           // A linked input whose receipt settled after it was sent continues like any other turn, but only while its
           // newest step asked for more: a step that failed already answered its waiter, and replaying it sends it again.
           const reply = history.findLast(({ info }) => info.role === "assistant" && info.parentID === lastUser.id)?.info
-          const delivered = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
-            receipt.recovery === undefined) && reply?.role === "assistant" && !reply.error && reply.finish === "tool-calls"
-          if ((handoff && handoff.messageID !== lastUser.id) || (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished && !delivered))
+          const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
+            receipt.recovery === undefined) && reply?.role === "assistant"
+          const delivered = sent && !reply.error && reply.finish === "tool-calls"
+          if (handoff && handoff.messageID !== lastUser.id)
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
+          if (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished && !delivered) {
+            // Its step failed and already answered the waiter with that error: the turn ends here, as any failed turn.
+            if (sent && reply.error) break
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
+          }
 
           if (turn.finished) {
             if (handoff && lastAssistantMsg) {
-              yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: handoff, to: "settled",
-                current: () => runs.get(sessionID) === run }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+              yield* settleHandoff(sessionID, handoff, run)
               handoffResult = lastAssistantMsg
               break
             }
@@ -3392,10 +3429,6 @@ const layer = Layer.effect(
               },
             })
             const visible = !holding && msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
-            // A compaction cut into a linked turn continues it on the route its parent chose, not the session's own.
-            const continued = task.continuation_message_id
-              ? history.find(({ info }) => info.id === task.continuation_message_id)?.info
-              : undefined
             const result = yield* compaction.process({
               messages: holding || visible ? history : msgs,
               profileDeferred: visible && new Set(history.flatMap((msg) => visible.has(msg.info.id) ? [] : [msg.info.id])),
@@ -3404,7 +3437,7 @@ const layer = Layer.effect(
               sessionID,
               deferQueued: inflight,
               resume,
-              route: continued?.role === "user" && continued.resubmittedFrom ? continued : chosen,
+              route: (yield* linkedTurn(sessionID, history)) ?? chosen,
             })
             yield* compactionDebug({
               event: "compaction_task_end",
@@ -3514,7 +3547,7 @@ const layer = Layer.effect(
               agent: lastUser.agent,
               model: lastUser.model,
               auto: true,
-              continuationMessageID: promptOrigin ? lastUser.id : undefined,
+              continuationMessageID: promptOrigin || (yield* linkedTurn(sessionID, msgs)) ? lastUser.id : undefined,
             })
             continue
           }
@@ -3811,14 +3844,21 @@ const layer = Layer.effect(
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const
+                // A linked input the provider rejected as too large fails here, handoff or not: the overflow replay
+                // after a summary would resend it with no parts of its own.
+                if (!handle.message.finish && lastUser.resubmittedFrom) {
+                  handle.message.error = new SessionV1.ContextOverflowError({
+                    message: "This resubmitted input was not answered: the model rejected the conversation as too large. " +
+                      "Resubmit it on a model with a larger context, or cancel and relaunch the subagent.",
+                  }).toObject()
+                  yield* sessions.updateMessage(handle.message)
+                  yield* events.publish(Session.Event.Error, { sessionID, error: handle.message.error })
+                  return "break" as const
+                }
+                // A handoff whose step finished was delivered: its receipt settles and the turn compacts and goes on.
                 if (handoff) {
-                  // A linked input the provider rejected as too large fails here: the overflow replay after a summary
-                  // would resend it with no parts of its own. One whose step finished was delivered: its receipt
-                  // settles and the turn compacts and goes on as any other.
-                  if (!handle.message.finish) return "break" as const
-                  const settled = yield* ParkedChildResubmission.transition({ sessions, sessionID, receipt: handoff, to: "settled",
-                    current: () => runs.get(sessionID) === run }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
-                  if (settled !== "settled") return "break" as const
+                  if (!(yield* settleHandoff(sessionID, handoff, run)))
+                    return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff changed while its step ran" }))
                   childHandoff = undefined
                 }
                 yield* compactionDebug({
@@ -3838,7 +3878,7 @@ const layer = Layer.effect(
                   model: user.model,
                   auto: true,
                   overflow: !handle.message.finish,
-                  continuationMessageID: promptOrigin || handoff ? lastUser.id : undefined,
+                  continuationMessageID: promptOrigin || (yield* linkedTurn(sessionID, msgs)) ? lastUser.id : undefined,
                 })
               }
               return "continue" as const
@@ -3964,9 +4004,7 @@ const layer = Layer.effect(
           }
           if (outcome === "break") {
             if (handoff) {
-              if (handle.message.time.completed) yield* ParkedChildResubmission.transition({
-                sessions, sessionID, receipt: handoff, to: "settled", current: () => runs.get(sessionID) === run,
-              }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+              if (handle.message.time.completed) yield* settleHandoff(sessionID, handoff, run)
               handoffResult = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
                 Effect.provideService(Database.Service, database), Effect.orDie,
               )

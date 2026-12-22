@@ -576,6 +576,53 @@ for (const ending of ["finished over the limit", "rejected as too large"] as con
   )
 }
 
+for (const scenario of ["park, unpause, over the limit", "park, unpause, too large", "two compactions"] as const) {
+  it.instance(`every compaction of a linked turn keeps the chosen route: ${scenario}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const glob = (inputTokens?: number) => ({ tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, ...(inputTokens && { inputTokens }) })
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      if (scenario === "two compactions")
+        fixture.enqueue("anthropic", glob(99_000), "First summary", glob(99_000), "Second summary", "Answer after two compactions")
+      else
+        fixture.enqueue("anthropic", glob(), { refusal: "quota_exhausted" },
+          ...(scenario === "park, unpause, too large" ? [{ claudeFailure: "too-large" as const }]
+            : [glob(99_000), "Summary after the park", "Answer after the park"]))
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `compactions-${scenario}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (scenario !== "two compactions") {
+        const park = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+          pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)), "the later step never parked", "10 seconds")
+        expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: park.at, expectedPauseSource: park.source })).toMatchObject({ changed: true })
+      }
+      const exit = yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "15 seconds")
+      expect(Exit.isSuccess(exit) ? "answered" : Cause.pretty(exit.cause)).toBe("answered")
+      if (!Exit.isSuccess(exit)) return
+      yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+      const wires = fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
+      expect(wires[0]).toBe("openai")
+      expect(wires.slice(1).every((wire) => wire === "anthropic")).toBe(true)
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+        .toMatchObject({ state: "settled" })
+      if (scenario === "park, unpause, too large") {
+        expect(exit.value.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, error: expect.anything() })
+        expect(wires).toHaveLength(4)
+        return
+      }
+      const answer = scenario === "two compactions" ? "Answer after two compactions" : "Answer after the park"
+      expect(exit.value.parts).toContainEqual(expect.objectContaining({ type: "text", text: answer }))
+      expect(wires).toHaveLength(6)
+    }), autoCompact),
+  )
+}
+
 it.instance("a later-step park never shows its linked receipt still claimed", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
