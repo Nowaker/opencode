@@ -1931,7 +1931,7 @@ export function Session(props: {
         message.role === "user" &&
         TranscriptFilter.userKind(parts) === "prompts" &&
         !parts.some(isReceipt) &&
-        parts.some((part) => part.type === "text" && !part.synthetic)
+        !AutomaticInput.automaticOnly(parts)
       )
     }
     dialog.replace(() => (
@@ -2185,7 +2185,10 @@ export function Session(props: {
                               if (textClick.onMouseUp(event)) return
                               if (!isClick(event)) return
                               if (idUnder(renderer.currentRenderBuffer, event)) return
-                              if (!TuiConfig.promptActionsButton(tuiConfig.message_actions)) messageActions(message.id)
+                              if (TuiConfig.promptActionsButton(tuiConfig.message_actions)) return
+                              // The continuation belongs to the compaction it follows, which has no menu of its own.
+                              if (TranscriptFilter.userKind(sync.data.part[message.id] ?? []) === "compaction") return
+                              messageActions(message.id)
                             }}
                             message={message as UserMessage}
                             parts={sync.data.part[message.id] ?? []}
@@ -2442,11 +2445,9 @@ function UserMessage(props: {
   // Which of the message's boxes the pointer is over; the whole message highlights while it is over any of them.
   const [hover, setHover] = createSignal<string>()
   const kind = createMemo(() => TranscriptFilter.userKind(props.parts))
-  // Only a prompt someone typed waits on a turn: a notice never reaches the model, and automatic input claims no
+  // Only a prompt someone sent waits on a turn: a notice never reaches the model, and automatic input claims no
   // delivery of its own.
-  const prompt = createMemo(
-    () => kind() === "prompts" && props.parts.some((x) => x.type === "text" && !x.synthetic),
-  )
+  const prompt = createMemo(() => kind() === "prompts" && !AutomaticInput.automaticOnly(props.parts))
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
@@ -2516,7 +2517,7 @@ function UserMessage(props: {
 
   return (
     <>
-      <Show when={segments().length || files().length}>
+      <Show when={segments().length || files().length || head()}>
         <TranscriptDisclosure
           compact={compact()}
           label={filterKind() === "machine_prompts" && kind() === "notices" ? "Machine notice" : filterLabel[filterKind()]}
@@ -2603,6 +2604,7 @@ function UserMessage(props: {
                       flexDirection="row"
                       gap={2}
                       marginTop={
+                        last() &&
                         files().length === 0 &&
                         (last()?.automatic ||
                           userFooterGap(

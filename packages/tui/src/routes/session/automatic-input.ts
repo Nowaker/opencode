@@ -16,6 +16,12 @@ export function isAutomatic(part: Part): part is TextPart {
   )
 }
 
+// Whether nobody asked for the message: it holds automatic input and neither a typed text nor an attached file. Such a
+// message is no prompt to queue, take back or send.
+export function automaticOnly(parts: readonly Part[]) {
+  return parts.some(isAutomatic) && !parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic))
+}
+
 // What wrote an automatic part, from a marker its producer stored on it. A part without one is shown without a source.
 export function source(part: TextPart) {
   if (part.metadata?.compaction_continue === true) return "after compaction"
@@ -56,11 +62,14 @@ export function continuesCompaction(parts: readonly Part[]) {
   )
 }
 
-// What a message holds as text for someone to copy or take back: what was typed, or, when nobody typed anything nor
-// attached a file (whose text opencode reads again on submit), the automatic input exactly as the model read it.
-export function messageText(parts: readonly Part[]) {
-  const typed = parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : []))
-  if (typed.length > 0 || parts.some((part) => part.type === "file")) return typed.join("")
+export function typedText(parts: readonly Part[]) {
+  return parts.flatMap((part) => (part.type === "text" && !part.synthetic ? [part.text] : [])).join("")
+}
+
+// What a message holds as text for someone to copy: what was typed, or, when nobody asked for the message, the
+// automatic input exactly as the model read it.
+export function copyText(parts: readonly Part[]) {
+  if (!automaticOnly(parts)) return typedText(parts)
   return parts
     .filter(isAutomatic)
     .map((part) => part.text)

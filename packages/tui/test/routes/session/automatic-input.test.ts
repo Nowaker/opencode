@@ -56,13 +56,20 @@ test("expansion: one text at a time, the session-wide toggle resets them", () =>
   expect(AutomaticInput.expanded("a")).toBe(false)
 })
 
-test("taking a message back keeps what was typed, or the automatic text when nobody typed anything", () => {
-  const file = { id: "prt_f", sessionID: "ses", messageID: "msg", type: "file", mime: "text/plain", url: "file:///a" }
-  expect(messagePrompt([text("Check this"), auto("<file>"), file as Part]).input).toBe("Check this")
+test("only typed text and files go back to the composer; a copy takes the automatic text of a message nobody sent", () => {
+  const file = { id: "prt_f", sessionID: "ses", messageID: "msg", type: "file", mime: "text/plain", url: "file:///a" } as Part
   const report = "<task_result>\nBackground task completed\n</task_result>"
-  expect(messagePrompt([auto(report), auto("tail")]).input).toBe(`${report}\n\ntail`)
-  expect(messagePrompt([auto("never sent", { ignored: true })]).input).toBe("")
-  expect(AutomaticInput.messageText([auto(report)])).toBe(report)
+  const cases = [
+    { parts: [text("Check this"), auto("<file>"), file], only: false, draft: "Check this", copy: "Check this" },
+    { parts: [auto("<file>"), file], only: false, draft: "", copy: "" },
+    { parts: [auto(report), auto("tail")], only: true, draft: "", copy: `${report}\n\ntail` },
+    { parts: [auto("never sent", { ignored: true })], only: false, draft: "", copy: "" },
+  ]
+  for (const { parts, only, draft, copy } of cases) {
+    expect(AutomaticInput.automaticOnly(parts)).toBe(only)
+    expect(messagePrompt(parts).input).toBe(draft)
+    expect(AutomaticInput.copyText(parts)).toBe(copy)
+  }
 })
 
 test("a continuation-only message files under compaction; other automatic messages are machine prompts", () => {

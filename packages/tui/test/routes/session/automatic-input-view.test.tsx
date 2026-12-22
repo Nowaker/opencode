@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
-import { json } from "../../fixture/tui-sdk"
+import { directory, json } from "../../fixture/tui-sdk"
 import { ENTER, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 setDefaultTimeout(60_000)
@@ -9,6 +9,7 @@ const created = 1_700_000_000_000
 // The opencode theme in dark mode: diffContext draws automatic input, secondary is the first agent's color (build).
 const AUTOMATIC = [0x82, 0x8b, 0xb8]
 const BUILD = [0x5c, 0x9c, 0xf5]
+const LIGHT = { automatic: [0x70, 0x86, 0xb5], build: [0x7b, 0x5b, 0xb6] }
 
 const report = [
   "<task_result>",
@@ -35,7 +36,7 @@ function user(rig: Rig, id: string, parts: Record<string, unknown>[]) {
         role: "user",
         agent: "build",
         model: { providerID: "test", modelID: "model" },
-        time: { created },
+        time: { created: created + Number(id.slice(4)) },
       },
     },
   })
@@ -130,14 +131,14 @@ test("automatic input shows under its own color and label, long text collapsed, 
   })
 })
 
-test("an automatic message copies and reverts with its exact text, and offers to expand from its actions", async () => {
+test("an automatic message copies its exact text, reverts to an empty prompt, and offers to expand from its actions", async () => {
   await withApp({ width: 120, height: 90, mode: "dark" }, async (rig) => {
     await rig.ready("second answer")
     seed(rig)
     await rig.until("the background result", () => rig.frame().includes("Background task completed"))
 
     await rig.actions("Background task completed")
-    expect(rig.frame()).not.toContain("Unqueue")
+    expect(rig.frame()).not.toContain("Send now")
     await rig.click("Expand automatic input")
     await rig.until("the full background result", () => rig.frame().includes("TAIL-MARKER"))
     await rig.until("the menu to close", () => !rig.frame().includes("Message Actions"))
@@ -151,8 +152,87 @@ test("an automatic message copies and reverts with its exact text, and offers to
     await rig.actions("Background task completed")
     const reverted = rig.gate(revertPath)
     await rig.click("Revert messages")
-    await rig.until("the reverted text in the composer", () => rig.draft().input === report)
+    await rig.until("the revert request", () => rig.bodies(revertPath).length === 1)
     expect(rig.bodies(revertPath)).toEqual([{ messageID: "msg_0102", files: false }])
+    expect(rig.draft().input).toBe("")
     reverted.resolve(json({ ...session, revert: { messageID: "msg_0102" } }))
+  })
+})
+
+// A turn still running, so whatever is stored after it waits behind it.
+function running(rig: Rig) {
+  rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+  rig.emit({
+    id: "evt_msg_0099",
+    type: "message.updated",
+    properties: {
+      sessionID,
+      info: {
+        id: "msg_0099",
+        sessionID,
+        role: "assistant",
+        parentID: "msg_0003",
+        mode: "build",
+        agent: "build",
+        providerID: "test",
+        modelID: "model",
+        path: { cwd: directory, root: directory },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: created + 99 },
+      },
+    },
+  })
+}
+
+test("behind a running turn, a prompt of only a file is queued and an automatic message is not", async () => {
+  await withApp({ width: 120, height: 90, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    running(rig)
+    user(rig, "msg_0101", [{ type: "file", mime: "text/plain", filename: "only-a-file.ts", url: "file:///only-a-file.ts" }])
+    user(rig, "msg_0102", [{ type: "text", synthetic: true, text: "The following tool was executed by the user" }])
+    await rig.until("both messages", () => rig.frame().includes("The following tool was executed") && rig.frame().includes("only-a-file.ts"))
+    await rig.until("the file prompt to wait", () => rig.frame().includes("QUEUED"))
+    expect(rig.frame().split("QUEUED")).toHaveLength(2)
+    expect(row(rig, "QUEUED")).toBeLessThan(row(rig, "The following tool was executed"))
+
+    await rig.actions("The following tool was executed")
+    expect(rig.frame()).not.toContain("Unqueue")
+    expect(rig.frame()).not.toContain("Send now")
+    await rig.press("\x1b")
+    await rig.until("the menu to close", () => !rig.frame().includes("Message Actions"))
+    await rig.actions("only-a-file.ts")
+    expect(rig.frame()).toContain("Unqueue")
+  })
+})
+
+test("a message of only a Vibeterm head still shows its section", async () => {
+  await withApp({ width: 120, height: 60, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    user(rig, "msg_0101", [{ type: "text", text: "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nvibeterm: head-only\n[/vibeterm_metadata]" }])
+    await rig.until("the Vibeterm section", () => rig.frame().includes("head-only"))
+  })
+})
+
+test("a click on the compaction's continuation opens no menu when prompts open theirs by click", async () => {
+  await withApp({ width: 120, height: 60, mode: "dark", config: { message_actions: { prompt_button: false } } }, async (rig) => {
+    await rig.ready("second answer")
+    user(rig, "msg_0101", [{ type: "text", synthetic: true, text: "Continue if you have next steps", metadata: { compaction_continue: true } }])
+    user(rig, "msg_0102", [{ type: "text", text: "a typed prompt" }])
+    await rig.until("both messages", () => rig.frame().includes("Continue if you have") && rig.frame().includes("a typed prompt"))
+    await rig.click("Continue if you have")
+    expect(rig.api.ui.dialog.open).toBe(false)
+    await rig.click("a typed prompt")
+    expect(rig.api.ui.dialog.open).toBe(true)
+  })
+})
+
+test("the light theme draws automatic input in its own color too", async () => {
+  await withApp({ width: 120, height: 90, mode: "light", config: { footer: { message_id: ["user"] } } }, async (rig) => {
+    await rig.ready("second answer")
+    seed(rig)
+    await rig.until("the automatic messages", () => rig.frame().includes("The following tool was executed by the user"))
+    expect(bar(rig, row(rig, "The following tool was executed by the user"))).toEqual(LIGHT.automatic)
+    expect(bar(rig, row(rig, "msg_0104"))).toEqual(LIGHT.build)
   })
 })

@@ -32,12 +32,12 @@ export function revertChoices(filesByDefault: boolean) {
 }
 
 /**
- * A message as a prompt the composer can take back: what the user wrote and the files, or, when nobody typed
- * anything, the automatic input exactly as the model read it.
+ * A message as a prompt the composer can take back: what the user wrote and the files. Automatic input stays out, as
+ * the next submit would send it as if the user had typed it.
  */
 export function messagePrompt(parts: readonly Part[]) {
   return {
-    input: AutomaticInput.messageText(parts),
+    input: AutomaticInput.typedText(parts),
     parts: parts.flatMap((part) => (part.type === "file" ? [stripPromptPartIDs(part)] : [])) as PromptInfo["parts"],
   }
 }
