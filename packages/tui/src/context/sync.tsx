@@ -196,15 +196,21 @@ export const {
     const promptReads = new Set<{ sessionID: string; messageID: string; removed: boolean; parts: Set<string>; removedParts: Set<string> }>()
     const residency = config.transcript?.bound_offscreen_history === true
       ? createHistoryResidency({
-          blocked: (id, route) => {
+          // Releasable only while the store shows a settled window: every part's message is loaded,
+          // nothing is pending, and nothing is reading or writing it (those hold the session).
+          releasable: (id, buckets, seen) => {
             const match = search(store.session, id, (session) => session.id)
             const session = match.found ? store.session[match.index] : undefined
+            const route = session ? { directory: session.directory, workspace: session.workspaceID } : seen
             const status = store.session_status[id]
-            return !session || session.directory !== route.directory ||
-              session.workspaceID !== route.workspace || Boolean(
-                session.time.compacting || status?.paused || (status && status.type !== "idle") || store.permission[id]?.length ||
-                  store.question[id]?.length || store.history_error[id],
-              )
+            if (!route || session?.time.compacting || status?.paused || (status && status.type !== "idle") ||
+              store.permission[id]?.length || store.question[id]?.length || store.history_error[id] !== undefined) return
+            const messages = store.message[id] ?? []
+            if (!messages.length && !buckets.size) return
+            const loaded = new Set(messages.map((message) => message.id))
+            for (const messageID of buckets) if (!loaded.has(messageID)) return
+            if (!settledHistory(messages.map((info) => ({ info, parts: store.part[info.id] ?? [] })))) return
+            return route
           },
           confirm: (route) => sdk.client.session.status(route, { signal: AbortSignal.timeout(5000) }).then((x) => x.data),
           drop: (id, buckets) => {
@@ -339,6 +345,11 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
+    // An invalidation forgets which sessions are hydrated; whatever is on screen reads its history again.
+    const resyncHeld = () => {
+      for (const sessionID of residency?.held() ?? []) void result.session.sync(sessionID).catch((error: unknown) =>
+          console.error("tui history reread failed", { sessionID, error: errorMessage(error) }))
+    }
     let connected = false
     let statusRevision = 0
     let bootstrapStatusRequest = 0
@@ -349,6 +360,7 @@ export const {
             if (connected) {
               residency.invalidate()
               fullSyncedSessions.clear()
+              resyncHeld()
             }
             connected = true
           }
@@ -357,6 +369,7 @@ export const {
           if (residency) {
             residency.invalidate()
             fullSyncedSessions.clear()
+            resyncHeld()
           }
           void bootstrap()
           break
@@ -522,12 +535,15 @@ export const {
         }
 
         case "message.updated": {
-          residency?.changed(event.properties.info.sessionID)
+          residency?.changed(event.properties.info.sessionID, { directory, workspace })
           upsertMessage(event.properties.info)
+          // The engine can report idle before the final message update; that update sweeps instead.
+          if (event.properties.info.role === "assistant" && event.properties.info.time.completed !== undefined)
+            residency?.sweep(event.properties.info.sessionID)
           break
         }
         case "message.removed": {
-          residency?.changed(event.properties.sessionID)
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchMessage(event.properties.sessionID, event.properties.messageID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
@@ -556,7 +572,7 @@ export const {
         }
         case "message.part.updated": {
           const part = event.properties.part
-          residency?.changed(part.sessionID)
+          residency?.changed(part.sessionID, { directory, workspace })
           touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
           upsertPart(part)
@@ -564,7 +580,7 @@ export const {
         }
 
         case "message.part.delta": {
-          residency?.changed(event.properties.sessionID)
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchPromptRead(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
           if (!parts) break
@@ -588,7 +604,7 @@ export const {
         }
 
         case "message.part.removed": {
-          residency?.changed(event.properties.sessionID)
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
@@ -789,7 +805,7 @@ export const {
           if (last.role === "user") return "working"
           return last.time.completed ? "idle" : "working"
         },
-        async sync(sessionID: string) {
+        async sync(sessionID: string): Promise<void> {
           if (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID)) return
           const syncing = syncingSessions.get(sessionID)
           if (syncing?.current()) return syncing.task
@@ -799,11 +815,13 @@ export const {
           const moved = entry?.moved
           const current = () => !entry || (residency?.current(sessionID, entry) === true &&
             residencyEpoch === residency.epoch && moved === entry.moved)
-          const revision = entry?.revision
-          const clean = entry && !store.message[sessionID]?.length && !entry.buckets.size
+          // A reconnect, disposal or move during the read makes its result stale; while the session's
+          // history is still tracked, read it again instead of resolving with nothing applied.
+          const retry = (): Promise<void> | undefined =>
+            entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID) : undefined
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
           hydratingSessions.set(sessionID, tracker)
-          const task = (async () => {
+          const task = (async (): Promise<void> => {
             const limit = maxMessages()
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
@@ -816,7 +834,7 @@ export const {
               progress ? progress.track("Load todos", readTodo, (result) => result.data !== undefined) : readTodo(),
               progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
-            if (!current()) return
+            if (!current()) return retry()
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
@@ -830,24 +848,15 @@ export const {
                 ? oldest
                 : undefined
             const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
-            if (!current() || entry?.widened) return
+            if (entry?.widened) return
+            if (!current()) return retry()
             const committed = progress?.start("Apply session history")
             if (entry && cropped && keepFirstPrompt() && !oldest) {
               setStore("history_error", sessionID, errorMessage(first?.error))
               committed?.("error")
               return
             }
-            if (history && entry && session.data) {
-              if (clean && revision === entry.revision && residencyEpoch !== undefined &&
-                loaded.every(({ info }) => info.sessionID === sessionID) &&
-                settledHistory(loaded.toSorted((a, b) => compareMessage(a.info, b.info)))) {
-                entry.candidate = {
-                  epoch: residencyEpoch,
-                  route: { directory: session.data.directory, workspace: session.data.workspaceID },
-                }
-              }
-              fullSyncedSessions.add(sessionID)
-            }
+            if (history && entry && session.data) fullSyncedSessions.add(sessionID)
             setStore(
               produce((draft) => {
                 const match = search(draft.session, sessionID, (s) => s.id)
@@ -926,8 +935,9 @@ export const {
             }
             committed?.(history ? "ok" : "error")
           })()
-          const guarded = entry ? task.catch((error: unknown) => {
+          const guarded: Promise<void> = entry ? task.catch((error: unknown) => {
             if (current()) throw error
+            return retry()
           }) : task
           const pending = guarded.finally(() => {
             if (hydratingSessions.get(sessionID) === tracker) {
