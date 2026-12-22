@@ -43,15 +43,18 @@ export function continuationPart(msg: SessionV1.WithParts) {
 }
 
 export function recoveredHistory(messages: SessionV1.WithParts[]) {
-  const recovered = new Set(messages.flatMap((msg) => {
-    const id = continuationPart(msg)?.metadata?.compaction_recovered
-    return typeof id === "string" ? [id] : []
-  }))
+  const recovered = new Set(messages.flatMap(recoveredBy))
   if (recovered.size === 0) return messages
   const markers = new Set(messages.flatMap((msg) => recovered.has(msg.info.id) && msg.info.role === "user" &&
     msg.parts.some((part) => part.type === "compaction") ? [msg.info.id] : []))
   return messages.filter(({ info }) => !markers.has(info.id) &&
     !(info.role === "assistant" && info.summary && info.error && markers.has(info.parentID)))
+}
+
+/** The canceled compactions a continuation has already settled. */
+function recoveredBy(msg: SessionV1.WithParts): string[] {
+  const ids: unknown = continuationPart(msg)?.metadata?.compaction_recovered
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : typeof ids === "string" ? [ids] : []
 }
 
 const WAITING = "compaction_wait_for_prompt"
@@ -78,68 +81,105 @@ function canceledStamp(msg: SessionV1.WithParts) {
   )?.metadata?.compaction_canceled
 }
 
-export type Owed = {
+type Debt = {
   /** The canceled compaction's request, or the continuation it had already written. */
-  readonly marker: SessionV1.User
+  readonly info: SessionV1.User
+  /** Whose work the compaction interrupted. */
   readonly owner?: SessionV1.User
-  /** The newest step, whichever input it answered: what came in after it is unread. */
-  readonly after: SessionV1.Info
   readonly resume: boolean
   /** The debt is stored, so it outlives the turns that answer machine input. */
   readonly stored: boolean
+  /** A continuation that waits; the one that settles the debt replaces it. */
+  readonly waits: boolean
+  readonly recovered: readonly string[]
+}
+
+export type Owed = {
+  /** Oldest first. One continuation settles them all. */
+  readonly debts: readonly Debt[]
+  /** The newest step, whichever input it answered. */
+  readonly step?: SessionV1.Assistant
+  /** The input that step answered: what came in after it is unread, also when the step began later. */
+  readonly after: SessionV1.Info
+  readonly resume: boolean
+  readonly owner: SessionV1.User
 }
 
 /*
- * The work a person interrupted by canceling a compaction. Their next prompt brings its continuation back; machine input
- * that comes first is answered without it. A later compaction has a continuation of its own, which settles the debt.
+ * The work a person interrupted by canceling a compaction, or several in a row. Their next prompt brings its
+ * continuation back; machine input that comes first is answered without it. A compaction that completes meanwhile
+ * settles these debts with a continuation of its own, which waits for that prompt too.
  */
 export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefined {
   const summary = messages.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
-  const stored = messages.findLast((msg) =>
-    (canceledStamp(msg) !== undefined || waitsForPrompt(msg)) && (!summary || compareMessageTime(msg.info, summary) > 0))
   const last = MessageV2.latest(messages).assistant
-  const marker = stored ?? (last?.error?.name === "MessageAbortedError" && last.error.data.cause === "cancel"
-    ? last.summary
-      ? messages.find((msg) => msg.info.id === last.parentID)
-      : messages.findLast((msg) => msg.info.role === "user" && compareMessageTime(msg.info, last) > 0 &&
-          msg.info.time.created <= (last.time.completed ?? last.time.created) &&
-          msg.parts.some((part) => part.type === "compaction"))
-    : undefined)
-  if (marker?.info.role !== "user") return
-  const info = marker.info
-  const after = MessageV2.latest(messages.filter((msg) => !isAttemptOf(info, msg.info))).assistant ?? info
-  if (continuationPart(marker)) return { marker: info, owner: info, after, resume: true, stored: true }
-  const part = MessageV2.ownedCompactionPart(marker.parts) ?? marker.parts.find((item) => item.type === "compaction")
-  if (!part) return
-  if (!stored && last && !last.summary && part.continuation_message_id && part.continuation_message_id !== last.parentID) return
-  const step = MessageV2.latest(messages.filter((msg) => compareMessageTime(msg.info, info) < 0)).assistant
-  const owner = messages.find((msg) => msg.info.id === (part.continuation_message_id ?? step?.parentID))?.info
+  const canceled = canceledBy(messages, last)
+  const debts = messages.flatMap((msg): Debt[] => {
+    const info = msg.info
+    if (info.role !== "user" || (summary && compareMessageTime(info, summary) <= 0)) return []
+    if (waitsForPrompt(msg)) return [{ info, owner: info, resume: true, stored: true, waits: true, recovered: recoveredBy(msg) }]
+    const stamp = canceledStamp(msg)
+    if (stamp === undefined && canceled?.info.id !== info.id) return []
+    const part = compactionRequest(msg)
+    if (!part) return []
+    const before = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0)).assistant
+    const owner = messages.find((item) => item.info.id === (part.continuation_message_id ?? before?.parentID))?.info
+    return [{
+      info,
+      owner: owner?.role === "user" ? owner : undefined,
+      resume: part.auto || stamp === "resume" || (stamp === undefined && !last?.summary),
+      stored: stamp !== undefined,
+      waits: false,
+      recovered: [],
+    }]
+  }).sort((left, right) => compareMessageTime(left.info, right.info))
+  const oldest = debts[0]
+  if (!oldest) return
+  const step = MessageV2.latest(messages.filter((msg) => !debts.some((debt) => isAttemptOf(debt.info, msg.info)))).assistant
+  const interrupted = debts.findLast((debt) => debt.resume) ?? oldest
   return {
-    marker: info,
-    owner: owner?.role === "user" ? owner : undefined,
-    after,
-    resume: part.auto || canceledStamp(marker) === "resume" || (!stored && !last?.summary),
-    stored: stored !== undefined,
+    debts,
+    step,
+    after: step ? messages.find((msg) => msg.info.id === step.parentID)?.info ?? step : oldest.info,
+    resume: interrupted.resume,
+    owner: interrupted.owner ?? interrupted.info,
   }
 }
 
-function isAttemptOf(marker: SessionV1.User, info: SessionV1.Info) {
-  return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === marker.id
+// The compaction a cancel stopped before it could be stamped: the one whose attempt was aborted, or one requested
+// while the aborted step still ran.
+function canceledBy(messages: SessionV1.WithParts[], last: SessionV1.Assistant | undefined) {
+  if (last?.error?.name !== "MessageAbortedError" || last.error.data.cause !== "cancel") return
+  if (last.summary) return messages.find((msg) => msg.info.id === last.parentID)
+  const request = messages.findLast((msg) => msg.info.role === "user" && compareMessageTime(msg.info, last) > 0 &&
+    msg.info.time.created <= (last.time.completed ?? last.time.created) && compactionRequest(msg))
+  const owner = request && compactionRequest(request)?.continuation_message_id
+  return owner && owner !== last.parentID ? undefined : request
 }
 
-/** The history without the debt: neither the canceled request with its attempt nor the continuation that waits. */
+function compactionRequest(msg: SessionV1.WithParts) {
+  return MessageV2.ownedCompactionPart(msg.parts) ??
+    msg.parts.find((item): item is SessionV1.CompactionPart => item.type === "compaction")
+}
+
+function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
+  return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
+}
+
+/** The history without the debts: neither the canceled requests with their attempts nor continuations that wait. */
 export function withoutOwed(messages: SessionV1.WithParts[], owed: Owed) {
-  return messages.filter(({ info }) => info.id !== owed.marker.id && !isAttemptOf(owed.marker, info))
+  return messages.filter(({ info }) => !owed.debts.some((debt) => info.id === debt.info.id || isAttemptOf(debt.info, info)))
 }
 
 type Boundary =
-  | { readonly kind: "canceled"; readonly after: SessionV1.Info; readonly ready?: (prompt: SessionV1.User) => boolean }
+  | { readonly kind: "canceled"; readonly owed: Owed; readonly ready?: (prompt: SessionV1.User) => boolean }
   | {
       readonly kind: "summarized"
       readonly after: MessageID
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
-      readonly waitForExplicit?: boolean
+      /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
+      readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
       readonly overflow?: boolean
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
@@ -147,7 +187,6 @@ type Boundary =
 
 type Input = {
   readonly sessionID: SessionID
-  readonly parent: SessionV1.User
   readonly source: SessionV1.User
   readonly origin?: SessionV1.PromptOrigin
   /** What the interrupted turn asked for beyond its profile; it goes with the continuation while that profile does. */
@@ -183,7 +222,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
   // Admission and publication take this same fence. Read the late queue (not the full transcript) and commit the
   // continuation, copies, and removals together so neither pause nor cancel can see a half-replayed boundary.
   const write = (enabled?: boolean) => live.guard(sessionID, Effect.gen(function* () {
-    const after = boundary.kind === "canceled" ? boundary.after.id : boundary.after
+    const after = boundary.kind === "canceled" ? boundary.owed.after.id : boundary.after
     const late = yield* promptsAfter(sessionID, after)
     const initial = boundary.kind === "summarized"
       ? yield* Effect.forEach(boundary.queued, ({ info }) =>
@@ -199,16 +238,18 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const replacement = explicit && (boundary.kind === "canceled" || !sameProfile(explicit.info, input.source))
       ? explicit.info : undefined
     const profile = replacement ?? input.source
-    const waited = boundary.kind === "canceled" && input.parent.id === input.source.id
     const promptOptions = replacement ? replacement.promptOptions : input.promptOptions
     const resumed = boundary.kind === "summarized" && boundary.resume
     const replay = boundary.kind === "summarized" && boundary.resume ? boundary.replay : undefined
-    const waiting = boundary.kind === "summarized" && (boundary.waitForExplicit === true || aborted)
+    const waiting = boundary.kind === "summarized" &&
+      (aborted || boundary.waits === "canceled" || (boundary.waits === "owed" && !explicit))
     // A replayed prompt is itself the interrupted work, so only a turn that changes profile needs the continuation too.
     const continues = resumed && (!replay || replacement !== undefined)
     if (continues && !waiting && enabled === undefined) {
       return { restore: profile } as const
     }
+    // `experimental.compaction.autocontinue` decides what follows a completed summary. Work a person canceled comes back
+    // because they asked for more, so the plugin is not asked about it.
     const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
@@ -243,7 +284,8 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         if (notify) yield* DatabaseTransaction.afterCommit(Effect.sync(() => notify(part)))
       }
       // A continuation that waited is written again next to the prompt it waited for.
-      if (boundary.kind === "canceled" && waited) yield* session.removeMessage({ sessionID, messageID: input.parent.id })
+      if (boundary.kind === "canceled") for (const debt of boundary.owed.debts)
+        if (debt.waits) yield* session.removeMessage({ sessionID, messageID: debt.info.id })
       const pause = copies.size ? yield* pauses.get(sessionID) : undefined
       if (pause?.held?.some((item) => copies.has(item.messageID))) {
         yield* pauses.write(sessionID, {
@@ -305,7 +347,7 @@ function rebindReceipt(part: SessionV1.Part, ids: ReadonlyMap<string, PartID>): 
 const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, waits: boolean) {
   const session = yield* Session.Service
   const now = Date.now()
-  const { sessionID, parent, boundary } = input
+  const { sessionID, boundary } = input
   const message = yield* session.createMessage({
     id: MessageID.ascending(), role: "user", sessionID, time: { created: now },
     agent: profile.agent, model: profile.model, promptOrigin: input.origin,
@@ -318,7 +360,9 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
     id: PartID.ascending(), messageID: message.id, sessionID, type: "text", synthetic: true,
     metadata: {
       compaction_continue: true,
-      ...(boundary.kind === "canceled" && { compaction_recovered: parent.id }),
+      ...(boundary.kind === "canceled" && {
+        compaction_recovered: boundary.owed.debts.flatMap((debt) => [debt.info.id, ...debt.recovered]),
+      }),
       ...(waits && { [WAITING]: true }),
     },
     text: overflow + "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",

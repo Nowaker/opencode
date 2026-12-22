@@ -245,8 +245,10 @@ type ProcessInput = {
   readonly settled?: readonly SessionV1.WithParts[]
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
-  /** That turn still had work to do: continue it after the summary even though the compaction was manual. */
+  /** There is work to go on with: continue it after the summary even though the compaction was manual. */
   readonly resume?: boolean
+  /** Whose canceled work is still owed: its continuation waits for a person's next prompt instead of resuming now. */
+  readonly owes?: SessionV1.User
   /** The session's chosen profile now. An automatic compaction runs and continues on it, not on its request's stamp. */
   readonly route?: Pick<SessionV1.User, "agent" | "model">
 } & (
@@ -473,7 +475,7 @@ const layer = Layer.effect(
       const cfg = yield* config.get()
       const deferred = new Set(input.deferQueued ? queuedPrompts(messages, parentID).map((msg) => msg.info.id) : [])
       for (const id of input.profileDeferred ?? []) deferred.add(id)
-      const queued = input.messages.filter((msg) => deferred.has(msg.info.id))
+      const queued = input.messages.filter((msg) => deferred.has(msg.info.id) && msg.info.id !== replay?.info.id)
       const history = MessageV2.withoutFailedCompactions(messages).filter(
         (msg) => !deferred.has(msg.info.id) && !(compactionPart && msg.info.id === parentID),
       )
@@ -536,7 +538,8 @@ const layer = Layer.effect(
               (newest, info) => (!newest || info.time.created >= newest.time.created ? info : newest),
               undefined,
             ) ?? userMessage)
-      const continuationOrigin = continuationUser?.info.role === "user" ? MessageV2.storedPromptOrigin(continuationUser.info) : undefined
+      const continued = input.owes ?? (continuationUser?.info.role === "user" ? continuationUser.info : undefined)
+      const continuationOrigin = continued && MessageV2.storedPromptOrigin(continued)
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)
         .pipe(Effect.catch(() => Effect.succeed(undefined)))
@@ -662,16 +665,16 @@ const layer = Layer.effect(
       const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? { part: compactionPart, id: selected.tail_start_id } : undefined
       let committed = false
-      const writeBoundary = (waitForExplicit = false) =>
+      const writeBoundary = (waits: "canceled" | "owed" | undefined) =>
         settleContinuation({
-          sessionID: input.sessionID, parent: userMessage, source: continueAs, origin: continuationOrigin,
-          promptOptions: continuationUser?.info.role === "user" ? continuationUser.info.promptOptions : undefined,
+          sessionID: input.sessionID, source: continueAs, origin: continuationOrigin,
+          promptOptions: continued?.promptOptions,
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay,
-            overflow, waitForExplicit, tailStart,
+            overflow, waits, tailStart,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),
@@ -682,11 +685,11 @@ const layer = Layer.effect(
           Effect.provideService(Provider.Service, provider),
         )
       yield* Effect.gen(function* () {
-        yield* writeBoundary().pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
+        yield* writeBoundary(input.owes ? "owed" : undefined).pipe(Effect.tap(() => Effect.sync(() => { committed = true })))
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
       }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
         const abort = yield* SessionAbort.metadata
-        if (!committed && abort?.cause === "cancel") yield* writeBoundary(true).pipe(Effect.orDie)
+        if (!committed && abort?.cause === "cancel") yield* writeBoundary("canceled").pipe(Effect.orDie)
       })))
       return result
     })

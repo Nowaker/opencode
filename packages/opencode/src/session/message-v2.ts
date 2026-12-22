@@ -1109,7 +1109,8 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
 /**
  * Drops every compaction the conversation went on without: its newest attempt failed and is over, having ended with a
  * finish or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt
- * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded.
+ * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded, and
+ * one a person canceled: that one still owes the work it interrupted.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
   let finished: Info | undefined
@@ -1126,7 +1127,7 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
   }
   const settled = new Set(
     [...newest].flatMap(([request, attempt]) =>
-      !succeeded.has(request) && attempt.error &&
+      !succeeded.has(request) && attempt.error && !AbortedError.isInstance(attempt.error) &&
       (attempt.finish || (finished && isAfter(finished, attempt)))
         ? [request]
         : [],
