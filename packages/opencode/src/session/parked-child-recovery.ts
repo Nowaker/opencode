@@ -26,7 +26,8 @@ const START_TOLERANCE_MS = 10_000
 
 export function localOwner(): NonNullable<SessionPause.Info["waiter"]> {
   const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
-  return { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: hostname(), ...(machineId && { machineId }), startedAt }
+  return { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: hostname(), ...(machineId && { machineId }),
+    ...(startedAt !== undefined && { startedAt }) }
 }
 
 // Elapsed time as `ps` prints it: [[dd-]hh:]mm:ss.
@@ -42,8 +43,9 @@ function processStartedAt(pid: number) {
   }
 }
 
-// The process's own start, as another process reads it: a worker's `performance.timeOrigin` is the worker's start.
-const startedAt = processStartedAt(process.pid) ?? Math.round(performance.timeOrigin)
+// The process's own start, as another process reads it, or none when `ps` cannot say: a worker's
+// `performance.timeOrigin` is the worker's start, which would make this live owner look replaced.
+const startedAt = processStartedAt(process.pid)
 
 /**
  * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged: by
@@ -56,7 +58,7 @@ export function ownerGone(owner: SessionPause.Info["waiter"]) {
   if (owner.machineId !== undefined ? !machineId || owner.machineId !== machineId : owner.host !== hostname()) return false
   if (owner.pid === process.pid)
     return owner.owner === OwnerQuiescence.status().ownerID ||
-      (owner.startedAt !== undefined && Math.abs(owner.startedAt - startedAt) > START_TOLERANCE_MS)
+      (owner.startedAt !== undefined && startedAt !== undefined && Math.abs(owner.startedAt - startedAt) > START_TOLERANCE_MS)
   try {
     process.kill(owner.pid, 0)
   } catch (error) {

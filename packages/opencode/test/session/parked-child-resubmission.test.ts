@@ -227,6 +227,24 @@ test("an owner started in a worker records its process start, not the worker's",
   }
 })
 
+test("an owner whose process start cannot be read records none and is never judged gone by start time", () => {
+  const run = (path: string) => {
+    const child = Bun.spawnSync([process.execPath, new URL("../fixture/owner-start-cli.ts", import.meta.url).pathname],
+      { cwd: new URL("../..", import.meta.url).pathname, env: { ...process.env, PATH: path, VIBETERM_MACHINE_ID: machineId } })
+    expect(child.exitCode).toBe(0)
+    return JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "{}") as {
+      owner: NonNullable<SessionPause.Info["waiter"]>
+      replaced: boolean
+    }
+  }
+  const unreadable = run(`${new URL("../fixture/failing-ps", import.meta.url).pathname}:${process.env.PATH ?? ""}`)
+  expect(unreadable.owner.startedAt).toBeUndefined()
+  expect(unreadable.replaced).toBe(false)
+  const readable = run(process.env.PATH ?? "")
+  expect(readable.owner.startedAt).toEqual(expect.any(Number))
+  expect(readable.replaced).toBe(true)
+})
+
 it.instance("settles a receipt fenced by a replaced execution authority as outcome unknown", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
