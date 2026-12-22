@@ -526,9 +526,13 @@ const layer = Layer.effect(
             ) ?? userMessage)
       const continuationID = compactionPart?.continuation_message_id ??
         (!auto && input.resume ? MessageV2.latest(history).assistant?.parentID : undefined)
-      const continuationUser = continuationID
-        ? input.messages.find((msg) => msg.info.id === continuationID && !MessageV2.isNotice(msg))?.info
+      // A linked turn's continuation names its linked input, which an earlier summary may have taken out of the messages.
+      const continuationMsg = continuationID
+        ? input.messages.find((msg) => msg.info.id === continuationID) ?? Option.getOrUndefined(yield* MessageV2.get({
+            sessionID: input.sessionID, messageID: continuationID,
+          }).pipe(Effect.provideService(Database.Service, database), Effect.option))
         : undefined
+      const continuationUser = continuationMsg && !MessageV2.isNotice(continuationMsg) ? continuationMsg.info : undefined
       const continuationOrigin = continuationUser?.role === "user" ? MessageV2.storedPromptOrigin(continuationUser) : undefined
       const conversationModel = yield* provider
         .getModel(continueAs.model.providerID, continueAs.model.modelID)

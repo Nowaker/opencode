@@ -592,7 +592,22 @@ for (const ending of ["finished over the limit", "rejected as too large"] as con
   )
 }
 
-for (const scenario of ["park, unpause, over the limit", "park, unpause, too large", "two compactions"] as const) {
+// Whether any request handed the provider a user message with nothing in it, as a replay of a linked input would.
+const sentEmpty = (posts: readonly { readonly body: Record<string, unknown> }[]) => posts.some(({ body }) =>
+  Array.isArray(body.messages) && body.messages.some((message: { role?: string; content?: unknown }) => message.role === "user" &&
+    (message.content === "" || (Array.isArray(message.content) && message.content.length === 0))))
+
+const isSummary = (post: { readonly body: Record<string, unknown> }) => JSON.stringify(post.body).includes("Do not mention the summary")
+
+type CompactionScenario = "park, unpause, over the limit" | "park, unpause, too large" | "two compactions" | "three compactions" |
+  "a machine note mid-turn" | "below the limit, then too large" | "below the limit, too large, and the compaction fails"
+const compactionScenarios: readonly CompactionScenario[] = [
+  "park, unpause, over the limit",
+  "park, unpause, too large",
+  "two compactions",
+  "three compactions",
+]
+for (const scenario of compactionScenarios) {
   it.instance(`every compaction of a linked turn keeps the chosen route: ${scenario}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
@@ -602,29 +617,48 @@ for (const scenario of ["park, unpause, over the limit", "park, unpause, too lar
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const originalID = MessageID.ascending()
       const glob = (inputTokens?: number) => ({ tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, ...(inputTokens && { inputTokens }) })
+      const tooLarge = { claudeFailure: "too-large" as const }
+      const noteRead = yield* Latch.make()
+      yield* Effect.addFinalizer(() => noteRead.open)
+      const replies = {
+        "park, unpause, over the limit": [glob(), { refusal: "quota_exhausted" as const }, glob(99_000), "Summary after the park", "Answer"],
+        "park, unpause, too large": [glob(), { refusal: "quota_exhausted" as const }, tooLarge],
+        "two compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", "Answer"],
+        "three compactions": [glob(99_000), "First summary", glob(99_000), "Second summary", glob(99_000), "Third summary", "Answer"],
+        "a machine note mid-turn": [glob(99_000), "First summary", { ...glob(99_000), wait: Effect.runPromise(noteRead.await) },
+          "Second summary", "Answer"],
+        "below the limit, then too large": [glob(), tooLarge, "Summary after the rejection", "Answer"],
+        "below the limit, too large, and the compaction fails": [glob(), tooLarge, tooLarge],
+      }[scenario]
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
-      if (scenario === "two compactions")
-        fixture.enqueue("anthropic", glob(99_000), "First summary", glob(99_000), "Second summary", "Answer after two compactions")
-      else
-        fixture.enqueue("anthropic", glob(), { refusal: "quota_exhausted" },
-          ...(scenario === "park, unpause, too large" ? [{ claudeFailure: "too-large" as const }]
-            : [glob(99_000), "Summary after the park", "Answer after the park"]))
+      fixture.enqueue("anthropic", ...replies)
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `compactions-${scenario}` })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
-      if (scenario !== "two compactions") {
+      if (scenario.startsWith("park")) {
         const park = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
           pause?.waiter && pause.error?.retryMessageID === handoff.messageID ? pause : undefined)), "the later step never parked", "10 seconds")
         expect(yield* prompts.unpause({ sessionID: child.id, expectedPauseAt: park.at, expectedPauseSource: park.source })).toMatchObject({ changed: true })
       }
-      const exit = yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "15 seconds")
+      if (scenario === "a machine note mid-turn") {
+        // The step after the first compaction is in flight when an OMO note arrives, copying the session's own stamp.
+        yield* pollWithTimeout(Effect.sync(() => fixture.captured.length >= 4 ? true : undefined), "the third step never started", "10 seconds")
+        const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+        yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: "<!-- OMO_INTERNAL_INITIATOR -->\n[BACKGROUND TASK COMPLETED] fixture" }] }, admitted).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(Deferred.await(admitted), "the note was not admitted", "10 seconds")
+        yield* noteRead.open
+      }
+      const exit = yield* awaitWithTimeout(Fiber.await(waiter), "the linked turn never ended", "20 seconds")
       expect(Exit.isSuccess(exit) ? "answered" : Cause.pretty(exit.cause)).toBe("answered")
       if (!Exit.isSuccess(exit)) return
       yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
-      const wires = fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
+      const posts = fixture.captured.filter(({ method }) => method === "POST")
+      const wires = posts.map(({ wire }) => wire)
       expect(wires[0]).toBe("openai")
-      expect(wires.slice(1).every((wire) => wire === "anthropic")).toBe(true)
+      expect(wires.slice(1)).toEqual(wires.slice(1).map(() => "anthropic"))
+      expect(sentEmpty(posts)).toBe(false)
       expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
         .toMatchObject({ state: "settled" })
       if (scenario === "park, unpause, too large") {
@@ -632,9 +666,18 @@ for (const scenario of ["park, unpause, over the limit", "park, unpause, too lar
         expect(wires).toHaveLength(4)
         return
       }
-      const answer = scenario === "two compactions" ? "Answer after two compactions" : "Answer after the park"
-      expect(exit.value.parts).toContainEqual(expect.objectContaining({ type: "text", text: answer }))
-      expect(wires).toHaveLength(6)
+      if (scenario === "below the limit, too large, and the compaction fails") {
+        // The compaction was the turn's only way on: it ends with the error instead of trying again.
+        expect(exit.value.info).toMatchObject({ role: "assistant", error: expect.anything() })
+        expect(wires).toHaveLength(4)
+        return
+      }
+      expect(posts.filter(isSummary)).toHaveLength(scenario === "three compactions" ? 3 : scenario.includes("compactions") ||
+        scenario === "a machine note mid-turn" ? 2 : 1)
+      if (scenario !== "a machine note mid-turn") {
+        expect(exit.value.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer" }))
+        expect(wires).toHaveLength(1 + replies.length)
+      }
     }), autoCompact),
   )
 }

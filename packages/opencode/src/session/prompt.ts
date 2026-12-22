@@ -3567,7 +3567,7 @@ const layer = Layer.effect(
               agent: lastUser.agent,
               model: lastUser.model,
               auto: true,
-              continuationMessageID: promptOrigin || (yield* linkedTurn(sessionID, msgs)) ? lastUser.id : undefined,
+              continuationMessageID: (yield* linkedTurn(sessionID, msgs))?.id ?? (promptOrigin ? lastUser.id : undefined),
             })
             continue
           }
@@ -3898,7 +3898,7 @@ const layer = Layer.effect(
                   model: user.model,
                   auto: true,
                   overflow: !handle.message.finish,
-                  continuationMessageID: promptOrigin || (yield* linkedTurn(sessionID, msgs)) ? lastUser.id : undefined,
+                  continuationMessageID: (yield* linkedTurn(sessionID, msgs))?.id ?? (promptOrigin ? lastUser.id : undefined),
                 })
               }
               return "continue" as const
