@@ -2701,3 +2701,60 @@ fileBacked.instance("prompt admission and unpause do not give the event loop awa
   }),
   60_000,
 )
+
+/*
+ * An unpause with a selection reads the history before it takes the writer. When the history moves on in between,
+ * reading it again under the lock held the writer for as long as a long session takes to read; it is read again
+ * outside the lock instead.
+ */
+fileBacked.instance("unpause rereads a history that changed while it waited for the writer outside the lock", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const { db } = yield* Database.Service
+    const filename = (yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
+      (entry) => entry.name === "main",
+    )?.file
+    if (!filename) throw new Error("expected a file-backed admission database")
+    yield* longHistory(sessionID, 1500, 100)
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const held = text(sessionID, "held")
+    yield* ctx.prompt.prompt(held)
+    yield* ctx.llm.text("resumed")
+    // Let the engine retry in Effect instead of blocking the main thread that holds the other connection.
+    yield* db.run("PRAGMA busy_timeout = 0")
+    const { Database: SqliteDatabase } = yield* Effect.promise(() => import("bun:sqlite"))
+    using writer = new SqliteDatabase(filename, { create: false })
+    const clock = yield* Clock.Clock
+    writer.run("BEGIN IMMEDIATE")
+
+    const { holds } = yield* underLock(
+      ctx.prompt.unpause({ sessionID, selection: { agent: "plan", model: other } }).pipe(
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          sleep: (duration) =>
+            Effect.sync(() => {
+              if (!writer.inTransaction) return
+              writer.run("UPDATE message SET time_updated = time_updated + 1 WHERE id = ?", [held.messageID])
+              writer.run("COMMIT")
+            }).pipe(Effect.andThen(clock.sleep(duration))),
+        }),
+      ),
+    )
+    yield* ctx.llm.wait(1)
+    yield* idle(sessionID)
+
+    expect(writer.inTransaction).toBe(false)
+    const unpause = holds.filter((hold) => hold.operation?.startsWith("SessionPrompt.unpause"))
+    expect(unpause.length).toBeGreaterThan(0)
+    expect(Math.max(...unpause.map((hold) => hold.statements))).toBeLessThanOrEqual(80)
+    expect((yield* MessageV2.get({ sessionID, messageID: held.messageID })).info).toMatchObject({
+      agent: "plan",
+      model: other,
+    })
+  }),
+  120_000,
+)

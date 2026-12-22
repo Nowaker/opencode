@@ -514,6 +514,9 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 }) {}
 
 class SupersededPauseNotice extends AdmissionRejected {}
+// The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
+class HistoryMoved extends SessionPause.ChangedError {}
+const HISTORY_OBSERVATIONS = 3
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
 
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
@@ -1894,15 +1897,16 @@ const layer = Layer.effect(
     /*
      * A long session's history takes seconds to read: one unpause on m4max held the machine's shared write lock for
      * 78 s while it read 15.8k messages (2026-12-18), and every other session's writes waited behind it. History is
-     * read before the lock and only checked inside it (`currentHistory`).
+     * read before the lock and only checked inside it (`currentHistory`). A caller that can retry reads it again
+     * outside the lock (`rereadUnderLock: false`) when it moved in between.
      */
-    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const observeHistory = Effect.fnUntraced(function* (sessionID: SessionID, rereadUnderLock = true) {
       const pause = yield* pauses.get(sessionID)
       const mark = yield* historyMark(sessionID)
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
       )
-      return { pause, mark, history }
+      return { pause, mark, history, rereadUnderLock }
     })
 
     // The newest message and its parts, from indexes: a written or removed tail changes it.
@@ -1933,6 +1937,7 @@ const layer = Layer.effect(
     ) {
       if (JSON.stringify(observed.pause) === JSON.stringify(pause) && observed.mark === (yield* historyMark(sessionID)))
         return observed.history
+      if (!observed.rereadUnderLock) return yield* new HistoryMoved({ sessionID })
       yield* Effect.logInfo("history changed after it was observed; reading it under the write lock", {
         "session.id": sessionID,
       })
@@ -2145,16 +2150,23 @@ const layer = Layer.effect(
       yield* sessions.requireExecutionHome(input.sessionID)
       if (!input.selection) return yield* clearPause(input)
       const selection = { ...input.selection, agent: yield* effectivePrimaryAgent(input.selection) }
-      const observed = yield* observeHistory(input.sessionID)
-      const committed = yield* Deferred.make<boolean>()
       const holding = (yield* config.get()).queued_prompts === "turn_end"
-      return yield* live.guard(
-        input.sessionID,
-        DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, holding, observed })).pipe(
-          Effect.catchTag("SqlError", Effect.die),
-          Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
-        ),
-      )
+      // The last attempt reads a moved history under the lock, so a session written to constantly still unpauses.
+      for (let attempt = 1; ; attempt++) {
+        const observed = yield* observeHistory(input.sessionID, attempt >= HISTORY_OBSERVATIONS)
+        const committed = yield* Deferred.make<boolean>()
+        const cleared = yield* live.guard(
+          input.sessionID,
+          DatabaseTransaction.boundedBatch(db, clearPause({ ...input, selection }, { kind: "selection", committed, holding, observed })).pipe(
+            Effect.catchTag("SqlError", Effect.die),
+            Effect.onExit((exit) => Deferred.succeed(committed, Exit.isSuccess(exit))),
+          ),
+        ).pipe(
+          Effect.map((pause) => ({ pause })),
+          Effect.catchIf((error) => error instanceof HistoryMoved, () => Effect.succeed(undefined)),
+        )
+        if (cleared) return cleared.pause
+      }
     })
 
     /*
