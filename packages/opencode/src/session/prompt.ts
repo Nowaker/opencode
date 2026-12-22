@@ -813,6 +813,7 @@ function isPromptRefusal(error: unknown): error is { promptRefusal: true; messag
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
 
 export type AdmissionError = AdmissionRejected | SessionArchive.Error | FencedRunError
+export const InboxPromptAttemptHeader = "x-vibeterm-inbox-prompt-attempt"
 export const InboxPromptAttempt = Context.Reference<{
   readonly admission: Deferred.Deferred<void, AdmissionError>
   readonly value: string
