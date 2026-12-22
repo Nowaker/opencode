@@ -12,6 +12,7 @@ import { makeGitWorktreeStrategy } from "./copy-strategies"
 import { Slug } from "../util/slug"
 import { EventV2 } from "../event"
 import { Database } from "../database/database"
+import { DatabaseTransaction } from "../database/transaction"
 import { Location } from "../location"
 import { Event } from "@opencode-ai/schema/project-directories"
 import { ProjectCopy } from "@opencode-ai/schema/project-copy"
@@ -241,28 +242,29 @@ const layer = Layer.effect(
         Effect.map((sets) => new Map(sets.flat(2).map((item) => [item.directory, item] as const)).values().toArray()),
       )
       const removed = checked.filter((item) => !item.exists).map((item) => item.directory)
-      const result = yield* db
-        .transaction((tx) =>
-          Effect.all({
-            updated: Effect.forEach(discovered, (item) =>
-              directories.create(
-                {
-                  projectID: input.projectID,
-                  directory: item.directory,
-                  strategy: item.strategy,
-                  behavior: "replace",
-                },
-                tx,
-              ),
-            ),
-            removed: Effect.forEach(removed, (directory) =>
-              directories.remove({ projectID: input.projectID, directory }, tx),
-            ),
-          }),
-        )
-        .pipe(Effect.orDie)
+      // A project's every worktree is stored and rediscovered on each refresh; upserting them all under one write
+      // lock held m2pro's writer for 185 s (2026-12-21). Only rows that differ from the stored ones are written.
+      const known = new Map(stored.map((item) => [item.directory, item.strategy]))
+      const differing = discovered.filter(
+        (item) => !known.has(item.directory) || known.get(item.directory) !== item.strategy,
+      )
+      if (differing.length === 0 && removed.length === 0) return { updated: [], removed: [] }
+      const result = yield* DatabaseTransaction.boundedBatch(
+        db,
+        Effect.all({
+          updated: Effect.forEach(differing, (item) =>
+            directories.create({
+              projectID: input.projectID,
+              directory: item.directory,
+              strategy: item.strategy,
+              behavior: "replace",
+            }),
+          ),
+          removed: Effect.forEach(removed, (directory) => directories.remove({ projectID: input.projectID, directory })),
+        }),
+      ).pipe(Effect.orDie)
       const changes = {
-        updated: discovered.filter((_, index) => result.updated[index]).map((item) => item.directory),
+        updated: differing.filter((_, index) => result.updated[index]).map((item) => item.directory),
         removed: removed.filter((_, index) => result.removed[index]),
       }
       yield* changed(input.projectID, changes.updated.length > 0 || changes.removed.length > 0)

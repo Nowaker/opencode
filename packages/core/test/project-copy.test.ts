@@ -2,23 +2,37 @@ import { describe, expect } from "bun:test"
 import { $ } from "bun"
 import fs from "fs/promises"
 import path from "path"
-import { eq } from "drizzle-orm"
-import { Effect, Fiber, Stream } from "effect"
+import { eq, sql } from "drizzle-orm"
+import { Effect, Fiber, Layer, Stream } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AbsolutePath } from "@opencode-ai/core/schema"
 import { Git } from "@opencode-ai/core/git"
 import { Database } from "@opencode-ai/core/database/database"
+import { WriteHold } from "@opencode-ai/core/database/write-hold"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Project } from "@opencode-ai/core/project"
 import { ProjectDirectoryTable, ProjectTable } from "@opencode-ai/core/project/sql"
 import { ProjectCopy } from "@opencode-ai/core/project/copy"
 import { ProjectDirectories } from "@opencode-ai/core/project/directories"
 import { tmpdir } from "./fixture/tmpdir"
+import { writerDispatches } from "./fixture/writer-dispatch"
 import { testEffect } from "./lib/effect"
 
-const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([ProjectCopy.node, Database.node, EventV2.node, ProjectDirectories.node])),
+const nodes = LayerNode.group([ProjectCopy.node, Database.node, EventV2.node, ProjectDirectories.node])
+const it = testEffect(AppNodeBuilder.build(nodes))
+const fileBacked = testEffect(
+  AppNodeBuilder.build(nodes, [
+    [
+      Database.node,
+      Layer.unwrap(
+        Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+        ).pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir.path, "copy.sqlite")))),
+      ),
+    ],
+  ]),
 )
 
 function abs(input: string) {
@@ -397,4 +411,69 @@ describe("ProjectCopy", () => {
       expect(yield* stored(input.projectID)).not.toContainEqual({ directory: missing, strategy: null })
     }),
   )
+
+  /*
+   * Every boot and every new location refreshes the project's copies. With a project's 200 worktrees already stored,
+   * one refresh upserted all of them in a single transaction and held m2pro's writer for 185 s (2026-12-21). Rows
+   * that already say what refresh found are not written at all.
+   */
+  it.live("refresh holds the writer only for the directories that changed", () =>
+    Effect.gen(function* () {
+      const input = yield* setup()
+      const copy = yield* ProjectCopy.Service
+      const targets = Array.from({ length: 20 }, (_, index) => abs(`${input.root.path}-copy-many-${index}`))
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => Promise.all(targets.map((target) => fs.rm(target, { recursive: true, force: true })))).pipe(
+          Effect.ignore,
+        ),
+      )
+      for (const target of targets)
+        yield* Effect.promise(() => $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet())
+
+      const first = yield* underLock(copy.refresh({ projectID: input.projectID }))
+      expect(first.result.updated).toHaveLength(targets.length)
+      expect(first.holds.map((hold) => hold.statements)).toEqual([targets.length + 2])
+
+      const unchanged = yield* underLock(copy.refresh({ projectID: input.projectID }))
+      expect(unchanged.result).toEqual({ updated: [], removed: [] })
+      expect(unchanged.holds).toEqual([])
+
+      yield* Effect.promise(() => $`git worktree remove --force ${targets[0]}`.cwd(input.root.path).quiet())
+      const pruned = yield* underLock(copy.refresh({ projectID: input.projectID }))
+      expect(pruned.result).toEqual({ updated: [], removed: [first.result.updated[0]] })
+      expect(pruned.holds.map((hold) => hold.statements)).toEqual([3])
+    }),
+    30_000,
+  )
 })
+
+fileBacked.live("refresh does not give the event loop away while it holds the writer", () =>
+  Effect.gen(function* () {
+    const input = yield* setup()
+    const copy = yield* ProjectCopy.Service
+    const target = abs(`${input.root.path}-copy-dispatch`)
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(() => fs.rm(target, { recursive: true, force: true })).pipe(Effect.ignore),
+    )
+    yield* Effect.promise(() => $`git worktree add --detach ${target} HEAD`.cwd(input.root.path).quiet())
+    const filename = (yield* input.db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)).find(
+      (entry) => entry.name === "main",
+    )?.file
+    if (!filename) throw new Error("expected a file-backed database")
+
+    const { result, holds } = yield* writerDispatches(filename, copy.refresh({ projectID: input.projectID }))
+
+    expect(result.updated).toHaveLength(1)
+    expect(holds.length).toBeGreaterThan(0)
+    expect(holds.map((hold) => hold.dispatches)).toEqual(holds.map(() => 0))
+  }),
+)
+
+// Every write transaction that ends while `work` runs, with its statement count.
+const underLock = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const holds: WriteHold.Released[] = []
+    const stop = WriteHold.observe((hold) => holds.push(hold))
+    const result = yield* work.pipe(Effect.ensuring(Effect.sync(stop)))
+    return { result, holds }
+  })

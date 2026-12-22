@@ -7,7 +7,6 @@ import { makeGlobalNode } from "../effect/app-node"
 import { AbsolutePath, optional } from "../schema"
 import { ProjectSchema } from "./schema"
 import { ProjectDirectoryTable } from "./sql"
-import type { EffectDrizzleSqlite } from "@opencode-ai/effect-drizzle-sqlite"
 
 export interface Directory {
   readonly directory: AbsolutePath
@@ -27,9 +26,6 @@ export const RemoveInput = Schema.Struct({
   directory: AbsolutePath,
 })
 export type RemoveInput = typeof RemoveInput.Type
-
-type DatabaseClient = EffectDrizzleSqlite.EffectSQLiteDatabase
-export type Transaction = Parameters<Parameters<DatabaseClient["transaction"]>[0]>[0]
 
 export const ListInput = Schema.Struct({
   projectID: ProjectSchema.ID,
@@ -51,8 +47,8 @@ export interface Interface {
     directory: AbsolutePath
   }) => Effect.Effect<Directory | undefined>
   readonly contains: (input: { projectID: ProjectSchema.ID; directory: AbsolutePath }) => Effect.Effect<boolean>
-  readonly create: (input: CreateInput, tx?: Transaction) => Effect.Effect<boolean>
-  readonly remove: (input: RemoveInput, tx?: Transaction) => Effect.Effect<boolean>
+  readonly create: (input: CreateInput) => Effect.Effect<boolean>
+  readonly remove: (input: RemoveInput) => Effect.Effect<boolean>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ProjectDirectories") {}
@@ -62,8 +58,8 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
 
-    const create = Effect.fn("ProjectDirectories.create")(function* (input: CreateInput, tx?: Transaction) {
-      const insert = (tx ?? db)
+    const create = Effect.fn("ProjectDirectories.create")(function* (input: CreateInput) {
+      const insert = db
         .insert(ProjectDirectoryTable)
         .values({ project_id: input.projectID, directory: input.directory, strategy: input.strategy })
       const query =
@@ -81,9 +77,9 @@ const layer = Layer.effect(
       )
     })
 
-    const remove = Effect.fn("ProjectDirectories.remove")(function* (input: RemoveInput, tx?: Transaction) {
+    const remove = Effect.fn("ProjectDirectories.remove")(function* (input: RemoveInput) {
       return (
-        (yield* (tx ?? db)
+        (yield* db
           .delete(ProjectDirectoryTable)
           .where(
             and(
