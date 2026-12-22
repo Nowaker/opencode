@@ -77,7 +77,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LiveEvents } from "./live-events"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { and, count, desc, eq, inArray, max, ne, or } from "drizzle-orm"
+import { and, count, desc, eq, inArray, max, ne, or, sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { NotFoundError } from "@/storage/storage"
@@ -2660,16 +2660,29 @@ const layer = Layer.effect(
         ...(resubmissionEvidence && { resubmissionEvidence }),
       }
       // The park and the linked receipt it decides commit together, or a failed second write strands the child. A
-      // later step was refused after the linked input was delivered: the receipt settles and the turn goes on as an
-      // ordinary park. A pause already in place (the user's, or one inherited from the parent) keeps its source and
-      // takes the refusal's proof that the linked input was never sent, so its unpause sends that input once.
+      // refusal without proof that the linked step never ran settles the receipt as delivered only when an earlier step
+      // of that input answered: the turn then goes on as an ordinary park. With no earlier step the input may have run,
+      // so the child stops for a relaunch, whatever pause was in place. A pause already in place (the user's, or one
+      // inherited from the parent) keeps its source and takes the refusal's proof that the linked input was never sent,
+      // so its unpause sends that input once.
       const parked = yield* pauses.mutate({ sessionID }, (current) => Effect.gen(function* () {
         if (linked && !resubmissionEvidence) {
           const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
           const journal = ParkedChildResubmission.receipts(session)
           const settles = (entry: ParkedChildResubmission.Receipt) => entry.messageID === linked.messageID && entry.state === "claimed"
-          if (journal?.some(settles))
-            yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => settles(entry) ? { ...entry, state: "settled" as const } : entry))
+          const earlier = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
+            eq(MessageTable.session_id, sessionID), ne(MessageTable.id, input.messageID),
+            sql`json_extract(${MessageTable.data}, '$.parentID') = ${linked.messageID}`,
+          )).get().pipe(Effect.orDie)
+          if (journal?.some(settles)) {
+            yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => !settles(entry) ? entry
+              : earlier ? { ...entry, state: "settled" as const } : { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const }))
+            if (!earlier) {
+              const next = ParkedChildRecovery.outcomeUnknownPause()
+              yield* pauses.write(sessionID, next)
+              return { pause: next, created: false }
+            }
+          }
         }
         if (!current) {
           const next = pauseRecord(parkInput, refusal)

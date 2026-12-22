@@ -19,6 +19,11 @@ import type { Session } from "./session"
 const client = "parked-child-recovery"
 const OUTCOME_UNKNOWN = "The engine running this subagent stopped after sending its input, so the step may already have run. " +
   "It was not sent again. Cancel and relaunch the subagent."
+/** A pause that stops a child whose linked input may already have run: nothing lifts it but a cancel and relaunch. */
+export function outcomeUnknownPause(at = Date.now()): SessionPause.Info {
+  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown" }
+}
+
 export function isRecovery(pause: SessionPause.Info | undefined) {
   return pause?.source.kind === "api" && pause.source.client === client
 }
@@ -146,9 +151,7 @@ export const retireMoved = Effect.fnUntraced(function* (sessionID: SessionID,
     if (!journal || !receipt || sameAuthority(receipt.fence, fence)) return false
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
-    const now = Date.now()
-    yield* deps.pauses.write(sessionID, { at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client },
-      reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown" })
+    yield* deps.pauses.write(sessionID, outcomeUnknownPause())
     return true
   })).pipe(Effect.orDie)
 })
