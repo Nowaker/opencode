@@ -287,31 +287,28 @@ const layer = Layer.effect(
       }
     })
 
+    /*
+     * Prompt admission runs this inside its write transaction, which does not yield: it reads the reverted tail's IDs
+     * and none of its messages. The removals stay in that transaction, about 8 statements per message, because a prompt
+     * refused there must leave the whole tail in place for unrevert.
+     */
     const cleanup = Effect.fn("SessionRevert.cleanup")(function* (session: Session.Info) {
       if (!session.revert) return
       const sessionID = session.id
-      const messageID = session.revert.messageID
-      // Prompt admission runs this inside its write transaction, so it reads only the reverted tail, not the history.
-      const target = Option.getOrUndefined(
-        yield* MessageV2.get({ sessionID, messageID }).pipe(
-          Effect.provideService(Database.Service, database),
-          Effect.option,
-        ),
+      const { messageID, partID } = session.revert
+      const newer = yield* MessageV2.idsAfter({ sessionID, messageID }).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.option,
       )
-      const remove = target ? [...(session.revert.partID ? [] : [target]), ...(yield* newerThan(sessionID, messageID))] : []
-      for (const msg of remove) {
-        yield* sessions.removeMessage({ sessionID, messageID: msg.info.id })
-      }
-      if (session.revert.partID && target) {
-        const partID = session.revert.partID
-        const idx = target.parts.findIndex((part) => part.id === partID)
-        if (idx >= 0) {
-          const removeParts = target.parts.slice(idx)
-          target.parts = target.parts.slice(0, idx)
-          for (const part of removeParts) {
-            yield* sessions.removePart({ sessionID, messageID: target.info.id, partID: part.id })
-          }
-        }
+      if (Option.isSome(newer)) {
+        for (const id of partID ? newer.value : [messageID, ...newer.value])
+          yield* sessions.removeMessage({ sessionID, messageID: id })
+        const parts = partID
+          ? yield* MessageV2.parts(messageID).pipe(Effect.provideService(Database.Service, database))
+          : []
+        const index = parts.findIndex((part) => part.id === partID)
+        for (const part of index >= 0 ? parts.slice(index) : [])
+          yield* sessions.removePart({ sessionID, messageID, partID: part.id })
       }
       yield* sessions.clearRevert(sessionID)
     })

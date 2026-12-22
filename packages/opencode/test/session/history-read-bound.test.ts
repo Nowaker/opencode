@@ -184,10 +184,12 @@ it.instance("revert cleanup reads the reverted tail, not the whole history", () 
     })
 
     const cleanup = yield* statements(revert.cleanup(yield* sessions.get(session.id)))
-    // The target and the three messages after it; a full read was 60 pages of 50 for these 3000 messages.
+    // The target and the three messages after it, by ID: prompt admission runs this under the write lock without
+    // yielding, so it loads no message. A full read was 60 pages of 50 for these 3000 messages.
     const history = cleanup.seen.filter((item) => item.label === "select message" || item.label === "select json_each")
-    expect(history.length).toBeLessThanOrEqual(4)
-    expect(history.reduce((sum, item) => sum + item.rows, 0)).toBeLessThanOrEqual(8)
+    expect(history.map((item) => item.label)).toEqual(["select message", "select message"])
+    expect(history.reduce((sum, item) => sum + item.rows, 0)).toBe(4)
+    expect(history.reduce((sum, item) => sum + item.bytes, 0)).toBeLessThan(1000)
 
     const left = yield* sessions.messages({ sessionID: session.id, limit: 3 })
     expect(left.map((msg) => msg.info.id)).not.toContain(target)
