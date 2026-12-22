@@ -4,7 +4,7 @@ import { onMount } from "solid-js"
 import { ArgsProvider } from "../../../../src/context/args"
 import { KVProvider, useKV } from "../../../../src/context/kv"
 import { ProjectProvider, useProject } from "../../../../src/context/project"
-import { SDKProvider } from "../../../../src/context/sdk"
+import { SDKProvider, useSDK } from "../../../../src/context/sdk"
 import { SyncProvider, useSync } from "../../../../src/context/sync"
 import { PermissionProvider } from "../../../../src/context/permission"
 import { ExitProvider } from "../../../../src/context/exit"
@@ -22,7 +22,38 @@ export async function wait(fn: () => boolean, timeout = 2000) {
   }
 }
 
-type Ctx = { kv: ReturnType<typeof useKV>; project: ReturnType<typeof useProject>; sync: ReturnType<typeof useSync> }
+type Ctx = {
+  kv: ReturnType<typeof useKV>
+  project: ReturnType<typeof useProject>
+  sync: ReturnType<typeof useSync>
+  sdk: ReturnType<typeof useSDK>
+}
+
+// Resolves once SyncProvider has handled the event `send` emits: its handler subscribed first, so it ran before ours.
+function deliveredBy(sdk: ReturnType<typeof useSDK>) {
+  return (send: () => string, timeout = 2000) => {
+    const seen = new Set<string>()
+    let target: string | undefined
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off()
+        reject(new Error(`event ${target} was not delivered`))
+      }, timeout)
+      const finish = () => {
+        clearTimeout(timer)
+        off()
+        resolve()
+      }
+      const off = sdk.event.on("event", (event) => {
+        if (!("id" in event.payload)) return
+        seen.add(event.payload.id)
+        if (event.payload.id === target) finish()
+      })
+      target = send()
+      if (seen.has(target)) finish()
+    })
+  }
+}
 
 export async function mount(
   override?: FetchHandler,
@@ -34,15 +65,17 @@ export async function mount(
   let sync!: ReturnType<typeof useSync>
   let project!: ReturnType<typeof useProject>
   let kv!: ReturnType<typeof useKV>
+  let sdk!: ReturnType<typeof useSDK>
   let done!: () => void
   const ready = new Promise<void>((resolve) => {
     done = resolve
   })
 
   function Probe() {
-    const ctx: Ctx = { kv: useKV(), project: useProject(), sync: useSync() }
+    const ctx: Ctx = { kv: useKV(), project: useProject(), sync: useSync(), sdk: useSDK() }
     onMount(() => {
       sync = ctx.sync
+      sdk = ctx.sdk
       project = ctx.project
       kv = ctx.kv
       done()
@@ -74,5 +107,5 @@ export async function mount(
 
   await ready
   await wait(() => sync.status === "complete")
-  return { app, emit: events.emit, kv, project, sync, session: calls.session }
+  return { app, emit: events.emit, delivered: deliveredBy(sdk), kv, project, sync, session: calls.session }
 }
