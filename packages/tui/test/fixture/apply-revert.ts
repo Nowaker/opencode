@@ -103,7 +103,7 @@ export async function withApp(
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
-  const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false })
+  const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false, autoFocus: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({
     ...core,

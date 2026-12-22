@@ -1771,7 +1771,7 @@ export function Session(props: {
         filter().prompts.shown &&
         TranscriptFilter.userKind(parts) === "prompts" &&
         !parts.some(isReceipt) &&
-        parts.some((part) => part.type === "text" && !part.synthetic && part.text.trim())
+        parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && part.text.trim()))
       )
     })
   })
