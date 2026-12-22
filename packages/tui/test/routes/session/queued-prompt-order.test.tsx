@@ -98,6 +98,39 @@ test("a queued prompt stays at the bottom with its arrival time, then sits befor
   })
 })
 
+test("a resubmitted input keeps its place while a prompt waits below the step it started", async () => {
+  await withApp({ width: 100, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "tool-calls")
+    rig.emit({
+      id: "evt_msg_0012",
+      type: "message.updated",
+      properties: {
+        sessionID,
+        info: {
+          id: "msg_0012",
+          sessionID,
+          role: "user",
+          agent: "build",
+          model: { providerID: "other", modelID: "route" },
+          time: { created: created + 5000 },
+          resubmittedFrom: "msg_0010",
+        },
+      },
+    })
+    prompt(rig, "msg_0013", 10, "one more thing")
+    step(rig, "msg_0014", "msg_0012", 20, "linked step", "tool-calls")
+    await rig.until("the resubmitted row before its step and the waiting prompt below both", () =>
+      shownInOrder(rig, ["start work", "step one", "other/route", "linked step", "one more thing", " QUEUED  2023-11-16 12:00:10"]),
+    )
+    const linked = rig.frame().split("\n").filter((row) => row.includes("other/route"))
+    expect(linked).toHaveLength(1)
+    expect(linked[0]?.trimEnd().endsWith("resubmitted")).toBe(true)
+  })
+})
+
 test("without prompt times the badge stands alone and only a mid-turn read is named", async () => {
   await withApp({ width: 100, config: { ...config, footer: { time: "none" } } }, async (rig) => {
     await rig.ready("second answer")
