@@ -1631,6 +1631,17 @@ export type GlobalEvent = {
         properties: {
           title?: string
           message: string
+          parts?: Array<
+            | string
+            | {
+                /**
+                 * Exact agent name, drawn as the TUI is set to draw agent names
+                 */
+                agent: string
+                before?: string
+                after?: string
+              }
+          >
           variant: "info" | "success" | "warning" | "error"
           duration?: number
         }
@@ -3511,6 +3522,17 @@ export type EventTuiToastShow = {
   properties: {
     title?: string
     message: string
+    parts?: Array<
+      | string
+      | {
+          /**
+           * Exact agent name, drawn as the TUI is set to draw agent names
+           */
+          agent: string
+          before?: string
+          after?: string
+        }
+    >
     variant: "info" | "success" | "warning" | "error"
     duration?: number
   }
@@ -3869,6 +3891,17 @@ export type EventTuiToastShow2 = {
   properties: {
     title?: string
     message: string
+    parts?: Array<
+      | string
+      | {
+          /**
+           * Exact agent name, drawn as the TUI is set to draw agent names
+           */
+          agent: string
+          before?: string
+          after?: string
+        }
+    >
     variant: "info" | "success" | "warning" | "error"
     duration?: number
   }
@@ -6690,6 +6723,17 @@ export type TuiToastShow = {
   data: {
     title?: string
     message: string
+    parts?: Array<
+      | string
+      | {
+          /**
+           * Exact agent name, drawn as the TUI is set to draw agent names
+           */
+          agent: string
+          before?: string
+          after?: string
+        }
+    >
     variant: "info" | "success" | "warning" | "error"
     duration?: number
   }
@@ -13477,6 +13521,17 @@ export type TuiShowToastData = {
   body?: {
     title?: string
     message: string
+    parts?: Array<
+      | string
+      | {
+          /**
+           * Exact agent name, drawn as the TUI is set to draw agent names
+           */
+          agent: string
+          before?: string
+          after?: string
+        }
+    >
     variant: "info" | "success" | "warning" | "error"
     duration?: number
   }

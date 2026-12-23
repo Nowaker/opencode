@@ -928,7 +928,7 @@ The TUI keeps the last 20 of these boxes until it exits; they are not stored wit
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
 | `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
 | `footer`  | Message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
-| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice while it waits or while `footer` is unset, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice while it waits or while `footer` is unset, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, the `automatic · after compaction` label, and pop-ups from plugins that say where they name an agent; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
 
 ```json title="tui.json"
 {
@@ -943,6 +943,8 @@ The TUI keeps the last 20 of these boxes until it exits; they are not stored wit
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
 With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed` (`Another agent than the one asked for`, or `than the session's`, when the engine ran a different one), and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
+
+A plugin says where its pop-up names an agent by sending `parts` with the toast: the same message in pieces, each a string or `{ agent, before, after }`, where `before` and `after` go away together with a hidden name. `message` must still be complete, because an OpenCode without this support, or one set to full names, shows that.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 

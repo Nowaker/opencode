@@ -733,6 +733,43 @@ describe("HttpApi SDK", () => {
     ),
   )
 
+  // Plugins get the first SDK's client, whose types do not know `parts`.
+  serverPathParity("a plugin's toast reaches the TUI with the pieces of its message", (serverPath) =>
+    withStandardProject(serverPath, ({ sdk, directory }) =>
+      Effect.gen(function* () {
+        const legacy = yield* call(() => import("@opencode-ai/sdk"))
+        const plugin = legacy.createOpencodeClient({ baseUrl: "http://localhost", directory, fetch: yield* serverFetch(serverPath) })
+        const controller = new AbortController()
+        yield* Effect.addFinalizer(() => Effect.sync(() => controller.abort()))
+        const events = yield* call(() => sdk.event.subscribe(undefined, { signal: controller.signal }))
+        yield* Effect.addFinalizer(() =>
+          call(async () => void (await events.stream.return?.(undefined))).pipe(Effect.ignore),
+        )
+        const ready = yield* Deferred.make<void>()
+        const received = yield* Deferred.make<unknown[]>()
+        const toasts: unknown[] = []
+        yield* call(async () => {
+          for await (const event of events.stream) {
+            if (event.type === "server.connected") Deferred.doneUnsafe(ready, Effect.void)
+            if (event.type !== "tui.toast.show") continue
+            toasts.push(event.properties.parts)
+            if (toasts.length === 3) return Deferred.doneUnsafe(received, Effect.succeed(toasts))
+          }
+        }).pipe(Effect.forkScoped)
+        yield* awaitWithTimeout(Deferred.await(ready), "timed out waiting for /event server.connected", "2 seconds")
+
+        const parts = ["[BG] scan", { agent: "Sisyphus - ultraworker", before: " (", after: ")" }, " - 3s"]
+        const body = { message: "[BG] scan (Sisyphus - ultraworker) - 3s", variant: "info" as const, duration: 3000 }
+        // Pieces that make no sense do not cost the person the message.
+        for (const sent of [{ ...body, parts }, body, { ...body, parts: [{ name: "x" }] }])
+          expect((yield* call(() => plugin.tui.showToast({ body: sent }))).response.status).toBe(200)
+
+        expect(yield* awaitWithTimeout(Deferred.await(received), "timed out waiting for the toasts", "5 seconds"))
+          .toEqual([parts, undefined, []])
+      }),
+    ),
+  )
+
   serverPathParity("matches generated SDK prompt no-reply routes", (serverPath) =>
     withStandardProject(serverPath, ({ sdk }) =>
       Effect.gen(function* () {
