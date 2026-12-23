@@ -201,7 +201,8 @@ type Boundary =
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
       readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
-      readonly overflow?: boolean
+      /** The provider refused the request it cut into as too large. Media count for that, and are gone afterwards. */
+      readonly tooLarge?: false | "media" | "tokens"
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
     }
 
@@ -330,7 +331,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     sessionID, model, agent: prepared.restore.agent,
     message: { ...input.source, ...prepared.restore },
     provider: { source: info.source, info, options: info.options },
-    overflow: boundary.kind === "summarized" && boundary.overflow === true,
+    overflow: boundary.kind === "summarized" && !!boundary.tooLarge,
   }, { enabled: true })
   return (yield* write(output.enabled)) === "written"
 })
@@ -376,7 +377,7 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
     agent: profile.agent, model: profile.model, promptOrigin: input.origin,
     ...(profile.promptOptions !== undefined && { promptOptions: profile.promptOptions }),
   })
-  const overflow = boundary.kind === "summarized" && boundary.overflow
+  const overflow = boundary.kind === "summarized" && boundary.tooLarge === "media"
     ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
     : ""
   return yield* session.updatePart({

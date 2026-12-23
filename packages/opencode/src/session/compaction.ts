@@ -135,6 +135,12 @@ function summaryText(message: SessionV1.WithParts) {
   return text || undefined
 }
 
+function hasMedia(msg: SessionV1.WithParts) {
+  return msg.parts.some((part) => (part.type === "file" && MessageV2.isMedia(part.mime)) ||
+    (part.type === "tool" && part.state.status === "completed" &&
+      part.state.attachments?.some((attachment) => MessageV2.isMedia(attachment.mime))))
+}
+
 function completedCompactions(messages: SessionV1.WithParts[]) {
   const users = new Map<MessageID, number>()
   for (let i = 0; i < messages.length; i++) {
@@ -452,14 +458,21 @@ const layer = Layer.effect(
           }
         | undefined
       if (overflow) {
-        const idx = input.messages.findIndex((m) => m.info.id === parentID)
-        for (let i = idx - 1; i >= 0; i--) {
-          const msg = input.messages[i]
-          if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
-            replay = { info: msg.info, parts: msg.parts }
-            messages = input.messages.slice(0, i)
-            break
-          }
+        const before = input.messages.slice(0, input.messages.findIndex((m) => m.info.id === parentID))
+        const prompts = before.filter((m) =>
+          m.info.role === "user" && !m.parts.some((p) => p.type === "compaction") && !MessageV2.isNotice(m))
+        // The one the refused step answered. Behind it, prompts can wait that the step has not read.
+        const answered = MessageV2.latest(before).assistant?.parentID
+        const refused = prompts.find((m) => m.info.id === answered) ?? prompts.at(-1)
+        const at = refused ? before.indexOf(refused) : -1
+        // Asked again, the prompt starts over: what its tools did meanwhile would be neither in the summary nor behind
+        // it, and the model would do it a second time. Nor would input that came in since and does not wait for a turn
+        // of its own. Then the turn is summarized whole and goes on instead.
+        const lost = before.slice(at + 1).some((m) => m.parts.some(MessageV2.mayHaveRun) ||
+          (prompts.includes(m) && !input.profileDeferred?.has(m.info.id)))
+        if (refused?.info.role === "user" && !lost) {
+          replay = { info: refused.info, parts: refused.parts }
+          messages = input.messages.slice(0, at)
         }
         const hasContent =
           replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
@@ -675,7 +688,7 @@ const layer = Layer.effect(
           onCommit: () => { committed = true },
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
-            overflow, waits, tailStart,
+            tooLarge: overflow && (history.some(hasMedia) ? "media" : "tokens"), waits, tailStart,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),

@@ -14,6 +14,8 @@ import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream }
 import { ChildProcessSpawner } from "effect/unstable/process"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
+import { randomBytes } from "crypto"
+import { crc32, deflateSync } from "zlib"
 import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Agent as AgentSvc } from "../../src/agent/agent"
@@ -3859,6 +3861,170 @@ it.instance("an overflow compaction left pending says the refused prompt was not
   }),
   30_000,
 )
+
+/** A turn whose first step runs a command and whose second one the provider refuses as too large. `during` runs in the first. */
+const overflowAfterTool = Effect.fn("test.overflowAfterTool")(function* (input: {
+  readonly text: string
+  readonly parts?: SessionPrompt.PromptInput["parts"]
+  readonly during?: (sessionID: SessionID) => Effect.Effect<unknown, unknown, any>
+}) {
+  const { dir, llm } = yield* useServerConfig((url) => {
+    const config = twoModelCfg(url)
+    const models = config.provider.test.models
+    const image = { attachment: true, modalities: { input: ["text" as const, "image" as const], output: ["text" as const] } }
+    return {
+      ...config, compaction: { preserve_recent_tokens: 1_000 },
+      provider: { test: { ...config.provider.test, models: { ...models, "test-model": { ...models["test-model"], ...image } } } },
+    }
+  })
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  yield* llm.text("earlier answer")
+  yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+  const gate = yield* Deferred.make<void>()
+  yield* llm.push(reply().tool("bash", {
+    command: "echo sent >> marker; printf 'sent %s\\n' once; seq 1 1500", description: "send",
+  }).wait(deferredAsPromise(gate)))
+  yield* llm.error(413, tooLarge)
+  yield* llm.text("the summary")
+  yield* llm.text("the answer")
+  const turn = yield* prompt.prompt({
+    ...typedInput(sessionID, input.text), parts: [{ type: "text", text: input.text }, ...(input.parts ?? [])],
+  }).pipe(Effect.forkChild)
+  yield* Effect.raceFirst(llm.wait(2), Fiber.join(turn))
+  yield* input.during?.(sessionID) ?? Effect.void
+  yield* Deferred.succeed(gate, undefined)
+  yield* Fiber.join(turn)
+  yield* pollWithTimeout(
+    Effect.gen(function* () {
+      return (yield* (yield* SessionStatus.Service).get(sessionID)).type === "idle" || undefined
+    }), "the session never came to rest", "10 seconds")
+  const hits = yield* llm.hits
+  expect(yield* Effect.promise(() => Bun.file(path.join(dir, "marker")).text())).toBe("sent\n")
+  return {
+    summary: JSON.stringify(hits[3]?.body), after: hits.slice(4).map((hit) => ({ model: hit.body.model, text: JSON.stringify(hit.body) })),
+    texts: (yield* sessions.messages({ sessionID })).flatMap(({ info, parts }) =>
+      info.role === "user" ? parts.flatMap((part) => part.type === "text" && !part.ignored ? [part.text] : []) : []),
+  }
+})
+
+it.instance("a turn that grew too large after its tools ran is summarized with them and goes on", () =>
+  Effect.gen(function* () {
+    const text = `send it, and mind this: ${Array.from({ length: 600 }, (_, index) => `detail-${index}`).join(" ")} end of the prompt`
+    const { summary, after, texts } = yield* overflowAfterTool({ text })
+    expect(occurrences(summary, "sent once")).toBe(1)
+    // The prompt is not cut, however long the tools behind it are.
+    expect(summary).toContain(text)
+    expect(texts.filter((item) => item === text)).toHaveLength(1)
+    expect(after).toHaveLength(1)
+    expect(after[0]!.text).toContain(goOn)
+    expect(after[0]!.text).not.toContain("media attachments")
+  }),
+  { git: true },
+  30_000,
+)
+
+/** A square image that does not compress: three bytes for each pixel. */
+function noisePNG(side: number) {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type), data])
+    const frame = Buffer.alloc(8)
+    frame.writeUInt32BE(data.length, 0)
+    frame.writeUInt32BE(crc32(body), 4)
+    return Buffer.concat([frame.subarray(0, 4), body, frame.subarray(4)])
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(side, 0)
+  header.writeUInt32BE(side, 4)
+  header.set([8, 2], 8)
+  const rows = Array.from({ length: side }, () => Buffer.concat([Buffer.alloc(1), randomBytes(side * 3)]))
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header), chunk("IDAT", deflateSync(Buffer.concat(rows))), chunk("IEND", Buffer.alloc(0)),
+  ])
+}
+
+it.instance("a large image of a turn that grew too large after its tools ran is not sent again", () =>
+  Effect.gen(function* () {
+    const { summary, after } = yield* overflowAfterTool({
+      text: "look at this and send it",
+      parts: [{ type: "file", mime: "image/png", filename: "cat.png", url: `data:image/png;base64,${noisePNG(150).toString("base64")}` }],
+    })
+    expect(summary).toContain("sent once")
+    expect(after).toHaveLength(1)
+    expect(after[0]!.text).not.toContain("data:image/png")
+    expect(after[0]!.text).toContain("media attachments")
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a prompt read mid-turn by the step that grew too large is asked again behind the summary of the tools", () =>
+  Effect.gen(function* () {
+    const { summary, after } = yield* overflowAfterTool({
+      text: "send it", during: (sessionID) => queuePrompt(sessionID, "and tell me how it went"),
+    })
+    expect(summary).toContain("sent once")
+    expect(after).toHaveLength(1)
+    expect(after[0]!.text).toContain("and tell me how it went")
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a prompt for another model takes over a turn that grew too large, with its tools and what is left of it", () =>
+  Effect.gen(function* () {
+    const { summary, after } = yield* overflowAfterTool({
+      text: "send it",
+      during: (sessionID) => Effect.gen(function* () {
+        const prompt = yield* SessionPrompt.Service
+        const id = MessageID.ascending()
+        yield* prompt.prompt({ ...queuedPrompt(sessionID, id, "on the other model"), model: other }).pipe(Effect.forkChild)
+        yield* stored(sessionID, id)
+      }),
+    })
+    expect(summary).toContain("sent once")
+    expect(summary).not.toContain("on the other model")
+    expect(after.map((item) => item.model)).toEqual([other.modelID])
+    expect(after[0]!.text.indexOf(goOn)).toBeGreaterThan(0)
+    expect(after[0]!.text.indexOf("on the other model")).toBeGreaterThan(after[0]!.text.indexOf(goOn))
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const [name, part, replayed] of [
+  ["a notice", { text: "what came in", ignored: true }, true],
+  ["a background result", { text: "what came in", synthetic: true }, false],
+] as const) {
+  it.instance(`${name} behind the prompt of a turn that grew too large takes nothing from it and is not lost`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, sessions, chat } = yield* startLargeTurn()
+      const gate = yield* Deferred.make<void>()
+      yield* llm.text("earlier answer")
+      yield* ask("an earlier prompt")
+      yield* llm.push(httpError(413, tooLarge, deferredAsPromise(gate)))
+      yield* llm.text("the summary")
+      yield* llm.text("the answer")
+      const turn = yield* ask("the question").pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      const id = MessageID.ascending()
+      yield* sessions.createMessage({
+        id, role: "user", sessionID: chat.id, agent: "build", model: ref, time: { created: Date.now() },
+      })
+      yield* sessions.updatePart({ id: PartID.ascending(), messageID: id, sessionID: chat.id, type: "text", ...part })
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(turn)
+
+      const [summary, after] = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
+      expect(after).toContain("the question")
+      expect(after!.includes(goOn)).toBe(!replayed)
+      expect(`${summary}${after}`.includes("what came in")).toBe(!replayed)
+    }),
+    { git: true },
+    30_000,
+  )
+}
 
 const waitForPause = (sessionID: SessionID) =>
   pollWithTimeout(

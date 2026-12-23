@@ -560,7 +560,7 @@ export function replayable({ info, parts }: WithParts) {
 // The processor settles a call whose input never arrived in full like one it interrupted, with no time between start
 // and end. One that was running had at least the grace period to finish in. A tool that may write notes when it starts,
 // which tells even when the stream broke before the processor got to its call.
-function mayHaveRun(part: Part) {
+export function mayHaveRun(part: Part) {
   if (part.type !== "tool") return false
   if (part.state.status !== "completed" && part.state.metadata?.engine?.phase === "running") return true
   if (part.state.status === "pending") return false
