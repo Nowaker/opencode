@@ -148,7 +148,10 @@ export function settle<T extends { data?: unknown; error?: unknown }>(call: Prom
   )
 }
 
-export function describeAutoSwitch(state: AutoSwitchState): AutoSwitchView {
+// How a route names its agent; undefined leaves the agent out.
+type AgentTitle = (agent: string) => string | undefined
+
+export function describeAutoSwitch(state: AutoSwitchState, agentTitle: AgentTitle = Locale.titlecase): AutoSwitchView {
   const status = state.status
   const saving = state.pending !== undefined
   const notice = state.notice ? { kind: state.notice.kind, text: state.notice.text } : undefined
@@ -161,7 +164,7 @@ export function describeAutoSwitch(state: AutoSwitchState): AutoSwitchView {
       saving,
       notice,
     }
-  const active = activeRoute(state)
+  const active = activeRoute(state, agentTitle)
   return {
     text: `Auto-switch: ${status.enabled ? "On" : "Off"}`,
     on: status.enabled,
@@ -187,6 +190,7 @@ const RecheckMs = 30_000
 export function createAutoSwitch(input: {
   sessionID: Accessor<string | undefined>
   request: (sessionID: string, mutation?: AutoSwitchMutation) => Promise<AutoSwitchReply>
+  agentTitle?: AgentTitle
   every?: (run: () => void, ms: number) => () => void
 }) {
   const [state, setState] = createStore<AutoSwitchState>({ phase: "loading" })
@@ -313,7 +317,7 @@ export function createAutoSwitch(input: {
     }))
   }
 
-  const view = createMemo(() => describeAutoSwitch(state))
+  const view = createMemo(() => describeAutoSwitch(state, input.agentTitle))
   const every =
     input.every ??
     ((run: () => void, ms: number) => {
@@ -418,7 +422,7 @@ function autoReturnToggle(state: AutoSwitchState): Toggle | undefined {
   }
 }
 
-function activeRoute(state: AutoSwitchState): AutoSwitchView["active"] {
+function activeRoute(state: AutoSwitchState, agentTitle: AgentTitle): AutoSwitchView["active"] {
   const status = state.status
   if (!status?.preferred) return
   const automatic = autoReturn(status)
@@ -430,16 +434,18 @@ function activeRoute(state: AutoSwitchState): AutoSwitchView["active"] {
   if (!alternate && !next) return
   const returning =
     back || status.returnPending || automatic?.returnState === "returning" || state.pending?.kind === "return"
+  const preferred = routeLabel(status.preferred, current, agentTitle)
+  const label = (route: AutoSwitchRoute) => departure(route, status.preferred!, agentTitle)
   return {
-    using: alternate ? routeLabel(current, status.preferred) : undefined,
-    preferred: routeLabel(status.preferred, current),
-    next: next ? routeLabel(next, status.preferred) : undefined,
+    using: alternate ? label(current) : undefined,
+    preferred,
+    next: next ? label(next) : undefined,
     ...(automatic?.next && automatic.returnState !== "preferred" && {
-      planned: routeLabel(automatic.next, status.preferred),
+      planned: label(automatic.next),
     }),
     context: automatic?.returnState === "returning" ? "returning: Claude has allowance"
-      : automatic?.returnState === "return-off" ? `preferred: ${routeLabel(status.preferred, current)} (return off)`
-      : automatic?.returnState === "alternate" ? `auto-switched from ${routeLabel(status.preferred, current)} (Claude spent)`
+      : automatic?.returnState === "return-off" ? `preferred: ${preferred} (return off)`
+      : automatic?.returnState === "alternate" ? `auto-switched from ${preferred} (Claude spent)`
       : undefined,
     returning,
     canReturn: alternate && !returning && blockedReason(state) === undefined,
@@ -447,10 +453,17 @@ function activeRoute(state: AutoSwitchState): AutoSwitchView["active"] {
 }
 
 // Names the agent only where the two routes run different agents.
-function routeLabel(route: AutoSwitchRoute, other: AutoSwitchRoute) {
-  return [route.agent === other.agent ? undefined : Locale.titlecase(route.agent), route.modelID, route.variant]
+function routeLabel(route: AutoSwitchRoute, other: AutoSwitchRoute, agentTitle: AgentTitle) {
+  return [route.agent === other.agent ? undefined : agentTitle(route.agent), route.modelID, route.variant]
     .filter(Boolean)
     .join(" ")
+}
+
+// A route other than the preferred one. When only the agent differs and its name is hidden, both would read the same.
+function departure(route: AutoSwitchRoute, preferred: AutoSwitchRoute, agentTitle: AgentTitle) {
+  const label = routeLabel(route, preferred, agentTitle)
+  const hidden = route.agent !== preferred.agent && label === routeLabel(preferred, route, agentTitle)
+  return hidden ? `${label} with another agent` : label
 }
 
 function sameRoute(a: AutoSwitchRoute, b: AutoSwitchRoute) {

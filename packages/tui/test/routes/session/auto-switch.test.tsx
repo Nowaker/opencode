@@ -228,3 +228,15 @@ test("the owner going idle rereads the status, which is where a ready return sho
     expect(metaRow(rig.frame())).toContain("Build · Model Test")
   })
 })
+
+test.each([
+  ["shortened", "Using Hephaestus sol xhigh (preferred: Build claude-opus-5-5 high)"],
+  ["none", "Using sol xhigh (preferred: claude-opus-5-5 high)"],
+] as const)("agent_display.notices %s decides the agents in the route line", async (name, route) => {
+  const alternate = status({ reason: "alternate-active", effective: { ...sol, agent: "Hephaestus - Deep Agent" } })
+  const config = { agent_display: { notices: { name } } }
+  await withApp({ width: 120, autoSwitch: () => json(alternate), config }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the route line", () => rig.frame().includes(route))
+  })
+})

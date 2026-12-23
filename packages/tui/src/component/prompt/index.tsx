@@ -396,7 +396,11 @@ export function Prompt(props: PromptProps) {
   let promptPartTypeId = 0
   const event = useEvent()
 
-  const autoSwitch = createAutoSwitch({ sessionID: () => props.sessionID, request: autoSwitchTransport(sdk) })
+  const autoSwitch = createAutoSwitch({
+    sessionID: () => props.sessionID,
+    request: autoSwitchTransport(sdk),
+    agentTitle: (agent) => local.agent.label(agent, "notices"),
+  })
   event.on("session.updated", (evt) => {
     if (evt.properties.info.id === props.sessionID) autoSwitch.refresh()
   })
@@ -471,7 +475,7 @@ export function Prompt(props: PromptProps) {
   })
   const changedOptions = createMemo(() => [
     ...changedPromptOptions(promptOptions(), defaultPriority()),
-    ...changedNextTurn(nextTurnState(), Locale.titlecase),
+    ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
   const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
