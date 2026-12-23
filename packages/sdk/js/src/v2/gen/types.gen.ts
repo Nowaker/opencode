@@ -1777,7 +1777,7 @@ export type GlobalEvent = {
           id: string
           command: string
           outputPath: string
-          reason: "requested" | "timeout" | "user"
+          reason: "requested" | "timeout" | "user" | "message"
           timeoutMs: number
           cancelToolReceipt?: 1
         }
@@ -2279,6 +2279,13 @@ export type Config = {
      */
     timeout?: number | false
     on_timeout?: "background" | "kill"
+    on_message?: {
+      prompt?: boolean
+      wake_now?: boolean
+      wake_later?: boolean
+      wake_never?: boolean
+      min_runtime?: number
+    }
   }
   compaction?: {
     auto?: boolean
@@ -6839,7 +6846,7 @@ export type ShellBackgroundStarted = {
     id: string
     command: string
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message"
     timeoutMs: number
     cancelToolReceipt?: 1
   }
@@ -7875,7 +7882,7 @@ export type EventShellBackgroundStarted = {
     id: string
     command: string
     outputPath: string
-    reason: "requested" | "timeout" | "user"
+    reason: "requested" | "timeout" | "user" | "message"
     timeoutMs: number
     cancelToolReceipt?: 1
   }
