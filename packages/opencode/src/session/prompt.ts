@@ -2298,17 +2298,40 @@ const layer = Layer.effect(
     /*
      * Subagents holding the pause they inherited from this session, each released in its own short transaction once
      * the root's committed, as pause() wrote them. One transaction for the whole tree held the machine's write lock
-     * across a coordinator's every subagent (m4max, 2026-12-18). A root whose pause went away without this unpause
-     * (mirrored in by session sync, taken off by a move) is released the same way. A root paused again since keeps
-     * its subagents waiting: that pause skipped them because they held this one, and its own unpause releases them.
+     * across a coordinator's every subagent (m4max, 2026-12-18). Only those holding the lifted pause go: 79 subagents a
+     * restart had paused a day earlier still named their coordinator, and any later pause of it would have released
+     * them all (2026-12-23). A root whose own pause went away without an unpause (mirrored in by session sync, taken
+     * off by a move) has none to compare, so its unpause releases every one.
+     *
+     * A root paused again since skipped the subagents still holding the lifted pause, so they are handed to the new
+     * one, and its unpause releases them.
      */
-    const releaseInherited = Effect.fnUntraced(function* (sessionID: SessionID, guarded: boolean) {
+    const releaseInherited = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      lifted: SessionPause.Info | undefined,
+      guarded: boolean,
+    ) {
       const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
-      for (const id of yield* pauses.inherited(sessionID)) {
+      for (const id of yield* pauses.inherited(sessionID, lifted)) {
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
-            if (current?.root !== sessionID || (yield* pauses.get(sessionID)) || !(yield* canInheritPauseChange(id, guarded)))
+            if (current?.root !== sessionID) return undefined
+            if (lifted && (current.at !== lifted.at || !SessionPause.sameSource(current.source, lifted.source)))
               return undefined
+            if (!(yield* canInheritPauseChange(id, guarded))) return undefined
+            const again = yield* pauses.get(sessionID)
+            if (again) {
+              if (!lifted) return undefined
+              const { reason: _, ...rest } = current
+              yield* pauses.write(id, {
+                ...rest,
+                at: again.at,
+                source: again.source,
+                ...(again.reason !== undefined && { reason: again.reason }),
+                root: again.root ?? sessionID,
+              })
+              return undefined
+            }
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&
               !(yield* sessions.recordExecution(id, (row) => Effect.succeed(row.time.archived === undefined))))
               return undefined
@@ -2326,7 +2349,7 @@ const layer = Layer.effect(
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
       const cleared = [
         ...(root ? [{ sessionID: input.sessionID, pause: root }] : []),
-        ...(yield* releaseInherited(input.sessionID, hasPauseExpectation(input))),
+        ...(yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))),
       ]
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {

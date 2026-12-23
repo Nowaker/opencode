@@ -211,6 +211,10 @@ const gatedSnapshot = LayerNode.make({
 const pauseReadGate: {
   current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
 } = {}
+// Runs once an unpause has listed the subagents it is about to release, before it releases the first.
+const BeforeRelease = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeRelease", {
+  defaultValue: () => () => Effect.void,
+})
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(
@@ -219,6 +223,10 @@ const gatedPause = LayerNode.make({
       const real = yield* SessionPause.Service
       return SessionPause.Service.of({
         ...real,
+        inherited: (sessionID, pause) =>
+          real
+            .inherited(sessionID, pause)
+            .pipe(Effect.tap(() => Effect.flatMap(BeforeRelease, (beforeRelease) => beforeRelease(sessionID)))),
         get: (sessionID) =>
           Effect.gen(function* () {
             const gate = pauseReadGate.current
@@ -1632,6 +1640,86 @@ it.instance("unpausing a root whose own pause is already gone releases the subag
     expect((yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).changed).toBe(false)
   }),
 )
+
+for (const difference of ["timestamp", "source"] as const) {
+  for (const lift of ["unpause", "guarded unpause", "prompt on another model"] as const) {
+    it.instance(`${lift} leaves a subagent held by a pause of the same root with another ${difference}`, () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const root = ctx.chat.id
+        const old = yield* ctx.sessions.create({ parentID: root, title: "Paused by a restart a day ago" })
+        const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+        const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "api", client: "portal" } })
+        if (lift === "prompt on another model")
+          yield* ctx.pauses.write(root, {
+            ...pause,
+            error: { code: "no_routable_account", message: "spent", model: ref, api_error: { name: "APIError" } },
+          })
+        const leftover: SessionPause.Info = {
+          ...pause,
+          state: "paused",
+          root,
+          ...(difference === "timestamp" ? { at: pause.at - 1 } : { source: { kind: "api", client: "restart" } }),
+        }
+        yield* ctx.pauses.write(old.id, leftover)
+
+        if (lift === "prompt on another model") {
+          yield* ctx.llm.text("answered")
+          yield* ctx.prompt.prompt(text(root, "go on", { model: other }))
+        } else
+          yield* ctx.prompt.unpause({
+            sessionID: root,
+            ...(lift === "guarded unpause" && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          })
+
+        expect(yield* ctx.pauses.get(root)).toBeUndefined()
+        expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+        expect(yield* ctx.pauses.get(old.id)).toEqual(leftover)
+        // With no pause of the root's own left to tell them apart by, an unpause still releases every one.
+        expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+        expect(yield* ctx.pauses.get(old.id)).toBeUndefined()
+      }),
+    )
+  }
+}
+
+for (const again of ["the root", "the root's parent"] as const) {
+  it.instance(`a subagent not released yet when ${again} is paused again is released with that pause`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Root" })
+      const child = yield* ctx.sessions.create({ parentID: root.id, title: "Child" })
+      const pausedAgain = again === "the root" ? root.id : ctx.chat.id
+      yield* ctx.prompt.pause({ sessionID: root.id, source: { kind: "tui" }, reason: "first" })
+      const held = [{ messageID: MessageID.ascending(), at: 1 }]
+      yield* ctx.pauses.write(child.id, { ...(yield* ctx.pauses.get(child.id))!, held })
+      const reached = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      const releasing = yield* ctx.prompt.unpause({ sessionID: root.id }).pipe(
+        Effect.provideService(BeforeRelease, () =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        ),
+        Effect.forkChild,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the unpause did not list its subagents")
+      const { pause } = yield* ctx.prompt.pause({ sessionID: pausedAgain, source: { kind: "api", client: "portal" } })
+      yield* Deferred.succeed(proceed, undefined)
+      yield* Fiber.join(releasing)
+
+      expect(yield* ctx.pauses.get(child.id)).toEqual({
+        at: pause.at,
+        mode: "soft",
+        state: "paused",
+        source: { kind: "api", client: "portal" },
+        root: pausedAgain,
+        held,
+      })
+      yield* ctx.prompt.unpause({ sessionID: pausedAgain })
+      expect(yield* ctx.pauses.get(root.id)).toBeUndefined()
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  )
+}
 
 for (const change of ["unpause", "new timestamp", "new source"] as const) {
   it.instance(`a tree pause does not propagate or announce its old pause after root ${change}`, () =>
