@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`, `retry-followups`
 - First local commit: `06be22d96e`
-- Current local commit(s): `06be22d96e`, `a1fc93f3ee`, `01ff9a90cd`
+- Current local commit(s): `06be22d96e`, `a1fc93f3ee`, `76df968721`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -41,7 +41,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 |---|---|---|---|
 | `06be22d96e` | 2026-12-23 | Replay only while nothing is lost by it | `overflow` branch of `processCompaction` and `hasMedia` in `packages/opencode/src/session/compaction.ts`; `tooLarge` in `compaction-continuation.ts` |
 | `a1fc93f3ee` | 2026-12-23 | Own steps decide, no tail for a repeated prompt, the continuation carries format, system text and one-turn model | `own`, `asked` in `compaction.ts`; `Asked`, `writeContinuation` in `compaction-continuation.ts`; `userOf` in `prompt.ts`; `decodeFormat` in `session.ts` |
-| `01ff9a90cd` | 2026-12-23 | Structured answers end their turn; the gaps the reviews found | `endsTurn` in `prompt.ts`; `mostlyMedia` in `compaction.ts`; `outcome` in `background-task.ts` |
+| `76df968721` | 2026-12-23 | Structured answers end their turn; the gaps the reviews found | `endsTurn` in `prompt.ts`; `mostlyMedia` in `compaction.ts`; `outcome` in `background-task.ts` |
 
 ## Verification
 

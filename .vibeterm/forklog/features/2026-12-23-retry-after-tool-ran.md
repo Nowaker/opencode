@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `retry-after-tool-ran` (on `45e11b4dfa`), `refusal-after-tool-ran`, `retry-followups`
 - First local commit: `e5fb461f0f`
-- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `599db11b01`, `4af64ac14f`
+- Current local commit(s): `e5fb461f0f`, `fc9603ecf4`, `89c974674c`, `e7328355d4`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -40,8 +40,8 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 |---|---|---|---|
 | `e5fb461f0f` | 2026-12-23 | Retry in a new step | `toolCalled`, `halt` in `packages/opencode/src/session/processor.ts`; `next`, `stored`, `policy` in `retry.ts`; `brokeOff`, `isRetried`, `replayable` in `message-v2.ts`; `waitForRetry`, `failures`, `brokenSteps`, `lastCountedStep` in `prompt.ts` |
 | `fc9603ecf4` | 2026-12-23 | A refused step whose tool was called stays | `halt`; `park`, `dropRefused` in `prompt.ts` |
-| `599db11b01` | 2026-12-23 | Text of cut-off calls, a canceled subagent | `INTERRUPTED_CALL` in `processor.ts`; `packages/opencode/src/tool/shell.ts`; `outcome` in `background-task.ts` |
-| `4af64ac14f` | 2026-12-23 | Note behind the output of interrupted calls, structured answer before a refusal, log and pause texts | `interruptedOutput` in `message-v2.ts`; `switchParkReason` in `pause.ts` |
+| `89c974674c` | 2026-12-23 | Text of cut-off calls, a canceled subagent | `INTERRUPTED_CALL` in `processor.ts`; `packages/opencode/src/tool/shell.ts`; `outcome` in `background-task.ts` |
+| `e7328355d4` | 2026-12-23 | Note behind the output of interrupted calls, structured answer before a refusal, log and pause texts | `interruptedOutput` in `message-v2.ts`; `switchParkReason` in `pause.ts` |
 
 ## Verification
 

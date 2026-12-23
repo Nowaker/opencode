@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `auto-switch-interrupted-calls` (on `455b13ef07`)
 - First local commit: `dfe00b6576`
-- Current local commit(s): `dfe00b6576`, `2f78d8567c`, `4af64ac14f`
+- Current local commit(s): `dfe00b6576`, `2f78d8567c`, `e7328355d4`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -32,7 +32,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): a str
 |---|---|---|---|
 | `dfe00b6576` | 2026-12-23 | Failed and interrupted calls are projected | `toolOutput`, `project` in `packages/opencode/src/session/auto-switch-transcript.ts` |
 | `2f78d8567c` | 2026-12-23 | A step that ended with an error is projected | `replayable` in `message-v2.ts`, used by `project` |
-| `4af64ac14f` | 2026-12-23 | Reasoning without an end time, the note behind partial output (branch `retry-followups`) | `project`, `toolOutput` |
+| `e7328355d4` | 2026-12-23 | Reasoning without an end time, the note behind partial output (branch `retry-followups`) | `project`, `toolOutput` |
 
 ## Verification
 
