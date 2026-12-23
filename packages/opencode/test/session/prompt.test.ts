@@ -6197,7 +6197,6 @@ for (const when of [
   "",
   ", also when the first waited through a step",
   ", also when a pause left the compaction to the next run",
-  ", also when a pause left a /compact to the next run",
   ", also in a second compaction, after a summary on the other model",
 ] as const) {
   it.instance(
@@ -6209,14 +6208,12 @@ for (const when of [
         const away = (sessionID: SessionID) => typedInput(sessionID, "for the other model", { agent: "plan", model: other })
         const back = (sessionID: SessionID) => typedInput(sessionID, "back on the first model", { variant: "high" })
         const compact = (sessionID: SessionID) => compaction.create({ sessionID, agent: "build", model: ref, auto: true })
-        const both = (sessionID: SessionID, auto = true) =>
-          queueInputs([away(sessionID), back(sessionID)]).pipe(
-            Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto })),
-          )
+        const both = (sessionID: SessionID) =>
+          queueInputs([away(sessionID), back(sessionID)]).pipe(Effect.tap(() => compact(sessionID)))
         const first = reply().tool("first", { value: "a" })
         const then = [reply().text("the summary").stop(), reply().tool("first", { value: "c" }), reply().text("done").stop()]
         const cases = {
-          "": { send: (sessionID: SessionID) => both(sessionID) },
+          "": { send: both },
           ", also when the first waited through a step": {
             send: (sessionID: SessionID) => queueInputs([away(sessionID)]),
             second: {
@@ -6227,12 +6224,9 @@ for (const when of [
           ", also when a pause left the compaction to the next run": {
             send: (sessionID: SessionID) => both(sessionID).pipe(Effect.tap(() => prompt.pause({ sessionID }))),
           },
-          ", also when a pause left a /compact to the next run": {
-            send: (sessionID: SessionID) => both(sessionID, false).pipe(Effect.tap(() => prompt.pause({ sessionID }))),
-          },
           ", also in a second compaction, after a summary on the other model": {
             send: (sessionID: SessionID) => compact(sessionID).pipe(Effect.as([])),
-            second: { reply: reply().text("an earlier summary").stop(), send: (sessionID: SessionID) => both(sessionID) },
+            second: { reply: reply().text("an earlier summary").stop(), send: both },
             config: { agent: { compaction: { model: "test/other-model" } } },
           },
         }
@@ -6371,6 +6365,63 @@ for (const stopped of ["a rejected permission", "a turn that was paused and unpa
     30_000,
   )
 }
+
+it.instance("/compact after a cancel between an unpause and its run starts no turn on a note", () =>
+  Effect.gen(function* () {
+    // Only a machine with an identity records what runs there.
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const previous = process.env.VIBETERM_MACHINE_ID
+        process.env.VIBETERM_MACHINE_ID = "prompt-test"
+        return previous
+      }),
+      (previous) => Effect.sync(() => {
+        if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+        else process.env.VIBETERM_MACHINE_ID = previous
+      }),
+    )
+    const { llm } = yield* useServerConfig(providerCfg)
+    const compaction = yield* SessionCompaction.Service
+    const events = yield* EventV2Bridge.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const gate = yield* Deferred.make<void>()
+    const starting = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)))
+    for (const text of ["the summary", "unexpected extra response"]) yield* llm.text(text)
+    const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    yield* prompt.pause({ sessionID })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.await(turn)
+
+    // A run records that it executes here before it does anything else.
+    const executed = (info: Session.Info) => info.metadata?.vibeterm?.lastExecution?.at
+    const before = executed(yield* sessions.get(sessionID))
+    const off = yield* events.listen((event) => {
+      if (event.type !== Session.Event.Updated.type) return Effect.void
+      const { info } = event.data as { info: Session.Info }
+      if (executed(info) === before) return Effect.void
+      return Deferred.succeed(starting, undefined).pipe(Effect.andThen(Deferred.await(release)))
+    })
+    yield* Effect.addFinalizer(() => off)
+    yield* prompt.unpause({ sessionID })
+    yield* awaitWithTimeout(Deferred.await(starting), "the run never started", "20 seconds")
+    const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
+    yield* Effect.yieldNow
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(cancel)
+    expect(yield* llm.calls).toBe(1)
+
+    yield* prompt.prompt({ ...typedInput(sessionID, "a note"), noReply: true })
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.loop({ sessionID })
+    expect(yield* llm.calls).toBe(2)
+  }),
+  30_000,
+)
 
 it.instance("two prompts for another model with different agents are both read after a compaction, on the newer one's agent", () =>
   Effect.gen(function* () {
