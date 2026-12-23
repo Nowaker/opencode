@@ -296,7 +296,8 @@ for (const [path, read] of [
     Effect.gen(function* () {
       const { db } = yield* Database.Service
       const { message, row } = yield* cachedPart()
-      yield* db.update(PartTable).set({ data: { type: "text", text: "rewritten" }, time_updated: row.time_updated })
+      const data = { type: "text" as const, text: "rewritten" }
+      yield* db.update(PartTable).set({ data, time_updated: row.time_updated })
         .where(eq(PartTable.id, row.id)).run().pipe(Effect.orDie)
 
       expect(yield* read(message)).toMatchObject({ id: row.id, text: "rewritten" })
@@ -325,7 +326,8 @@ for (const [name, remove] of [
 
       yield* db.insert(SessionTable).values(session!).onConflictDoNothing().run().pipe(Effect.orDie)
       yield* db.insert(MessageTable).values(stored!).onConflictDoNothing().run().pipe(Effect.orDie)
-      yield* db.insert(PartTable).values({ ...row, data: { type: "text", text: "after!" } }).run().pipe(Effect.orDie)
+      const again = { ...row, data: { type: "text" as const, text: "after!" } }
+      yield* db.insert(PartTable).values(again).run().pipe(Effect.orDie)
       expect(yield* MessageV2.parts(message.id)).toMatchObject([{ id: row.id, text: "after!" }])
     }),
   )
