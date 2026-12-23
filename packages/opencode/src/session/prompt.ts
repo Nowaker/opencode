@@ -37,7 +37,18 @@ import {
   waitForPrompt,
   withoutOwed,
 } from "./compaction-continuation"
-import { compareMessageTime, isDerivedInput, isMachineInput, sameProfile, sameRoute, type Profile, type Route } from "./prompt-profile"
+import {
+  compareMessageTime,
+  isDerivedInput,
+  isMachineInput,
+  queueRule,
+  sameProfile,
+  sameRoute,
+  takerOf,
+  type Profile,
+  type QueueRule,
+  type Route,
+} from "./prompt-profile"
 import { SystemPrompt } from "./system"
 import { Instruction } from "./instruction"
 import { Plugin } from "../plugin"
@@ -271,13 +282,6 @@ function placeWhereRead(msgs: SessionV1.WithParts[]) {
   return msgs.flatMap((msg, index) => [...(moved.has(msg) ? [] : [msg]), ...(after.get(index) ?? [])])
 }
 
-// When a running turn reads what was sent during it: `queued_prompts` and `queued_prompts_match`.
-type QueueRule = { readonly turnEnd: boolean; readonly match: "model" | "profile" }
-
-function queueRule(cfg: Pick<ConfigV1.Info, "queued_prompts" | "queued_prompts_match">): QueueRule {
-  return { turnEnd: cfg.queued_prompts === "turn_end", match: cfg.queued_prompts_match ?? "model" }
-}
-
 // Raw row order can differ from model order after compaction, so each cohort is selected by its stored chronology. The
 // result keeps the stored order; `placeWhereRead` and `answerAfterTurn` order a model request. A turn a person `canceled`
 // holds nothing back, though its newest step ended on tool calls.
@@ -328,11 +332,11 @@ function projectTurnHistory(
   // a choice admitted since would switch it mid-turn (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-18: an Opus step 0,
   // then GPT). One that a tool chain already running took in opened nothing: that turn keeps the profile of the newest
   // input it has read, not of one still waiting behind it.
-  // The turn a compaction interrupted goes on with the oldest prompt a person queued behind it, on that prompt's
+  // The turn a compaction interrupted goes on with a prompt a person queued behind it (`takerOf`), on that prompt's
   // profile; until there is one, on its own.
   const steer = !active && !pinned
     ? continuation
-      ? oldestAfter(continuation, (_, msg) => isExplicitInput(msg)) ?? continuation
+      ? takerOf(rule, promptsBehind(msgs, continuation), continuation) ?? continuation
       : oldestAfter(parent, (_, msg) => !isMachineInput(msg))
     : undefined
   const first = active ? parent : steer ?? oldestAfter(parent, () => true)
@@ -362,19 +366,19 @@ function projectTurnHistory(
   // Inputs that chose another profile wait for a turn of their own. A running turn matching by model reads the ones on
   // its model and goes on with the newest one's agent and variant. A person who asked for another model and then sent a
   // prompt on the turn's own again went back to it, so both are read now, on the turn's model.
-  const byModel = active && !rule.turnEnd && rule.match === "model"
+  const byModel = (active || !!continuation) && !rule.turnEnd && rule.match === "model"
   const chose = (msg: SessionV1.WithParts) =>
     continuation ? isExplicitInput(msg) : !isMachineInput(msg) || (!steer && choseProfile(msgs, msg))
   const matches = (user: SessionV1.User) =>
     !!profile && (byModel ? sameRoute(user.model, profile.model) : sameProfile(user, profile))
-  const returned = byModel && first
+  const returned = active && byModel && first
     ? newestUser(msgs, (msg) =>
         isExplicitInput(msg) && matches(msg.info) && compareMessageTime(msg.info, first) > 0)
     : undefined
   const cutoff = !pinned && first?.role === "user" && profile
     ? oldestAfter(returned ?? first, (user, msg) => !matches(user) && chose(msg))
     : undefined
-  const steered = byModel && first
+  const steered = active && byModel && first
     ? newestUser(msgs, (msg) =>
         msg.info.role === "user" && chose(msg) && matches(msg.info) && compareMessageTime(msg.info, first) > 0 &&
         (!cutoff || compareMessageTime(msg.info, cutoff) < 0))
@@ -389,6 +393,15 @@ function projectTurnHistory(
   return profile && !pinned
     ? adoptProfile(kept, steered ?? profile, (info) => !!parent && compareMessageTime(info, parent) < (active ? 0 : 1))
     : kept
+}
+
+/** What a person typed after a compaction's `continuation`, oldest first. */
+function promptsBehind(msgs: SessionV1.WithParts[], continuation: SessionV1.User) {
+  return msgs
+    .filter(isExplicitInput)
+    .map((msg) => msg.info)
+    .filter((info) => compareMessageTime(info, continuation) > 0)
+    .toSorted(compareMessageTime)
 }
 
 // The input that opened the running turn, whose newest step answers `parent`: back through the steps that went on to
@@ -3054,10 +3067,7 @@ const layer = Layer.effect(
             const settled = yield* settleContinuation({
               sessionID, source: owed.owner, origin: MessageV2.storedPromptOrigin(owed.owner),
               claim: claimQueued(run), onContinuation: (part) => { run.continuation = part },
-              boundary: {
-                kind: "canceled", owed,
-                ready: (prompt) => !running || (!rule.turnEnd && sameProfile(prompt, profileOf(running))),
-              },
+              rule, boundary: { kind: "canceled", owed, running: running && profileOf(running) },
             }).pipe(
               Effect.provideService(Database.Service, database),
               Effect.provideService(Session.Service, sessions),
@@ -3165,9 +3175,7 @@ const layer = Layer.effect(
           }
 
           const continuation = pendingContinuation(msgs, lastAssistant)
-          const taker = continuation && msgs.filter((msg) => isExplicitInput(msg) && compareMessageTime(msg.info, continuation) > 0)
-            .reduce<SessionV1.User | undefined>((oldest, { info }) =>
-              info.role === "user" && (!oldest || compareMessageTime(info, oldest) < 0) ? info : oldest, undefined)
+          const taker = continuation && takerOf(rule, promptsBehind(msgs, continuation), continuation)
           if (continuation && taker && !sameProfile(continuation, taker)) {
             // The store refuses `promptOptions` that is set to undefined.
             const { promptOptions: _own, ...stored } = continuation
@@ -3356,6 +3364,7 @@ const layer = Layer.effect(
               part: task,
               sessionID,
               deferQueued: inflight,
+              turn: inflight ? interrupted : undefined,
               resume: resume || meanwhile !== undefined,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.

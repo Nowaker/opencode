@@ -28,7 +28,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { canceledPart, isQueuedInput, settleContinuation } from "./compaction-continuation"
-import { compareMessageTime, isMachineInput } from "./prompt-profile"
+import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
 import { SessionAbort } from "./abort"
@@ -237,6 +237,8 @@ type ProcessInput = {
   readonly sessionID: SessionID
   /** The loop was already running a turn: prompts queued behind it are answered after the summary. */
   readonly deferQueued?: boolean
+  /** What that turn ran on. */
+  readonly turn?: Profile
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
@@ -664,13 +666,13 @@ const layer = Layer.effect(
       let committed = false
       const writeBoundary = (waits: "canceled" | "owed" | undefined) =>
         settleContinuation({
-          sessionID: input.sessionID, source: continueAs, origin: continuationOrigin,
+          sessionID: input.sessionID, source: continueAs, rule: queueRule(cfg), origin: continuationOrigin,
           promptOptions: continued?.promptOptions,
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
           boundary: {
-            kind: "summarized", after: msg.id, queued, resume, replay,
+            kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
             overflow, waits, tailStart,
           },
         }).pipe(
