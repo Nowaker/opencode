@@ -38,6 +38,7 @@ import {
   spawnFailureDetail,
 } from "./shell/foreground"
 import { snapshotWorktree, snapshotWriters } from "@/snapshot/writers"
+import { SessionAbort } from "@/session/abort"
 
 export { Parameters } from "./shell/prompt"
 
@@ -1000,7 +1001,13 @@ export const ShellTool = Tool.define(
           `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
         )
       }
-      if (aborted) meta.push("User aborted the command")
+      if (aborted) {
+        // A stream that breaks stops its calls too, and nobody asked for that.
+        const run = yield* SessionAbort.Current
+        meta.push(run && !run.metadata
+          ? "The connection to the model broke and stopped the command. It may have done part of its work: check before repeating it."
+          : "User aborted the command")
+      }
       if (movedTo) {
         meta.push(
           outcome.kind === "user"

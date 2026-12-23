@@ -2996,7 +2996,7 @@ const layer = Layer.effect(
                 ),
               catch: (error) => error,
             }).pipe(
-              Effect.onInterrupt(() => fail(part.callID, "Tool execution aborted", { interrupted: true })),
+              Effect.onInterrupt(() => fail(part.callID, SessionProcessor.INTERRUPTED_CALL, { interrupted: true })),
               Effect.exit,
             )
           : Exit.fail(new Error(`Tool "${part.tool}" is not available in this session`))

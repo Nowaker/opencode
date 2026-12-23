@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from "url"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
+import { BackgroundTask } from "@/session/background-task"
 import { Command } from "../../src/command"
 import { Config } from "@/config/config"
 import { LSP } from "@/lsp/lsp"
@@ -5377,7 +5378,7 @@ function cancelDrainedBash(mixed: boolean) {
       if (mixed) {
         if (!ready.other) throw new Error("Unrelated read was not present before cancellation")
         expect(terminal).toEqual([
-          { callID: ready.other.callID, status: "error", error: "Tool execution aborted" },
+          { callID: ready.other.callID, status: "error", error: SessionProcessor.INTERRUPTED_CALL },
           { callID: ready.bash.callID, status: "completed" },
         ])
       }
@@ -5393,7 +5394,7 @@ unix(
 
 unix("cancel stores the unrelated abort before the foreground Bash result", cancelDrainedBash(true), 30_000)
 
-for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry without reuse", "normal reused result"] as const) {
+for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "late result", "retry without reuse", "normal reused result"] as const) {
   unix(`cancel preserves the exact foreground result across ${scenario}`, () =>
     Effect.gen(function* () {
       yield* useServerConfig((url) => ({ ...providerCfg(url), shell: "/bin/sh" }))
@@ -5412,7 +5413,8 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
       const first = defer<Exit.Exit<void, unknown>>()
       const callID = "same-provider-id"
       const normalRetry = scenario === "retry without reuse" || scenario === "normal reused result"
-      const retry = normalRetry || scenario === "retry ID reuse"
+      const late = scenario === "late result"
+      const retry = normalRetry || late || scenario === "retry ID reuse"
       const trigger = plugin.trigger
       const observeHook = spyOn(plugin, "trigger").mockImplementation((name, input, output) =>
         trigger(name, input, output).pipe(
@@ -5465,7 +5467,8 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
             }))
           }
           yield* Effect.promise(invoke)
-          if (scenario === "retry ID reuse") {
+          if (late) yield* Deferred.succeed(releaseHook, undefined)
+          if (late || scenario === "retry ID reuse") {
             const stale = yield* Effect.promise(() => first.promise)
             yield* stale
           }
@@ -5501,7 +5504,7 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
         return stream.pipe(Stream.ensuring(Effect.sync(() => ctrl.abort()).pipe(
           Effect.andThen(Deferred.succeed(aborting, undefined)),
           // The broken step waits for the result of its own call before the next one starts.
-          Effect.andThen(retry ? Deferred.succeed(releaseHook, undefined) : Effect.void),
+          Effect.andThen(retry && !late ? Deferred.succeed(releaseHook, undefined) : Effect.void),
         )))
       })
       yield* Effect.addFinalizer(() => Deferred.succeed(releaseHook, undefined).pipe(Effect.andThen(Effect.sync(() => {
@@ -5522,11 +5525,15 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
       }
       yield* Fiber.join(run)
       const messages = yield* sessions.messages({ sessionID: chat.id })
+      const [abandoned] = late ? messages.splice(messages.findIndex((message) => toolPart(message.parts)), 1) : []
+      if (abandoned) expect(errorTool(abandoned.parts)?.state).toMatchObject({
+        input: { command: "printf attempt-A" }, error: SessionProcessor.INTERRUPTED_CALL, metadata: { interrupted: true },
+      })
       const steps = messages.flatMap((message) => toolPart(message.parts) ? [completedTool(message.parts)!] : [])
       const reused = scenario === "retry ID reuse" || scenario === "normal reused result"
       expect(steps).toHaveLength(reused ? 2 : 1)
       for (const [index, part] of steps.entries()) {
-        const expected = ["A", "B"][index]
+        const expected = late ? "B" : ["A", "B"][index]
         expect(part.state.output).toContain(`attempt-${expected}post-hook`)
         expect(part.tool).toBe("bash")
         expect(part.callID).toBe(callID)
@@ -7322,7 +7329,7 @@ it.instance("a call still running when the stream breaks is shown to the next st
     const messages = requestMessages(JSON.stringify((yield* llm.inputs)[0])).slice(-2) as { role: string; content: string }[]
     expect(messages.map((msg) => msg.role)).toEqual(["tool", "tool"])
     expect(messages[0]!.content).toContain("sent once")
-    expect(messages[1]!.content).toMatch(/abort/i)
+    expect(messages[1]!.content).toContain("The connection to the model broke and stopped the command")
   }),
   { git: true },
   30_000,
@@ -7351,8 +7358,10 @@ it.instance("a person's interrupt while a broken step waits for its retry ends t
     const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
     yield* retries.waiting
     yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
-    yield* Fiber.await(turn)
+    const last = yield* Fiber.join(turn)
 
+    // A parent that waits for this session must not take the work for done.
+    expect(BackgroundTask.outcome(last)).toEqual({ state: "error", text: "Canceled before it was finished" })
     expect((yield* steps).map(({ info }) => [info.finish, info.error, info.ended])).toEqual([["tool-calls", undefined, "cancel"]])
     expect(yield* sent).toBe("a\n")
     expect(yield* llm.calls).toBe(0)

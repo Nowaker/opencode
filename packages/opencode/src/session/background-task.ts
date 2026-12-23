@@ -105,6 +105,9 @@ export function outcome(result: SessionV1.WithParts): { state: "completed" | "er
       text: "message" in error.data && typeof error.data.message === "string" ? error.data.message : error.name,
     }
   }
+  // Canceled between two steps, it has no error, and its last text is only as far as it got.
+  if (result.info.role === "assistant" && result.info.ended === "cancel")
+    return { state: "error", text: "Canceled before it was finished" }
   const failed = result.parts.findLast((item) => item.type === "tool" && item.state.status === "error")
   if (failed?.type === "tool" && failed.state.status === "error") return { state: "error", text: failed.state.error }
   return { state: "completed", text: result.parts.findLast((item) => item.type === "text")?.text ?? "" }

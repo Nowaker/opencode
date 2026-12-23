@@ -40,6 +40,8 @@ import { LiveEvents } from "./live-events"
 const DOOM_LOOP_THRESHOLD = 3
 const SNAPSHOT_FAILURE_THRESHOLD = 3
 const MAX_SNAPSHOT_FAILURE_SESSIONS = 1024
+/** What the model reads of a call that was stopped after it had started. */
+export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
 export type Result = "compact" | "stop" | "continue"
 
 export type ToolEnginePhase =
@@ -1342,12 +1344,14 @@ const layer = Layer.effect(
                 if (part.state.status !== "pending" && part.state.status !== "running") return
                 const end = Date.now()
                 const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
+                const started = part.state.status === "running" ||
+                  (isRecord(metadata.engine) && metadata.engine.phase === "running")
                 yield* session.updatePart({
                   ...part,
                   state: {
                     ...part.state,
                     status: "error",
-                    error: "Tool execution aborted",
+                    error: started ? INTERRUPTED_CALL : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
