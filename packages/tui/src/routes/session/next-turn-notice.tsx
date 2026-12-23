@@ -1,19 +1,45 @@
 import { Show } from "solid-js"
 import { useLocal } from "../../context/local"
 import { useTheme } from "../../context/theme"
-import { profileParts, type NextTurnProfile } from "../../component/prompt/next-turn"
+import { modelLabel, type NextTurnProfile } from "../../component/prompt/next-turn"
 import { SplitBorder } from "../../ui/border"
 
 // The next-turn override in the transcript, for the person only: never part of what the model reads. `pending` is
 // drawn below the last entry from the owner's state while the override waits, and goes when the owner drops it;
 // `applied` draws the owner's own record that a turn used it, which stays where the owner wrote it.
-export function NextTurnNotice(props: { kind: "pending" | "applied"; profile: NextTurnProfile; id?: string; visible?: boolean; time?: string }) {
+export function NextTurnNotice(props: {
+  kind: "pending" | "applied"
+  profile: NextTurnProfile
+  /** The agent the prompt asked for and the one the turn ran on, when the owner's record says: the engine can swap them. */
+  requested?: string
+  ran?: string
+  id?: string
+  visible?: boolean
+  time?: string
+}) {
   const local = useLocal()
   const { theme } = useTheme()
   // tui.json agent_display.notices names the agent; with 'none' an agent override shows as 'Agent changed'.
-  const parts = () =>
-    profileParts(props.profile, (agent) => local.agent.label(agent, "notices") ?? "Agent changed")
-  const color = () => (props.profile.agent ? local.agent.color(props.profile.agent) : theme.textMuted)
+  const asked = () => props.profile.agent ?? props.requested
+  const swapped = () => {
+    const from = asked()
+    if (!from || !props.ran || props.ran === from) return
+    const label = local.agent.label(from, "notices")
+    return label !== undefined && label === local.agent.label(props.ran, "notices") ? undefined : props.ran
+  }
+  const agent = () => swapped() ?? props.profile.agent
+  const color = () => {
+    const name = agent()
+    return name ? local.agent.color(name) : theme.textMuted
+  }
+  const title = () => {
+    const from = asked()
+    const label = from && local.agent.label(from, "notices")
+    const ran = swapped()
+    if (!ran) return props.profile.agent ? (label ?? "Agent changed") : "Session's agent"
+    if (!label) return props.profile.agent ? "Another agent than the one asked for" : "Another agent than the session's"
+    return `${local.agent.label(ran, "notices")} (${props.profile.agent ? "asked for" : "session's agent"}: ${label})`
+  }
 
   return (
     <box id={props.id} visible={props.visible ?? true} marginTop={1} flexShrink={0}>
@@ -24,11 +50,11 @@ export function NextTurnNotice(props: { kind: "pending" | "applied"; profile: Ne
             {props.time ? ` · ${props.time}` : ""}
           </text>
           <text fg={theme.text}>
-            <span style={{ fg: props.profile.agent ? color() : theme.textMuted, bold: !!props.profile.agent }}>
-              {parts().agent ?? "Session's agent"}
+            <span style={{ fg: color(), bold: !!agent() }}>
+              {title()}
             </span>
             <span style={{ fg: theme.textMuted }}> · </span>
-            <span style={{ fg: parts().model ? theme.text : theme.textMuted }}>{parts().model ?? "session's model"}</span>
+            <span style={{ fg: modelLabel(props.profile) ? theme.text : theme.textMuted }}>{modelLabel(props.profile) ?? "session's model"}</span>
           </text>
           <Show when={props.kind === "pending"}>
             <text fg={theme.textMuted}>

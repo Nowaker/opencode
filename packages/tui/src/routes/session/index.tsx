@@ -43,7 +43,7 @@ import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from
 import { useEvent } from "../../context/event"
 import { SplitBorder } from "../../ui/border"
 import { NextTurnNotice } from "./next-turn-notice"
-import { hasProfile } from "../../component/prompt/next-turn"
+import { hasProfile, ranAgent, type AppliedNextTurn } from "../../component/prompt/next-turn"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner } from "../../component/spinner"
 import { createSyntaxStyleMemo, generateSubtleSyntax, selectedForeground, useTheme } from "../../context/theme"
@@ -521,6 +521,14 @@ export function Session(props: {
       ? turnWork(messagesBeforeRevert(), (messageID) => sync.data.part[messageID] ?? [])
       : [],
   )
+
+  const appliedAgent = (applied: AppliedNextTurn, receipt: { agent: string }) => {
+    const read = deliveries().get(applied.inputID ?? "")
+    return ranAgent(applied, receipt, {
+      step: read && "step" in read ? read.step : undefined,
+      parts: sync.data.part[applied.inputID ?? ""] ?? [],
+    })
+  }
 
   // The messages as drawn: a prompt stays at the bottom until a step reads it, then sits just before that step. What a
   // revert took keeps its stored order at the end, so an index from the revert on is the same in `messages()`.
@@ -2447,11 +2455,13 @@ export function Session(props: {
                             sdk.nextTurn.applied({ sessionID: route.sessionID, messageID: message.id, parts: sync.data.part[message.id] ?? [] })
                           }
                         >
-                          {(profile) => (
+                          {(applied) => (
                             <NextTurnNotice
                               kind="applied"
                               id={message.id}
-                              profile={profile()}
+                              profile={applied().profile}
+                              requested={applied().requested}
+                              ran={appliedAgent(applied(), message)}
                               visible={filter().notices.shown}
                               time={
                                 footer("time", "user", message.id)

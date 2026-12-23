@@ -56,7 +56,10 @@ const setup = Effect.fnUntraced(function* () {
     snapshot: false,
     compaction: { auto: false },
     enabled_providers: [gpt.providerID, claude.providerID],
-    agent: { plan: { model: `${claude.providerID}/${claude.modelID}`, variant: claude.variant } },
+    agent: {
+      plan: { model: `${claude.providerID}/${claude.modelID}`, variant: claude.variant },
+      ...Object.fromEntries(["Hephaestus - Deep Agent", "Sisyphus - ultraworker"].map((name) => [name, { mode: "primary" as const, prompt: name }])),
+    },
     provider: {
       [gpt.providerID]: {
         npm: "@ai-sdk/openai", options,
@@ -130,7 +133,7 @@ it.instance("runs the next prompt once on the override, clears it and leaves one
       return applied ? [{ applied, notice: MessageV2.isNotice(msg) }] : []
     }))
     expect(receipts).toEqual([{
-      applied: { version: 1, id: expect.any(String), sessionID: ctx.sessionID, inputID: input.messageID, pendingID, profile: gptProfile },
+      applied: { version: 1, id: expect.any(String), sessionID: ctx.sessionID, inputID: input.messageID, pendingID, profile: gptProfile, requested: "build" },
       notice: true,
     }])
 
@@ -151,6 +154,20 @@ it.instance("an override naming only an agent runs it at its own variant when th
     yield* ctx.set({ agent: "plan" })
     expect(ran(yield* ctx.submit(input("Use the override")))).toEqual(["plan", claude.modelID, claude.variant])
     expect(ran(yield* ctx.submit({ ...input("Plan this one"), promptOptions: { agent: "plan" } }))).toEqual(["plan", claude.modelID, claude.variant])
+  }),
+)
+
+it.instance("the receipt names the session's agent when a model-only override makes the engine swap it", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    ctx.fixture.enqueue("anthropic", "Claude once")
+    yield* ctx.set({ model: { providerID: claude.providerID, modelID: claude.modelID }, variant: claude.variant })
+    const input = { ...typed(ctx.sessionID, "A Hephaestus session, once on Claude", gpt), agent: "Hephaestus - Deep Agent" }
+    const reply = yield* ctx.submit(input)
+    expect(reply.info).toMatchObject({ role: "assistant", agent: "Sisyphus - ultraworker" })
+    const messages = yield* ctx.sessions.messages({ sessionID: ctx.sessionID })
+    const receipts = messages.flatMap((msg) => msg.parts.flatMap((part) => NextTurn.applied(part) ?? []))
+    expect(receipts.map((receipt) => receipt.requested)).toEqual(["Hephaestus - Deep Agent"])
   }),
 )
 

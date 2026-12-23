@@ -11,7 +11,10 @@ import { tmpdir } from "../fixture/fixture"
 import { it } from "../lib/effect"
 
 const nextTurn = (id: SessionID) => `/session/${id}/next-turn`
-const sandbox = () => tmpdir({ git: true, config: { formatter: false, lsp: false } })
+const sandbox = () => tmpdir({
+  git: true,
+  config: { formatter: false, lsp: false, agent: { planner: { name: "Planner - Long Name", mode: "primary", prompt: "Plan." } } },
+})
 const readState = Schema.decodeUnknownSync(NextTurn.State)
 
 function json(method: "POST" | "PUT" | "PATCH", body: object): RequestInit {
@@ -88,8 +91,12 @@ it.live("serves the next-turn override to the session's owner only, behind epoch
     expect(forged.status).toBe(200)
     expect(readState(yield* worker.body(yield* worker.request(nextTurn(root.id))))).toEqual(pending)
 
-    const cleared = yield* worker.request(nextTurn(root.id), json("PUT", { ...replaces, ifRevision: "1", value: null }))
-    expect(readState(yield* worker.body(cleared))).toMatchObject({ revision: "2", pending: null })
+    // An agent asked for by its config key is stored under the name it runs as.
+    const keyed = yield* worker.request(nextTurn(root.id), json("PUT", { ...replaces, ifRevision: "1", value: { agent: "planner" } }))
+    expect(readState(yield* worker.body(keyed))).toMatchObject({ revision: "2", pending: { profile: { agent: "Planner - Long Name" } } })
+
+    const cleared = yield* worker.request(nextTurn(root.id), json("PUT", { ...replaces, ifRevision: "2", value: null }))
+    expect(readState(yield* worker.body(cleared))).toMatchObject({ revision: "3", pending: null })
   }),
   25_000,
 )

@@ -1795,6 +1795,7 @@ const layer = Layer.effect(
         throw error
       }
 
+      const askedAgent = nextTurn && requestedAgent ? ((yield* agents.get(requestedAgent))?.name ?? requestedAgent) : ag.name
       const model =
         once?.model ?? (ownAgent ? (input.model ?? ag.model) : (ag.model ?? input.model)) ?? (yield* currentModel(input.sessionID))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
@@ -2339,7 +2340,7 @@ const layer = Layer.effect(
               pending: null,
               current: () => Effect.succeed(true),
             })
-            const receipt = NextTurn.receipt({ info: admittedInfo, pending: nextTurn.pending })
+            const receipt = NextTurn.receipt({ info: admittedInfo, pending: nextTurn.pending, requested: askedAgent })
             yield* sessions.createMessage(receipt.info)
             yield* sessions.updatePart(receipt.part)
           }

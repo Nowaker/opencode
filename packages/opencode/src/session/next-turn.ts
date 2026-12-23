@@ -65,6 +65,8 @@ export const Applied = Schema.Struct({
   inputID: MessageID,
   pendingID: Schema.String,
   profile: Profile,
+  // The agent the input asked for, the override's or else the session's, before the engine swapped it.
+  requested: Schema.optionalKey(Schema.String),
 }).annotate({ identifier: "NextTurnApplied" })
 export type Applied = typeof Applied.Type
 
@@ -119,7 +121,7 @@ export const mutate = Effect.fnUntraced(function* (sessions: Session.Interface, 
 })
 
 /** The receipt notice for the input that took `pending`: a user message the model never reads. */
-export function receipt(input: { readonly info: SessionV1.User; readonly pending: Pending }) {
+export function receipt(input: { readonly info: SessionV1.User; readonly pending: Pending; readonly requested: string }) {
   const id = MessageID.ascending()
   const applied = {
     version: 1,
@@ -128,6 +130,7 @@ export function receipt(input: { readonly info: SessionV1.User; readonly pending
     inputID: input.info.id,
     pendingID: input.pending.id,
     profile: input.pending.profile,
+    requested: input.requested,
   } satisfies Applied
   const info: SessionV1.User = {
     id,

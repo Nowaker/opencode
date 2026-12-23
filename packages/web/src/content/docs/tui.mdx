@@ -931,7 +931,7 @@ The TUI keeps the last 20 of these boxes until it exits; they are not stored wit
 
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
-With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed` (`Another agent than the one asked for`, or `than the session's`, when the engine ran a different one), and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 

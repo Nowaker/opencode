@@ -150,17 +150,17 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     // The host's pickers offer the choices; the engine checks what it would run: a primary agent, a model it serves
     // and that model's variant.
-    const runnableProfile = Effect.fn("SessionHttpApi.runnableProfile")(function* (profile: NextTurn.Profile) {
-      if (!NextTurn.chosen(profile)) return false
-      if (profile.agent !== undefined) {
-        const agent = yield* agentSvc.get(profile.agent)
-        if (!agent || agent.mode === "subagent") return false
-      }
-      if (!profile.model) return true
+    // The profile as it will run, its agent by name rather than by config key; undefined when it cannot run.
+    const runnableProfile = Effect.fn("SessionHttpApi.runnableProfile")(function* (input: NextTurn.Profile) {
+      if (!NextTurn.chosen(input)) return undefined
+      const agent = input.agent === undefined ? undefined : yield* agentSvc.get(input.agent)
+      if (input.agent !== undefined && (!agent || agent.mode === "subagent")) return undefined
+      const profile = agent ? { ...input, agent: agent.name } : input
+      if (!profile.model) return profile
       const provider = yield* Provider.Service
       const model = yield* provider.getModel(profile.model.providerID, profile.model.modelID).pipe(Effect.option)
-      if (Option.isNone(model)) return false
-      return profile.variant === undefined || !!model.value.variants?.[profile.variant]
+      if (Option.isNone(model)) return undefined
+      return profile.variant === undefined || model.value.variants?.[profile.variant] ? profile : undefined
     })
 
     const get = Effect.fn("SessionHttpApi.get")(function* (ctx: { params: { sessionID: SessionID } }) {
@@ -816,8 +816,9 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
       .handle("nextTurnUpdate", (ctx) =>
         Effect.gen(function* () {
-          if (ctx.payload.value && !(yield* runnableProfile(ctx.payload.value))) return yield* new HttpApiError.BadRequest({})
-          const result = yield* SessionError.mapStorageNotFound(NextTurn.mutate(session, ctx.params.sessionID, ctx.payload))
+          const value = ctx.payload.value && (yield* runnableProfile(ctx.payload.value))
+          if (value === undefined) return yield* new HttpApiError.BadRequest({})
+          const result = yield* SessionError.mapStorageNotFound(NextTurn.mutate(session, ctx.params.sessionID, { ...ctx.payload, value }))
           if (result.kind === "unsupported") return yield* nextTurnUnsupported(ctx.params.sessionID)
           if (result.kind === "conflict") return yield* new NextTurnConflict({ error: result.error, state: result.state })
           return result.state

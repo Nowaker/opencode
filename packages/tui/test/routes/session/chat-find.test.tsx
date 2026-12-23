@@ -128,7 +128,7 @@ test("an older page never searches the raw text of a receipt that renders as a n
       read: async () => undefined,
       write: async () => ({ sessionID, ownerEpoch: "fixture", revision: "1" }),
       subscribe: () => () => {},
-      applied: (message) => message.messageID === "msg_0003" ? { agent: "build" } : undefined,
+      applied: (message) => message.messageID === "msg_0003" ? { profile: { agent: "build" } } : undefined,
     },
   }, async (rig) => {
     await rig.until("the recent answer and composer", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
