@@ -2573,7 +2573,7 @@ for (const caller of ["an unpause of the child", "an unpause of its parent", "a 
       const prompts = yield* SessionPrompt.Service
       const pauses = yield* SessionPause.Service
       const events = yield* EventV2Bridge.Service
-      const { child, parentID, handoff } = yield* crashedUnderPause(fixture, `interrupted-${caller}`, caller.includes("parent") ? "inherited" : "user")
+      const { child, parentID, handoff, receipt } = yield* crashedUnderPause(fixture, `interrupted-${caller}`, caller.includes("parent") ? "inherited" : "user")
       const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
       let call: Fiber.Fiber<unknown, unknown> | undefined
       const off = yield* events.listen((event) => Effect.sync(() => {
@@ -2589,14 +2589,30 @@ for (const caller of ["an unpause of the child", "an unpause of its parent", "a 
       const act: Effect.Effect<void, unknown> = caller === "a prompt that unpauses"
         ? prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true, parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.asVoid)
         : prompts.unpause({ sessionID: caller.includes("parent") ? parentID : child.id }).pipe(Effect.asVoid)
+      const sent = () => fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")
+      // A plain unpause cannot be interrupted (a caller that goes away halfway would leave the child paused): it finishes,
+      // and the run it starts sends the released input once. A prompt can be interrupted, and puts the input back.
+      if (caller !== "a prompt that unpauses") fixture.enqueue("anthropic", "Answer after the unpause")
       const running = yield* ready.await.pipe(Effect.andThen(act), Effect.forkChild)
       call = running
       yield* ready.open
       const exit = yield* awaitWithTimeout(Fiber.await(running), "the call never ended", "10 seconds")
+      if (caller !== "a prompt that unpauses") {
+        yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+          messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.finish === "stop"))),
+          "the unpause's run never sent the released input", "10 seconds")
+        yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+        expect(yield* receipt()).toMatchObject({ state: "settled" })
+        expect((yield* receipt())?.recovery).toBeUndefined()
+        expect(yield* pauses.get(child.id)).toBeUndefined()
+        yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.exit)
+        yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+        expect(sent()).toHaveLength(1)
+        return
+      }
       expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
       expect(yield* pollWithTimeout(pauses.get(child.id), "the released input was lost", "5 seconds")).toMatchObject({
         source: { kind: "api", client: "parked-child-recovery" }, recovery: "never-dispatched", error: { retryMessageID: handoff.messageID } })
-      const sent = () => fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")
       expect(sent()).toHaveLength(0)
 
       fixture.enqueue("anthropic", "Answer after the second unpause")
