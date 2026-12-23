@@ -1905,6 +1905,7 @@ const layer = Layer.effect(
       continuation?: SessionV1.TextPart
       resume?: PendingResume
       drained?: boolean
+      pauseRead?: boolean
     }
     const runs = new Map<SessionID, Run>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
@@ -2160,6 +2161,12 @@ const layer = Layer.effect(
       return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
+    // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
+    const pauseState = (sessionID: SessionID) => {
+      const run = runs.get(sessionID)
+      return run && !run.pauseRead ? ("pending" as const) : ("paused" as const)
+    }
+
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
@@ -2170,12 +2177,20 @@ const layer = Layer.effect(
       const next: SessionPause.Info = {
         at,
         mode: "soft",
-        state: runs.has(input.sessionID) ? "pending" : "paused",
+        state: "paused",
         source,
         ...(input.reason !== undefined && { reason: input.reason }),
         ...(error && { error }),
       }
-      yield* pauses.write(input.sessionID, next)
+      // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
+      const written = yield* pauses
+        .mutate({ sessionID: input.sessionID }, (current) => {
+          if (current) return Effect.succeed({ pause: current, changed: false })
+          const pause = { ...next, state: pauseState(input.sessionID) }
+          return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true }))
+        })
+        .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+      if (!written.changed) return { sessionID: input.sessionID, ...written }
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
@@ -2193,7 +2208,7 @@ const layer = Layer.effect(
                 const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
                 if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(id))) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
-                yield* pauses.write(id, { ...inherited, state: runs.has(id) ? "pending" : "paused", root: input.sessionID })
+                yield* pauses.write(id, { ...inherited, state: pauseState(id), root: input.sessionID })
               }),
             ),
           )
@@ -2205,7 +2220,7 @@ const layer = Layer.effect(
           { action: "pause", source, at },
         )
       }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-      return { sessionID: input.sessionID, pause: next, changed: true }
+      return { sessionID: input.sessionID, ...written }
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -4347,6 +4362,8 @@ const layer = Layer.effect(
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.
         yield* settleForPause(sessionID)
+        // Set before the read: a pause written before this is seen by it, one written after is stored as paused.
+        run.pauseRead = true
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         yield* processor.settle(sessionID)
