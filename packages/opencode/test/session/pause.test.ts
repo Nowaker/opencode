@@ -1675,7 +1675,7 @@ for (const difference of ["timestamp", "source"] as const) {
         expect(yield* ctx.pauses.get(root)).toBeUndefined()
         expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
         expect(yield* ctx.pauses.get(old.id)).toEqual(leftover)
-        // With no pause of the root's own left to tell them apart by, an unpause still releases every one.
+        // Asked for once more, with the root not paused, it goes too: no newer one is left.
         expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
         expect(yield* ctx.pauses.get(old.id)).toBeUndefined()
       }),
@@ -1733,27 +1733,53 @@ it.instance("a subagent that could not be released at first is tried again after
   }),
 )
 
-it.instance("subagents share one time limit while they are released", () =>
+for (const [name, wait, succeeds, tried, skipped] of [
+  ["stops once none was released for a minute", 40_000, false, 2, 3],
+  ["goes on while each is released, however slowly", 50_000, true, 3, 0],
+  ["stops after five minutes in any case", 160_000, true, 2, 1],
+] as const) {
+  it.instance(`the release of the subagents ${name}`, () =>
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock
+      let waited = 0
+      const attempts: SessionID[] = []
+      const ctx = yield* pausedTree((id, real) => {
+        attempts.push(id)
+        waited += wait
+        return succeeds ? real : locked
+      })
+      const result = yield* ctx.prompt.unpause({ sessionID: ctx.chat.id }).pipe(
+        Effect.provideService(Clock.Clock, {
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          sleep: (duration) => clock.sleep(duration),
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + waited,
+          currentTimeMillis: Effect.suspend(() => Effect.map(clock.currentTimeMillis, (now) => now + waited)),
+        }),
+      )
+      expect(result.skipped ?? 0).toBe(skipped)
+      expect(attempts).toEqual(ctx.children.slice(0, tried))
+    }),
+  )
+}
+
+it.instance("unpausing a session that is not paused leaves subagents an older pause of it left behind", () =>
   Effect.gen(function* () {
-    const clock = yield* Clock.Clock
-    let waited = 0
-    const tried: SessionID[] = []
-    const ctx = yield* pausedTree((id) => {
-      tried.push(id)
-      waited += 40_000
-      return locked
-    })
-    const result = yield* ctx.prompt.unpause({ sessionID: ctx.chat.id }).pipe(
-      Effect.provideService(Clock.Clock, {
-        currentTimeNanos: clock.currentTimeNanos,
-        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
-        sleep: (duration) => clock.sleep(duration),
-        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + waited,
-        currentTimeMillis: Effect.suspend(() => Effect.map(clock.currentTimeMillis, (now) => now + waited)),
-      }),
-    )
-    expect(result.skipped).toBe(3)
-    expect(tried).toEqual(ctx.children.slice(0, 2))
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const [old, first, second] = yield* Effect.forEach(["Old", "First", "Second"], (title) =>
+      ctx.sessions.create({ parentID: root, title }))
+    const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    yield* ctx.pauses.write(old!.id, { ...(yield* ctx.pauses.get(old!.id))!, at: pause.at - 1 })
+    yield* ctx.pauses.write(root, undefined)
+
+    expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+    expect([...(yield* ctx.pauses.list()).keys()]).toEqual([old!.id])
+    expect(yield* ctx.pauses.get(first!.id)).toBeUndefined()
+    expect(yield* ctx.pauses.get(second!.id)).toBeUndefined()
+    // Asked again, the next older ones are the newest left.
+    expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+    expect((yield* ctx.pauses.list()).size).toBe(0)
   }),
 )
 
