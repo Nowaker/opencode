@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Long sessions can switch to the other provider and come back](./features/2026-12-23-switch-long-sessions.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
 - [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
 - [A returned prompt keeps its files, their labels and the caret in place](./features/2026-12-23-returned-prompt-files.md)
