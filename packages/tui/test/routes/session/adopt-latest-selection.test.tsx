@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, forkID, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -366,3 +366,58 @@ test.each([true, false])("leaving the session's screen and coming back keeps the
     expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
+
+const shows = (rig: Rig, id: string | null) =>
+  rig.until(`the prompt of ${id}`, () => rig.api.prompt.snapshot().sessionID === id && rig.api.prompt.snapshot().ready)
+
+test("a pick made in a fork without messages stays there", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const forked = rig.gate(forkPath)
+    await rig.actions("first question")
+    await rig.click("Fork")
+    forked.resolve(json({ ...session, id: forkID }))
+    await shows(rig, forkID)
+    await byHand.agent(rig)
+    rig.api.route.navigate("session", { sessionID })
+    await shows(rig, sessionID)
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
+const cycling: Record<string, (rig: Rig) => void | Promise<void>> = {
+  "Tab, the agent": (rig) => rig.press("\t"),
+  "Ctrl+T, the variant": (rig) => rig.press("\x14"),
+  "F2, the recent model": (rig) => void rig.api.keymap.dispatchCommand("model.cycle_recent"),
+}
+
+test.each(Object.keys(cycling).flatMap((key) => [[key, "permission"], [key, "subagent"]] as const))(
+  "what cycles the pick does nothing where no prompt shows it: %s, on the screen of a %s",
+  async (key, screen) => {
+    await withApp({ width: 100, turns: true, choices: true, subagent: true }, async (rig) => {
+      await rig.ready("second answer")
+      // On a model with variants, and with another recent one to move to.
+      for (const modelID of ["model", "other"])
+        expect(rig.api.prompt.setProfile?.({ sessionID, model: { providerID: "test", modelID } })?.status).toBe("applied")
+      const start = await picked(rig, 1)
+      expect(start).toEqual(bumped())
+      await cycling[key](rig)
+      const moved = await picked(rig, 2)
+      expect(moved).not.toEqual(start)
+
+      if (screen === "permission") await ask(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID: forkID })
+        await rig.until("the subagent's screen", () => rig.frame().includes("Parent") && !rig.frame().includes("second answer"))
+      }
+      await cycling[key](rig)
+      if (screen === "permission") await answer(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID })
+        await rig.ready("second answer")
+      }
+      expect(await picked(rig, 3)).toEqual(moved)
+    })
+  },
+)
