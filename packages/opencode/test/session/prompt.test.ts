@@ -5973,6 +5973,41 @@ noLLMServer.instance(
 )
 
 noLLMServer.instance(
+  "a command's own agent keeps its variant when the sender runs at the model's default",
+  () =>
+    Effect.gen(function* () {
+      const { prompt, chat } = yield* boot()
+      const ran = (command: string, variant: string) =>
+        prompt
+          .command({ sessionID: chat.id, command, arguments: "", agent: "build", model: "test/test-model", variant })
+          .pipe(Effect.map(({ info }) => (info.role === "user" ? [info.agent, info.model.variant] : undefined)))
+      expect(yield* ran("planned", "default")).toEqual(["plan", "high"])
+      expect(yield* ran("planned", "xhigh")).toEqual(["plan", "xhigh"])
+      expect(yield* ran("plain", "default")).toEqual(["build", "default"])
+    }),
+  {
+    config: {
+      ...cfg,
+      provider: {
+        ...cfg.provider,
+        test: {
+          ...cfg.provider.test,
+          models: { "test-model": { ...cfg.provider.test.models["test-model"], variants: { xhigh: {}, high: {} } } },
+        },
+      },
+      agent: {
+        build: { model: "test/test-model", variant: "xhigh" },
+        plan: { model: "test/test-model", variant: "high" },
+      },
+      command: {
+        planned: { template: "Plan it", agent: "plan", native: true },
+        plain: { template: "Do it", native: true },
+      },
+    },
+  },
+)
+
+noLLMServer.instance(
   "persists the final user profile after message hooks override it",
   () =>
     Effect.gen(function* () {

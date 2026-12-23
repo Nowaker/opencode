@@ -399,6 +399,25 @@ test("a pick made in a fork without messages stays there", async () => {
   })
 })
 
+test("opening a session at the default of a model this TUI lacks leaves the agent's own pair alone", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    rig.emit({
+      id: "evt_gone",
+      type: "session.updated",
+      properties: { sessionID: forkID, info: { ...session, id: forkID, agent: "build", model: { id: "retired", providerID: "test", variant: "default" } } },
+    })
+    await rig.until("the row to sync", () => rig.api.state.session.get(forkID)?.model?.id === "retired")
+    rig.api.route.navigate("session", { sessionID: forkID })
+    await shows(rig, forkID)
+    await rig.until("the refused model", () => rig.frame().includes("test/retired is not valid"))
+    rig.api.route.navigate("session", { sessionID })
+    await shows(rig, sessionID)
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
 const cycling: Record<string, (rig: Rig) => void | Promise<void>> = {
   "Tab, the agent": (rig) => rig.press("\t"),
   "Ctrl+T, the variant": (rig) => rig.press("\x14"),

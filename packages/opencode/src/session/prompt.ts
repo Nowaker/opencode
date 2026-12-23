@@ -4556,6 +4556,11 @@ const layer = Layer.effect(
         throw error
       }
 
+      // The sender's "default" is for its own agent and model; the ones a command names bring their own variant.
+      const ownRoute = agent.name === (input.agent ?? agent.name) &&
+        (!input.model || input.model === `${taskModel.providerID}/${taskModel.modelID}`)
+      const variant = input.variant === "default" && !ownRoute ? undefined : input.variant
+
       /**
        * A command that names a TOOL runs it and stops.
        *
@@ -4660,7 +4665,7 @@ const layer = Layer.effect(
               ...(parsed.ok && parsed.hidden ? { ignored: true } : {}),
             },
           ],
-          variant: input.variant,
+          variant,
           noReply: true,
           unarchive: input.unarchive,
         }).pipe(Effect.mapError((error) => (executed || shellMatches.length > 0) && MachineProvenance.isExecutionError(error)
@@ -4724,7 +4729,7 @@ const layer = Layer.effect(
         model: userModel,
         agent: userAgent,
         parts,
-        variant: input.variant,
+        variant: isSubtask ? input.variant : variant,
         // A native command is done once its parts are persisted, which is
         // exactly where prompt() stops when noReply is set.
         noReply: cmd.native,

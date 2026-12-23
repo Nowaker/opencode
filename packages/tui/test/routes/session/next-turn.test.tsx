@@ -297,10 +297,25 @@ test("a model default opened before the owner answered says Loading, then become
     owner.resolve(answer({ kind: "unsupported", reason: "owner-unavailable" }))
     await rig.until("the read-only view", () => rig.frame().includes("Spawn model (read-only)"))
 
-    // Leaving while it loads stays where the user went.
+    // A permission takes the prompt away, and the owner's answer with it: the row settles without one.
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close for the permission", () => !rig.frame().includes("Spawn model"))
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    rig.emit({
+      id: "evt_asked",
+      type: "permission.asked",
+      properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
+    })
+    await rig.until("Loading to end", () => rig.frame().includes("Spawn model (read-only)") && !rig.frame().includes("Loading…"))
     await rig.press(ESC)
     await rig.press(ESC)
     await rig.until("the modal to close again", () => !rig.frame().includes("Spawn model"))
+    rig.emit({ id: "evt_answered", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+    await rig.until("the prompt again", () => rig.api.prompt.snapshot().ready)
+
+    // Leaving while it loads stays where the user went.
     owner = Promise.withResolvers<TuiSessionOptions>()
     await openRow()
     await rig.press(ESC)

@@ -185,8 +185,9 @@ export const {
         variant: {},
       })
 
-      // The agent and model pairs this TUI runs at the model's default, by a pick here or by the opened session's own
-      // choice. model.json is shared by every TUI and also says "default" for a model nobody chose that on.
+      // The agent and model pairs this TUI runs at the model's default: Default was picked here, or the opened session's
+      // row says "default", which it also does when nobody picked a variant. model.json does not count: every TUI
+      // shares it.
       const atDefault = new Set<string>()
       const pair = (agent: string | undefined, model: { providerID: string; modelID: string }) =>
         [agent, model.providerID, model.modelID].join("\0")
@@ -414,7 +415,7 @@ export const {
             if (!this.list().includes(v)) return undefined
             return v
           },
-          /** What a prompt is sent with: without a variant the engine applies the agent's own, so a chosen default is named. */
+          /** What a prompt is sent with: without a variant the engine applies the agent's own, so the model's default is named. */
           submitted() {
             const m = currentModel()
             return this.current() ?? (m && atDefault.has(pair(agent.current()?.name, m)) ? "default" : undefined)
@@ -428,12 +429,13 @@ export const {
             if (!m) return []
             return variantsOf(m)
           },
-          /** "default" is the model's default, chosen; undefined leaves it to the engine, which applies the agent's own. */
+          /** "default" is the model's default, picked; undefined leaves it to the engine, which applies the agent's own. */
           set(value: string | undefined) {
             const m = currentModel()
             if (!m) return
             const key = `${m.providerID}/${m.modelID}`
-            atDefault[value === "default" ? "add" : "delete"](pair(agent.current()?.name, m))
+            if (value === "default") atDefault.add(pair(agent.current()?.name, m))
+            else if (value !== undefined) atDefault.delete(pair(agent.current()?.name, m))
             setModelStore("variant", key, value ?? "default")
             save()
           },

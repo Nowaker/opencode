@@ -493,10 +493,12 @@ export function Prompt(props: PromptProps) {
       (catalog) => {
         if (!current()) return
         setOptionsResult(catalog && catalog.sessionID === (target.scope.sessionID ?? null) ? { target, catalog } : undefined)
-        // Only the owner knows whether a saved model default is used, which its glyph shows; the modal asks again.
+        // Only the owner knows whether a saved model default is used, which its glyph shows. One that was not ready is
+        // asked again with the next read.
         const saved = catalog?.advanced?.customized
         if (props.sessionID && (saved?.["session.spawnModel"] || saved?.["session.subtaskModel"]) &&
-          modelDefaultsResult()?.target !== target && !modelDefaultsReading()) refreshModelDefaults(target, props.sessionID)
+          !(modelDefaultsResult()?.target === target && modelDefaultsResult()?.value?.state.kind === "ready") &&
+          !modelDefaultsReading()) refreshModelDefaults(target, props.sessionID)
       },
       () => {
         if (current()) setOptionsResult(undefined)
@@ -521,7 +523,13 @@ export function Prompt(props: PromptProps) {
   // The owner has not answered yet: the modal's model rows wait for it instead of opening read-only.
   const [modelDefaultsReading, setModelDefaultsReading] = createSignal(false)
   let modelDefaultsEpoch = 0
-  onCleanup(() => modelDefaultsEpoch++)
+  onCleanup(() => {
+    modelDefaultsEpoch++
+    // A permission takes this prompt away while its modal stays open: the answer is dropped, so nothing waits for it.
+    setModelDefaultsReading(false)
+  })
+  // The glyphs keep the owner's last answer while it is asked again.
+  const lastModelDefaults = createMemo<ReturnType<typeof modelDefaultsResult>>((last) => modelDefaultsResult() ?? last)
   function refreshModelDefaults(target: OptionsTarget, sessionID: string) {
     setModelDefaultsResult(undefined)
     const read = target.source?.readModelDefaults
@@ -611,7 +619,7 @@ export function Prompt(props: PromptProps) {
       preference === "on" ? "active" : preference === "off" ? "muted" : undefined
     const switchTone = catalog?.customized["prompt.autoSwitch"] ?? explicit(confirmed?.preference)
     const returnTone = catalog?.customized["prompt.autoReturn"] ?? explicit(confirmed?.returnPreference)
-    const owner = modelDefaultsResult()
+    const owner = lastModelDefaults()
     const defaults = owner?.target === optionsTarget() && owner.value?.state.kind === "ready" ? owner.value.state.rows : []
     const saved = defaults.flatMap((row) => row.stored ? [[row.key, row.resolved.source.kind === "session" ? "active" : "muted"] as const] : [])
     const presentation: AdvancedPresentation = {
@@ -964,7 +972,8 @@ export function Prompt(props: PromptProps) {
       // Opening a session reports a model this TUI does not have; following another client skips it quietly.
       if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
       local.model.set({ providerID: model.providerID, modelID: model.modelID })
-      local.model.variant.set(model.variant)
+      // The pick may still be another pair: --agent holds the agent, and a model this TUI lacks is refused.
+      local.model.variant.set(noDefault(model.variant))
     })
     adopted.pick = untrack(currentPick)
   })
