@@ -2707,6 +2707,75 @@ for (const caller of ["an unpause of the child", "an unpause of its parent", "a 
   )
 }
 
+// A person's prompt that lifts a recovery pause reopens the linked input's receipt and drives the linked turn itself. A Stop
+// before that run is recorded ends it at once, so no run takes the input: the prompt's own end has to put the input back
+// under its recovery pause, or the receipt stays handed over, nothing settles it and every later prompt dies on it.
+for (const waiter of ["an engine that is gone", "the child's own waiting run"] as const) {
+  it.instance(`a Stop before the linked run a prompt that unpauses drives is recorded puts the released input back, waiter ${waiter}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      let child: Session.Info, linkedID: MessageID, caller: Fiber.Fiber<SessionV1.WithParts, unknown> | undefined
+      if (waiter === "an engine that is gone") {
+        const crashed = yield* crashedUnderPause(fixture, "stop-before-released-run", "user")
+        child = crashed.child
+        linkedID = crashed.handoff.messageID
+      } else {
+        const parent = yield* sessions.create({ title: "Parent" })
+        child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+        fixture.enqueue("openai", { refusal: "quota_exhausted" })
+        fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
+        const originalID = MessageID.ascending()
+        caller = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+          agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+        const first = yield* request(child.id, originalID, { model: target, operationID: "stop-before-released-run", waiter: caller })
+        expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
+        yield* request(child.id, first.messageID, { model: source, operationID: "refused-again", waiter: caller })
+        linkedID = first.messageID
+      }
+      expect(yield* pauses.get(child.id)).toMatchObject({ error: { retryMessageID: linkedID } })
+      const posts = () => fixture.captured.filter(({ method }) => method === "POST").length
+      const before = posts()
+      const [reached, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+      let first = true
+      const hold = Effect.suspend(() => {
+        if (!first) return Effect.void
+        first = false
+        return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
+      })
+      const prompt = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true,
+        parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.provideService(BeforeRun, hold), Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(reached), "the prompt never reached a run", "10 seconds")
+      yield* prompts.cancel(child.id)
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.await(prompt), "the stopped prompt never returned", "10 seconds")
+      expect(yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => ParkedChildRecovery.isRecovery(pause) ? pause : undefined)),
+        "the released input was not put back under its recovery pause", "10 seconds"))
+        .toMatchObject({ recovery: "never-dispatched", error: { retryMessageID: linkedID } })
+      expect(yield* linkedReceipt(child.id, linkedID)).toMatchObject({ state: "settled", recovery: "never-dispatched" })
+      expect(posts()).toBe(before)
+      // The caller waiting on the child hears: the Stop's answer, not the linked turn's and not a hang.
+      if (caller) {
+        const heard = yield* awaitWithTimeout(Fiber.await(caller), "the child's waiting caller never heard", "10 seconds")
+        expect(Exit.isSuccess(heard) && heard.value.info.role === "assistant").toBe(true)
+        expect(Exit.isSuccess(heard) && heard.value.parts.some((part) => part.type === "text" && part.text === "Linked answer")).toBe(false)
+      }
+
+      // Nothing is left handed over: a later prompt that unpauses sends the linked input once, and is answered.
+      fixture.enqueue("anthropic", "Linked answer")
+      fixture.enqueue("openai", "Answer to the prompt")
+      const again = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true,
+        parts: [{ type: "text", text: "Go on again" }] }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+        messages.find(({ info }) => info.role === "assistant" && info.parentID === linkedID && info.finish === "stop"))),
+        "the later prompt never sent the linked input", "10 seconds")
+      expect(Exit.isSuccess(yield* awaitWithTimeout(Fiber.await(again), "the later prompt never returned", "20 seconds"))).toBe(true)
+      expect(fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")).toHaveLength(waiter === "an engine that is gone" ? 1 : 2)
+    })),
+  )
+}
+
 it.instance("a guarded unpause that rolls back after reopening a receipt leaves later unpauses working", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
