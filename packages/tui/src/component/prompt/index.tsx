@@ -753,9 +753,10 @@ export function Prompt(props: PromptProps) {
   })
   createEffect(() => {
     const sessionID = props.sessionID
-    if (!sessionID) adopted.sessionID = undefined
     const row = sessionPick()
     const message = messagePick()
+    // Home, or a session that names no choice yet, such as an empty fork: a pick made there is not the last session's.
+    if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
     const identity = (pick?: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")

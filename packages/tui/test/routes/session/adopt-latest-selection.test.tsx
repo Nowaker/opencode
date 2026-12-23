@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, forkID, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -364,5 +364,24 @@ test.each([true, false])("leaving the session's screen and coming back keeps the
     rig.api.route.navigate("session", { sessionID })
     await rig.ready("second answer")
     expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+  })
+})
+
+const shows = (rig: Rig, id: string | null) =>
+  rig.until(`the prompt of ${id}`, () => rig.api.prompt.snapshot().sessionID === id && rig.api.prompt.snapshot().ready)
+
+test("a pick made in a fork without messages stays there", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const forked = rig.gate(forkPath)
+    await rig.actions("first question")
+    await rig.click("Fork")
+    forked.resolve(json({ ...session, id: forkID }))
+    await shows(rig, forkID)
+    await byHand.agent(rig)
+    rig.api.route.navigate("session", { sessionID })
+    await shows(rig, sessionID)
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
   })
 })
