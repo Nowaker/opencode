@@ -241,6 +241,8 @@ export type TuiPromptRef = {
     readonly visible: boolean
     readonly disabled: boolean
     readonly ready: boolean
+    /** `ready` is false only because a completion popup is open, which `submit` closes without picking from it. */
+    readonly popup?: boolean
     /** Work already started can still change the prompt; a provider without it cannot be sealed. */
     readonly busy?: boolean
     submit?(expected: { input: string; parts: number }): void
