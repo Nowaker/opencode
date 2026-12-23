@@ -3725,9 +3725,19 @@ const layer = Layer.effect(
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !reply.error && (reply.finish === "tool-calls" || reply.finish === "unknown")
-          // A /compact or subtask command stored behind a linked step that ran goes on through linkedTurn, as the turn's
-          // own compaction does.
+          // A /compact stored behind a linked step that ran goes on through linkedTurn, as the turn's own compaction does.
+          // While the newest such step leaves the turn open, each waiting request that names no input is given the linked
+          // one, as an automatic compaction is, before the receipt settles: after the summary the linked turn then goes on,
+          // and the summary is never the parent's answer. A step that answered in full is the answer, and the /compact
+          // runs after it like any other.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {
+            const newest = history.reduce<SessionV1.Assistant | undefined>((step, { info }) =>
+              info.role === "assistant" && info.parentID === handoff.messageID && !!info.finish && !info.error &&
+                (!step || compareMessageTime(info, step) > 0) ? info : step, undefined)
+            if (newest?.finish === "tool-calls" || newest?.finish === "unknown")
+              for (const task of tasks)
+                if (task.type === "compaction" && task.continuation_message_id === undefined)
+                  yield* sessions.updatePart({ ...task, continuation_message_id: handoff.messageID })
             yield* settleSent(handoff)
             continue
           }
