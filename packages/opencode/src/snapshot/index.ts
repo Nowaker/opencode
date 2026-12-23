@@ -69,8 +69,10 @@ type State = Omit<Interface, "init">
 export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly cleanup: () => Effect.Effect<void>
-  readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
-  readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
+  /** With `known`, the tree is only scanned again if the worktree no longer matches that one. */
+  readonly track: (sessionID?: string, known?: string) => Effect.Effect<string | undefined>
+  /** The files that differ between `hash` and the worktree, or between `hash` and the stored tree `to`. */
+  readonly patch: (hash: string, sessionID?: string, to?: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string) => Effect.Effect<void>
   /** Returns the files it left as they are because the snapshot store no longer has their earlier content. */
   readonly revert: (patches: Patch[]) => Effect.Effect<string[]>
@@ -260,6 +262,16 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        // What the last complete scan of this process followed, for `unchanged`. Unset, only a scan can tell.
+        let scanned:
+          | {
+              readonly excludePath: string
+              readonly exclude: string
+              readonly excludeConfig: string[]
+              readonly oversized: string[]
+            }
+          | undefined
+
         // Reuse the hashes for the git storage between the original repo and snapshot
         // on huge repos like chromium checkout the git add --all rebuilding the
         // hashes can take minutes. By doing this we eliminating this at all
@@ -300,7 +312,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
+        const readExclude = (file: string) =>
+          fs.readFileString(file).pipe(
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+            Effect.orDie,
+          )
+
         const add = Effect.fnUntraced(function* () {
+          scanned = undefined
           const root = { cwd: state.worktree }
           const [excludePath, excludeFile] = yield* Effect.all(
             [
@@ -318,10 +337,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             })
             return
           }
-          const exclude = yield* fs.readFileString(excludePath.text.trim()).pipe(
-            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
-            Effect.orDie,
-          )
+          const exclude = yield* readExclude(excludePath.text.trim())
           const configured = excludeFile.text.replace(/\0$/, "")
           const excludeConfig = excludeFile.code === 0
             ? ["-c", `core.excludesFile=${configured && path.resolve(state.worktree, configured)}`]
@@ -413,7 +429,15 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const tracked = diff.text.split("\0").filter(Boolean)
           const untracked = other.text.split("\0").filter(Boolean)
           const candidates = Array.from(new Set([...tracked, ...untracked]))
-          if (!candidates.length) return nothingAdded
+          const complete = (oversized: string[]) => {
+            // The listings hide what replaced a nested repository, so a store with one is always scanned.
+            if (gitlinks.length) return
+            scanned = { excludePath: excludePath.text.trim(), exclude, excludeConfig, oversized }
+          }
+          if (!candidates.length) {
+            complete([])
+            return nothingAdded
+          }
 
           const stats = yield* Effect.all(
             candidates.map((item) =>
@@ -440,12 +464,39 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           // Stage only the allowed candidate paths so snapshot updates stay scoped.
           const staged = candidates.filter((item) => !block.has(item) && !skip.has(item))
           if (!(yield* stage(staged, excludeConfig))) return
+          if (!stats.some((item) => item[2])) complete(Array.from(block))
           const stagedSizes = staged.map((item) => [item, sizes.get(item) ?? 0] as const)
           return {
             files: staged.length,
             bytes: stagedSizes.reduce((sum, item) => sum + item[1], 0),
             sizes: stagedSizes,
           } satisfies Added
+        })
+
+        /*
+         * Whether a scan now would give `tree` again, by the same listings and the same ignore and size rules, for
+         * about half the cost of one. Any doubt answers no. It needs the store lock, like a scan. Another process can
+         * still stage a file between the two listings: untracked files are listed first, so the second one, which
+         * compares `tree` with the worktree, reports that file.
+         */
+        const unchanged = Effect.fnUntraced(function* (tree: string) {
+          if (!scanned) return false
+          const { excludePath, exclude, excludeConfig, oversized } = scanned
+          if ((yield* readExclude(excludePath)) !== exclude) return false
+          for (const file of oversized) {
+            const stat = yield* fs.stat(path.join(state.worktree, file)).pipe(Effect.option)
+            if (Option.isSome(stat) && Number(stat.value.size) <= limit) return false
+          }
+          const untracked = yield* git(
+            [...quote, ...excludeConfig, ...args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."])],
+            { cwd: state.directory },
+          )
+          if (untracked.code !== 0 || untracked.stdout.length) return false
+          const changed = yield* git(
+            [...quote, ...args(["diff-index", ignoreSubmodules, "--name-only", "-z", tree, "--", "."])],
+            { cwd: state.directory },
+          )
+          return changed.code === 0 && !changed.stdout.length
         })
 
         const pack = path.join(state.gitdir, "objects", "pack")
@@ -652,7 +703,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const capture = (sessionID: string | undefined, started: bigint, stats: CohortStats) =>
+        const capture = (sessionID: string | undefined, started: bigint, stats: CohortStats, known?: string) =>
           timedLocked(
             { op: "track", sessionID, track: { started, stats } },
             Effect.gen(function* () {
@@ -674,6 +725,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 yield* seed()
                 yield* Effect.logInfo("initialized")
               }
+              if (known && (yield* unchanged(known)))
+                return { value: known, receipt: { added: nothingAdded, ok: true, result: "unchanged" } }
               const added = yield* add()
               if (!added) return { value: "", receipt: { ok: false } }
               const result = yield* git(args(["write-tree"]), { cwd: state.directory })
@@ -685,14 +738,14 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             }),
           )
 
-        const track = Effect.fnUntraced(function* (sessionID?: string) {
+        const track = Effect.fnUntraced(function* (sessionID?: string, known?: string) {
           if (!(yield* enabled())) return
           const started = yield* Clock.currentTimeNanos
           return yield* queue.track({
             scope,
             directory: state.directory,
             worktree: state.worktree,
-            capture: (stats) => capture(sessionID, started, stats),
+            capture: (stats) => capture(sessionID, started, stats, known),
           })
         })
 
@@ -730,7 +783,46 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             .map((entry) => entry.file)
         })
 
-        const patch = Effect.fnUntraced(function* (hash: string, sessionID?: string) {
+        const patchFiles = Effect.fnUntraced(function* (revisions: string[]) {
+          const result = yield* git(
+            [
+              ...quote,
+              ...args([
+                "diff",
+                ...revisions,
+                "--no-ext-diff",
+                ignoreSubmodules,
+                "--no-renames",
+                "--raw",
+                "-z",
+                "--",
+                ".",
+              ]),
+            ],
+            { cwd: state.directory },
+          )
+          if (result.code !== 0) {
+            yield* Effect.logWarning("failed to get diff", {
+              hash: revisions.join(" "),
+              exitCode: result.code,
+              stderr: result.stderr,
+            })
+            return
+          }
+          // Hide ignored-file removals from the user-facing patch output.
+          const files = rawDiffPaths(result.text)
+            .filter((entry) => !entry.gitlink)
+            .map((entry) => entry.file)
+          const ignored = yield* ignore(files)
+          return files
+            .filter((item) => !ignored.has(item))
+            .map((x) => path.join(state.worktree, x).replaceAll("\\", "/"))
+        })
+
+        const patch = Effect.fnUntraced(function* (hash: string, sessionID?: string, to?: string) {
+          // Stored trees never change, so comparing two needs neither a scan nor the store lock.
+          const stored = to ? yield* patchFiles([hash, to]) : undefined
+          if (stored) return { hash, files: stored }
           return yield* timedLocked(
             { op: "patch", sessionID },
             Effect.gen(function* () {
@@ -738,42 +830,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const empty = { value: { hash, files: [] }, receipt: { added, ok: false } }
               if (!added) return empty
               yield* guard("patch", sessionID, added)
-              const result = yield* git(
-                [
-                  ...quote,
-                  ...args([
-                    "diff",
-                    "--cached",
-                    "--no-ext-diff",
-                    ignoreSubmodules,
-                    "--no-renames",
-                    "--raw",
-                    "-z",
-                    hash,
-                    "--",
-                    ".",
-                  ]),
-                ],
-                { cwd: state.directory },
-              )
-              if (result.code !== 0) {
-                yield* Effect.logWarning("failed to get diff", { hash, exitCode: result.code, stderr: result.stderr })
-                return empty
-              }
-              // Hide ignored-file removals from the user-facing patch output.
-              const files = rawDiffPaths(result.text)
-                .filter((entry) => !entry.gitlink)
-                .map((entry) => entry.file)
-              const ignored = yield* ignore(files)
-              return {
-                value: {
-                  hash,
-                  files: files
-                    .filter((item) => !ignored.has(item))
-                    .map((x) => path.join(state.worktree, x).replaceAll("\\", "/")),
-                },
-                receipt: { added, ok: true },
-              }
+              const files = yield* patchFiles(["--cached", hash])
+              if (!files) return empty
+              return { value: { hash, files }, receipt: { added, ok: true } }
             }),
           )
         })
@@ -1227,11 +1286,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
         return yield* InstanceState.useEffect(state, (s) => s.cleanup())
       }),
       // Without a `snapshot.git` child the span is waiting for the store's queue or lock.
-      track: Effect.fn("Snapshot.track")(function* (sessionID?: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.track(sessionID))
+      track: Effect.fn("Snapshot.track")(function* (sessionID?: string, known?: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.track(sessionID, known))
       }, (work, sessionID) => work.pipe(Busy.track("snapshot.track", { session: sessionID, background: true }))),
-      patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID))
+      patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string, to?: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID, to))
       }, (work, _hash, sessionID) => work.pipe(Busy.track("snapshot.patch", { session: sessionID, background: true }))),
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))

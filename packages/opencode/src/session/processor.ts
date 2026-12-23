@@ -156,6 +156,14 @@ type EarlyToolResult =
 
 type SnapshotPublication = { allowed: boolean; readonly revoked: Latch.Latch }
 type SnapshotWork<A> = { readonly publication: SnapshotPublication; readonly fiber: Fiber.Fiber<A> }
+/** The tree a step ended with, once `scanned` opens; unset if it could not be read. */
+type StepEnd = {
+  readonly parentID: MessageID
+  readonly scanned: Latch.Latch
+  readonly work: SnapshotWork<unknown>
+  readonly extendPatch: (tree: string) => Effect.Effect<void>
+  readonly tree: string | undefined
+}
 
 interface ProcessorContext extends Input {
   toolcalls: Record<string, ToolCall>
@@ -197,6 +205,9 @@ const layer = Layer.effect(
     const replacements = new WeakMap<SnapshotWork<unknown>, SnapshotWork<unknown>>()
     const publications = KeyedMutex.makeUnsafe<SessionID>()
     const snapshotFailures = new Map<SessionID, number>()
+    // Each session's last step, until the next one of the same run starts from its tree. `settle` ends it with the
+    // run, and before a pause and any tool call replayed outside a step.
+    const stepEnds = new Map<SessionID, StepEnd>()
 
     const background = <A>(
       sessionID: SessionID,
@@ -232,6 +243,7 @@ const layer = Layer.effect(
       Effect.raceFirst(entry.publication.revoked.await.pipe(Effect.as(undefined)), Fiber.await(entry.fiber))
 
     const settle = Effect.fn("SessionProcessor.settle")(function* (sessionID: SessionID) {
+      stepEnds.delete(sessionID)
       const entries = pending.get(sessionID)
       if (entries?.size)
         yield* Effect.forEach([...entries], awaitSnapshot, { concurrency: "unbounded", discard: true }).pipe(
@@ -286,13 +298,31 @@ const layer = Layer.effect(
       const snapshotAllowed = () => !snapshotSkipped
       const publish = { enabled: snapshotAllowed }
       const snapshotLock = publications.withLock(input.sessionID)
+      const last = stepEnds.get(input.sessionID)
+      stepEnds.delete(input.sessionID)
+      /*
+       * A step starts from the tree its predecessor ended with, scanned again only if the worktree changed since. A
+       * new prompt and a compaction always scan. What changed between the two steps belongs to the earlier one's
+       * patch, so undoing the turn covers it and undoing from this step on leaves it alone.
+       */
+      const trackStart = Effect.gen(function* () {
+        if (!last) return yield* snapshot.track(input.sessionID)
+        yield* Effect.raceFirst(last.scanned.await, awaitSnapshot(last.work).pipe(Effect.asVoid))
+        const continues = last.parentID === input.assistantMessage.parentID && !input.assistantMessage.summary
+        const tree = yield* snapshot.track(input.sessionID, continues ? last.tree : undefined)
+        if (tree && tree !== last.tree) {
+          yield* awaitSnapshot(last.work)
+          yield* last.extendPatch(tree)
+        }
+        return tree
+      })
       const ctx: ProcessorContext = {
         assistantMessage: input.assistantMessage,
         sessionID: input.sessionID,
         model: input.model,
         toolcalls: {},
         shouldBreak: false,
-        snapshot: yield* background(input.sessionID, publish, () => snapshot.track(input.sessionID)),
+        snapshot: yield* background(input.sessionID, publish, () => trackStart),
         blocked: false,
         needsCompaction: false,
         currentText: undefined,
@@ -786,14 +816,14 @@ const layer = Layer.effect(
       })
 
       // The patch part ID is allocated when the step ends so the part keeps its place in the message even
-      // though the patch itself is computed later.
+      // though the patch itself is computed later. Without the tree the step ended with, the worktree is scanned.
       const recordPatch = (start: SnapshotWork<string | undefined>) => {
         const id = PartID.ascending()
-        return (publication: SnapshotPublication) =>
+        return (publication: SnapshotPublication, to?: string) =>
           Effect.gen(function* () {
             const from = yield* hashOf(start)
-            if (!from || !publication.allowed) return
-            const patch = yield* snapshot.patch(from, ctx.sessionID)
+            if (!from || from === to || !publication.allowed) return
+            const patch = yield* snapshot.patch(from, ctx.sessionID, to)
             if (!patch.files.length) return
             yield* publishSnapshot(publication, {
               id,
@@ -1189,21 +1219,42 @@ const layer = Layer.effect(
             const patch = start ? recordPatch(start) : undefined
             // The "after" snapshot and the patch run off the critical path. The next step's write-capable
             // tools wait for them, and the summary is computed only once both hashes are recorded.
-            yield* background(
+            const scanned = Latch.makeUnsafe()
+            let tree: string | undefined
+            const work = yield* background(
               ctx.sessionID,
               publish,
               (publication) => Effect.gen(function* () {
-                if (start) yield* awaitSnapshot(start)
+                const known = start ? yield* hashOf(start) : undefined
                 if (!publication.allowed) return
-                const completed = yield* snapshot.track(ctx.sessionID)
-                if (completed) yield* publishSnapshot(publication, { ...finish, snapshot: completed })
+                // A failure here is this step's alone: its patch scans for itself, and so does the next step's start.
+                tree = yield* snapshot.track(ctx.sessionID, known).pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause)
+                      ? Effect.failCause(cause)
+                      : Effect.logError("snapshot failed", { "session.id": ctx.sessionID, cause: Cause.pretty(cause) }).pipe(
+                          Effect.as(undefined),
+                        ),
+                  ),
+                )
+                yield* scanned.open
+                if (tree) yield* publishSnapshot(publication, { ...finish, snapshot: tree })
                 if (!publication.allowed) return
-                if (patch) yield* patch(publication)
+                if (patch) yield* patch(publication, tree)
                 if (!publication.allowed) return
                 yield* summarizeSnapshots
-                return completed
               }),
             )
+            if (work && patch)
+              stepEnds.set(ctx.sessionID, {
+                parentID: ctx.assistantMessage.parentID,
+                scanned,
+                work,
+                extendPatch: (next) => patch(work.publication, next),
+                get tree() {
+                  return tree || undefined
+                },
+              })
             if (
               !ctx.assistantMessage.summary &&
               isOverflow({ cfg: yield* config.get(), tokens: usage.tokens, model: ctx.model })
