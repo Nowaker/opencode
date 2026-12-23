@@ -313,6 +313,35 @@ test("a model default opened before the owner answered says Loading, then become
   })
 })
 
+test.each([
+  ["used", "session", "success"],
+  ["not used", "agent-pin", "textMuted"],
+] as const)("the prompt line's glyph of a saved spawn default that is %s here takes its tone from the owner", async (_name, kind, tone) => {
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.saved-spawn",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        // The host's own catalog knows only that something is saved.
+        read: async () => ({ sessionID, rows: [], advanced: { customized: { "session.spawnModel": kind === "session" ? "muted" : "active" } } }),
+        readModelDefaults: async () => ({
+          sessionID,
+          rows: [],
+          advanced: { customized: {} },
+          extensions: { modelDefaults: { version: 1, state: { kind: "ready", ownerEpoch: "a", revision: "1", rows: [{
+            key: "session.spawnModel", stored: { agent: null, model: "test/model", variant: null },
+            resolved: { profile: null, label: "test/model", source: { kind, label: "" } }, agents: [], models: [],
+          }] } } },
+        }),
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the glyph in the owner's tone", () => rig.frame().includes("Advanced: ↗") &&
+      JSON.stringify(rig.fg("↗", "Advanced:")) === JSON.stringify(rgb(rig.theme()[tone])))
+  })
+})
+
 test("Clear drops the override through the owner and the waiting item goes", async () => {
   const fake = owner({ agent: "plan" })
   await withApp({ width: 120, choices: true, nextTurn: fake.source }, async (rig) => {

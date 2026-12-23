@@ -151,12 +151,12 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
   }
 }
 
-test("says a subtask default is used only by categories without their own model", async () => {
+test("names the categories a subtask default would be used by", async () => {
   await using app = await mount({ agent: null, model: "test/model", variant: null })
   const rig = app.rig
   rig.setRow({ ...catalog, key: "session.subtaskModel", stored: { agent: null, model: "test/model", variant: null } })
   await rig.until("the editor", () => rig.frame().includes("Subtask model"))
-  expect(rig.frame()).toContain("Used by categories without their own model:")
+  expect(rig.frame()).toContain("Categories that use a saved model:")
   expect(rig.frame()).toContain("none on this machine")
   expect(rig.frame()).toContain("In effect: test/model · from a rule")
 })

@@ -493,6 +493,10 @@ export function Prompt(props: PromptProps) {
       (catalog) => {
         if (!current()) return
         setOptionsResult(catalog && catalog.sessionID === (target.scope.sessionID ?? null) ? { target, catalog } : undefined)
+        // Only the owner knows whether a saved model default is used, which its glyph shows; the modal asks again.
+        const saved = catalog?.advanced?.customized
+        if (props.sessionID && (saved?.["session.spawnModel"] || saved?.["session.subtaskModel"]) &&
+          modelDefaultsResult()?.target !== target && !modelDefaultsReading()) refreshModelDefaults(target, props.sessionID)
       },
       () => {
         if (current()) setOptionsResult(undefined)
@@ -607,6 +611,9 @@ export function Prompt(props: PromptProps) {
       preference === "on" ? "active" : preference === "off" ? "muted" : undefined
     const switchTone = catalog?.customized["prompt.autoSwitch"] ?? explicit(confirmed?.preference)
     const returnTone = catalog?.customized["prompt.autoReturn"] ?? explicit(confirmed?.returnPreference)
+    const owner = modelDefaultsResult()
+    const defaults = owner?.target === optionsTarget() && owner.value?.state.kind === "ready" ? owner.value.state.rows : []
+    const saved = defaults.flatMap((row) => row.stored ? [[row.key, row.resolved.source.kind === "session" ? "active" : "muted"] as const] : [])
     const presentation: AdvancedPresentation = {
       ...catalog,
       switchAllowed,
@@ -615,6 +622,7 @@ export function Prompt(props: PromptProps) {
         ...catalog?.customized,
         ...(switchTone ? { "prompt.autoSwitch": switchAllowed ? switchTone : "muted" } : {}),
         ...(returnTone ? { "prompt.autoReturn": returnTone } : {}),
+        ...Object.fromEntries(saved),
       },
     }
     return advancedIndicators({

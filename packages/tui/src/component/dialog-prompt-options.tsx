@@ -42,6 +42,9 @@ type Props = {
   cursor?: string
 }
 
+/** The detail of the Subtask row that names the categories a saved model reaches, by the label Vibeterm's catalog gives it. */
+const SAVED_CATEGORIES = "categories that use a saved model"
+
 const ModelDefaultRows = new Set(["session.spawnModel", "session.subtaskModel"])
 
 const rowKey = (row: AdvancedRow) =>
@@ -116,7 +119,7 @@ export function DialogAdvancedOptions(props: Props) {
               }
             }}
             write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
-            categories={row.row.details?.find((detail) => detail.label === "categories without their own model")?.value}
+            categories={row.row.details?.find((detail) => detail.label === SAVED_CATEGORIES)?.value}
             onBack={back}
           />
         ))
