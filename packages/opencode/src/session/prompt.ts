@@ -3724,7 +3724,7 @@ const layer = Layer.effect(
           const reply = history.findLast(({ info }) => info.role === "assistant" && info.parentID === lastUser.id)?.info
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
-          const delivered = sent && !reply.error && reply.finish === "tool-calls"
+          const delivered = sent && !reply.error && (reply.finish === "tool-calls" || reply.finish === "unknown")
           // A /compact or subtask command stored behind a linked step that ran goes on through linkedTurn, as the turn's
           // own compaction does.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {

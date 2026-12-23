@@ -13,6 +13,8 @@ export type Reply = string | boolean | {
   readonly routableAllotment?: number
   readonly observedAt?: number
   readonly wait?: Promise<void>
+  /** An Anthropic stop_reason in place of the one the reply implies, such as one the SDK does not know. */
+  readonly stopReason?: string
 }
 export type Captured = {
   readonly wire: Wire
@@ -63,7 +65,7 @@ function anthropic(reply: StreamReply, id: number) {
     )
   }
   events.push(
-    { type: "message_delta", delta: { stop_reason: reply.tool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+    { type: "message_delta", delta: { stop_reason: reply.stopReason ?? (reply.tool ? "tool_use" : "end_turn"), stop_sequence: null }, usage: { output_tokens: 2 } },
     { type: "message_stop" },
   )
   return events
