@@ -8701,6 +8701,15 @@
               "enum": ["tui", "tui-revert", "api"]
             },
             "required": false
+          },
+          {
+            "name": "endsTurn",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"]
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -19821,6 +19830,11 @@
           "finish": {
             "type": "string"
           },
+          "ended": {
+            "type": "string",
+            "enum": ["cancel", "reject"],
+            "description": "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model."
+          },
           "meridianRequestIDs": {
             "type": "array",
             "items": {
@@ -20845,6 +20859,9 @@
           "stoppedAt": {
             "type": "integer",
             "minimum": 0
+          },
+          "cutTurn": {
+            "type": "boolean"
           },
           "root": {
             "type": "string"
