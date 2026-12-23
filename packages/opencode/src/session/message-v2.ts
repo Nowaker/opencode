@@ -1284,12 +1284,12 @@ export function latest(msgs: WithParts[]) {
  * stamp keeps it out. A person's request that an automatic one serves (`servedCompactions`) does not run.
  */
 function waitingTasks(msgs: WithParts[]) {
-  const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
+  const byID = new Map<string, WithParts>(msgs.map((msg) => [msg.info.id, msg]))
   const answered = new Set<string>()
   let bound: Assistant | undefined
   for (const { info, parts } of msgs) {
     if (info.role !== "assistant") continue
-    const ofSubtask = subtasks.has(info.parentID) || ranSubtask({ info, parts })
+    const ofSubtask = ranSubtask({ info, parts }, byID.get(info.parentID))
     if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
@@ -1343,17 +1343,19 @@ export function servedCompactions(msgs: readonly WithParts[]) {
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
 export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
-  return step.info.role === "assistant" && (ranSubtask(step) ||
-    msgs.some(({ info, parts }) => info.id === step.info.parentID && parts.some((part) => part.type === "subtask")))
+  const { info } = step
+  return info.role === "assistant" && ranSubtask(step, msgs.find((msg) => msg.info.id === info.parentID))
 }
 
 /*
- * The step that ran a stored subtask command, told by its own parts: the loop stores it with the `task` call and no
- * step-start, which a model step writes before any call. A summary that kept no tail cuts its command out of the history
- * while the step, stored later, stays; it must still not pass for a step of the turn.
+ * The message a step answers decides while it is in the history. A summary that kept no tail cuts a command out while its
+ * step, stored later, stays: only then do the step's own parts tell it. The loop stores it with the `task` call as its one
+ * tool part and no step-start, which a model step writes before any call.
  */
-function ranSubtask({ info, parts }: WithParts) {
-  return info.role === "assistant" && !info.summary && parts.some((part) => part.type === "tool" && part.tool === "task") &&
+function ranSubtask({ info, parts }: WithParts, answered: WithParts | undefined) {
+  if (answered) return answered.parts.some((part) => part.type === "subtask")
+  const tools = parts.filter((part) => part.type === "tool")
+  return info.role === "assistant" && !info.summary && tools.length === 1 && tools[0]?.tool === "task" &&
     !parts.some((part) => part.type === "step-start")
 }
 
