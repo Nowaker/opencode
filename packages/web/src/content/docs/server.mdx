@@ -339,7 +339,7 @@ Disposal errors may include `data.dispose` when known: `exit` for worker shutdow
 | `POST` | `/mcp`             | Add MCP server dynamically  | body: `{ name, config }`, returns MCP status object      |
 | `GET`  | `/mcp/:name/tools` | List one MCP server's tools | <a href={typesUrl}><code>McpToolList</code></a>          |
 
-`GET /mcp/:name/tools` reads the list this server already holds, so it includes tools that arrived with a sign-in, a reconnect or a tool-list change after start, without contacting the MCP server again. A connected server answers `{ status: "connected", tools: [{ name, description?, inputSchema }] }`, with an empty `tools` when it has none. Any other server answers only its status: `disabled`, `failed`, `needs_auth` or `needs_client_registration`. An unknown name is a `404`. The answer never carries credentials, headers or configuration. `mcpTools: 1` in `GET /global/health` says this route is served.
+`GET /mcp/:name/tools` reads the list this server already holds, so it includes tools that arrived with a sign-in, a reconnect or a tool-list change after start, without contacting the MCP server again. A connected server answers `{ status: "connected", tools: [{ name, description?, inputSchema }] }`, with an empty `tools` when it has none. Any other server answers only its status: `disabled`, `failed`, `needs_auth` or `needs_client_registration`. An unknown name is a `404`. opencode adds no credentials, headers or configuration to the answer, but passes the MCP server's own names, descriptions and schemas on as they are, so anything secret a server writes there is included. `mcpTools: 1` in `GET /global/health` says this route is served.
 
 ---
 
