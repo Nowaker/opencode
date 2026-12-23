@@ -37,4 +37,7 @@ export const metadata = Effect.gen(function* () {
   return current.metadata ?? ({ cause: "dispose" } satisfies Metadata)
 })
 
+/** Whether a person ended the turn, so that its work does not come back. */
+export const endsTurn = Current.pipe(Effect.map((state) => state?.canceled?.endsTurn === true))
+
 export * as SessionAbort from "./abort"

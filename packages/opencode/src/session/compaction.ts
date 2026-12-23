@@ -806,6 +806,7 @@ const layer = Layer.effect(
             if (!input.part || abort?.cause !== "cancel") return
             yield* session.updatePart(canceledPart({
               sessionID: input.sessionID, messageID: input.part.messageID, resume: input.resume === true,
+              ended: yield* SessionAbort.endsTurn,
             }))
           })),
           Busy.track("compaction.run", { session: input.sessionID }),

@@ -1940,14 +1940,16 @@ const layer = Layer.effect(
             // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
             // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
             const resume = leftUnfinished(history)
-            for (const { info } of pendingCompactions(history, canceled.at))
-              yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
+            for (const { info } of pendingCompactions(history, canceled))
+              yield* live.guard(sessionID, sessions.updatePart(canceledPart({
+                sessionID, messageID: info.id, resume, ended: canceled.endsTurn,
+              })))
             if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {
               const stored = yield* sessions.getPart({ sessionID, messageID: part.messageID, partID: part.id })
               if (stored?.type !== "text") return
-              yield* sessions.updatePart(waitForPrompt(stored))
+              yield* sessions.updatePart(waitForPrompt(stored, canceled.endsTurn))
             }))
           })),
           // The session stays busy until its background snapshots are recorded, including after an abort or a failure, so
@@ -3264,7 +3266,9 @@ const layer = Layer.effect(
             // Nobody asked for the interrupted step to go on. A command asked for since runs all the same.
             if (!running && !unread.length && !MessageV2.latest(history).tasks.length) break
             for (const debt of owed.debts)
-              if (!debt.stored) yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: true }))
+              if (!debt.stored) yield* sessions.updatePart(canceledPart({
+                sessionID, messageID: debt.info.id, resume: true, ended: false,
+              }))
             // A compaction this turn needs summarizes the canceled work. What the turn answers is not part of that: it
             // goes behind the summary and is answered there, while the canceled work goes on waiting.
             const answering = running && canceled ? readByTurn(history, running, canceled.info) : []
@@ -3572,7 +3576,7 @@ const layer = Layer.effect(
             const unread = last ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const ended = !!last?.ended && !owed?.resume && !behind && unread.every(isRequeueable)
+            const ended = (!!last?.ended || owed?.ended === true) && !owed?.resume && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
