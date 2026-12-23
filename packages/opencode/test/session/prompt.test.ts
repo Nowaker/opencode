@@ -1855,6 +1855,10 @@ it.instance("a command stored during a step that fills the context runs first, a
     yield* release
     const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
     yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    // The subtask runs on its own model and context; no step of the parent runs between the full step and the summary.
+    const order = (yield* llm.hits).map((hit) => isSummaryHit(hit) ? "summary" : hit.body.model === other.modelID ? "subtask" : "parent")
+    expect(order.slice(0, order.indexOf("summary") + 1)).toEqual(["parent", ...order.slice(1, order.indexOf("summary")).map(() => "subtask"), "summary"])
+    expect(order.indexOf("summary")).toBeGreaterThan(1)
     const all = yield* messages
     expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
     const summary = all.find(({ info }) => info.role === "assistant" && info.summary)?.info
@@ -1891,6 +1895,32 @@ it.instance("a command stored during a step refused as too large runs once, and 
     const overflow = all.filter(({ info }) => info.role === "assistant" && info.error?.name === "ContextOverflowError")
     expect(overflow.map(({ info }) => info.role === "assistant" && info.parentID)).toContain(turnID)
     expect(result.info.role === "assistant" && result.info.error?.name).toBe("ContextOverflowError")
+  }),
+  { git: true },
+  30_000,
+)
+
+// ESC before a stored command started: the command does what a prompt queued beside it does. Neither runs then, both callers
+// get the stopped run's result, and the next run takes both up: the command runs once, and the prompt is read.
+it.instance("a subtask command that had not started when ESC came waits like a queued prompt, and the next run runs it once", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat, turn, command, messages } = yield* heldTurn()
+    const stored = yield* command()
+    const queuedID = MessageID.ascending()
+    const queued = yield* prompt.prompt(queuedPrompt(chat.id, queuedID, "the queued prompt")).pipe(Effect.forkChild)
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
+    const stopped = [
+      yield* awaitWithTimeout(Fiber.await(stored.fiber), "the command's caller never returned", "10 seconds"),
+      yield* awaitWithTimeout(Fiber.await(queued), "the queued prompt's caller never returned", "10 seconds"),
+    ]
+    expect(stopped.map((exit) => Exit.isSuccess(exit))).toEqual([true, true])
+    expect(subtaskSteps(yield* messages)).toHaveLength(0)
+    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(false)
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "the next prompt")), "the next prompt was never answered", "20 seconds")
+    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(true)
   }),
   { git: true },
   30_000,

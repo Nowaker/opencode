@@ -1268,14 +1268,41 @@ export function latest(msgs: WithParts[]) {
     if (info.role === "assistant" && isAfter(info, assistant)) assistant = info
     if (info.role === "assistant" && info.finish && isAfter(info, finished)) finished = info
   }
-  const tasks = msgs.flatMap((m) => {
-    if (finished && !isAfter(m.info, finished)) return []
-    const owner = ownedCompactionPart(m.parts)
-    return m.parts.filter((p): p is CompactionPart | SubtaskPart =>
-      p.type === "subtask" || (p.type === "compaction" && (!owner || p === owner)),
-    )
-  })
-  return { user, assistant, finished, tasks }
+  return { user, assistant, finished, tasks: waitingTasks(msgs) }
+}
+
+/*
+ * The stored tasks no step has answered yet, oldest first: a subtask command until a step of its own replies to it (one a
+ * killed engine left running too, since it may have done its work), a compaction until a summary of it finished or failed
+ * (one a killed engine left with neither runs again). Only those stored after the newest finished step that answers no
+ * task count, so nothing from before the running turn starts; a summary or a subtask's step does not move that bound, or a
+ * task stored beside it would be dropped. A cancelled compaction keeps its stamp, and the stamp keeps it out.
+ */
+function waitingTasks(msgs: WithParts[]) {
+  const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
+  const answered = new Set<string>()
+  let bound: Assistant | undefined
+  for (const { info } of msgs) {
+    if (info.role !== "assistant") continue
+    const ofSubtask = subtasks.has(info.parentID)
+    if (ofSubtask || (info.summary && (info.finish || info.error))) answered.add(info.parentID)
+    if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
+  }
+  return msgs
+    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && (!bound || isAfter(info, bound)) &&
+      !parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined))
+    .toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
+    .flatMap((m) => {
+      const owner = ownedCompactionPart(m.parts)
+      return m.parts.filter((p): p is CompactionPart | SubtaskPart =>
+        p.type === "subtask" || (p.type === "compaction" && (!owner || p === owner)),
+      )
+    })
+}
+
+/** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
+export function answersSubtask(step: Info, msgs: readonly WithParts[]) {
+  return step.role === "assistant" && msgs.some(({ info, parts }) => info.id === step.parentID && parts.some((part) => part.type === "subtask"))
 }
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left

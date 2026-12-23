@@ -543,11 +543,13 @@ function promptWaits(msgs: SessionV1.WithParts[]) {
 
 function latestWork(msgs: SessionV1.WithParts[]) {
   // A summary that failed is not a step of the work, nor is one a killed process left with neither an error nor a finish.
-  // One that succeeded is: what it interrupted was settled with it.
+  // One that succeeded is: what it interrupted was settled with it. Nor is the step that ran a stored subtask command: it
+  // has the subtask's agent and model, and answers the command, not the turn.
   return MessageV2.latest(
     msgs.filter(
       ({ info, parts }) =>
         !(info.role === "assistant" && info.summary && (info.error || !info.finish)) &&
+        !MessageV2.answersSubtask(info, msgs) &&
         !parts.some((part) => part.type === "compaction"),
     ),
   )
@@ -910,7 +912,7 @@ const layer = Layer.effect(
       const assistantMessage: SessionV1.Assistant = yield* sessions.createMessage({
         id: MessageID.ascending(),
         role: "assistant",
-        parentID: lastUser.id,
+        parentID: task.messageID,
         sessionID,
         mode: task.agent,
         agent: task.agent,
@@ -3234,6 +3236,23 @@ const layer = Layer.effect(
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
+          // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
+          // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
+          // call is settled as interrupted, which the model reads in the turn that goes on.
+          let interrupted = false
+          for (const { info, parts } of unwithdrawn) {
+            if (info.role !== "assistant" || info.finish || !MessageV2.answersSubtask(info, unwithdrawn)) continue
+            const now = Date.now()
+            for (const part of parts) {
+              if (part.type !== "tool" || part.tool !== TaskTool.id || (part.state.status !== "running" && part.state.status !== "pending")) continue
+              yield* sessions.updatePart({ ...part, state: { status: "error", input: part.state.input, error: MessageV2.INTERRUPTED_CALL,
+                metadata: { ...(part.state.status === "running" ? part.state.metadata : {}), interrupted: true },
+                time: { start: part.state.status === "running" ? part.state.time.start : now, end: now } } })
+            }
+            yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: now } })
+            interrupted = true
+          }
+          if (interrupted) continue
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined
           const history = owed ? withoutOwed(filtered, owed) : filtered
@@ -3282,7 +3301,7 @@ const layer = Layer.effect(
           // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
           // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
           // the summary already holds.
-          if (tasks.at(-1)?.type === "compaction") pickUp(run, history)
+          if (tasks[0]?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
           // Whether a pause here cuts a turn. A run that only finds one cuts nothing, unless it took up a turn that an
           // earlier pause had cut.
@@ -3511,7 +3530,7 @@ const layer = Layer.effect(
             continue
           }
           const model = resolved.value
-          const task = tasks.pop()
+          const task = tasks.shift()
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
