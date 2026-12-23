@@ -3437,8 +3437,12 @@ const layer = Layer.effect(
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)
       // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
       // waits for its own answer.
-      if ((cleared || !runs.has(input.sessionID)) && (yield* storedLinkedTurn(input.sessionID)))
-        yield* drive(input.sessionID).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
+      // An ESC that stopped it stopped this prompt too.
+      if ((cleared || !runs.has(input.sessionID)) && (yield* storedLinkedTurn(input.sessionID))) {
+        const linked = yield* drive(input.sessionID).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
+        if (Exit.isSuccess(linked) && linked.value.info.role === "assistant" && MessageV2.isCanceled(linked.value.info) &&
+          compareMessageTime(linked.value.info, message.info) > 0) return linked.value
+      }
       return yield* drive(input.sessionID, message.info.id).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         Effect.onExit(dropUnlessLeft),
