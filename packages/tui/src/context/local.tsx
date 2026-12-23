@@ -583,10 +583,10 @@ export const {
       sessionID: undefined as string | undefined,
       row: undefined as string | undefined,
       message: undefined as string | undefined,
-      /** The pick that following it left; a different one now was made by hand. */
+      /** When that message was created. */
+      at: undefined as number | undefined,
+      /** The pick as it was last followed or sent on; a different one now was made by hand. */
       pick: undefined as string | undefined,
-      /** The pick a change had to wait on, behind a dialog or while there was no prompt. */
-      held: undefined as string | undefined,
     }
 
     const result = {

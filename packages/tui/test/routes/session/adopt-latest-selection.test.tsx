@@ -232,6 +232,17 @@ test("an open dialog holds a bump until it closes", async () => {
   })
 })
 
+/** Types a prompt and sends it on the pick; returns what the server got. */
+async function send(rig: Rig, text: string) {
+  const before = rig.posts(promptPath)
+  const sent = rig.gate(promptPath)
+  rig.setDraft(text)
+  await rig.press(ENTER)
+  await rig.until("the typed prompt to reach the server", () => rig.posts(promptPath) === before + 1)
+  sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
+  return rig.bodies(promptPath).at(-1)
+}
+
 type Pending = "permission" | "question"
 
 /** A request of the running turn, which takes the prompt's place until it is answered. */
@@ -314,7 +325,7 @@ test("a model bump during a permission moves the pick once it is answered", asyn
   })
 })
 
-test("a choice made by hand before a permission wins over a bump during it, and a later bump moves it", async () => {
+test("a choice made by hand before a permission wins over a bump during it, and one after it was sent on moves it", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
     await byHand.agent(rig)
@@ -322,6 +333,7 @@ test("a choice made by hand before a permission wins over a bump during it, and 
     bump(rig, "other", "max")
     await answer(rig, "permission")
     expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+    await send(rig, "on my own pick")
     bump(rig, "other", "high")
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
     expect(await picked(rig, 2)).toEqual(bumped("high"))
@@ -421,3 +433,101 @@ test.each(Object.keys(cycling).flatMap((key) => [[key, "permission"], [key, "sub
     })
   },
 )
+
+/** What automatic compaction writes on the agent and model of the turn it interrupts: its request, then the continuation. */
+async function compact(rig: Rig) {
+  arrive(rig, "msg_0020", 300, "build", "model", undefined, false)
+  rig.emit({
+    id: "evt_part_compaction",
+    type: "message.part.updated",
+    properties: { sessionID, part: { id: "prt_0020", sessionID, messageID: "msg_0020", type: "compaction", auto: true }, time: created },
+  })
+  arrive(rig, "msg_0021", 301, "build", "model", undefined, false)
+  rig.emit({
+    id: "evt_part_continue",
+    type: "message.part.updated",
+    properties: {
+      sessionID,
+      part: { id: "prt_0021", sessionID, messageID: "msg_0021", type: "text", text: "Continue", synthetic: true, metadata: { compaction_continue: true } },
+      time: created,
+    },
+  })
+  await rig.until("the compaction to sync", () => rig.messageIDs().includes("msg_0021"))
+}
+
+test("automatic compaction leaves a pick made by hand alone", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    await compact(rig)
+    expect(await send(rig, "after the compaction")).toMatchObject({ agent: "plan", model: { modelID: "model" } })
+  })
+})
+
+test("automatic compaction does not take back a model bump", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Other"))
+    await compact(rig)
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+test.each([true, false])("applying a revert does not bring back an older message's choice, picked by hand: %p", async (hand) => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0010", 10, "build", "other", "high")
+    await rig.until("the footer to show the message's model", () => rig.frame().includes("Build · Other"))
+    if (hand) {
+      await rig.press("\t")
+      await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
+    }
+    const before = await picked(rig, 1)
+    rig.emit({ id: "evt_removed", type: "message.removed", properties: { sessionID, messageID: "msg_0010" } })
+    await rig.until("the reverted message to go", () => !rig.messageIDs().includes("msg_0010"))
+    expect(await picked(rig, 2)).toEqual(before)
+    // The next message is new again.
+    if (hand) return
+    arrive(rig, "msg_0011", 11, "plan", "model")
+    await rig.until("the footer to show the new message's agent", () => rig.frame().includes("Plan · Model"))
+  })
+})
+
+test("a prompt from another client leaves a pick made by hand alone until that has been sent on", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    arrive(rig, "msg_0010", 10, "build", "other", "high")
+    await rig.until("the message to sync", () => rig.messageIDs().includes("msg_0010"))
+    expect(await send(rig, "on my own pick")).toMatchObject({ agent: "plan", model: { modelID: "model" } })
+    // The engine can store it on another agent, as it does for Hephaestus with a Claude model; the pick follows that.
+    arrive(rig, "msg_0011", 11, "build", "other", "max")
+    await rig.until("the footer to show the stored choice", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+test("leaving plan mode is no pick made by hand, so the message after it still brings its model", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    arrive(rig, "msg_0010", 10, "plan", "model")
+    await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
+    rig.emit({
+      id: "evt_plan_exit",
+      type: "message.part.updated",
+      properties: {
+        sessionID,
+        part: {
+          id: "prt_plan_exit", sessionID, messageID: "msg_0004", type: "tool", callID: "call_plan_exit", tool: "plan_exit",
+          state: { status: "completed", input: {}, output: "", title: "", metadata: {}, time: { start: created, end: created } },
+        },
+        time: created,
+      },
+    })
+    await rig.until("the agent to change", () => rig.frame().includes("Build · Model"))
+    arrive(rig, "msg_0011", 11, "build", "other", "high")
+    await rig.until("the footer to show the message's model", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 1)).toEqual(bumped("high"))
+  })
+})

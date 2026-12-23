@@ -109,6 +109,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
+import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
@@ -744,8 +745,8 @@ export function Prompt(props: PromptProps) {
   // from Portal, a delivery whose ticket rewrote its row under the same ID, or a Vibeterm model bump, which changes
   // only the session row. Opening a session takes the row, which opencode keeps current on every submission, and
   // falls back to the newest user message. After that, whichever of the two changes moves the pick; a re-render never
-  // does. While a dialog is open the move waits, and a pick the person changed meanwhile wins. A permission or question
-  // takes this prompt away until it is answered; a change during that time loses to a pick made by hand before it.
+  // does. While a dialog is open the move waits. A pick made by hand stays through all of that until a prompt is sent on
+  // it, also while a permission or question has taken this prompt away.
   const sessionPick = createMemo(() => {
     const model = props.sessionID ? sync.session.get(props.sessionID)?.model : undefined
     if (!model) return
@@ -761,18 +762,19 @@ export function Prompt(props: PromptProps) {
       if (m.role !== "user") return false
       const once = m.promptOptions
       if (once && (once.agent !== undefined || once.model !== undefined || once.variant !== undefined)) return false
-      return sync.data.part[m.id]?.some((part) => part.type !== "text" || !part.ignored) ?? false
+      // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
+      const parts = sync.data.part[m.id] ?? []
+      if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+      return parts.some((part) => part.type !== "text" || !part.ignored)
     })
   })
   const messagePick = createMemo(() => {
     const msg = lastSelectionMessage()
     if (!msg) return
-    return { id: msg.id, agent: msg.agent, model: msg.model }
+    const variant = msg.model.variant === "default" ? undefined : msg.model.variant
+    return { id: msg.id, at: msg.time.created, agent: msg.agent, model: { ...msg.model, variant } }
   })
   const adopted = local.adopted
-  onCleanup(() => {
-    adopted.held ??= adopted.pick
-  })
   createEffect(() => {
     const sessionID = props.sessionID
     const row = sessionPick()
@@ -789,33 +791,38 @@ export function Prompt(props: PromptProps) {
       row: identity(row) ?? known?.row,
       message: message ? [message.id, identity(message)].join("\0") : known?.message,
     }
-    if (!switched && keys.row === adopted.row && keys.message === adopted.message) {
-      adopted.held = undefined
-      return
-    }
-    if (!switched && dialog.stack.length > 0) {
-      adopted.held ??= untrack(currentPick)
-      return
-    }
-    const next = switched || keys.row !== adopted.row ? (row ?? message) : message
-    const held = switched ? undefined : adopted.held
-    Object.assign(adopted, { sessionID, ...keys, held: undefined })
-    if (!next || (held !== undefined && held !== untrack(currentPick))) return
+    if (!switched && keys.row === adopted.row && keys.message === adopted.message) return
+    if (!switched && dialog.stack.length > 0) return
+    const moved = switched || keys.row !== adopted.row
+    const next = moved ? (row ?? message) : message
+    // Applying a revert leaves an older message as the newest; that is not a choice made now.
+    const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
+    Object.assign(adopted, { sessionID, ...keys, at: message?.at ?? known?.at })
+    if (!next || older) return
     untrack(() => {
       // A submission from here names the pick it was made with; setting it again would rewrite model.json each turn.
-      if (identity(next) === currentPick()) return
-      // Only a primary agent, not a subagent, and never over a command line --agent.
-      if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
-      if (!args.agent) local.agent.set(next.agent)
-      const model = next.model
-      if (!model) return
-      // Opening a session reports a model this TUI does not have; following another client skips it quietly.
-      if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
-      local.model.set({ providerID: model.providerID, modelID: model.modelID })
-      local.model.variant.set(model.variant)
+      if (identity(next) !== currentPick()) {
+        if (!switched && adopted.pick !== undefined && adopted.pick !== currentPick()) return
+        follow(next, switched)
+      }
+      adopted.pick = currentPick()
     })
-    adopted.pick = untrack(currentPick)
   })
+
+  function follow(
+    next: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } },
+    switched: boolean,
+  ) {
+    // Only a primary agent, not a subagent, and never over a command line --agent.
+    if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
+    if (!args.agent) local.agent.set(next.agent)
+    const model = next.model
+    if (!model) return
+    // Opening a session reports a model this TUI does not have; following another client skips it quietly.
+    if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
+    local.model.set({ providerID: model.providerID, modelID: model.modelID })
+    local.model.variant.set(model.variant)
+  }
 
   function currentPick() {
     const model = local.model.current()
@@ -2281,6 +2288,8 @@ export function Prompt(props: PromptProps) {
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
+    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again.
+    adopted.pick = [agent.name, selectedModel.providerID, selectedModel.modelID, variant].join("\0")
     setUnsent(undefined)
     history.append(
       {
