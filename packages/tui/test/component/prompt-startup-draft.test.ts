@@ -1,12 +1,13 @@
 import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
-import { watch } from "node:fs"
-import { rename, writeFile } from "node:fs/promises"
+import { EventEmitter } from "node:events"
+import fs, { existsSync } from "node:fs"
+import { readFile, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
 import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
-import { session, sessionID, typed, whileRunning } from "../fixture/prompt-submission"
+import { session, sessionID, stored, typed, WAIT_MS, whileRunning } from "../fixture/prompt-submission"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -16,25 +17,19 @@ const offer: StartupDraft = {
   text: "A draft to send ", caret: 16, draftID: "startup-draft", submit: false,
 }
 
+// Vibeterm's side: it renames the request into place, then reads the receipt until it answers that request.
 async function publish(directory: string, draft: StartupDraft) {
-  const receipt = "startup-draft.receipt.json"
-  const result = Promise.withResolvers<unknown>()
-  const watcher = watch(directory, { persistent: false }, (_event, name) => {
-    if (name !== receipt) return
-    void Bun.file(path.join(directory, receipt)).json().then((value) => {
-      if (value.phase === draft.phase && value.revision === draft.revision) result.resolve(value.status)
-    }, result.reject)
-  })
-  const timeout = setTimeout(() => result.reject(new Error(`no ${draft.phase} receipt`)), 2_000)
-  try {
-    const temp = path.join(directory, ".request")
-    await writeFile(temp, JSON.stringify(draft), { mode: 0o600 })
-    await rename(temp, path.join(directory, "startup-draft.request.json"))
-    return await result.promise
-  } finally {
-    clearTimeout(timeout)
-    watcher.close()
+  const temp = path.join(directory, ".request")
+  await writeFile(temp, JSON.stringify(draft), { mode: 0o600 })
+  await rename(temp, path.join(directory, "startup-draft.request.json"))
+  const receipt = path.join(directory, "startup-draft.receipt.json")
+  const deadline = performance.now() + WAIT_MS
+  while (performance.now() < deadline) {
+    const value = existsSync(receipt) ? JSON.parse(await readFile(receipt, "utf8")) : undefined
+    if (value?.phase === draft.phase && value.revision === draft.revision) return value.status
+    await new Promise((resolve) => setImmediate(resolve))
   }
+  throw new Error(`no ${draft.phase} receipt`)
 }
 
 test.each([
@@ -132,9 +127,7 @@ test.each(["typed before the TUI loaded", "look at @foo", "/unknown thing"])(
 
 test("a queued Enter on a command of the TUI runs it, as picking it in the menu does", async () => {
   await takenOver({ text: "/models" }, async (rig) => {
-    // The command runs a few turns of the host loop after the take-over.
-    for (let turns = 0; turns < 100 && !(await rig.show()).includes("Select model"); turns++) await rig.advance(0)
-    expect(await rig.show()).toContain("Select model")
+    await shows(rig, "Select model")
     expect(rig.api.prompt.read().input).toBe("")
     expect(rig.prompts).toHaveLength(0)
   })
@@ -147,9 +140,9 @@ test("a queued Enter on a server command waits for the server's commands, then r
     { text: "/init", commands: () => commands.promise, onCommand: (body) => ran.push(body) },
     async (rig) => {
       for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-      expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+      await shows(rig, TuiLayout.StartupNotice.queued)
       commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
-      for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+      await reaches(rig, "running the command", () => ran.length > 0)
       expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
       expect(rig.prompts).toHaveLength(0)
     },
@@ -179,10 +172,9 @@ test("a queued Enter on a lone unknown command says so, and further ones pick no
 test("a queued Enter whose agent changed says so until the draft is edited, and sends nothing", async () => {
   await takenOver({ text: "typed for another agent", agent: "plan" }, async (rig) => {
     await rig.advance(0)
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.changed)
+    await shows(rig, TuiLayout.StartupNotice.changed)
     rig.input.pressKey("x")
-    await rig.advance(0)
-    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.changed)
+    await hides(rig, TuiLayout.StartupNotice.changed)
     expect(rig.prompts).toHaveLength(0)
   })
 })
@@ -190,10 +182,9 @@ test("a queued Enter whose agent changed says so until the draft is edited, and 
 test("a key typed after the TUI took over, before the session has loaded, cancels the queued Enter", async () => {
   await takenOver({ text: "not finished", sessionID }, async (rig) => {
     const history = await rig.history()
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    await shows(rig, TuiLayout.StartupNotice.queued)
     rig.input.pressKey("x")
-    await rig.advance(0)
-    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.queued)
+    await hides(rig, TuiLayout.StartupNotice.queued)
     await history.answer(Response.json([]))
     await rig.advance(0)
     expect(rig.api.prompt.read().input).toBe("not finishedx")
@@ -232,18 +223,21 @@ async function handedOver(
 
 const drafted = (text: string): StartupDraft => ({ ...offer, text, caret: text.length })
 
-async function shows(rig: Rig, text: string) {
-  for (let turns = 0; turns < 100 && !(await rig.show()).includes(text); turns++) await rig.advance(0)
-  expect(await rig.show()).toContain(text)
+async function reaches(rig: Rig, what: string, done: () => boolean | Promise<boolean>) {
+  const deadline = performance.now() + WAIT_MS
+  while (!(await done())) {
+    if (performance.now() > deadline) throw new Error(`${what} never happened\n${await rig.show()}`)
+    await rig.advance(0)
+  }
 }
+
+const shows = (rig: Rig, text: string) => reaches(rig, `showing "${text}"`, async () => (await rig.show()).includes(text))
 
 // Escape as the kitty keyboard protocol sends it: a bare ESC byte only counts once the parser has waited for more.
 const ESCAPE = "\x1b[27u"
 
-async function hides(rig: Rig, text: string) {
-  for (let turns = 0; turns < 100 && (await rig.show()).includes(text); turns++) await rig.advance(0)
-  expect(await rig.show()).not.toContain(text)
-}
+const hides = (rig: Rig, text: string) =>
+  reaches(rig, `hiding "${text}"`, async () => !(await rig.show()).includes(text))
 
 test.each([
   { taker: "the mounted prompt", instant: false },
@@ -301,9 +295,9 @@ test("a second Enter on slash text that is still waiting does not send it to the
     rig.input.pressEnter()
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
     expect(rig.prompts).toHaveLength(0)
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    await shows(rig, TuiLayout.StartupNotice.queued)
     commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
-    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    await reaches(rig, "running the command", () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
     expect(rig.prompts).toHaveLength(0)
   })
@@ -357,7 +351,7 @@ test("Escape takes back an Enter that is still waiting, and a later Enter queues
     expect(rig.api.prompt.read().input).toBe("/init")
     expect(ran).toEqual([])
     rig.input.pressEnter()
-    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    await reaches(rig, "running the command", () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
     expect(rig.prompts).toHaveLength(0)
   })
@@ -367,7 +361,7 @@ test("a server command comes before the TUI's alias of the same name", async () 
   const ran: string[] = []
   const commands = async () => Response.json([{ name: "clear", template: "", hints: [] }])
   await takenOver({ text: "/clear", commands, onCommand: (body) => ran.push(body) }, async (rig) => {
-    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    await reaches(rig, "running the command", () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["clear"])
   })
 })
@@ -441,7 +435,7 @@ test.each(["typed before the TUI loaded", "look at @foo", "/models"])(
       await shows(rig, TuiLayout.StartupNotice.interrupted)
       await history.answer(Response.json([]))
       for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-      expect(await rig.show()).toContain(TuiLayout.StartupNotice.interrupted)
+      await shows(rig, TuiLayout.StartupNotice.interrupted)
       expect(rig.api.prompt.read().input).toBe(text)
       expect(rig.prompts).toHaveLength(0)
       // The next Enter does what the lost one would have done.
@@ -562,7 +556,7 @@ test("a slash command waiting for a session whose messages fail to load runs", a
   await takenOver({ text: "/init", sessionID, session: recorded, commands, onCommand: (body) => ran.push(body) }, async (rig) => {
     const history = await rig.history()
     await history.answer(Response.json({ message: "no history" }, { status: 500 }))
-    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    await reaches(rig, "running the command", () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
     expect(rig.prompts).toHaveLength(0)
   })
@@ -591,7 +585,7 @@ test.each(["/init", "/init with arguments"])(
       await shows(rig, TuiLayout.StartupNotice.commands)
       expect(rig.api.prompt.read().input).toBe(text)
       rig.input.pressEnter()
-      for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+      await reaches(rig, "running the command", () => ran.length > 0)
       expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
       expect(rig.prompts).toHaveLength(0)
     })
@@ -648,7 +642,7 @@ test("a second early Enter does not skip the check of a refused agent while the 
     rig.input.pressEnter()
     await history.answer(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    await shows(rig, TuiLayout.StartupNotice.queued)
     rig.input.pressEnter()
     await rig.advance(0)
     commands.resolve(Response.json([]))
@@ -671,10 +665,15 @@ test("a late failure to list the commands does not drop the list a newer request
     await rig.advance(15_000)
     await shows(rig, TuiLayout.StartupNotice.commands)
     rig.input.pressEnter()
-    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    await reaches(rig, "running the command", () => ran.length > 0)
     expect(ran).toHaveLength(1)
-    first.resolve(Response.json({ message: "too late" }, { status: 500 }))
-    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    const late = Response.json({ message: "too late" }, { status: 500 })
+    const read = Promise.withResolvers<void>()
+    const text = late.text.bind(late)
+    late.text = () => text().finally(read.resolve)
+    first.resolve(late)
+    await read.promise
+    await rig.advance(0)
     await rig.input.typeText("/ini")
     await shows(rig, "/init")
   })
@@ -788,7 +787,7 @@ test("Escape on slash text waiting for the commands says that the chosen agent w
     rig.input.pressEnter()
     await history.answer(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    await shows(rig, TuiLayout.StartupNotice.queued)
     rig.input.pressKey(ESCAPE)
     await shows(rig, TuiLayout.StartupNotice.unavailable)
     commands.resolve(Response.json([]))
@@ -805,7 +804,7 @@ test("a permission keeps the notice that a choice is not available", async () =>
     await shows(rig, TuiLayout.StartupNotice.unavailable)
     await answerPermission(rig)
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.unavailable)
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
     expect(rig.prompts).toHaveLength(0)
   })
 })
@@ -827,7 +826,7 @@ test("a refused choice stays announced while the person types through the end of
     rig.input.pressKey("b")
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
     expect(rig.api.prompt.read().input).toBe("typingab")
-    expect(await rig.show()).toContain(TuiLayout.StartupNotice.unavailable)
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
     expect(rig.prompts).toHaveLength(0)
   })
 })
@@ -846,8 +845,38 @@ test.each([true, false])("a permission after a handed-over agent was applied lea
     if (waiting) await shows(rig, TuiLayout.StartupNotice.interrupted)
     commands.resolve(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
-    expect(await rig.show()).toContain("Deep · Other")
+    await shows(rig, "Deep · Other")
     rig.input.pressEnter()
     expect((await rig.post()).sent).toMatchObject({ agent: "deep", model: { modelID: "other" } })
   })
+})
+
+test("a handed-over Enter whose file events come late, and twice, sends the prompt once", async () => {
+  const silent = Object.assign(new EventEmitter(), { close() {}, ref() { return silent }, unref() { return silent } })
+  const listeners: ((event: string, name: string) => void)[] = []
+  const watch = spyOn(fs, "watch").mockImplementation(((_dir: string, _options: object, listener: (typeof listeners)[number]) => {
+    listeners.push(listener)
+    return silent
+  }) as unknown as typeof fs.watch)
+  const report = () => listeners.forEach((listener) => {
+    listener("rename", "startup-draft.request.json")
+    listener("rename", "startup-draft.request.json")
+  })
+  try {
+    await handedOver({ draft: drafted("send me once") }, async (rig, commit) => {
+      expect(listeners.length).toBeGreaterThan(0)
+      report()
+      expect(await commit(true)).toBe("accepted")
+      report()
+      const post = await rig.post()
+      expect(typed(post.sent)?.text).toBe("send me once")
+      report()
+      await post.answer(Response.json(stored(post.sent)))
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(rig.prompts).toHaveLength(1)
+      expect(rig.api.prompt.read().input).toBe("")
+    })
+  } finally {
+    watch.mockRestore()
+  }
 })

@@ -28,6 +28,8 @@ export const READBACK_RETRY_MS = 5_000
 export const READBACK_LIMIT = 24
 /** How long the SDK waits before it attaches again after its event stream first ends. */
 export const SSE_RETRY_MS = 1_000
+/** How long the rig waits for something the app must do; only a run that would fail anyway gets this far. */
+export const WAIT_MS = 20_000
 // While a test body runs, no timer fires on elapsed time. Timers at least HELD_FROM_MS long wait for `advance`. Timers
 // from GATED_FROM_MS (the home screen's 50 ms navigation, scroll settling) and the SDK's event batch, whatever its
 // delay, fire only when the rig waits on the app. Shorter ones (render frames) stay real; none of them decides what
@@ -234,20 +236,19 @@ export async function whileRunning(
   }
   // Installed before the app starts, so the SDK's event batch keeps this clock's timer functions.
   using timers = controlTimers()
-  // Turns the host loop, firing the gated timers and event batches due at each turn, until `done` settles.
+  // Turns the host loop, firing the gated timers and event batches due at each turn, until `done` settles. A slow host
+  // needs more turns, so only time ends the wait; the error shows the prompt, to tell a late answer from a lost key.
   const until = async <T>(done: Promise<T>, what: string): Promise<T> => {
     const state = { settled: false }
     const watched = done.finally(() => {
       state.settled = true
     })
-    const spin = async (turns: number): Promise<void> => {
-      if (state.settled) return
-      if (turns === 0) throw new Error(`${what} never happened`)
+    const deadline = performance.now() + WAIT_MS
+    while (!state.settled) {
+      if (performance.now() > deadline) throw new Error(`${what} never happened\n${await show()}`)
       timers.pump()
       await turn()
-      return spin(turns - 1)
     }
-    await spin(1_000)
     return watched
   }
 
@@ -287,14 +288,13 @@ export async function whileRunning(
 
     const api = await started.promise
     // Startup is answered at once, so turns of the host loop bring it up; no step waits on elapsed time.
-    const ready = async (turns: number): Promise<void> => {
+    const deadline = performance.now() + WAIT_MS
+    while (true) {
       const frame = await show()
-      if ((options.home || footer(frame)?.includes("esc interrupt")) && api.prompt.snapshot().ready) return
-      if (turns === 0) throw new Error("the TUI never became ready")
+      if ((options.home || footer(frame)?.includes("esc interrupt")) && api.prompt.snapshot().ready) break
+      if (performance.now() > deadline) throw new Error(`the TUI never became ready\n${frame}`)
       await turn()
-      return ready(turns - 1)
     }
-    await ready(1_000)
     if (options.sse) await until(attaches.take(), "the SDK's event stream to attach")
     timers.hold()
     try {
