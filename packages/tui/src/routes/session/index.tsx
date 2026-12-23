@@ -2538,15 +2538,22 @@ function UserMessage(props: {
     const step = read()?.step
     const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
     if (!profiles) return
-    const name = (profile: typeof profiles.asked) =>
+    const name = (profile: typeof profiles.asked, agent: string | undefined) =>
       [
-        Locale.titlecase(profile.agent),
+        agent,
         Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
         profile.variant,
       ]
         .filter(Boolean)
         .join(" · ")
-    return { asked: name(profiles.asked), ran: name(profiles.ran) }
+    const asked = name(profiles.asked, local.agent.label(profiles.asked.agent, "notices"))
+    const ran = name(profiles.ran, local.agent.label(profiles.ran.agent, "notices"))
+    if (asked !== ran) return { asked, ran }
+    // Shortened or hidden agent names can leave no visible difference; the full ones are it.
+    return {
+      asked: name(profiles.asked, Locale.titlecase(profiles.asked.agent)),
+      ran: name(profiles.ran, Locale.titlecase(profiles.ran.agent)),
+    }
   })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
