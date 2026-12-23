@@ -2626,6 +2626,8 @@ export function Prompt(props: PromptProps) {
       setEdits(instant.revision)
     } else if (instant?.text && !offered) {
       input.setText(instant.text)
+      // Taken over, not edited: an edit would cancel the Enter queued with it.
+      lastText = input.plainText
       setStore("prompt", { input: instant.text, parts: [] })
       InstantCaret.place(input, instant.caret, instant.selection)
     } else if (!store.prompt.input && saved?.prompt.input) {

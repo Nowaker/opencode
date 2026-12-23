@@ -86,3 +86,19 @@ test.each([
     claim.mockRestore()
   }
 })
+
+test("Enter pressed on the instant screen sends the prompt once the TUI has taken over", async () => {
+  const selection = { agent: "build", providerID: "test", modelID: "model", variant: undefined }
+  const text = "typed before the TUI loaded"
+  const claims = [{ screen: true, text, caret: text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3 }]
+  const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
+  try {
+    await whileRunning({ home: true }, async (rig) => {
+      const post = await rig.post()
+      expect(typed(post.sent)?.text).toBe(text)
+      expect(rig.prompts).toHaveLength(1)
+    })
+  } finally {
+    claim.mockRestore()
+  }
+})
