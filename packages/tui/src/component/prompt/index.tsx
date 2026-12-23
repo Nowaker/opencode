@@ -621,7 +621,8 @@ export function Prompt(props: PromptProps) {
     const returnTone = catalog?.customized["prompt.autoReturn"] ?? explicit(confirmed?.returnPreference)
     const owner = lastModelDefaults()
     const defaults = owner?.target === optionsTarget() && owner.value?.state.kind === "ready" ? owner.value.state.rows : []
-    const saved = defaults.flatMap((row) => row.stored ? [[row.key, row.resolved.source.kind === "session" ? "active" : "muted"] as const] : [])
+    // The catalog is read more often than the owner is asked: a default it no longer lists was dropped elsewhere.
+    const saved = defaults.flatMap((row) => row.stored && catalog?.customized[row.key] ? [[row.key, row.resolved.source.kind === "session" ? "active" : "muted"] as const] : [])
     const presentation: AdvancedPresentation = {
       ...catalog,
       switchAllowed,
@@ -972,7 +973,9 @@ export function Prompt(props: PromptProps) {
       // Opening a session reports a model this TUI does not have; following another client skips it quietly.
       if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
       local.model.set({ providerID: model.providerID, modelID: model.modelID })
-      // The pick may still be another pair: --agent holds the agent, and a model this TUI lacks is refused.
+      // Refused above with a toast: the model that stays keeps the level remembered for it.
+      if (!local.model.valid(model)) return
+      // The pick may still be another pair, as --agent holds the agent.
       local.model.variant.set(noDefault(model.variant))
     })
     adopted.pick = untrack(currentPick)

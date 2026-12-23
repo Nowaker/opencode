@@ -71,7 +71,7 @@ function owner(initial?: NextTurnProfile) {
 async function pick(rig: Rig, title: string, text: string) {
   await rig.until(title, () => rig.frame().includes(title) && rig.filterFocused())
   await rig.press(text)
-  await rig.until(`"${text}" filtered`, () => !rig.frame().includes("Session's") && !rig.frame().includes("Model's default"))
+  await rig.until(`"${text}" filtered`, () => !rig.frame().includes("Session's") && !rig.frame().includes("Not set"))
   await rig.press(ENTER)
 }
 
@@ -121,10 +121,10 @@ test("the override is set from the modal, waits at the bottom of the transcript,
 
     await rig.click("Session's model")
     await pick(rig, "Next turn: model", "Other")
-    await rig.until("the model saved", () => fake.writes.length === 2 && rig.frame().includes("Model's default"))
+    await rig.until("the model saved", () => fake.writes.length === 2 && rig.frame().includes("Not set"))
     expect(fake.writes[1]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" } })
 
-    await rig.click("Model's default")
+    await rig.click("Not set")
     await pick(rig, "Next turn: variant", "max")
     await rig.until("the variant saved", () => fake.writes.length === 3 && rig.frame().includes("Use the session's choice"))
     expect(fake.writes[2]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
@@ -224,7 +224,7 @@ test("Escape steps back one screen at a time and closes only from the advanced o
     await rig.press(DOWN)
     await rig.press(ENTER)
     await rig.until("the Next turn screen", nextTurn)
-    await rig.until("its variant row", () => rig.frame().includes("Model's default"))
+    await rig.until("its variant row", () => rig.frame().includes("Not set"))
     await roundTrip("agent", "the Next turn screen", nextTurn)
     await rig.press(DOWN)
     await roundTrip("model", "the Next turn screen", nextTurn)

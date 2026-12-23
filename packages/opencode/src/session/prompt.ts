@@ -1368,7 +1368,9 @@ const layer = Layer.effect(
       const keepsInputModel = input.model
         ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
         : once?.model === undefined && ownAgent
-      const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
+      // The sender's "default" is for its own agent: a one-turn agent on the same model keeps the variant it is pinned to.
+      const requestedVariant = once?.variant ??
+        (keepsInputModel && (ownAgent || input.variant !== "default") ? input.variant : undefined)
       if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
         yield* Effect.logInfo("applying one-turn prompt profile", {
           "session.id": input.sessionID,

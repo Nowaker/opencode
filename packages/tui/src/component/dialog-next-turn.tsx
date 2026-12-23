@@ -113,7 +113,7 @@ export function DialogNextTurn(props: Props) {
         current={pending().variant ?? SESSION}
         bindings={escapeBack(() => reopen("variant"))}
         options={[
-          { title: "Model's default", value: SESSION },
+          { title: "Not set", value: SESSION },
           ...variants(variantModel()).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => save(without("variant", option.value || undefined), "variant")}
@@ -140,7 +140,7 @@ export function DialogNextTurn(props: Props) {
         footer: value.model ? `${value.model.providerID}/${value.model.modelID}` : "Session's model",
       },
       ...(variants(variantModel()).length > 0 || value.variant
-        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Model's default" }]
+        ? [{ title: "Variant", value: "variant" as Field, footer: value.variant ?? "Not set" }]
         : []),
       ...(hasProfile(value)
         ? [{ title: "Clear", value: "clear" as Field, footer: <span style={{ fg: theme.textMuted }}>Use the session's choice</span> }]
