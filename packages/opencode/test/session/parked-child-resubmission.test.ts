@@ -34,7 +34,7 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
 const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, SessionPause.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
+  LayerNode.group([SessionPrompt.node, SessionPause.node, Permission.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
     SessionStatus.node]),
   [
     [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
@@ -926,9 +926,18 @@ it.instance("a linked child paused directly after each sent step answers its wai
       yield* latch.open
       yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
         pause?.state === "paused" && pause.stoppedAt !== undefined ? pause : undefined)), "the child never stopped at the step boundary", "10 seconds")
-      expect((yield* linkedReceipt(child.id, handoff.messageID))?.state).toBe("settled")
-      expect(waiter.pollUnsafe()).toBeUndefined()
+      const atStop = (yield* linkedReceipt(child.id, handoff.messageID))?.state
+      const answeredEarly = waiter.pollUnsafe() !== undefined
       expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } })).toMatchObject({ changed: true })
+      // What the unpause led to: the turn's next request, or a relaunch pause in its place.
+      const after = yield* pollWithTimeout(Effect.gen(function* () {
+        const pause = yield* pauses.get(child.id)
+        if (ParkedChildRecovery.isRecovery(pause)) return { relaunch: { recovery: pause?.recovery, reason: pause?.reason } }
+        return posts().length > count ? { relaunch: undefined } : undefined
+      }), "the unpause neither went on nor stopped the child", "10 seconds")
+      expect(after.relaunch).toBeUndefined()
+      expect(atStop).toBe("settled")
+      expect(answeredEarly).toBe(false)
     }
     const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never answered its waiter", "20 seconds")
     expect(result.info).toMatchObject({ role: "assistant", providerID: target.providerID, finish: "stop" })
@@ -936,7 +945,9 @@ it.instance("a linked child paused directly after each sent step answers its wai
     expect(posts().map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic", "anthropic"])
     const messages = yield* sessions.messages({ sessionID: child.id })
     expect(messages.filter(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toHaveLength(1)
-    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
     expect(yield* pauses.get(child.id)).toBeUndefined()
   })),
 )
@@ -969,7 +980,9 @@ it.instance("a /compact stored while a linked step runs compacts on the linked r
       .toEqual(["openai", "anthropic", "anthropic summary", "anthropic"])
     const messages = yield* sessions.messages({ sessionID: child.id })
     expect(messages.filter(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toHaveLength(1)
-    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
     expect(yield* pauses.get(child.id)).toBeUndefined()
   })),
 )
@@ -1004,7 +1017,9 @@ it.instance("a linked child whose deferred tool is rejected ends its turn with t
     yield* permission.reply({ requestID: asked.id, reply: "reject" })
     const result = yield* awaitWithTimeout(Fiber.join(waiter), "the rejected linked turn never answered its waiter", "10 seconds")
     expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "tool-calls" })
-    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
     expect(yield* pauses.get(child.id)).toBeUndefined()
     const next = yield* awaitWithTimeout(prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
       parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "10 seconds")
@@ -1042,7 +1057,9 @@ it.instance("a linked child paused directly after a step that finished unknown g
     const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never answered its waiter", "20 seconds")
     expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
     expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
-    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+    const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+    expect(receipt?.state).toBe("settled")
+    expect(receipt?.recovery).toBeUndefined()
   })),
 )
 
@@ -1099,7 +1116,9 @@ for (const unpause of ["a plain unpause", "an unpause naming another model"] as 
       expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
       expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
       expect(posts()).toEqual(["openai", "anthropic"])
-      expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+      expect(receipt?.state).toBe("settled")
+      expect(receipt?.recovery).toBeUndefined()
       expect(yield* pauses.get(child.id)).toBeUndefined()
       const linked = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === handoff.messageID)?.info
       expect(linked).toMatchObject({ role: "user", model: { providerID: target.providerID, modelID: target.modelID } })
@@ -1133,9 +1152,15 @@ for (const during of ["a pause of the child", "a /compact"] as const) {
       const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
       expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, finish: "stop" })
       expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
-      expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+      expect(receipt?.state).toBe("settled")
+      expect(receipt?.recovery).toBeUndefined()
       if (during === "a /compact") yield* prompts.loop({ sessionID: child.id })
-      else expect(yield* pauses.get(child.id)).toMatchObject({ state: "paused", recovery: undefined })
+      else {
+        const pause = yield* pauses.get(child.id)
+        expect(pause?.state).toBe("paused")
+        expect(pause?.recovery).toBeUndefined()
+      }
       const posts = fixture.captured.filter(({ method }) => method === "POST")
       expect(posts.map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
         .toEqual(["openai", "anthropic", ...(during === "a /compact" ? ["anthropic summary"] : [])])
