@@ -1313,6 +1313,80 @@ for (const held of ["user", "inherited"] as const) {
   )
 }
 
+for (const caller of ["an unpause of the child", "an unpause of its parent", "a prompt that unpauses"] as const) {
+  it.instance(`${caller}, interrupted after its commit and before its run starts, puts the released input back`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const events = yield* EventV2Bridge.Service
+      const { child, parentID, handoff } = yield* crashedUnderPause(fixture, `interrupted-${caller}`, caller.includes("parent") ? "inherited" : "user")
+      const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+      let call: Fiber.Fiber<unknown, unknown> | undefined
+      const off = yield* events.listen((event) => Effect.sync(() => {
+        if (!call || event.type !== SessionPause.Event.Updated.type) return
+        const update = decode(event.data)
+        if (update.sessionID !== child.id || update.pause !== null) return
+        // Published by the call itself while its commit cannot be interrupted: it stops at the first point after that.
+        call.interruptUnsafe()
+        call = undefined
+      }))
+      yield* Effect.addFinalizer(() => off)
+      const ready = yield* Latch.make()
+      const running = yield* ready.await.pipe(Effect.andThen(caller === "a prompt that unpauses"
+        ? prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true, parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.asVoid)
+        : prompts.unpause({ sessionID: caller.includes("parent") ? parentID : child.id }).pipe(Effect.asVoid)), Effect.forkChild)
+      call = running
+      yield* ready.open
+      const exit = yield* awaitWithTimeout(Fiber.await(running), "the call never ended", "10 seconds")
+      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      expect(yield* pollWithTimeout(pauses.get(child.id), "the released input was lost", "5 seconds")).toMatchObject({
+        source: { kind: "api", client: "parked-child-recovery" }, recovery: "never-dispatched", error: { retryMessageID: handoff.messageID } })
+      const sent = () => fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")
+      expect(sent()).toHaveLength(0)
+
+      fixture.enqueue("anthropic", "Answer after the second unpause")
+      fixture.enqueue("openai", "Answer to the prompt")
+      expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+      yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+        messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.finish === "stop"))),
+        "the second unpause sent nothing", "10 seconds")
+      yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+      expect(sent()).toHaveLength(1)
+    })),
+  )
+}
+
+it.instance("a guarded unpause that rolls back after reopening a receipt leaves later unpauses working", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff, parked, waiter, receipt } = yield* refusedUnsettled(fixture, "rolled-back",
+      () => Effect.sync(() => { delete process.env.VIBETERM_MACHINE_ID }))
+    const guarded = { sessionID: child.id, expectedPauseAt: parked.at, expectedPauseSource: parked.source }
+    const record = spyOn(sessions, "recordExecution").mockImplementationOnce(() => Effect.succeed(false))
+    yield* Effect.addFinalizer(() => Effect.sync(() => record.mockRestore()))
+    expect(yield* prompts.unpause(guarded).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+    expect(record).toHaveBeenCalledTimes(1)
+    expect((yield* receipt())?.state).toBe("claimed")
+
+    // The waiting run ends and its linked input is gone; then an ordinary pause holds a prompt in the same child.
+    yield* prompts.cancel(child.id)
+    yield* Fiber.await(waiter)
+    yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => ParkedChildRecovery.isRecovery(pause) ? pause : undefined)),
+      "the cancelled run never recovered its child", "10 seconds")
+    yield* sessions.removeMessage({ sessionID: child.id, messageID: handoff.messageID })
+    const at = Date.now()
+    yield* pauses.write(child.id, { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "tui" } })
+    yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", parts: [{ type: "text", text: "Held" }] })
+    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+      messages.find(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Answer on the source route")))),
+      "the later unpause resumed nothing", "10 seconds")
+  })),
+)
+
 for (const guarded of [false, true]) {
   it.instance(`a parent's ${guarded ? "guarded " : ""}unpause tells it to relaunch a child taken over under its pause, with no startup scan`, () =>
     withFixture((fixture) => Effect.gen(function* () {
