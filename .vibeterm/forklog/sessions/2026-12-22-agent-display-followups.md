@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `agent-display-followups`; this record on `forklog-agent-display-followups`
 - Upstream base: `f5019b302d` (upstream `v1`)
-- Source result commit(s): `c825c486e0`, `51d6d30b25`, `cf860936ce`
+- Source result commit(s): `6aad10fa59`, `1ca386a953`, `485486aa8e`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -58,7 +58,7 @@ Forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.min
 
 ## Commit provenance
 
-- `c825c486e0`, `51d6d30b25`, `cf860936ce` - see the feature record
+- `6aad10fa59`, `1ca386a953`, `485486aa8e` - see the feature record
 - Required trailer: `AI-Session-ID: ses_d68025cadffeGgP6I9MAZi391s`
 
 ## Unknowns and blocked verification

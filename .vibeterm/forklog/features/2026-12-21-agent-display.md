@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `agent-display`, `agent-display-followups`
 - First local commit: `ddbb8a4924`
-- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`, `c825c486e0`, `51d6d30b25`, `cf860936ce`
+- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`, `6aad10fa59`, `1ca386a953`, `485486aa8e`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. v1 TUI only.
@@ -46,9 +46,9 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 | `3fb211c10e` | 2026-12-21 | Docs: where the subagent footer gets its agent name | `subagent-footer.tsx`, `tui.mdx` "Agent names" |
 | `9223dfc107` | 2026-12-22 | The footer's model stays clickable when neither square nor name is drawn | `openModel` in `routes/session/index.tsx`, `agent-display-footer.test.tsx` |
 | `d9702fb0c7` | 2026-12-22 | Test and docs: the after-compaction label follows `notices` | `label` in `UserMessage` (`routes/session/index.tsx`), `compaction-continue.test.tsx` |
-| `c825c486e0` | 2026-12-22 | Test: the instant-screen config test no longer depends on the user's own tui.json | `test/instant/config.test.ts` |
-| `51d6d30b25` | 2026-12-22 | The `Advanced: next turn` summary and the auto-switch route line follow `notices` | `changedNextTurn` call in `component/prompt/index.tsx`; `routeLabel`, `departure` in `auto-switch.ts` |
-| `cf860936ce` | 2026-12-22 | Agents are matched by exact name; `--mini` task cards, permission titles and the open subagent's header follow `notices` | `shortenAgentName`; `createAgentLabel` in `cli/cmd/run/agent-label.ts`, `ToolFrame.agentLabel` |
+| `6aad10fa59` | 2026-12-22 | Test: the instant-screen config test no longer depends on the user's own tui.json | `test/instant/config.test.ts` |
+| `1ca386a953` | 2026-12-22 | The `Advanced: next turn` summary and the auto-switch route line follow `notices` | `changedNextTurn` call in `component/prompt/index.tsx`; `routeLabel`, `departure` in `auto-switch.ts` |
+| `485486aa8e` | 2026-12-22 | Agents are matched by exact name; `--mini` task cards, permission titles and the open subagent's header follow `notices` | `shortenAgentName`; `createAgentLabel` in `cli/cmd/run/agent-label.ts`, `ToolFrame.agentLabel` |
 
 ## Verification
 
@@ -75,4 +75,4 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 - Release note: without the setting, one thing changes. The subagent footer names agents with spaces or dashes, such as `Metis - Plan Consultant`, where it used to say `Subagent`.
 - `shortenAgentName` and `createAgentLabel` take exact agent names; titlecase only when drawing. Names that differ only in case stay apart in the check but still look the same once titlecased, as they do without the setting.
 - Deliberately on full names: the advanced options dialog, the `--mini` subagent list, and plain `opencode run`, which reads no tui.json.
-- The three gaps from the landing review ([`ses_d6208b3c8ffeYxdkE4MWqHKKGa`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6208b3c8ffeYxdkE4MWqHKKGa)) are closed by `51d6d30b25` and `cf860936ce`.
+- The three gaps from the landing review ([`ses_d6208b3c8ffeYxdkE4MWqHKKGa`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6208b3c8ffeYxdkE4MWqHKKGa)) are closed by `1ca386a953` and `485486aa8e`.
