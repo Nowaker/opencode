@@ -3284,7 +3284,7 @@ export function Prompt(props: PromptProps) {
   })
   const moveLabelWidth = createMemo(() => Math.max(12, Math.min(44, dimensions().width - 48)))
   const advanced = createMemo(() => {
-    const extras = archived() || hasRightContent() ? rightIdentityWidth() + 2 : 0
+    const extras = (archived() || hasRightContent()) && rightIdentityWidth() ? rightIdentityWidth() + 2 : 0
     return advancedControl(indicators(), Math.max(0, (identityWidth() ?? dimensions().width) - extras - 2), Bun.stringWidth)
   })
 
@@ -3445,12 +3445,11 @@ export function Prompt(props: PromptProps) {
             flexDirection="row"
             flexShrink={0}
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
-            gap={2}
             onSizeChange={function () {
               setIdentityWidth(this.width)
             }}
           >
-            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} height={1} overflow="hidden">
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} flexBasis={0} minWidth={0} height={1} overflow="hidden">
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
@@ -3470,19 +3469,20 @@ export function Prompt(props: PromptProps) {
                       <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
-                      <box flexDirection="row" gap={1}>
+                      <box flexDirection="row" gap={1} flexShrink={0}>
                         <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
                           <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
                         </Show>
-                        <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
+                        <box flexDirection="row" gap={1} flexShrink={0} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
+                            wrapMode="none"
                             flexShrink={0}
                             fg={fadeColor(leader() ? theme.textMuted : theme.text, modelMetaAlpha())}
                           >
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
                         <Show when={showVariant()}>
@@ -3509,9 +3509,12 @@ export function Prompt(props: PromptProps) {
                 flexDirection="row"
                 flexShrink={0}
                 gap={1}
+                // A plugin slot that draws nothing takes no gap either.
+                marginLeft={rightIdentityWidth() ? 2 : 0}
                 alignItems="center"
                 onSizeChange={function () {
-                  setRightIdentityWidth(this.width)
+                  // `width` reads 1 for an empty box; the layout knows it is 0.
+                  setRightIdentityWidth(this.getLayoutNode().getComputedLayout().width)
                 }}
               >
                 <Show when={archived()}>
@@ -3525,7 +3528,7 @@ export function Prompt(props: PromptProps) {
               </box>
             </Show>
             <Show when={store.mode === "normal" && advanced().label}>
-              <text wrapMode="none" flexShrink={0} fg={theme.text} {...onClick(openAdvancedOptions)}>
+              <text wrapMode="none" flexShrink={0} marginLeft={2} fg={theme.text} {...onClick(openAdvancedOptions)}>
                 {advanced().label}
                 <For each={advanced().icons}>
                   {(icon) => <span style={{ fg: icon.tone === "active" ? theme.success : theme.textMuted }}>{` ${icon.text}`}</span>}

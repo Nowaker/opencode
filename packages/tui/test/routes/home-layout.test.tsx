@@ -237,6 +237,22 @@ describe("home screen layout", () => {
     }
   }, 30_000)
 
+  test("a model too wide for the row is cut on both screens, never Advanced", async () => {
+    const options = { width: 34, height: 24, config: { home: { tips: false } } }
+    await withPrompt(async (rig) => {
+      const identity = (await rig.settle()).split("\n").find((row) => row.includes("Build ·"))
+      expect(identity?.trim()).toBe("┃  Build · Model T  Advanced")
+    }, { home: true, ...options })
+    const input = instantInput(options)
+    const entry = {
+      ...input.entry!,
+      agent: { name: "build", label: "Build", color: "#5c9cf5" },
+      model: { providerID: "test", modelID: "model", label: "Model", provider: "Test" },
+    }
+    const painted = InstantFrame.render({ ...input, entry }).grid.map((row) => row.map((cell) => cell.ch).join(""))
+    expect(painted.find((row) => row.includes("Build ·"))?.trim()).toBe("┃  Build · Model T  Advanced")
+  }, 30_000)
+
   test.each([false, true])("home Advanced keeps its catalog with a directory-aware source: %s", async (scoped) => {
     const resolved = scoped ? "Directory-specific spawn" : "Legacy spawn"
     const reads: { directory?: string }[] = []
