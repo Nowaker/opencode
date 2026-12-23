@@ -1046,6 +1046,67 @@ it.instance("a linked child paused directly after a step that finished unknown g
   })),
 )
 
+// Paused after its resubmission was accepted and before its first request, a linked child keeps its receipt pending and
+// its parent waiting: one unpause sends the input once on the receipt's route, whatever model the unpause names.
+for (const unpause of ["a plain unpause", "an unpause naming another model"] as const) {
+  it.instance(`a linked child paused before its first request sends it once after ${unpause}, and its waiter gets that answer`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const events = yield* EventV2Bridge.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", "Linked answer")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `paused-before-first-request-${unpause}`, waiter })
+      // The admission clears the park, and the woken run's next pass publishes busy before it reads the pause: a pause
+      // taken there is the one that pass finds.
+      let released = false
+      let armed = true
+      const cleared = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+      const status = Schema.decodeUnknownSync(SessionStatus.Event.Status.data)
+      const off = yield* events.listen((event) => Effect.gen(function* () {
+        if (!armed) return
+        if (event.type === SessionPause.Event.Updated.type) {
+          const update = cleared(event.data)
+          if (update.sessionID === child.id && update.pause === null) released = true
+          return
+        }
+        if (event.type !== SessionStatus.Event.Status.type || !released) return
+        const update = status(event.data)
+        if (update.sessionID !== child.id || update.status.type !== "busy") return
+        armed = false
+        yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+      }))
+      yield* Effect.addFinalizer(() => off)
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+        pause?.source.kind === "tui" && pause.state === "paused" && pause.stoppedAt !== undefined ? pause : undefined)),
+        "the child never stopped before its first request", "10 seconds")
+      expect(armed).toBe(false)
+      const posts = () => fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
+      expect(posts()).toEqual(["openai"])
+      expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "pending" })
+      expect(waiter.pollUnsafe()).toBeUndefined()
+      expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" },
+        ...(unpause === "an unpause naming another model" && { selection: { agent: "general", model: source } }) }))
+        .toMatchObject({ changed: true })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked input never answered its waiter", "20 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      expect(posts()).toEqual(["openai", "anthropic"])
+      expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+      const linked = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === handoff.messageID)?.info
+      expect(linked).toMatchObject({ role: "user", model: { providerID: target.providerID, modelID: target.modelID } })
+    })),
+  )
+}
+
 // A linked step that already answered in full is the turn's answer: a pause or /compact that came during it changes nothing.
 for (const during of ["a pause of the child", "a /compact"] as const) {
   it.instance(`${during} while a linked step answers in full leaves that answer as the waiter's, once`, () =>

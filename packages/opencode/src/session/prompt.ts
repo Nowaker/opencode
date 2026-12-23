@@ -3762,11 +3762,13 @@ const layer = Layer.effect(
           }
 
           if (paused) {
-            // A child's linked turn, paused itself once its input was sent, waits like an inherited pause: the turn
-            // goes on after the unpause and answers the parent's waiter then, not with the step it stopped at.
+            // A child's linked turn, paused itself before its input was sent or once a step of it finished, waits like an
+            // inherited pause: the turn goes on after the unpause and answers the parent's waiter then, not with the step
+            // it stopped at. An unsent input keeps its receipt pending, so that unpause sends it once. A sent one whose
+            // step has not finished proves nothing about what ran, and stops as before.
             const own = !paused.root || !session.parentID
-            const keepsCaller = own && !!session.parentID && carriesLinked && (!handoff || sentStep(handoff, history))
-            if (keepsCaller && handoff) yield* settleSent(handoff)
+            const keepsCaller = own && !!session.parentID && carriesLinked && (!handoff || !handoffSent || sentStep(handoff, history))
+            if (keepsCaller && handoff && handoffSent) yield* settleSent(handoff)
             if (own && !keepsCaller) {
               if (!(yield* stopForPause(sessionID, paused))) continue
               yield* Effect.logInfo("loop paused at step boundary", { "session.id": sessionID })
