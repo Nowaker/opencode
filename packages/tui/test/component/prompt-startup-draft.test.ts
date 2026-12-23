@@ -595,3 +595,22 @@ test("an edited draft starting with a slash is sent once the server lists its co
     expect(typed((await rig.post()).sent)?.text).toBe("/tmp/foo is fullx")
   })
 })
+
+test.each([
+  { choice: "an agent that is gone", agent: "gone", sent: false },
+  { choice: "an agent there is", agent: "build", sent: true },
+])("Enter pressed before a handed-over draft has loaded still checks its choice of $choice", async ({ agent, sent }) => {
+  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent } }, hydrate: true }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    if (sent) return expect(typed((await rig.post()).sent)?.text).toBe("on the agent I chose")
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.api.prompt.read().input).toBe("on the agent I chose")
+    expect(rig.prompts).toHaveLength(0)
+    // The prompt has shown the agent it is on since, so this Enter means that one.
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("on the agent I chose")
+  })
+})

@@ -273,7 +273,7 @@ type StashedStartup = {
   draft?: StartupDraft
 }
 type StartupNotice =
-  | ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued)
+  | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
   | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
@@ -2798,7 +2798,10 @@ export function Prompt(props: PromptProps) {
     // Asks for the commands again when the last answer was a failure or never came.
     if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
       void sync.loadCommands()
-    setStartupNotice({ type: "queued", mountedEnter: true, selection })
+    // Early: pressed before the draft's own agent, model and variant were applied, so the prompt did not show yet
+    // whether it is on them.
+    const request = startupDraft()
+    setStartupNotice({ type: "queued", mountedEnter: request?.profile && resolvedProfile !== request ? "early" : "settled", selection })
   }
 
   // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
@@ -2915,12 +2918,12 @@ export function Prompt(props: PromptProps) {
     const optionsReady = (!options?.agent || local.agent.list().some((agent) => agent.name === options.agent)) &&
       (!options?.model || local.model.valid(options.model)) && (!options?.variant ||
         local.model.variants(options.model ?? (options.agent ? local.model.forAgent(options.agent) : undefined) ?? current).includes(options.variant))
-    const explicit = notice.inherited ? request?.profile : undefined
+    const explicit = notice.inherited || notice.mountedEnter === "early" ? request?.profile : undefined
     const cached = notice.selection
     const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
       (explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
       (explicit?.variant !== undefined || current.variant === cached.variant) : !!request
-    const same = cachedMatches && (notice.mountedEnter ||
+    const same = cachedMatches && (notice.mountedEnter === "settled" ||
       (profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) return setStartupNotice({ type: "changed" })
     const revision = edits()
