@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `close-watchers-first`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `ec175003dd`
+- Source result commit(s): `ec175003dd`, `cd637b0bf7`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -35,6 +35,7 @@
 ## Commit provenance
 
 - `ec175003dd` - end the file watchers before the worker is terminated
+- `cd637b0bf7` - wait for the file watchers when disposal is refused too
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification
