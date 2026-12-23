@@ -2349,6 +2349,35 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks).toHaveLength(1)
     expect(state.tasks[0]).toMatchObject({ type: "subtask", prompt: "inspect" })
   })
+
+  const request = (id: string, created: number, auto: boolean, stamped = false): SessionV1.WithParts => ({
+    info: { ...userInfo(id), time: { created } },
+    parts: [
+      { ...basePart(id, "c"), type: "compaction", auto },
+      ...(stamped ? [{ ...basePart(id, "s"), type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_canceled: "stop" } }] : []),
+    ] as SessionV1.Part[],
+  })
+  const step = { info: { ...assistantInfo("msg_a_step", "msg_parent"), time: { created: 100 }, finish: "tool-calls" } as SessionV1.Assistant, parts: [] }
+
+  // A request a person cancelled leaves the others alone: a /compact typed after it, with only the cut-off attempt between, waits.
+  for (const auto of [true, false]) {
+    test(`a /compact stored after a cancelled ${auto ? "automatic" : "manual"} request and its cut-off attempt waits`, () => {
+      const attempt = {
+        ...assistantInfo("msg_c_attempt", "msg_b_cancelled"), time: { created: 300 }, summary: true,
+        error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject(),
+      } as SessionV1.Assistant
+      const state = MessageV2.latest([step, request("msg_b_cancelled", 200, auto, true), { info: attempt, parts: [] }, request("msg_d_typed", 400, false)])
+      expect(state.tasks).toEqual([expect.objectContaining({ type: "compaction", auto: false, messageID: "msg_d_typed" })])
+    })
+  }
+
+  // Only a person's request stored directly before an automatic one is served by it; the other way round both run.
+  test("a /compact directly before an automatic compaction is served by it, and one after it is not", () => {
+    const served = MessageV2.latest([step, request("msg_b_typed", 200, false), request("msg_c_auto", 300, true)])
+    expect(served.tasks.map((task) => task.messageID)).toEqual(["msg_c_auto"])
+    const both = MessageV2.latest([step, request("msg_b_auto", 200, true), request("msg_c_typed", 300, false)])
+    expect(both.tasks.map((task) => task.messageID)).toEqual(["msg_b_auto", "msg_c_typed"])
+  })
 })
 
 describe("session.message-v2.answered", () => {

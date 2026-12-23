@@ -1783,6 +1783,440 @@ it.instance("failed subtask preserves metadata on error tool state", () =>
   }),
 )
 
+// A command or a /compact stored while a step runs waits until a step answers its own message, and the waiting ones run in
+// the order they were stored. The loop used to take only tasks stored after its newest finished step, newest first: a
+// /compact that ran first finished a summary newer than a command stored before it, and that command never ran.
+const isSummaryHit = (hit: { readonly body: Record<string, unknown> }) => JSON.stringify(hit.body).includes("context summarization agent")
+const notSummaryHit = (hit: { readonly body: Record<string, unknown> }) => !isSummaryHit(hit)
+
+/** A turn whose first step is held at `gate` and calls a tool; `stored` runs while it is held. */
+const heldTurn = Effect.fn("test.heldTurn")(function* (step: ReturnType<typeof reply> = reply().tool("glob", { pattern: "**/*.txt" })) {
+  const { llm } = yield* useServerConfig(twoModelCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const compaction = yield* SessionCompaction.Service
+  const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  const gate = yield* Deferred.make<void>()
+  yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
+  yield* llm.pushMatch(notSummaryHit, step.wait(deferredAsPromise(gate)))
+  const turnID = MessageID.ascending()
+  const turn = yield* prompt.prompt(queuedPrompt(chat.id, turnID, "work")).pipe(Effect.forkChild)
+  yield* llm.wait(1)
+  const command = Effect.fn("test.command")(function* (model = ref) {
+    const messageID = MessageID.ascending()
+    const fiber = yield* prompt.prompt({ sessionID: chat.id, messageID, agent: "build", model: ref,
+      parts: [{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model }],
+    }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(sessions.messages({ sessionID: chat.id }).pipe(Effect.map((messages) =>
+      messages.some(({ info }) => info.id === messageID) ? true : undefined)), "the subtask command was never stored")
+    return { messageID, fiber }
+  })
+  const compact = compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+  const release = Deferred.succeed(gate, undefined)
+  const messages = sessions.messages({ sessionID: chat.id })
+  return { llm, prompt, sessions, chat, turn, turnID, command, compact, release, messages }
+})
+
+/** The steps that ran a stored subtask command: the ones with its `task` tool call. */
+const subtaskSteps = (messages: readonly SessionV1.WithParts[]) => messages.flatMap(({ info, parts }) =>
+  info.role === "assistant" && parts.some((part) => part.type === "tool" && part.tool === "task") ? [info] : [])
+
+for (const order of [["subtask", "compact"], ["compact", "subtask"]] as const) {
+  it.instance(`a subtask command and a /compact stored during a step, ${order.join(" then ")}, both run once`, () =>
+    Effect.gen(function* () {
+      const { llm, turn, command, compact, release, messages } = yield* heldTurn()
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      let stored: Effect.Success<ReturnType<typeof command>> | undefined
+      for (const task of order) {
+        if (task === "compact") yield* compact
+        else stored = yield* command()
+      }
+      yield* release
+      yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+      const answer = yield* awaitWithTimeout(Fiber.join(stored!.fiber), "the subtask command's caller got no answer", "20 seconds")
+      const all = yield* messages
+      const steps = subtaskSteps(all)
+      expect(steps.map((step) => step.parentID)).toEqual([stored!.messageID])
+      expect(all.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)).toHaveLength(1)
+      expect(answer.info.role).toBe("assistant")
+      expect(MessageV2.isAfter(answer.info, steps[0])).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a subtask command stored before a /compact whose summary fails still runs once, and neither is tried again", () =>
+  Effect.gen(function* () {
+    const { llm, turn, command, compact, release, messages } = yield* heldTurn()
+    yield* llm.pushMatch(isSummaryHit, httpError(400, { error: { message: "summary refused" } }))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const stored = yield* command()
+    yield* compact
+    yield* release
+    yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    const answer = yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    const all = yield* messages
+    expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+    expect(answer.info.role).toBe("assistant")
+    expect(MessageV2.isAfter(answer.info, subtaskSteps(all)[0])).toBe(true)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("two subtask commands and a /compact stored during a step each run once, and both callers get the answer after both", () =>
+  Effect.gen(function* () {
+    const { llm, turn, command, compact, release, messages } = yield* heldTurn()
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const first = yield* command()
+    yield* compact
+    const second = yield* command()
+    yield* release
+    yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    const answers = [
+      yield* awaitWithTimeout(Fiber.join(first.fiber), "the first command's caller got no answer", "20 seconds"),
+      yield* awaitWithTimeout(Fiber.join(second.fiber), "the second command's caller got no answer", "20 seconds"),
+    ]
+    const steps = subtaskSteps(yield* messages)
+    expect(steps.map((step) => step.parentID)).toEqual([first.messageID, second.messageID])
+    for (const answer of answers) {
+      expect(answer.info.role).toBe("assistant")
+      for (const step of steps) expect(MessageV2.isAfter(answer.info, step)).toBe(true)
+    }
+  }),
+  { git: true },
+  30_000,
+)
+
+// The command runs before the automatic compaction its step asked for. Its step answers the command, not the turn: the
+// turn goes on after the summary on its own agent and model, not on the subtask's.
+it.instance("a command stored during a step that fills the context runs first, and the turn goes on after the summary on its own profile", () =>
+  Effect.gen(function* () {
+    const { llm, turn, command, release, messages } = yield* heldTurn(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const stored = yield* command(other)
+    yield* release
+    const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    // The subtask runs on its own model and context; no step of the parent runs between the full step and the summary.
+    const order = (yield* llm.hits).map((hit) => isSummaryHit(hit) ? "summary" : hit.body.model === other.modelID ? "subtask" : "parent")
+    expect(order.slice(0, order.indexOf("summary") + 1)).toEqual(["parent", ...order.slice(1, order.indexOf("summary")).map(() => "subtask"), "summary"])
+    expect(order.indexOf("summary")).toBeGreaterThan(1)
+    const all = yield* messages
+    expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
+    const summary = all.find(({ info }) => info.role === "assistant" && info.summary)?.info
+    expect(summary?.role === "assistant" && [summary.finish !== undefined, summary.error]).toEqual([true, undefined])
+    const after = all.filter(({ info }) => info.role === "assistant" && !info.summary && summary && MessageV2.isAfter(info, summary))
+    expect(after.length).toBeGreaterThan(0)
+    for (const { info } of after) expect(info.role === "assistant" && [info.agent, info.modelID]).toEqual(["build", ref.modelID])
+    expect(result.info.role === "assistant" && [result.info.agent, result.info.modelID]).toEqual(["build", ref.modelID])
+  }),
+  { git: true },
+  30_000,
+)
+
+// A step the provider refuses as too large asks for an overflow compaction. A command stored while that request is in
+// flight runs first, so its step is the newest; when the summary then fails, the error still goes to the refused prompt.
+it.instance("a command stored during a step refused as too large runs once, and the refused prompt gets the error when the summary fails", () =>
+  Effect.gen(function* () {
+    const { llm, turn, turnID, command, release, messages } = yield* heldTurn()
+    const refuse = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(refuse, undefined))
+    yield* llm.pushMatch(notSummaryHit, httpError(413, tooLarge, deferredAsPromise(refuse)))
+    yield* llm.pushMatch(isSummaryHit, httpError(413, tooLarge))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* release
+    yield* llm.wait(2)
+    const stored = yield* command()
+    yield* Deferred.succeed(refuse, undefined)
+    const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    const all = yield* messages
+    const steps = subtaskSteps(all)
+    expect(steps.map((step) => step.parentID)).toEqual([stored.messageID])
+    expect(steps[0]?.error).toBeUndefined()
+    const overflow = all.filter(({ info }) => info.role === "assistant" && info.error?.name === "ContextOverflowError")
+    expect(overflow.map(({ info }) => info.role === "assistant" && info.parentID)).toContain(turnID)
+    expect(result.info.role === "assistant" && result.info.error?.name).toBe("ContextOverflowError")
+  }),
+  { git: true },
+  30_000,
+)
+
+// ESC before a stored command started: the command does what a prompt queued beside it does. Neither runs then, both callers
+// get the stopped run's result, and the next run takes both up: the command runs once, and the prompt is read.
+it.instance("a subtask command that had not started when ESC came waits like a queued prompt, and the next run runs it once", () =>
+  Effect.gen(function* () {
+    const makeRunner = spyOn(Runner, "make")
+    const { llm, prompt, chat, turn, command, messages, runner } = yield* heldTurn().pipe(
+      Effect.map((held) => {
+        const made = makeRunner.mock.results[0]
+        if (made?.type !== "return") throw new Error("the held turn did not create a runner")
+        return { ...held, runner: made.value }
+      }),
+      Effect.ensuring(Effect.sync(() => makeRunner.mockRestore())),
+    )
+    const stored = yield* command()
+    const queued = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "the queued prompt")).pipe(Effect.forkChild)
+    // A caller that joins only after the ESC would start a run of its own.
+    yield* pollWithTimeout(Effect.sync(() => runner.state._tag === "Running" && runner.state.run.again.length === 2 ? true : undefined),
+      "the command's and the queued prompt's callers never joined the held turn")
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
+    const stopped = [
+      yield* awaitWithTimeout(Fiber.await(stored.fiber), "the command's caller never returned", "10 seconds"),
+      yield* awaitWithTimeout(Fiber.await(queued), "the queued prompt's caller never returned", "10 seconds"),
+    ]
+    expect(stopped.map((exit) => Exit.isSuccess(exit))).toEqual([true, true])
+    expect(subtaskSteps(yield* messages)).toHaveLength(0)
+    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(false)
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "the next prompt")), "the next prompt was never answered", "20 seconds")
+    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+    expect((yield* llm.hits).some((hit) => JSON.stringify(hit.body).includes("the queued prompt"))).toBe(true)
+  }),
+  { git: true },
+  30_000,
+)
+
+// A subtask a killed engine left running may already have done its work: it is not run again. The next run settles its
+// call as interrupted, the model reads that, and the turn goes on; that run's caller gets its answer.
+it.instance("a subtask command a killed engine left running is settled as interrupted, not run again, and the turn goes on", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const command = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID: chat.id, role: "user", time: { created: Date.now() },
+      agent: "build", model: ref })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: command.id, sessionID: chat.id, type: "subtask",
+      agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model: ref })
+    const { directory } = yield* TestInstance
+    const step = yield* sessions.createMessage({ id: MessageID.ascending(), role: "assistant", parentID: command.id, sessionID: chat.id,
+      mode: "general", agent: "general", path: { cwd: directory, root: directory }, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: ref.modelID, providerID: ref.providerID,
+      time: { created: Date.now() } })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: step.id, sessionID: chat.id, type: "tool", callID: "call_killed", tool: "task",
+      state: { status: "running", input: { prompt: "look into the cache key path", description: "inspect", subagent_type: "general", command: "inspect" },
+        time: { start: Date.now() } } })
+    yield* llm.text("went on")
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "went on" }))
+    const all = yield* sessions.messages({ sessionID: chat.id })
+    const calls = all.flatMap(({ parts }) => parts.filter((part): part is SessionV1.ToolPart => part.type === "tool" && part.tool === "task"))
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.state).toMatchObject({ status: "error", error: MessageV2.INTERRUPTED_CALL, metadata: { interrupted: true } })
+    expect(all.find(({ info }) => info.id === step.id)?.info).toMatchObject({ finish: "tool-calls" })
+    expect(yield* llm.calls).toBe(1)
+    expect(JSON.stringify((yield* llm.inputs)[0])).toContain("check before repeating it")
+  }),
+  { git: true },
+  30_000,
+)
+
+// A summary a shutdown cut off has no finish: its /compact is taken up again by the next run, as before, and a command
+// stored behind it runs once.
+it.instance("a /compact whose summary a shutdown cut off is summarized once by the next run, and a command stored behind it runs once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    yield* llm.textMatch(notSummaryHit, "worked")
+    yield* prompt.prompt(typedInput(chat.id, "do the work"))
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+    const request = (yield* sessions.messages({ sessionID: chat.id })).findLast(({ parts }) => parts.some((part) => part.type === "compaction"))?.info
+    if (!request) throw new Error("the /compact was never stored")
+    const { directory } = yield* TestInstance
+    const now = Date.now()
+    yield* sessions.createMessage({ id: MessageID.ascending(), role: "assistant", parentID: request.id, sessionID: chat.id, summary: true,
+      mode: "compaction", agent: "compaction", path: { cwd: directory, root: directory }, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: ref.modelID, providerID: ref.providerID,
+      time: { created: now, completed: now },
+      error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() })
+    const command = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID: chat.id, role: "user", time: { created: Date.now() },
+      agent: "build", model: ref })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: command.id, sessionID: chat.id, type: "subtask",
+      agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model: ref })
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the next run never ended", "20 seconds")
+    const all = yield* sessions.messages({ sessionID: chat.id })
+    expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([command.id])
+    expect(all.filter(({ info }) => info.role === "assistant" && info.summary && info.parentID === request.id && info.finish && !info.error))
+      .toHaveLength(1)
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+  }),
+  { git: true },
+  30_000,
+)
+
+// A person's /compact stored during a step that fills the context waits right behind the automatic one that step asks for.
+// One summary serves both: the second would only summarize the first. The turn goes on after it, and a command stored
+// beside them runs once.
+for (const withCommand of [false, true]) {
+  it.instance(`a /compact stored during a step that fills the context${withCommand ? ", with a command beside it," : ""} gives one summary, and the turn goes on`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, chat, turn, command, compact, release, messages } =
+        yield* heldTurn(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      yield* llm.pushMatch(isSummaryHit, reply().text("a second summary"))
+      for (const n of [1, 2, 3, 4, 5, 6]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      const stored = withCommand ? yield* command() : undefined
+      yield* compact
+      yield* release
+      const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+      if (stored) yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+      const all = yield* messages
+      expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+      expect(all.filter(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)).toHaveLength(1)
+      expect(result.info.role === "assistant" && [!!result.info.summary, !!result.info.finish, result.info.error]).toEqual([false, true, undefined])
+      expect(result.parts.some((part) => part.type === "text" && part.text.startsWith("reply"))).toBe(true)
+      if (stored) expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
+      // The request that did not run waits no more: a later prompt runs no summary.
+      yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "one more")), "the later prompt was never answered", "20 seconds")
+      expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+/** How often a request to the model shows a compaction request ("What did we do so far?"); each answered one is followed by its summary. */
+const askedSoFar = (hit: { readonly body: Record<string, unknown> }) => (JSON.stringify(hit.body).match(/What did we do so far\?/g) ?? []).length
+
+// A cancelled request leaves the requests around it alone: a /compact typed after an ESC during a summary runs once, and a
+// later prompt is answered as before.
+for (const cancelled of ["automatic", "manual"] as const) {
+  it.instance(`a /compact typed after an ESC during the summary of a cancelled ${cancelled} compaction runs once`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const compaction = yield* SessionCompaction.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const gate = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
+      yield* llm.pushMatch(isSummaryHit, reply().wait(deferredAsPromise(gate)).text("never stored"))
+      let first: Fiber.Fiber<unknown, unknown>
+      if (cancelled === "automatic") {
+        yield* llm.pushMatch(notSummaryHit, reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+        first = yield* prompt.prompt(typedInput(chat.id, "the work")).pipe(Effect.forkChild)
+      } else {
+        yield* llm.textMatch(notSummaryHit, "worked")
+        yield* prompt.prompt(typedInput(chat.id, "the work"))
+        yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+        first = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+      }
+      yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => hits.some(isSummaryHit) ? true : undefined)), "no summary started")
+      yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+      yield* awaitWithTimeout(Fiber.await(first), "the cancelled run never returned", "10 seconds")
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      for (const n of [1, 2, 3, 4]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false })
+      const typed = (yield* sessions.messages({ sessionID: chat.id })).findLast(({ parts }) => parts.some((part) => part.type === "compaction"))?.info
+      if (!typed) throw new Error("the /compact was never stored")
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the /compact's run never ended", "20 seconds")
+      const all = yield* sessions.messages({ sessionID: chat.id })
+      expect(all.filter(({ info }) => info.role === "assistant" && info.summary && info.parentID === typed.id && info.finish && !info.error))
+        .toHaveLength(1)
+      expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+      const later = yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "the later question")), "the later prompt was never answered", "20 seconds")
+      expect(later.info.role === "assistant" && [!!later.info.summary, later.info.error]).toEqual([false, undefined])
+      expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+// The automatic compaction a full step asked for waits behind a command, and the person types /compact while the command
+// runs. The person's request is newer, so it is not the automatic one's to serve: both run, and neither stays in the
+// history as a question no summary answered.
+it.instance("a /compact typed while a command runs, behind a waiting automatic compaction, runs too, and no request is left unanswered", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat, turn, command, compact, release, messages } =
+      yield* heldTurn(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+    const running = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(running, undefined))
+    yield* llm.pushMatch((hit) => notSummaryHit(hit) && hit.body.model === other.modelID, reply().wait(deferredAsPromise(running)).text("the subtask's answer"))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the second summary"))
+    for (const n of [1, 2, 3, 4, 5, 6]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const stored = yield* command(other)
+    yield* release
+    yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => hits.some((hit) => hit.body.model === other.modelID) ? true : undefined)),
+      "the command never started")
+    yield* compact
+    yield* Deferred.succeed(running, undefined)
+    const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    const all = yield* messages
+    expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([stored.messageID])
+    const requests = all.filter(({ parts }) => parts.some((part) => part.type === "compaction")).map(({ info }) => info.id)
+    expect(requests).toHaveLength(2)
+    for (const request of requests)
+      expect(all.filter(({ info }) => info.role === "assistant" && info.summary && info.parentID === request && info.finish && !info.error)).toHaveLength(1)
+    expect(result.info.role === "assistant" && [!!result.info.summary, result.info.error]).toEqual([false, undefined])
+    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "one more")), "the later prompt was never answered", "20 seconds")
+    // A small history stays whole as each summary's tail, so each request shows, followed by its summary: never more requests than summaries.
+    for (const hit of (yield* llm.hits).filter(notSummaryHit))
+      expect(askedSoFar(hit)).toBeLessThanOrEqual((JSON.stringify(hit.body).match(/the (second )?summary/g) ?? []).length)
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+  }),
+  { git: true },
+  30_000,
+)
+
+// After a restart: the automatic compaction's summary is finished, and the person's /compact it served is still stored inside
+// the summary's tail. It does not run, and the model does not read it as a question.
+it.instance("a /compact an automatic compaction's summary served is neither run nor read by the model after a restart", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const { directory } = yield* TestInstance
+    const assistant = (parentID: MessageID, extra: Partial<SessionV1.Assistant>) => sessions.createMessage({ id: MessageID.ascending(),
+      role: "assistant", parentID, sessionID: chat.id, mode: "build", agent: "build", path: { cwd: directory, root: directory }, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: ref.modelID, providerID: ref.providerID,
+      time: { created: Date.now(), completed: Date.now() }, ...extra })
+    const stored = (auto?: boolean, tail?: MessageID) => Effect.gen(function* () {
+      const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID: chat.id, role: "user", time: { created: Date.now() },
+        agent: "build", model: ref })
+      yield* sessions.updatePart(auto === undefined
+        ? { id: PartID.ascending(), messageID: info.id, sessionID: chat.id, type: "text", text: "the work" }
+        : { id: PartID.ascending(), messageID: info.id, sessionID: chat.id, type: "compaction", auto, ...(tail && { tail_start_id: tail }) })
+      return info
+    })
+    const work = yield* stored()
+    const step = yield* assistant(work.id, { finish: "stop" })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: step.id, sessionID: chat.id, type: "text", text: "worked" })
+    const typed = yield* stored(false)
+    const automatic = yield* stored(true, work.id)
+    const summary = yield* assistant(automatic.id, { summary: true, mode: "compaction", agent: "compaction", finish: "stop" })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID: summary.id, sessionID: chat.id, type: "text", text: "the summary" })
+    yield* llm.textMatch(notSummaryHit, "the answer")
+    const question = MessageID.ascending()
+    const result = yield* awaitWithTimeout(prompt.prompt({ ...typedInput(chat.id, "the next question"), messageID: question }),
+      "the next prompt was never answered", "20 seconds")
+    expect(result.info).toMatchObject({ role: "assistant", parentID: question })
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "the answer" }))
+    const hits = yield* llm.hits
+    expect(hits.filter(isSummaryHit)).toHaveLength(0)
+    expect(hits.map(askedSoFar)).toEqual([1])
+    expect((yield* sessions.messages({ sessionID: chat.id })).some(({ info }) => info.role === "assistant" && info.parentID === typed.id)).toBe(false)
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("subtask child inherits parent session external_directory allow", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
