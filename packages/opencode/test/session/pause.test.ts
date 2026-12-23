@@ -242,7 +242,7 @@ const gatedPause = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
-  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 /*
