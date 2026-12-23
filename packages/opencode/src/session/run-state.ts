@@ -41,6 +41,8 @@ export interface Interface {
     executionRecorded?: boolean,
     /** Asked as each run begins, before anything is recorded. When it holds, the run ends at once with `onInterrupt`. */
     stopped?: () => boolean,
+    /** Runs when a run is interrupted while it is still being recorded, so before `work` can tidy up after itself. */
+    unrecorded?: Effect.Effect<void, MachineProvenance.ExecutionError>,
   ) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>
   readonly startShell: (
     sessionID: SessionID,
@@ -200,6 +202,7 @@ const layer = Layer.effect(
       again?: () => boolean,
       executionRecorded = false,
       stopped: () => boolean = () => false,
+      unrecorded: Effect.Effect<void, MachineProvenance.ExecutionError> = Effect.void,
     ) {
       yield* sessions.requireExecutionHome(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
@@ -216,7 +219,7 @@ const layer = Layer.effect(
         return Effect.void
       })
       return yield* entry.runner.ensureRunning(
-        Effect.suspend(() => (stopped() ? onInterrupt : Effect.andThen(record, work))),
+        Effect.suspend(() => (stopped() ? onInterrupt : record.pipe(Effect.onInterrupt(() => unrecorded), Effect.andThen(work)))),
         again,
       )
     })

@@ -1931,6 +1931,25 @@ const layer = Layer.effect(
       return fresh
     }
 
+    // Marks the work a cancel ended, so that input which comes in later does not bring it back.
+    const storeCanceled = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      canceled: NonNullable<SessionAbort.State["canceled"]>,
+    ) {
+      const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+      // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
+      const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
+      // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
+      const last = latestWork(history).assistant
+      if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
+        yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
+      // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
+      // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
+      const resume = leftUnfinished(history)
+      for (const { info } of pendingCompactions(history, canceled.at))
+        yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
+    })
+
     const tracked = (
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
@@ -1942,18 +1961,7 @@ const layer = Layer.effect(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
-            const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
-            // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
-            const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
-            // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
-            const last = latestWork(history).assistant
-            if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
-              yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
-            // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
-            // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
-            const resume = leftUnfinished(history)
-            for (const { info } of pendingCompactions(history, canceled.at))
-              yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
+            yield* storeCanceled(sessionID, canceled)
             if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {
@@ -4462,6 +4470,9 @@ const layer = Layer.effect(
           start.stopped = false
           return true
         },
+        // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
+        Effect.flatMap(SessionAbort.Current, (abort) =>
+          abort?.canceled ? storeCanceled(sessionID, abort.canceled) : Effect.void),
       )
     })
 
