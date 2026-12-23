@@ -1984,7 +1984,12 @@ const layer = Layer.effect(
     const releasedInput = new Map<SessionID, MessageID>()
     // Sessions whose next run takes up what an unpause let go: a turn the pause cut, or the prompts it held. The stored
     // history does not tell a turn a pause cut from one a person ended, whose waiting notes must start no turn.
-    const takingUp = new Set<SessionID>()
+    // An entry is for the run of the unpause that made it: left behind, it would start a turn at a later compaction.
+    const takingUp = new Map<SessionID, SessionPause.Info>()
+    const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
+      Effect.sync(() => {
+        if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
+      })
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, Deferred.Deferred<void>>()
 
@@ -2187,7 +2192,7 @@ const layer = Layer.effect(
       yield* pauses.write(sessionID, undefined)
       const run = runs.get(sessionID)
       if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.add(sessionID)))
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.set(sessionID, pause)))
     })
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
@@ -2301,6 +2306,8 @@ const layer = Layer.effect(
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
+        // Another process runs it, or nothing does. The session itself is the caller's to run.
+        else if (sessionID !== input.sessionID) yield* dropTakingUp(sessionID, pause)
       }
       if (cleared.length === 0) return
       if (root) {
@@ -2393,6 +2400,7 @@ const layer = Layer.effect(
           Effect.catchCause((cause) =>
             Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
           ),
+          Effect.ensuring(dropTakingUp(sessionID, takingUp.get(sessionID))),
           (work) => OwnerQuiescence.fork(work, scope, false, true),
           OwnerQuiescence.subject(sessionID),
         )
@@ -2485,7 +2493,7 @@ const layer = Layer.effect(
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
-      const orphans = yield* finishRelease(input, current)
+      const orphans = yield* finishRelease(input, current).pipe(Effect.onError(() => dropTakingUp(input.sessionID, current)))
       if (!orphans) return { sessionID: input.sessionID, changed: false, deferred: 0 }
       if (!current) {
         yield* resumeOrphans(orphans)
@@ -2502,9 +2510,12 @@ const layer = Layer.effect(
         !orphans.includes(input.sessionID) &&
         (current.stoppedAt !== undefined || !run || (input.selection && run.drained))
       )
-        yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(Effect.ignore, (run) =>
-          OwnerQuiescence.fork(run, scope),
+        yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(
+          Effect.ignore,
+          Effect.ensuring(dropTakingUp(input.sessionID, current)),
+          (run) => OwnerQuiescence.fork(run, scope),
         )
+      else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, changed: true, deferred }
     })
@@ -3009,10 +3020,18 @@ const layer = Layer.effect(
         ? live.guard(input.sessionID, DatabaseTransaction.batch(db, touch.pipe(
             Effect.andThen(sessions.setPermission({ sessionID: input.sessionID, permission: permissions })),
           ))).pipe(Effect.catchTag("SqlError", Effect.die))
-        : touch).pipe(Effect.mapError(MachineProvenance.afterAdmission))
+        : touch).pipe(
+          Effect.mapError(MachineProvenance.afterAdmission),
+          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
+        )
 
       if (input.noReply === true || held) return message
-      return yield* drive(input.sessionID, message.info.id).pipe(Effect.mapError(MachineProvenance.afterAdmission))
+      return yield* drive(input.sessionID, message.info.id).pipe(
+        Effect.mapError(MachineProvenance.afterAdmission),
+        // A caller that went away leaves its run going, which takes the entry itself.
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+      )
     })
 
     const lastAssistant = Effect.fnUntraced(function* (sessionID: SessionID) {
@@ -3029,6 +3048,7 @@ const layer = Layer.effect(
 
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
+        const takesUp = takingUp.delete(sessionID)
         const ctx = yield* InstanceState.context
         const input = yield* Runner.CurrentInput
         let structured: unknown
@@ -3036,7 +3056,6 @@ const layer = Layer.effect(
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
-        const takesUp = takingUp.delete(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // After a compaction failed in this run, how full the conversation must be for another one on the same model.
@@ -3331,12 +3350,11 @@ const layer = Layer.effect(
               break
             }
             // Past the first step this loop was already running a turn, which the compaction cut into between
-            // two of its steps; that turn resumes afterwards unless its last step had ended it. So does one a pause cut.
+            // two of its steps; that turn resumes afterwards unless its last step had ended it.
             const inflight = step > 1
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
-              : (task.cut !== undefined && leftUnfinished(msgs)) ||
-                (takesUp && !!lastAssistant && !lastAssistant.error && hasToolCalls)
+              : task.cut !== undefined && leftUnfinished(msgs)
             yield* compactionDebug({
               event: "compaction_task_start",
               sessionID,
