@@ -43,9 +43,11 @@ export function isFinal(pause: SessionPause.Info | undefined) {
 
 /**
  * Answers, inside the write that makes `pause` final, every prompt it would leave waiting for a run that never comes,
- * and gives back the pause to write. `linkedID` is the linked input the pause stops.
+ * and gives back the pause to write. `linkedID` is the linked input the pause stops. `history`, when given, is the
+ * session's whole history as the write found it, so the stored rows are not read again under the lock.
  */
-export type AnswerStranded = (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID) => Effect.Effect<SessionPause.Info>
+export type AnswerStranded = (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID,
+  history?: readonly SessionV1.WithParts[]) => Effect.Effect<SessionPause.Info>
 
 type Deps = { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface; readonly answerStranded: AnswerStranded }
 
@@ -361,7 +363,9 @@ const settle = Effect.fnUntraced(function* (input: {
         refusedAssistantID, sourceDigest: digest },
     } }),
   }
-  yield* deps.pauses.write(input.sessionID, resendable ? next : yield* deps.answerStranded(session, next, receipt.messageID))
+  // The history was read before the lock, and the unchanged event sequence above proves no row was written since: a
+  // prompt stored in between moved the sequence, and this settle went again with a history that has it.
+  yield* deps.pauses.write(input.sessionID, resendable ? next : yield* deps.answerStranded(session, next, receipt.messageID, history))
   return "reconciled" as Outcome
 })
 

@@ -3306,17 +3306,19 @@ const layer = Layer.effect(
      * of this machine's clock, rows stored since sort before the linked input. Reads only the rows from the receipt's
      * bound on, through the session's time index, so it is cheap enough for the write lock.
      */
-    const strandedPrompts = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID) {
+    const strandedPrompts = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID,
+      history?: readonly SessionV1.WithParts[]) {
       const sessionID = session.id
       const journal = ParkedChildResubmission.receipts(session)
       const linkedIDs = new Set<string>(journal?.flatMap(({ messageID, sourceID, retryUserID }) => [messageID, sourceID, retryUserID]))
       linkedIDs.add(linkedID)
-      const linked = yield* MessageV2.get({ sessionID, messageID: linkedID }).pipe(Effect.option)
+      const linked = history ? Option.fromNullishOr(history.find(({ info }) => info.id === linkedID))
+        : yield* MessageV2.get({ sessionID, messageID: linkedID }).pipe(Effect.option)
       const receipt = journal?.find(({ messageID }) => messageID === linkedID)
       const from = Option.isSome(linked) && receipt ? ParkedChildRecovery.storedFrom(receipt, linked.value.info.time.created) : undefined
-      const msgs: SessionV1.WithParts[] = []
+      const msgs: SessionV1.WithParts[] = history ? [...history] : []
       let after: string | undefined = from === undefined ? undefined : MessageV2.cursor.encode({ id: linkedID, time: Math.max(0, from - 1) })
-      while (Option.isSome(linked)) {
+      while (!history && Option.isSome(linked)) {
         const page = yield* MessageV2.page({ sessionID, limit: 100, after, order: "asc" }).pipe(Effect.orDie)
         msgs.push(...page.items)
         after = page.cursor
@@ -3337,8 +3339,8 @@ const layer = Layer.effect(
      * nothing lifts that pause, so without it their senders never hear. Gives back the pause without the prompts it
      * answered, which it holds no longer.
      */
-    const answerStranded: ParkedChildRecovery.AnswerStranded = (session, pause, linkedID) => Effect.gen(function* () {
-      const stranded = yield* strandedPrompts(session, pause, linkedID)
+    const answerStranded: ParkedChildRecovery.AnswerStranded = (session, pause, linkedID, history) => Effect.gen(function* () {
+      const stranded = yield* strandedPrompts(session, pause, linkedID, history)
       const error = new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject()
       for (const { info } of stranded) {
         if (info.role !== "user") continue

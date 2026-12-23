@@ -24,7 +24,7 @@ import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
 import { SessionPrompt, type ParkedChildResubmissionInput } from "@/session/prompt"
 import { MessageV2 } from "@/session/message-v2"
-import { MessageID } from "@/session/schema"
+import { MessageID, PartID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
@@ -1083,6 +1083,43 @@ for (const clock of clocks) {
     })),
   )
 }
+
+// A crashed owner's claimed receipt: the recovery reads the history, then writes the final pause under the lock.
+const crashedClaimed = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
+  const sessions = yield* Session.Service
+  const { child, handoff } = yield* lostBeforeDispatch(fixture, operationID)
+  const session = yield* sessions.get(child.id)
+  const crashed = { owner: "crashed-owner", pid: Bun.spawnSync(["true"]).pid, host: "previous-boot", machineId, startedAt: Date.now() - 60_000 }
+  yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+    entry.messageID === handoff.messageID ? { ...entry, state: "claimed" as const, waiterOwner: crashed } : entry))
+  return { child, handoff }
+})
+
+it.instance("a prompt stored between a recovery's read and its write is answered once, from the history it reads again", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child } = yield* crashedClaimed(fixture, "stored-between-read-and-write")
+    const between = MessageID.ascending()
+    let reads = 0
+    const messages = sessions.messages
+    const probe = spyOn(sessions, "messages").mockImplementation(((input: Parameters<typeof messages>[0]) =>
+      messages(input).pipe(Effect.tap(() => input.sessionID !== child.id || input.limit !== undefined || reads++ > 0 ? Effect.void
+        : Effect.gen(function* () {
+          yield* sessions.createMessage({ id: between, sessionID: child.id, role: "user", agent: "general", model: source, time: { created: Date.now() } })
+          yield* sessions.updatePart({ id: PartID.ascending(), sessionID: child.id, messageID: between, type: "text",
+            text: "A prompt stored while the recovery read" })
+        }).pipe(Effect.orDie)))) as typeof messages)
+    yield* Effect.addFinalizer(() => Effect.sync(() => probe.mockRestore()))
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    probe.mockRestore()
+    // The first read missed the prompt; the write saw the history change and read it again.
+    expect(reads).toBeGreaterThan(1)
+    expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "outcome-unknown" })
+    yield* expectStranded(child.id, [between])
+  })),
+)
 
 const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
   const { db } = yield* Database.Service
