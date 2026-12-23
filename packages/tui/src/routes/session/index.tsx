@@ -814,7 +814,7 @@ export function Session(props: {
   // return to. Any other navigation command or wheel scroll drops it.
   let scrollReturn: ScrollReturn<Renderable> | undefined
   const observeTranscriptScroll = (view: ScrollBoxRenderable, move: () => void) => {
-    if (!activity.observed || view.isDestroyed || !view.parent || !view.visible || find.olderView() || dialog.stack.length) {
+    if (!activity.observed || view.isDestroyed || !view.parent || !view.visible || find.olderView()) {
       move()
       return
     }
@@ -2070,7 +2070,12 @@ export function Session(props: {
                   const processMouseEvent = r.processMouseEvent.bind(r)
                   r.processMouseEvent = (event) => {
                     const direction = event.scroll?.direction
-                    if (event.type !== "scroll" || event.modifiers.shift || (direction !== "up" && direction !== "down")) {
+                    if (
+                      event.type !== "scroll" ||
+                      event.modifiers.shift ||
+                      (direction !== "up" && direction !== "down") ||
+                      dialog.stack.length
+                    ) {
                       return processMouseEvent(event)
                     }
                     observeTranscriptScroll(r, () => processMouseEvent(event))
