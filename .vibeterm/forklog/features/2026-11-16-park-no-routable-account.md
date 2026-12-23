@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `park-no-routable`
 - First local commit: `54423dac1b`
-- Current local commit(s): `54423dac1b`, `02caa6450b`, `e1590604d9`, `e498e21af2`, `011a1a68f7`
+- Current local commit(s): `54423dac1b`, `02caa6450b`, `81ae649817`, `e1590604d9`, `e498e21af2`, `011a1a68f7`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 
@@ -66,6 +66,9 @@ When the stop reaches `target-request-fence`, `fencePredicate` identifies the fi
 
 - For ordinary unpinned Claude work, Meridian can attest that managed policy blocked the entire request pool before inference, even if it cannot attest pool-wide quota exhaustion. OpenCode accepts `managed_pool_blocked` only with Meridian's response marker on the exact refusal. An old Meridian's unmarked quota proof still works; a refusal without proof still parks. A refusal after a request with an uncertain outcome does not authorize replay on GPT. The isolated engine cases live in `packages/opencode/test/session/auto-switch-v1-matrix.test.ts`.
 
+- A session on `anthropic-restricted` switches to GPT like any other Claude session (`81ae649817`). Vibeterm generates this provider, and Meridian serves it only from accounts without Cyber Verification access. Before, `routeProvider` did not know the provider, so auto-switch built no candidate for it and a session whose restricted accounts were spent never moved to GPT.
+- `anthropic-cybersec` does not switch. GPT refuses security work, so a switch would trade a wait for a refusal. Nothing recorded the earlier omission as deliberate; `81ae649817` made it a decision, with a code comment and a test.
+
 ## Rationale and constraints
 
 - Inside a 200 stream, `@ai-sdk/anthropic` parses the SSE error frame with a zod schema `{type, error:{type, message}}` that strips unknown keys, so only the message reaches opencode. Hence the prefix fallback, and the incident is read from the message's trailing `(incident inc_<ms>_<seq>)` token, which Meridian added to the contract for this reason. A pre-stream HTTP 429 keeps the full body.
@@ -81,6 +84,7 @@ When the stop reaches `target-request-fence`, `fencePredicate` identifies the fi
 |---|---|---|---|
 | `e498e21af2` | 2026-12-10 | The park's pause reason is a sentence saying opencode paused the session and why, with Meridian's message kept at the end; the automatic switch's parks share one sentence that carries the block cause | `parkReason`, `switchParkReason` in `pause.ts`; the `pause()` calls in `park` and `runLoop` in `prompt.ts`; `parkAndUnpause` in `pause.test.ts` |
 | `e1590604d9` | 2026-12-09 | The park keeps the provider error's name and HTTP status instead of the whole error (response body, headers, message), and each profile's id, reason and resets_at; about 4.8 KB per park on m4max, read by nothing but re-parsed on every change of the row. Older pauses still decode | `errorSummary`, `profileSummary` in `SessionPause.refusal` (`pause.ts`); `Refusal.api_error` description in `session-pause-event.ts`; `pause-refusal.test.ts` |
+| `81ae649817` | 2026-11-25 | `anthropic-restricted` counts as a Claude route for auto-switch; `anthropic-cybersec` stays out on purpose | `routeProvider`, in `provider/meridian-routing.ts` when written and in `provider/meridian-endpoints.ts` since `70670dfde3`; `test/provider/meridian-routing.test.ts` |
 | `02caa6450b` | 2026-11-19 | A refusal park holds only its own route | `liftedByRoute`, `promptOnAnotherRoute`, `dropRefused`, `park({route})` in `prompt.ts`; `Refusal.model` in `session-pause-event.ts`; `SessionPauseRefusal.model` in the SDK; two route tests in `test/session/pause.test.ts` |
 | `54423dac1b` | 2026-11-16 | Detect the refusal, skip retry, drop the step, pause with reason and refusal, show reason in the footer | `SessionPause.refusal`, `REFUSAL_CODE`, `REFUSAL_PREFIX`, `noticeText({parked})` in `packages/opencode/src/session/pause.ts`; `Handle.refusal` and the `Effect.retry({ while })` guard in `processor.ts`; `park` and the `"park"` outcome in `runLoop` in `prompt.ts`; `SessionPauseEvent.Refusal` and `Info.error` in `packages/schema/src/session-pause-event.ts`; `SessionPauseRefusal` in `packages/sdk/js/src/v2/gen/types.gen.ts`; paused footer in `packages/tui/src/component/prompt/index.tsx`; `test/session/pause-refusal.test.ts`, refusal cases in `test/session/pause.test.ts` |
 
@@ -100,6 +104,7 @@ Session [`ses_e19b13eecffe6sjiKlzQOQXiNl`](../sessions/2026-11-16-park-no-routab
 - 2026-12-11 [Fence inherited pauses and their notices](../sessions/2026-12-11-pause-child-fence.md): a provider refusal parks only descendants with active runs, including active grandchildren behind idle parents. An explicit pause still fences the whole tree.
 - 2026-12-10 [Pause reasons as sentences](../sessions/2026-12-10-pause-reason-sentences.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): Damian could not tell what a bare reason meant in the paused footer; `e498e21af2` makes every engine-written reason say who paused and why. Needs opencode-tools `5e7d075`, whose readers find Meridian's prefix anywhere in the reason.
 - 2026-12-09 [Slim refusal record](../sessions/2026-12-09-pause-orphans-slim-refusal.md) - [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp): `e1590604d9`; only `error.code` and `error.model` have readers (fork `liftedByRoute`, opencode-tools `delivery-inbox/v1-parked-start.ts`, `session-pause/record.ts`).
+- 2026-11-25 [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv) - `anthropic-restricted` joins auto-switch, `81ae649817`, asked for by the Meridian coordinator with the new provider. Evidence: the new `meridian-routing.test.ts` had 1 pass and 1 fail before the change and 2 pass after; the related auto-switch, processor-meridian, transcript and clone-routing suites 77 pass, 0 fail; typecheck clean; installed on desktop as vt-616. No live switch of a restricted session to GPT was found on record.
 - 2026-11-22 [Phase 2 and follow-ups](../sessions/2026-11-25-cross-provider-switch-phase-two.md) - GPT-origin same-step continuation and exact idle return landed at `936fbe45d2`, with the reverse-family routing matrix and guarded installs on both hosts.
 - 2026-11-20 [Phase 1 switch and guarded rollout](../sessions/2026-11-20-cross-provider-switch.md) - exact Claude-origin phase only; three independent safe-gate reproductions, historical Junior attribution unproven, coordinator-approved rollout.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - explicitly retry the waiting prompt on another route, including when the old route's refusal arrives as a pending step drains.
@@ -111,4 +116,6 @@ Session [`ses_e19b13eecffe6sjiKlzQOQXiNl`](../sessions/2026-11-16-park-no-routab
 
 - Contract owner: Meridian coordinator [`ses_fe8a27c6effe6KEx3TRNvOLgUo`](https://portal.vibeterm.desktop.ts.nowaker.net/session/ses_fe8a27c6effe6KEx3TRNvOLgUo). Field names are fixed; changes go through it.
 - If `@ai-sdk/anthropic` starts passing the full SSE error object, the body path already handles it; the prefix fallback can stay.
+- The `anthropic-restricted` switch needs both companions. opencode-tools `_lib/auto-switch-policy` (`902b1ad32`) gives the provider the same GPT alternates as `anthropic` and treats an account-pinned id as pinned. Meridian (`af85f0b6`) attests `quota_exhausted` over the restricted accounts only; without that attestation the session parks.
+- `70670dfde3` kept the rule and tightened it: the availability probe for `anthropic-restricted` sends `x-meridian-require: restricted`, and on the managed route the inference request must carry it too. Keep `routeProvider` and those two checks together on a bump.
 - Depends on [session pause](./2026-11-14-session-pause.md); a v2 port needs the same seam.
