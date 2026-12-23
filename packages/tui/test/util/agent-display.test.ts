@@ -17,8 +17,10 @@ describe("agent display", () => {
     expect(AgentDisplay.shortenAgentName("Foo - A", ["Foo - A", "bar"])).toBe("Foo")
   })
 
-  test("the drawn name matches itself in the catalog ignoring case, as a titlecased label does", () => {
-    expect(AgentDisplay.shortenAgentName("Sisyphus - Ultraworker", ["Sisyphus - ultraworker", "build"])).toBe("Sisyphus")
+  test("agents whose names differ only in case are two agents, so both keep their full names", () => {
+    const catalog = ["Foo - A", "foo - a"]
+    expect(AgentDisplay.shortenAgentName("Foo - A", catalog)).toBe("Foo - A")
+    expect(AgentDisplay.shortenAgentName("foo - a", catalog)).toBe("foo - a")
   })
 
   test("a name drawn that is not in the catalog still shortens", () => {

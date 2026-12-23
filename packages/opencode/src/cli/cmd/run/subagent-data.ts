@@ -80,6 +80,7 @@ export function sameSubagentTab(a: FooterSubagentTab | undefined, b: FooterSubag
     a.sessionID === b.sessionID &&
     a.partID === b.partID &&
     a.callID === b.callID &&
+    a.agent === b.agent &&
     a.label === b.label &&
     a.description === b.description &&
     a.status === b.status &&
@@ -309,14 +310,15 @@ function taskStatus(part: ToolPart): FooterSubagentTab["status"] {
 }
 
 function taskTab(part: ToolPart, sessionID: string): FooterSubagentTab {
-  const label = Locale.titlecase(text(part.state.input.subagent_type) ?? "general")
+  const agent = text(part.state.input.subagent_type) ?? "general"
   const description = text(part.state.input.description) ?? stateTitle(part) ?? inputLabel(part.state.input) ?? ""
 
   return {
     sessionID,
     partID: part.id,
     callID: part.callID,
-    label,
+    agent,
+    label: Locale.titlecase(agent),
     description,
     status: taskStatus(part),
     background: metadata(part, "background") === true,

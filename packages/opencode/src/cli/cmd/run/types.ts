@@ -98,6 +98,7 @@ export type FooterPatch = Partial<FooterState>
 export type RunDiffStyle = "auto" | "stacked"
 
 export type TurnSummary = {
+  // The exact agent name; the scrollback formats it.
   agent: string
   model: string
   duration: string
@@ -189,6 +190,8 @@ export type FooterSubagentTab = {
   sessionID: string
   partID: string
   callID: string
+  // The exact agent name; missing on a tab opened by a request before its task call is known.
+  agent?: string
   label: string
   description: string
   status: "running" | "completed" | "cancelled" | "error"

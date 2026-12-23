@@ -10,7 +10,7 @@ export function turnSummaryCommit(input: {
 }): StreamCommit {
   return {
     kind: "system",
-    text: `▣ ${input.agent} · ${input.model} · ${input.duration}`,
+    text: `▣ ${Locale.titlecase(input.agent)} · ${input.model} · ${input.duration}`,
     phase: "final",
     source: "system",
     summary: {
@@ -39,7 +39,7 @@ export function messageTurnSummaryCommit(
   const model = providers?.find((item) => item.id === info.providerID)?.models[info.modelID]?.name
 
   return turnSummaryCommit({
-    agent: Locale.titlecase(info.agent),
+    agent: info.agent,
     model: model ?? info.modelID,
     duration: Locale.duration(completed - info.time.created),
     messageID: info.id,

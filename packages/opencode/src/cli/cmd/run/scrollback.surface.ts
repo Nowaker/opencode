@@ -5,7 +5,7 @@
 // reasoning, and tool progress entries that need stable markdown/code layout
 // while content is still arriving.
 import { AgentDisplay } from "@opencode-ai/tui/util/agent-display"
-import * as Locale from "@/util/locale"
+import { createAgentLabel, type AgentLabel } from "./agent-label"
 import {
   CodeRenderable,
   MarkdownRenderable,
@@ -103,13 +103,16 @@ export class RunScrollbackStream {
       sessionID?: () => string | undefined
       treeSitterClient?: TreeSitterClient
       onThemeRelease?: (theme: RunTheme) => void
-      // tui.json agent_display.footer, and the agent names its shortening checks for names that would look alike.
-      agentDisplay?: AgentDisplay.Settings["footer"]
-      agents?: () => string[]
+      // tui.json agent_display, and the agents its shortening checks for names that would look alike.
+      agentDisplay?: AgentDisplay.Settings
+      agents?: () => readonly { name: string }[]
     } = {},
   ) {
-    this.agentDisplay = options.agentDisplay ?? AgentDisplay.resolve(undefined).footer
-    this.agents = options.agents ?? (() => [])
+    const display = options.agentDisplay ?? AgentDisplay.resolve(undefined)
+    const agents = options.agents ?? (() => [])
+    this.footerSquare = display.footer.square
+    this.footerAgent = createAgentLabel(display.footer.name, agents)
+    this.noticeAgent = createAgentLabel(display.notices.name, agents)
     this.diffStyle = options.diffStyle
     this.sessionID = options.sessionID
     this.treeSitterClient = options.treeSitterClient ?? getTreeSitterClient()
@@ -118,8 +121,9 @@ export class RunScrollbackStream {
   }
 
   private onThemeRelease: ((theme: RunTheme) => void) | undefined
-  private agentDisplay: AgentDisplay.Settings["footer"]
-  private agents: () => string[]
+  private footerSquare: boolean
+  private footerAgent: AgentLabel
+  private noticeAgent: AgentLabel
 
   private releasePendingThemes(): void {
     if (this.pendingThemes.length === 0) {
@@ -362,17 +366,20 @@ export class RunScrollbackStream {
 
     if (commit.summary) {
       this.writeSpacer(1)
-      // Summaries carry the titlecased name, so the catalog is titlecased to compare like with like.
-      const agent = AgentDisplay.name(commit.summary.agent, this.agentDisplay.name, this.agents().map(Locale.titlecase))
       this.renderer.writeToScrollback(
-        turnSummaryWriter({ ...commit.summary, agent, square: this.agentDisplay.square, theme: this.theme }),
+        turnSummaryWriter({
+          ...commit.summary,
+          agent: this.footerAgent(commit.summary.agent),
+          square: this.footerSquare,
+          theme: this.theme,
+        }),
       )
       this.markRendered(commit)
       this.tail = commit
       return
     }
 
-    const body = entryBody(commit)
+    const body = entryBody(commit, this.noticeAgent)
     if (body.type === "none") {
       if (entryDone(commit)) {
         this.markRendered(await this.finishActive(false))

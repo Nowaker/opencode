@@ -1,3 +1,4 @@
+import { AgentDisplay } from "@opencode-ai/tui/util/agent-display"
 import { afterEach, expect, test } from "bun:test"
 import type { ToolPart } from "@opencode-ai/sdk/v2"
 import { RGBA, SyntaxStyle } from "@opentui/core"
@@ -65,7 +66,7 @@ async function setup(
     wrote?: boolean
     theme?: RunTheme
     onThemeRelease?: (theme: RunTheme) => void
-    agentDisplay?: { name: "full" | "shortened" | "none"; square: boolean }
+    agentDisplay?: Parameters<typeof AgentDisplay.resolve>[0]
     agents?: string[]
   } = {},
 ) {
@@ -87,8 +88,8 @@ async function setup(
       treeSitterClient,
       wrote: input.wrote ?? false,
       onThemeRelease: input.onThemeRelease,
-      agentDisplay: input.agentDisplay,
-      agents: input.agents && (() => input.agents ?? []),
+      agentDisplay: AgentDisplay.resolve(input.agentDisplay),
+      agents: () => (input.agents ?? []).map((name) => ({ name })),
     }),
   }
 }
@@ -119,7 +120,7 @@ test("turn summary starts at the left edge", async () => {
   const out = await setup()
 
   try {
-    await out.scrollback.writeTurnSummary({ agent: "Build", model: "Little Frank", duration: "2.2s" })
+    await out.scrollback.writeTurnSummary({ agent: "build", model: "Little Frank", duration: "2.2s" })
 
     const commits = claim(out.renderer)
     try {
@@ -133,10 +134,14 @@ test("turn summary starts at the left edge", async () => {
 })
 
 test("turn summary names the agent as tui.json agent_display.footer says", async () => {
-  const row = async (agentDisplay: { name: "full" | "shortened" | "none"; square: boolean }, agents: string[]) => {
-    const out = await setup({ agentDisplay, agents })
+  const row = async (
+    footer: { name: "full" | "shortened" | "none"; square: boolean },
+    agents: string[],
+    agent = "Sisyphus - ultraworker",
+  ) => {
+    const out = await setup({ agentDisplay: { footer }, agents })
     try {
-      await out.scrollback.writeTurnSummary({ agent: "Sisyphus - Ultraworker", model: "Little Frank", duration: "2.2s" })
+      await out.scrollback.writeTurnSummary({ agent, model: "Little Frank", duration: "2.2s" })
       const commits = claim(out.renderer)
       try {
         return renderRows(commits.at(-1)!)[0]
@@ -155,6 +160,55 @@ test("turn summary names the agent as tui.json agent_display.footer says", async
   expect(await row({ name: "shortened", square: false }, [...agents, "sisyphus - other"])).toBe(
     "Sisyphus - Ultraworker · Little Frank · 2.2s",
   )
+  // Names that differ only in case are two agents.
+  expect(await row({ name: "shortened", square: false }, ["Foo - A", "foo - a"], "foo - a")).toBe(
+    "Foo - A · Little Frank · 2.2s",
+  )
+})
+
+test("a task card names the subagent as tui.json agent_display.notices says", async () => {
+  const title = async (name: "full" | "shortened" | "none") => {
+    const out = await setup({ agentDisplay: { notices: { name } }, agents: ["Hephaestus - deep agent", "build"] })
+    try {
+      await out.scrollback.append({
+        kind: "tool",
+        text: "",
+        phase: "final",
+        source: "tool",
+        tool: "task",
+        partID: "part-task",
+        messageID: "msg-task",
+        toolState: "completed",
+        part: {
+          id: "part-task",
+          sessionID: "session-1",
+          messageID: "msg-task",
+          type: "tool",
+          callID: "call-task",
+          tool: "task",
+          state: {
+            status: "completed",
+            input: { description: "Inspect reducer", subagent_type: "Hephaestus - deep agent" },
+            title: "",
+            output: "",
+            metadata: {},
+            time: { start: 1, end: 2 },
+          },
+        },
+      })
+      const commits = claim(out.renderer)
+      try {
+        return commits.flatMap((commit) => renderRows(commit)).find((line) => line.includes("Task"))
+      } finally {
+        destroy(commits)
+      }
+    } finally {
+      out.scrollback.destroy()
+    }
+  }
+  expect(await title("full")).toBe("# Hephaestus - Deep Agent Task")
+  expect(await title("shortened")).toBe("# Hephaestus Task")
+  expect(await title("none")).toBe("# Subagent Task")
 })
 
 test("theme swaps restyle active reasoning without resetting the stream", async () => {

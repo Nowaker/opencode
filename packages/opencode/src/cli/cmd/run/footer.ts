@@ -76,7 +76,7 @@ type RunFooterOptions = {
   commands?: RunCommand[]
   wrote?: boolean
   sessionID: () => string | undefined
-  agentLabel: string
+  agent: string
   modelLabel: string
   model: RunInput["model"]
   variant: string | undefined
@@ -224,8 +224,8 @@ export class RunFooter implements FooterApi {
       wrote,
       sessionID: this.options.sessionID,
       treeSitterClient: this.options.treeSitterClient,
-      agentDisplay: AgentDisplay.resolve(this.options.tuiConfig.agent_display).footer,
-      agents: () => this.agents().map((agent) => agent.name),
+      agentDisplay: AgentDisplay.resolve(this.options.tuiConfig.agent_display),
+      agents: this.agents,
       onThemeRelease: (theme) => {
         void this.renderer
           .idle()
@@ -325,7 +325,7 @@ export class RunFooter implements FooterApi {
               tuiConfig: options.tuiConfig,
               backgroundSubagents: options.backgroundSubagents,
               history: options.history,
-              agent: options.agentLabel,
+              agent: options.agent,
               onSubmit: footer.handlePrompt,
               onPermissionReply: footer.handlePermissionReply,
               onQuestionReply: footer.handleQuestionReply,
@@ -397,7 +397,7 @@ export class RunFooter implements FooterApi {
       this.flushing = this.flushing
         .then(() =>
           this.scrollback.writeTurnSummary({
-            agent: this.options.agentLabel,
+            agent: this.options.agent,
             model: current ? modelInfo(this.providers(), current).model : this.state().model,
             duration: next.duration,
           }),

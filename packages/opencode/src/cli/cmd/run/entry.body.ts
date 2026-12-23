@@ -1,3 +1,4 @@
+import type { AgentLabel } from "./agent-label"
 import { toolEntryBody } from "./tool"
 import type { RunEntryBody, StreamCommit } from "./types"
 
@@ -162,7 +163,7 @@ export function entryCanStream(commit: StreamCommit, body: RunEntryBody): boolea
   return commit.kind === "assistant" || commit.kind === "reasoning"
 }
 
-export function entryBody(commit: StreamCommit): RunEntryBody {
+export function entryBody(commit: StreamCommit, agentLabel?: AgentLabel): RunEntryBody {
   if (commit.summary) {
     return RUN_ENTRY_NONE
   }
@@ -174,7 +175,7 @@ export function entryBody(commit: StreamCommit): RunEntryBody {
   }
 
   if (commit.kind === "tool") {
-    return toolEntryBody(commit, raw) ?? RUN_ENTRY_NONE
+    return toolEntryBody(commit, raw, agentLabel) ?? RUN_ENTRY_NONE
   }
 
   if (commit.kind === "assistant") {

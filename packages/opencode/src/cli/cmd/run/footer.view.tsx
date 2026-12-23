@@ -22,6 +22,8 @@ import {
   RunVariantSelectBody,
 } from "./footer.command"
 import { FOOTER_MENU_ROWS, RunFooterMenu } from "./footer.menu"
+import { AgentDisplay } from "@opencode-ai/tui/util/agent-display"
+import { createAgentLabel } from "./agent-label"
 import { RunFooterSubagentBody } from "./footer.subagent"
 import { RunPromptBody, createPromptState } from "./footer.prompt"
 import { RunPermissionBody } from "./footer.permission"
@@ -118,6 +120,7 @@ export { TEXTAREA_MIN_ROWS, TEXTAREA_MAX_ROWS } from "./footer.prompt"
 export function RunFooterView(props: RunFooterViewProps) {
   const term = useTerminalDimensions()
   const width = createMemo(() => term().width)
+  const agentLabel = createAgentLabel(AgentDisplay.resolve(props.tuiConfig.agent_display).notices.name, () => props.agents())
   const responsive = createMemo(() => footerWidthPolicy(width()))
   const active = createMemo<FooterView>(() => props.view?.() ?? { type: "prompt" })
   const subagent = createMemo<FooterSubagentState>(() => {
@@ -768,6 +771,7 @@ export function RunFooterView(props: RunFooterViewProps) {
                             theme={theme()}
                             block={block()}
                             diffStyle={props.diffStyle}
+                            agentLabel={agentLabel}
                             onReply={props.onPermissionReply}
                           />
                         </Match>
@@ -920,6 +924,7 @@ export function RunFooterView(props: RunFooterViewProps) {
             detail={detail}
             width={width}
             diffStyle={props.diffStyle}
+            agentLabel={agentLabel}
             onCycle={cycleTab}
             onClose={closeTab}
           />
