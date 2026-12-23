@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `inherited-pause-identity` (on `f35ef254d0`)
 - First local commit: `528c2bc9ae`
-- Current local commit(s): `528c2bc9ae`, `cc121249f8`, `70dcae8579`
+- Current local commit(s): `528c2bc9ae`, `cc121249f8`, `70dcae8579`, `d7a531970c`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
 
@@ -18,12 +18,12 @@ The fork coordinator found 79 subagents, paused by a restart a day earlier, that
 
 - Unpausing a session releases the subagents that hold that same pause: same time, same source.
 - A subagent an older pause left behind stays paused.
-- A session whose own pause went away without an unpause (session sync, a move) still releases all its subagents when it is unpaused.
+- A session whose own pause went away without an unpause (session sync, a move) still releases them when it is unpaused: those that hold the newest pause. Older leftovers go with a further unpause.
 - A session paused again while its subagents are still being released keeps the remaining ones paused, and the next unpause releases them.
 
 ## Non-goals
 
-- Clearing pauses that were left behind. They go with an unpause of the subagent itself, or of its root while the root is not paused.
+- Clearing pauses that were left behind. They go with an unpause of the subagent itself, or of its root while the root is not paused, newest pause first.
 
 ## Changes
 
@@ -32,6 +32,7 @@ The fork coordinator found 79 subagents, paused by a restart a day earlier, that
 | `528c2bc9ae` | 2026-12-23 | Compare the pause, and hand subagents over to a newer one | `releaseInherited` in `packages/opencode/src/session/prompt.ts`; `inherited`, `sameSource` in `packages/opencode/src/session/pause.ts` |
 | `cc121249f8` | 2026-12-23 | Skip a subagent that cannot be released, finish an unpause whose caller left, claim a handed-over pause | `releaseInherited`, `unpause`, `admit`, `waitForUnpause`, `claimWaiter` in `prompt.ts` |
 | `70dcae8579` | 2026-12-23 | One time limit for all subagents, a second try, `skipped` in the answer; `waiter` stored with `stoppedAt` | `releaseInherited`, `RELEASE_LIMIT_MS`, `stopForPause`, `claimWaiter`, `UnpauseResult` in `prompt.ts`; `skippedText` in `pause.ts` |
+| `d7a531970c` | 2026-12-23 | An unpaused root releases only the newest pause; the limit counts from the last release; the TUI names skipped subagents | `releaseInherited`, `RELEASE_STALL_MS`, `RELEASE_LIMIT_MS` in `prompt.ts`; `inherited` in `pause.ts`; `pauseAction` in `packages/tui/src/component/prompt/index.tsx` |
 
 ## Verification
 
@@ -44,4 +45,4 @@ The fork coordinator found 79 subagents, paused by a restart a day earlier, that
 
 ## Current maintenance notes
 
-- Known gaps: a skipped subagent stays paused until another unpause of the session, and a parent waiting for its result waits with it. A wait for the write lock that is already running is not cut short by the shared limit, so an unpause can take about two minutes on a locked database. When OpenCode is killed after a session's pause is lifted and before its subagents are released, the remaining ones stay paused until the session is unpaused once more. Before this change any later unpause of it released them.
+- Known gaps: a skipped subagent stays paused until another unpause of the session, and a parent waiting for its result waits with it. A wait for the write lock that is already running is not cut short by the shared limits, so an unpause can take about two minutes on a locked database, and six when some releases succeed. The TUI message for skipped subagents has no test. When OpenCode is killed after a session's pause is lifted and before its subagents are released, the remaining ones stay paused until the session is unpaused once more. Before this change any later unpause of it released them.
