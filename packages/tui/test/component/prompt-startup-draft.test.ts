@@ -738,3 +738,71 @@ test("an Enter handed over with a choice that is not available says only that no
     expect(rig.prompts).toHaveLength(0)
   })
 })
+
+test("a permission between an early Enter and a refused agent does not hide the refusal", async () => {
+  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent: "gone" } }, hydrate: true }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await answerPermission(rig)
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    await history.answer(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+    // Told now, the person sends on the agent shown.
+    rig.input.pressEnter()
+    expect((await rig.post()).sent).toMatchObject({ agent: "build" })
+  })
+})
+
+test("a permission while slash text waits for the commands keeps the refused agent", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await history.answer(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    await answerPermission(rig)
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    commands.resolve(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect((await rig.post()).sent).toMatchObject({ agent: "build" })
+  })
+})
+
+test("Escape on slash text waiting for the commands says that the chosen agent was refused", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await history.answer(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    rig.input.pressKey(ESCAPE)
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
+    commands.resolve(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect((await rig.post()).sent).toMatchObject({ agent: "build" })
+  })
+})
+
+test("a permission keeps the notice that a choice is not available", async () => {
+  await handedOver({ draft: { ...drafted("think about it"), profile: { agent: "gone" } } }, async (rig, commit) => {
+    expect(await commit(false)).toBe("accepted")
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
+    await answerPermission(rig)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.unavailable)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})

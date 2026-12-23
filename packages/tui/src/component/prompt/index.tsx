@@ -2780,8 +2780,9 @@ export function Prompt(props: PromptProps) {
       taken: edits() === 0 ? startupTaken : undefined,
       draft: draft && {
         ...draft,
-        // An agent or model already applied is the session's now, and may have been changed since.
-        profile: resolvedProfile === draft ? undefined : draft.profile,
+        // An agent or model already applied is the session's now, and may have been changed since. One refused without
+        // the person knowing is tried, and refused, again.
+        profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
     }
@@ -2820,9 +2821,11 @@ export function Prompt(props: PromptProps) {
     if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
       void sync.loadCommands()
     // Early: pressed before the session had loaded or the draft's own agent, model and variant were applied, so the
-    // prompt did not show yet what it would be sent on.
+    // prompt did not show yet what it would be sent on, or before it said that they were refused.
     const request = startupDraft()
-    setStartupNotice({ type: "queued", mountedEnter: !startupReady() || (request?.profile && resolvedProfile !== request) ? "early" : "settled", selection })
+    const early = !startupReady() ||
+      (request?.profile && (resolvedProfile !== request || (!profileConfirmed && !refusalShown)))
+    setStartupNotice({ type: "queued", mountedEnter: early ? "early" : "settled", selection })
   }
 
   // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
@@ -2912,9 +2915,12 @@ export function Prompt(props: PromptProps) {
   let resolvedProfile: StartupDraft | undefined
   let appliedProfile: ReturnType<typeof startupSelection>
   let profileConfirmed = false
+  // Whether the person was told that the choice in resolvedProfile was refused.
+  let refusalShown = false
   function resolveStartupProfile(request: StartupDraft) {
     if (resolvedProfile === request) return profileConfirmed
     resolvedProfile = request
+    refusalShown = false
     const profile = request.profile
     if (!profile) return (profileConfirmed = true)
     const result = untrack(() => startupProfile.setProfile({ sessionID: request.sessionID, ...profile }))
@@ -2937,8 +2943,12 @@ export function Prompt(props: PromptProps) {
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
-    if (applying && !profileReady && !notice) return setStartupNotice({ type: "unavailable" })
-    if (applying && profileReady && notice?.type === "unavailable") return setStartupNotice(undefined)
+    if (!profileReady && !refusalShown && !notice) {
+      refusalShown = true
+      return setStartupNotice({ type: "unavailable" })
+    }
+    // Without a profile the draft comes from a prompt that closed after it had said so: the notice still holds.
+    if (applying && request.profile && profileReady && notice?.type === "unavailable") return setStartupNotice(undefined)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     if (startupCommandsPending()) return
     if (startupNeedsCommands() && sync.data.command_status === "failed") return setStartupNotice({ type: "commands" })
@@ -2960,7 +2970,10 @@ export function Prompt(props: PromptProps) {
       (otherModel || explicit?.variant !== undefined || current.variant === cached.variant) : !!request
     const same = cachedMatches && (notice.mountedEnter === "settled" ||
       (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
-    if (!same || !optionsReady) return setStartupNotice({ type: "changed" })
+    if (!same || !optionsReady) {
+      refusalShown = true
+      return setStartupNotice({ type: "changed" })
+    }
     const revision = edits()
     const draftID = typing.draftID
     const mode = store.mode
