@@ -1,11 +1,15 @@
-import { expect, spyOn, test } from "bun:test"
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { watch } from "node:fs"
 import { rename, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
+import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
 import { sessionID, typed, whileRunning } from "../fixture/prompt-submission"
+
+// The first test in the file also pays for starting the whole app.
+setDefaultTimeout(60_000)
 
 const offer: StartupDraft = {
   version: 1, handoffID: "startup-handoff", phase: "offer", revision: 1, sessionID,
@@ -87,18 +91,330 @@ test.each([
   }
 })
 
-test("Enter pressed on the instant screen sends the prompt once the TUI has taken over", async () => {
-  const selection = { agent: "build", providerID: "test", modelID: "model", variant: undefined }
-  const text = "typed before the TUI loaded"
-  const claims = [{ screen: true, text, caret: text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3 }]
+type Rig = Parameters<Parameters<typeof whileRunning>[1]>[0]
+
+// A prompt closed with text in it hands that text to the next one mounted, which is the next test's.
+async function empty(rig: Rig) {
+  rig.input.pressKey("u", { ctrl: true })
+  rig.input.pressKey("k", { ctrl: true })
+  await rig.advance(0)
+}
+
+// What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
+async function takenOver(
+  input: { text: string; agent?: string; sessionID?: string; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  body: Parameters<typeof whileRunning>[1],
+) {
+  const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
+  const claims = [
+    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3 },
+  ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
-    await whileRunning({ home: true }, async (rig) => {
-      const post = await rig.post()
-      expect(typed(post.sent)?.text).toBe(text)
-      expect(rig.prompts).toHaveLength(1)
+    await whileRunning(input.sessionID ? { hydrate: true } : { home: true, slowPlugins: true, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
+      await body(rig).finally(() => empty(rig))
     })
   } finally {
     claim.mockRestore()
   }
+}
+
+test.each(["typed before the TUI loaded", "look at @foo", "/unknown thing"])(
+  "Enter pressed on the instant screen sends the prompt once the TUI has taken over: %s",
+  async (text) => {
+    await takenOver({ text }, async (rig) => {
+      const post = await rig.post()
+      expect(typed(post.sent)?.text).toBe(text)
+      expect(rig.prompts).toHaveLength(1)
+    })
+  },
+)
+
+test("a queued Enter on a command of the TUI runs it, as picking it in the menu does", async () => {
+  await takenOver({ text: "/models" }, async (rig) => {
+    // The command runs a few turns of the host loop after the take-over.
+    for (let turns = 0; turns < 100 && !(await rig.show()).includes("Select model"); turns++) await rig.advance(0)
+    expect(await rig.show()).toContain("Select model")
+    expect(rig.api.prompt.read().input).toBe("")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a queued Enter on a server command waits for the server's commands, then runs it", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const ran: string[] = []
+  await takenOver(
+    { text: "/init", commands: () => commands.promise, onCommand: (body) => ran.push(body) },
+    async (rig) => {
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+      commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
+      for (let turns = 0; turns < 200 && ran.length === 0; turns++) await rig.advance(0)
+      expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+      expect(rig.prompts).toHaveLength(0)
+    },
+  )
+})
+
+test("a queued Enter on a lone unknown command says so, and further ones pick no loose match", async () => {
+  const ran: string[] = []
+  const commands = async () => Response.json([{ name: "review", description: "compact review of changes", template: "", hints: [] }])
+  await takenOver({ text: "/compact", commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.unknown)
+    for (const _ of [1, 2, 3]) {
+      rig.input.pressEnter()
+      await rig.advance(0)
+      await shows(rig, TuiLayout.StartupNotice.unknown)
+    }
+    expect(rig.api.prompt.read().input).toBe("/compact")
+    expect(ran).toEqual([])
+    expect(rig.prompts).toHaveLength(0)
+    // The first edit clears the message and opens the menu as usual.
+    rig.input.pressBackspace()
+    await shows(rig, "/review")
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.unknown)
+  })
+})
+
+test("a queued Enter whose agent changed says so until the draft is edited, and sends nothing", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan" }, async (rig) => {
+    await rig.advance(0)
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.changed)
+    rig.input.pressKey("x")
+    await rig.advance(0)
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a key typed after the TUI took over, before the session has loaded, cancels the queued Enter", async () => {
+  await takenOver({ text: "not finished", sessionID }, async (rig) => {
+    const history = await rig.history()
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    rig.input.pressKey("x")
+    await rig.advance(0)
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    await rig.advance(0)
+    expect(rig.api.prompt.read().input).toBe("not finishedx")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+// Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
+async function handedOver(
+  input: { draft: StartupDraft; instant?: boolean; commands?: () => Response },
+  body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>) => Promise<void>,
+) {
+  await using tmp = await tmpdir()
+  const { draft } = input
+  const state = transfer(tmp.path, sessionID)
+  const receipt = { version: 1, handoffID: draft.handoffID, phase: "offer", revision: draft.revision, status: "accepted" } as const
+  if (state && input.instant) Object.assign(state, { offer: { receipt, fingerprint: "" }, offerAcknowledged: true })
+  const claims = input.instant
+    ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, draft: { draft, revision: 0 } }]
+    : []
+  const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
+  const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? state : undefined))
+  try {
+    await whileRunning({ commands: input.commands }, async (rig) => {
+      if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
+      await rig.advance(0)
+      expect(rig.api.prompt.read().input).toBe(draft.text)
+      await body(rig, (submit) => publish(tmp.path, { ...draft, phase: "commit", revision: draft.revision + 1, submit }))
+        .finally(() => empty(rig))
+    })
+  } finally {
+    claim.mockRestore()
+    claimDraft.mockRestore()
+  }
+}
+
+const drafted = (text: string): StartupDraft => ({ ...offer, text, caret: text.length })
+
+async function shows(rig: Rig, text: string) {
+  for (let turns = 0; turns < 100 && !(await rig.show()).includes(text); turns++) await rig.advance(0)
+  expect(await rig.show()).toContain(text)
+}
+
+// Escape as the kitty keyboard protocol sends it: a bare ESC byte only counts once the parser has waited for more.
+const ESCAPE = "\x1b[27u"
+
+async function hides(rig: Rig, text: string) {
+  for (let turns = 0; turns < 100 && (await rig.show()).includes(text); turns++) await rig.advance(0)
+  expect(await rig.show()).not.toContain(text)
+}
+
+test.each([
+  { taker: "the mounted prompt", instant: false },
+  { taker: "the instant screen", instant: true },
+])("an Enter Vibeterm hands over sends text ending in a mention, offered to $taker", async ({ instant }) => {
+  await handedOver({ draft: drafted("look at @foo"), instant }, async (rig, commit) => {
+    expect(await commit(true)).toBe("accepted")
+    const post = await rig.post()
+    expect(typed(post.sent)?.text).toBe("look at @foo")
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test.each([
+  { taker: "the mounted prompt", instant: false },
+  { taker: "the instant screen", instant: true },
+])("an Enter Vibeterm hands over runs a command of the TUI, offered to $taker", async ({ instant }) => {
+  await handedOver({ draft: drafted("/models"), instant }, async (rig, commit) => {
+    expect(await commit(true)).toBe("accepted")
+    await shows(rig, "Select model")
+    expect(rig.api.prompt.read().input).toBe("")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a draft Vibeterm hands over without an Enter opens the menu once the person types", async () => {
+  await handedOver({ draft: drafted("/unknown") }, async (rig, commit) => {
+    expect(await commit(false)).toBe("accepted")
+    rig.input.pressKey("x")
+    await shows(rig, "No matching items")
+    expect(rig.api.prompt.read().input).toBe("/unknownx")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test.each([
+  { kind: "the TUI", text: "/models" },
+  { kind: "the server", text: "/init" },
+])("a handed-over Enter does not run a command of $kind that would drop the draft's options", async ({ text }) => {
+  const promptOptions = { agent: "build", priority: "P1" } as const
+  const commands = () => Response.json([{ name: "init", template: "", hints: [] }])
+  await handedOver({ draft: { ...drafted(text), promptOptions }, commands }, async (rig, commit) => {
+    expect(await commit(true)).toBe("accepted")
+    await shows(rig, TuiLayout.StartupNotice.options)
+    expect(rig.api.prompt.read()).toMatchObject({ input: text, promptOptions: { priority: "P1" } })
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a second Enter on slash text that is still waiting does not send it to the model", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const ran: string[] = []
+  await takenOver({ text: "/init", commands: () => commands.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
+    for (let turns = 0; turns < 200 && ran.length === 0; turns++) await rig.advance(0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a second Enter on a TUI command whose agent changed runs the command", async () => {
+  await takenOver({ text: "/models", agent: "plan" }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    rig.input.pressEnter()
+    await shows(rig, "Select model")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a TUI command does not wait for the server's commands", async () => {
+  const commands = Promise.withResolvers<Response>()
+  await takenOver({ text: "/models", commands: () => commands.promise }, async (rig) => {
+    await shows(rig, "Select model")
+    commands.resolve(Response.json([]))
+  })
+})
+
+test("slash text says so when the server's commands do not load, and Enter tries again", async () => {
+  const commands = Promise.withResolvers<Response>()
+  await takenOver({ text: "/init", commands: () => commands.promise }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    // The wait armed before this body runs on the real clock; a new Enter arms one on the test's.
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await rig.advance(15_000)
+    await shows(rig, TuiLayout.StartupNotice.commands)
+    expect(rig.api.prompt.read().input).toBe("/init")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    expect(rig.prompts).toHaveLength(0)
+    commands.resolve(Response.json([]))
+  })
+})
+
+test("Escape takes back an Enter that is still waiting, and a later Enter queues it again", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const ran: string[] = []
+  await takenOver({ text: "/init", commands: () => commands.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, TuiLayout.StartupNotice.queued)
+    commands.resolve(Response.json([{ name: "init", template: "", hints: [] }]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.api.prompt.read().input).toBe("/init")
+    expect(ran).toEqual([])
+    rig.input.pressEnter()
+    for (let turns = 0; turns < 200 && ran.length === 0; turns++) await rig.advance(0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a server command comes before the TUI's alias of the same name", async () => {
+  const ran: string[] = []
+  const commands = async () => Response.json([{ name: "clear", template: "", hints: [] }])
+  await takenOver({ text: "/clear", commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+    for (let turns = 0; turns < 200 && ran.length === 0; turns++) await rig.advance(0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["clear"])
+  })
+})
+
+test("a queued Enter on an unknown command with a space after it sends the text", async () => {
+  await takenOver({ text: "/tmp/foo " }, async (rig) => {
+    const post = await rig.post()
+    expect(typed(post.sent)?.text).toBe("/tmp/foo ")
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test("a handed-over Enter on an unknown command says so, and so does the next one", async () => {
+  await handedOver({ draft: { ...drafted("/unknown"), caret: 0 } }, async (rig, commit) => {
+    expect(await commit(true)).toBe("accepted")
+    await shows(rig, TuiLayout.StartupNotice.unknown)
+    rig.input.pressEnter()
+    await rig.advance(0)
+    await shows(rig, TuiLayout.StartupNotice.unknown)
+    expect(rig.api.prompt.read().input).toBe("/unknown")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a space typed right after a queued Enter on an unknown command shows no message for the old text", async () => {
+  await handedOver({ draft: drafted("/unknown") }, async (rig, commit) => {
+    const scheduled = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const sleep = Bun.sleep
+    const deferred = spyOn(Bun, "sleep").mockImplementation((duration) => {
+      if (duration !== 0) return sleep(duration)
+      scheduled.resolve()
+      return resume.promise
+    })
+    try {
+      expect(await commit(true)).toBe("accepted")
+      await scheduled.promise
+      rig.input.pressKey(" ")
+      await rig.advance(0)
+      expect(rig.api.prompt.read().input).toBe("/unknown ")
+      resume.resolve()
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.unknown)
+      expect(rig.prompts).toHaveLength(0)
+    } finally {
+      resume.resolve()
+      deferred.mockRestore()
+    }
+  })
 })
