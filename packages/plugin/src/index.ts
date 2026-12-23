@@ -106,6 +106,7 @@ export type PluginInput = {
   readonly approvedAction?: ApprovedAction
   readonly ownerQuiescence?: {
     readonly sessionTransferFence?: 4
+    readonly linkedResubmissionRecovery?: 1
     readonly status: () => Readonly<OwnerQuiescenceStatus> & { readonly omoIdle?: OmoIdleProof }
     readonly acquire: () => OwnerQuiescenceAcquire
     readonly acquireOmoIdle?: () => OwnerQuiescenceAcquire | { readonly status: "unknown" }

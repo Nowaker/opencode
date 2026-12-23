@@ -22,6 +22,7 @@ test("isolated engine driver refuses busy retirement, fences HTTP admission, and
       available: control !== undefined,
       acquisition: control?.acquire().status,
       sessionTransferFence: control?.sessionTransferFence,
+      linkedResubmissionRecovery: control?.linkedResubmissionRecovery,
     }))
     return { dispose: async () => {
       await Bun.write(${JSON.stringify(disposalReady)}, "")
@@ -92,7 +93,7 @@ test("isolated engine driver refuses busy retirement, fences HTTP admission, and
       })
     const created = await client.session.create({ title: "Driver" }, { throwOnError: true })
     const sessionID = created.data.id
-    expect(await Bun.file(capabilityProbe).json()).toEqual({ available: true, acquisition: "busy", sessionTransferFence: 4 })
+    expect(await Bun.file(capabilityProbe).json()).toEqual({ available: true, acquisition: "busy", sessionTransferFence: 4, linkedResubmissionRecovery: 1 })
     const shell = request(`/session/${sessionID}/shell`, {
       agent: "build",
       command: `touch '${ready}'; while [ ! -f '${finish}' ]; do sleep 0.01; done; printf owned-work-completed`,
