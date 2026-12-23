@@ -33,7 +33,8 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
 const it = testEffect(AppNodeBuilder.build(
-  LayerNode.group([SessionPrompt.node, SessionPause.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node]),
+  LayerNode.group([SessionPrompt.node, SessionPause.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
+    SessionStatus.node]),
   [
     [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
     [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
@@ -912,6 +913,40 @@ it.instance("a linked turn whose compaction was cancelled goes on on its route w
       .toEqual(["openai", "anthropic", "anthropic summary", "anthropic summary", "anthropic", "openai"])
     expect(posts.map(({ body }) => JSON.stringify(body).includes(question))).toEqual(posts.map((_, index) => index === posts.length - 1))
   }), autoCompact),
+)
+
+// A note asked for no turn: stored behind a linked turn, it is read by nothing and answered by nothing. A row from before
+// the noReply mark could be either, so only the mark says so.
+it.instance("a note stored behind a linked turn starts no turn when that turn ends", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Never sent: a note asks for no turn")
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, wait: Effect.runPromise(arrived.await) },
+      "Linked answer", "Never sent: a note asks for no turn")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "note-behind-linked", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    const note = MessageID.ascending()
+    yield* prompts.prompt({ sessionID: child.id, messageID: note, model: source, variant: source.variant, agent: "general", noReply: true,
+      parts: [{ type: "text", text: "A note queued behind the linked turn" }] })
+    yield* arrived.open
+    const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "10 seconds")
+    expect(linked.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+    // The runner starts a run that goes again before it answers the caller, so the child is idle only once that run ended.
+    const status = yield* SessionStatus.Service
+    yield* pollWithTimeout(status.get(child.id).pipe(Effect.map((current) => current.type === "idle" ? true : undefined)),
+      "the child's run never ended", "10 seconds")
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
+    expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.role === "assistant" && info.parentID === note)).toBe(false)
+  })),
 )
 
 it.instance("a compaction request continues its linked turn although a prompt was stored after it", () =>

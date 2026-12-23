@@ -547,8 +547,11 @@ function leftUnfinished(msgs: SessionV1.WithParts[]) {
   return (!!assistant && !assistant.error && assistant.finish === "tool-calls") || promptWaits(msgs)
 }
 
+// A note admitted with noReply asked for no turn, so it is not left waiting. A row from before that mark may be a note or a
+// prompt: it still counts.
 function promptWaits(msgs: SessionV1.WithParts[]) {
-  const { assistant, user } = latestWork(msgs)
+  const { assistant } = latestWork(msgs)
+  const { user } = latestWork(msgs.filter(({ info }) => info.role !== "user" || info.noReply !== true))
   return user !== undefined && MessageV2.isAfter(user, assistant)
 }
 
@@ -4807,8 +4810,8 @@ const layer = Layer.effect(
         if (handoffResult || (carriesLinked && result.info.role === "assistant" && (result.info.error || !hasOutstandingTurn(result)))) {
           const waits = !pending && result.info.role === "assistant" && !result.info.error &&
             (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database), Effect.map((history) =>
-              history.some((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
-                !run.withdrawn.has(msg.info.id) && !MessageV2.answered(history, msg.info.id)))))
+              history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
+                !isLoopTask(msg) && !run.withdrawn.has(msg.info.id) && !MessageV2.answered(history, msg.info.id)))))
           for (const id of behind) run.seen.delete(id)
           input?.finishBeforeRerun(waits)
         }
