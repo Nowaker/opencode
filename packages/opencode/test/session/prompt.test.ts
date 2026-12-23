@@ -3076,9 +3076,75 @@ it.instance("a person's ESC in the compaction behind a wake's answer also ends w
   30_000,
 )
 
-it.instance("a cancel that only stops a later compaction does not bring back the work a person had ended", () =>
+/** What a run finds that begins before a person's end of a compaction has reached the step in front of it, or after a crash there. */
+const loseStepMark = Effect.fn("test.loseStepMark")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const step = (yield* sessions.messages({ sessionID })).find(({ info }) => info.role === "assistant" && !info.summary)?.info
+  if (step?.role !== "assistant" || step.ended !== "cancel") throw new Error("expected a step the person had ended")
+  const { ended: _, ...unmarked } = step
+  yield* sessions.updateMessage(unmarked)
+})
+
+for (const [name, queued_prompts, text, override] of [
+  ["a prompt on another model", "next_step", "the next input", otherProfile],
+  ["a prompt on another model, with turn_end,", "turn_end", "the next input", otherProfile],
+  ["a prompt on the same model, with turn_end,", "turn_end", "the next input", {}],
+  ["a wake, with turn_end,", "turn_end", "the next input <!-- OMO_INTERNAL_INITIATOR -->", {}],
+] as const) {
+  it.instance(`${name} is answered at once when only the compaction a person ended says so`, () =>
+    Effect.gen(function* () {
+      const { llm, sessionID, ask, requests } = yield* canceledCompaction({ queued_prompts, endsTurn: true })
+      yield* loseStepMark(sessionID)
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask(text, override)
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the next input")
+      expect(sent[0]).not.toContain(goOn)
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(override === otherProfile ? takeover.modelID : ref.modelID)
+    }),
+    30_000,
+  )
+}
+
+it.instance("a loop without new input does not go on with work when only the compaction a person ended says so", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, requests } = yield* canceledCompaction({ endsTurn: true })
+    yield* loseStepMark(sessionID)
+    yield* llm.text("unexpected extra response")
+    yield* prompt.loop({ sessionID })
+    expect(yield* requests).toEqual([])
+  }),
+  30_000,
+)
+
+for (const first of [true, false]) {
+  it.instance(`a person's end of a compaction counts though a run left another mark ${first ? "before" : "behind"} it`, () =>
+    Effect.gen(function* () {
+      const { llm, sessions, sessionID, ask, requests } = yield* canceledCompaction({ endsTurn: true })
+      yield* loseStepMark(sessionID)
+      const request = (yield* sessions.messages({ sessionID })).find((msg) => msg.parts.some((part) => part.type === "compaction"))
+      const end = request?.parts.find((part) => part.type === "text" && part.metadata?.compaction_canceled === "end")
+      if (end?.type !== "text") throw new Error("expected the compaction a person had ended")
+      yield* sessions.updatePart({ ...end, metadata: { compaction_canceled: first ? "resume" : "end" } })
+      yield* sessions.updatePart({ ...end, id: PartID.ascending(), metadata: { compaction_canceled: first ? "end" : "resume" } })
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask("the person's question")
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's question")
+      expect(sent[0]).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
+
+for (const lost of [false, true]) it.instance(`a cancel that only stops a later compaction does not bring back the work a person had ended${lost ? ", though its step does not say so" : ""}`, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, ask, requests } = yield* canceledCompaction({ usage: 95_000, endsTurn: true })
+    if (lost) yield* loseStepMark(sessionID)
     yield* llm.push(reply().hang())
     const second = yield* ask("the second prompt").pipe(Effect.forkChild)
     yield* llm.wait(3)
@@ -7272,9 +7338,9 @@ it.instance("a turn that ended by itself is not marked by a cancel that comes to
 
 test("a cancel covers the compactions requested before it, and leaves one to the aborted step that accounts for it unless a person ended the turn", () => {
   const model = { providerID: ref.providerID, modelID: ref.modelID }
-  const user = (id: string, created: number, part: object) => ({
+  const user = (id: string, created: number, ...parts: object[]) => ({
     info: { id, sessionID: "ses_1", role: "user", agent: "build", model, time: { created } },
-    parts: [{ id: `prt_${id}`, sessionID: "ses_1", messageID: id, ...part }],
+    parts: parts.map((part, index) => ({ id: `prt_${id}_${index}`, sessionID: "ses_1", messageID: id, ...part })),
   }) as unknown as SessionV1.WithParts
   const step = (created: number, completed: number, aborted: boolean) => ({
     info: {
@@ -7284,6 +7350,12 @@ test("a cancel covers the compactions requested before it, and leaves one to the
     parts: [],
   }) as unknown as SessionV1.WithParts
   const compaction = { type: "compaction", auto: true }
+  const canceled = (how: string) => ({ type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_canceled: how } })
+  // Another run can have marked it as canceled meanwhile. Only a person's end is final.
+  for (const [how, endsTurn, expected] of [["resume", true, ["msg_3"]], ["resume", false, []], ["end", true, []]] as const)
+    expect(pendingCompactions([
+      user("msg_1", 1, { type: "text", text: "work" }), step(2, 5, true), user("msg_3", 4, compaction, canceled(how)),
+    ], { at: 7, endsTurn }).map((msg) => String(msg.info.id))).toEqual([...expected])
   const pending = (aborted: boolean, endsTurn = false) => pendingCompactions([
     user("msg_1", 1, { type: "text", text: "work" }),
     step(2, 5, aborted),

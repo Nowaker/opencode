@@ -37,6 +37,7 @@ import {
   recoveredHistory,
   settleContinuation,
   waitForPrompt,
+  withEndedSteps,
   withoutOwed,
 } from "./compaction-continuation"
 import {
@@ -3235,7 +3236,7 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
+          const unwithdrawn = withEndedSteps(storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id)))
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined
           const history = owed ? withoutOwed(filtered, owed) : filtered

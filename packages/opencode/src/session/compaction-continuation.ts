@@ -84,10 +84,28 @@ export function canceledPart(input: {
   }
 }
 
+/** How a compaction was canceled. A run that began before a person's end was stored can have left another mark beside it. */
 function canceledStamp(msg: SessionV1.WithParts) {
-  return msg.parts.find((part): part is SessionV1.TextPart =>
-    part.type === "text" && part.ignored === true && part.synthetic === true && part.metadata?.compaction_canceled !== undefined,
-  )?.metadata?.compaction_canceled
+  const stamps = msg.parts.flatMap((part) =>
+    part.type === "text" && part.ignored === true && part.synthetic === true && part.metadata?.compaction_canceled !== undefined
+      ? [part.metadata.compaction_canceled] : [])
+  return stamps.includes("end") ? "end" : stamps[0]
+}
+
+/**
+ * The history with every step ended that a person's end of the compaction behind it ended too. The step gets its own mark
+ * in a later write, which a new run can come before, and which a killed process or a locked database can lose for good.
+ */
+export function withEndedSteps(messages: SessionV1.WithParts[]) {
+  const ended = new Set(messages.flatMap((request) => {
+    if (request.info.role !== "user" || canceledStamp(request) !== "end") return []
+    const step = MessageV2.latest(messages.filter(({ info }) => compareMessageTime(info, request.info) < 0 &&
+      !(info.role === "assistant" && info.summary && (info.error || !info.finish)))).assistant
+    return step && !step.error && !step.ended ? [step.id] : []
+  }))
+  if (ended.size === 0) return messages
+  return messages.map((msg) => msg.info.role === "assistant" && ended.has(msg.info.id)
+    ? { ...msg, info: { ...msg.info, ended: "cancel" as const } } : msg)
 }
 
 type Debt = {
@@ -193,7 +211,8 @@ export function pendingCompactions(messages: SessionV1.WithParts[], canceled: { 
   const covered = !canceled.endsTurn && last && MessageV2.isCanceled(last) ? last.time.completed ?? last.time.created : -1
   return messages.filter((msg) => msg.info.role === "user" && (!last || compareMessageTime(msg.info, last) > 0) &&
     msg.info.time.created > covered && msg.info.time.created <= canceled.at &&
-    compactionRequest(msg) !== undefined && canceledStamp(msg) === undefined)
+    compactionRequest(msg) !== undefined &&
+    (canceled.endsTurn ? canceledStamp(msg) !== "end" : canceledStamp(msg) === undefined))
 }
 
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
