@@ -7,6 +7,7 @@ import { and, asc, eq, gt, inArray } from "drizzle-orm"
 import { Database } from "./database/database"
 import { DatabaseTransaction } from "./database/transaction"
 import { EventSequenceTable, EventTable } from "./event/sql"
+import { storedData } from "./event/stored"
 import { Location } from "./location"
 import { makeGlobalNode } from "./effect/app-node"
 import { isDeepStrictEqual } from "node:util"
@@ -247,7 +248,10 @@ export const layerWith = (options?: LayerOptions) =>
                         .get()
                         .pipe(Effect.orDie)
                       const latest = row?.seq ?? -1
-                      const encoded = Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>
+                      const encoded = storedData(
+                        definition.type,
+                        Schema.encodeUnknownSync(definition.data)(event.data) as Record<string, unknown>,
+                      )
                       if (input?.strictOwner && row?.ownerID && row.ownerID !== input.ownerID) {
                         yield* Effect.die(
                           new InvalidDurableEventError({
@@ -266,7 +270,7 @@ export const layerWith = (options?: LayerOptions) =>
                         if (
                           stored?.id === event.id &&
                           stored.type === versionedType(definition.type, durable.version) &&
-                          isDeepStrictEqual(stored.data, encoded)
+                          isDeepStrictEqual(storedData(definition.type, stored.data), encoded)
                         ) {
                           if (input.ownerID && row?.ownerID == null) {
                             yield* db
