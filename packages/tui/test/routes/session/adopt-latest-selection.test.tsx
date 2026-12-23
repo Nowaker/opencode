@@ -385,3 +385,39 @@ test("a pick made in a fork without messages stays there", async () => {
     expect(await picked(rig, 1)).toEqual(initial)
   })
 })
+
+const cycling: Record<string, (rig: Rig) => void | Promise<void>> = {
+  "Tab, the agent": (rig) => rig.press("\t"),
+  "Ctrl+T, the variant": (rig) => rig.press("\x14"),
+  "F2, the recent model": (rig) => void rig.api.keymap.dispatchCommand("model.cycle_recent"),
+}
+
+test.each(Object.keys(cycling).flatMap((key) => [[key, "permission"], [key, "subagent"]] as const))(
+  "what cycles the pick does nothing where no prompt shows it: %s, on the screen of a %s",
+  async (key, screen) => {
+    await withApp({ width: 100, turns: true, choices: true, subagent: true }, async (rig) => {
+      await rig.ready("second answer")
+      // On a model with variants, and with another recent one to move to.
+      for (const modelID of ["model", "other"])
+        expect(rig.api.prompt.setProfile?.({ sessionID, model: { providerID: "test", modelID } })?.status).toBe("applied")
+      const start = await picked(rig, 1)
+      expect(start).toEqual(bumped())
+      await cycling[key](rig)
+      const moved = await picked(rig, 2)
+      expect(moved).not.toEqual(start)
+
+      if (screen === "permission") await ask(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID: forkID })
+        await rig.until("the subagent's screen", () => rig.frame().includes("Parent") && !rig.frame().includes("second answer"))
+      }
+      await cycling[key](rig)
+      if (screen === "permission") await answer(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID })
+        await rig.ready("second answer")
+      }
+      expect(await picked(rig, 3)).toEqual(moved)
+    })
+  },
+)
