@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
 - [Stored session events count the excluded todo texts instead of repeating them](./features/2026-12-23-counted-todo-exclusions.md)
 - [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
@@ -229,6 +230,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
 - [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
 - [2026-12-22 idle TUIs stop paying for fff's file watcher](./sessions/2026-12-22-file-finder-on-demand.md) - `41f825d4c2` turns fff's watcher off and rescans when a search finds the index over 2 s old; `45c170ae05` creates the finder on first search; `35c1e88150` starts each directory's location services once instead of twice. Idle CPU in opencode-tools on mini 5-10% of a core before, 3-6% after; pr-queue 19 not filed.
