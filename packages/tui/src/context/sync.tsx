@@ -695,8 +695,8 @@ export const {
       setStore("command_status", "loading")
       const commands = await sdk.client.command.list({ workspace }).then((x) => x.data, () => undefined)
       if (read !== commandReads.latest) return
-      if (commands) commandReads.loaded = { workspace }
-      const known = commandReads.loaded?.workspace === workspace && commandReads.loaded !== undefined
+      const known = !!commands || (commandReads.loaded !== undefined && commandReads.loaded.workspace === workspace)
+      commandReads.loaded = known ? { workspace } : undefined
       batch(() => {
         if (commands || !known) setStore("command", reconcile(commands ?? []))
         setStore("command_status", known ? "ready" : "failed")
