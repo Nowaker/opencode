@@ -2,7 +2,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect } from "effect"
 import type { MessageID } from "./schema"
 import type { Provider } from "@/provider/provider"
-import { isMachineInput } from "./prompt-profile"
+import { senderOf } from "./sender"
 
 /*
  * What a compaction asks the model to summarize, sized to what that model can read. An ordinary compaction and one that
@@ -14,6 +14,8 @@ const TOOL_OUTPUT_MAX_CHARS = 2_000
 const SHORT_CHARS = 200
 const SHORT_PROMPT_CHARS = 500
 const WORTH_SHORTENING_CHARS = 100
+/** A conversation that needs more requests than this is not summarized. */
+export const MAX_PARTS = 20
 /** How many smaller requests follow one the model refused for its size. */
 const MAX_SMALLER = 3
 // A conversation this small was not refused for its length, so a smaller one would not help.
@@ -27,7 +29,8 @@ const MORE_FOLLOWS =
 /** How much has to be new, as a share of the largest request, before a conversation is compacted for its size again. */
 export const GROWTH = 0.25
 
-// In the order they are shortened. A person's words and what the assistant said are never shortened.
+// In the order they are shortened. What the assistant said is never shortened, nor is any text of a user message unless
+// a known machine wrote it.
 const SHORTENED = ["output", "input", "reasoning", "message"] as const
 const NAMES = {
   output: ["tool result", "tool results"],
@@ -49,8 +52,10 @@ export type Segment = {
 
 export type Outcome =
   | { readonly kind: "written"; readonly text: string }
-  /** `message` is what the model said. With `stop`, no smaller request follows. */
-  | { readonly kind: "too-large"; readonly message?: string; readonly stop?: boolean }
+  /** `message` is what the model said. */
+  | { readonly kind: "too-large"; readonly message?: string }
+  /** Nobody waits for the summary any more. */
+  | { readonly kind: "put-off" }
   | { readonly kind: "failed" }
 
 /** Goes by the model too: a gateway serves Claude through another provider's package. */
@@ -74,24 +79,25 @@ export function segments(messages: readonly SessionV1.WithParts[]): Segment[] {
           }]
         : []
     if (message.info.role === "user") {
-      const text = message.parts
-        .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.ignored)
-        .map((part) => part.text)
-        .filter(Boolean)
-        .join("\n")
+      const texts = message.parts.filter(
+        (part): part is SessionV1.TextPart => part.type === "text" && !part.ignored && !!part.text,
+      )
       const files = message.parts
         .flatMap((part) => (part.type === "file" ? [`[Attached ${part.mime}: ${part.filename ?? "file"}]`] : []))
         .join("\n")
       return [
-        ...(!text
-          ? []
-          : isMachineInput(message)
-            ? segment(
-                "message",
-                `[User]: ${text}`,
-                `[User]: ${cut(text, SHORT_PROMPT_CHARS, `shortened; the whole text is stored as message ${message.info.id}`)}`,
-              )
-            : segment("kept", `[User]: ${text}`)),
+        // One message can hold several deliveries, so each text goes by its own sender.
+        ...texts.flatMap((part, index) => {
+          const label = index === 0 ? "[User]: " : ""
+          const sender = senderOf(part)
+          if (sender.kind !== "machine") return segment("kept", label + part.text)
+          const from = sender.name ? `[${sender.name}] ` : ""
+          return segment(
+            "message",
+            label + part.text,
+            `${label}${from}${sender.body.slice(0, SHORT_PROMPT_CHARS)}\n[shortened; the whole text is stored as message ${message.info.id}]`,
+          )
+        }),
         ...segment("kept", files),
       ]
     }
@@ -239,11 +245,11 @@ export const summarize = Effect.fnUntraced(function* <E, R>(input: {
   while (true) {
     const room = limit - Buffer.byteLength(MORE_FOLLOWS + input.ask("", summary, part))
     const parts = fit(rest, Math.max(room, MIN_CONVERSATION_BYTES))
+    if (part + parts.length - 1 > MAX_PARTS) return { kind: "too-many" as const }
     const text = (parts.length > 1 ? MORE_FOLLOWS : "") + input.ask(render(parts[0]), summary, part)
     const outcome = yield* input.send({ text, part, parts: part + parts.length - 1, refused })
-    if (outcome.kind === "failed") return outcome
+    if (outcome.kind === "failed" || outcome.kind === "put-off") return outcome
     if (outcome.kind === "too-large") {
-      if (outcome.stop) return outcome
       const sent = Buffer.byteLength(text)
       limit = smaller(sent, outcome.message)
       if (refused === MAX_SMALLER || limit - (sent - sizeOf(parts[0])) < MIN_CONVERSATION_BYTES) return outcome

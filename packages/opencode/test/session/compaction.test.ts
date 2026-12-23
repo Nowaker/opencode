@@ -1,3 +1,4 @@
+import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { afterEach, describe, expect, mock, test } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -2124,11 +2125,23 @@ describe("session.compaction of a conversation larger than the model", () => {
       })
     }
   })
-  const run = Effect.fnUntraced(function* (sessionID: SessionID, auto = false) {
+  const run = Effect.fnUntraced(function* (sessionID: SessionID, auto = false, needed = false) {
     const ssn = yield* SessionNs.Service
     yield* SessionCompaction.use.create({ sessionID, agent: "build", model: ref, auto })
     const messages = yield* ssn.messages({ sessionID })
-    return yield* SessionCompaction.use.process({ parentID: messages.at(-1)!.info.id, messages, sessionID, auto })
+    return yield* SessionCompaction.use.process({ parentID: messages.at(-1)!.info.id, messages, sessionID, auto, needed })
+  })
+  const answer = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const ssn = yield* SessionNs.Service
+    const block = "[vibeterm_metadata]\ncall: vibeterm_async_question\n[/vibeterm_metadata]"
+    const text = `${block}\n\n---\n\nComment: wait`
+    const message = yield* ssn.updateMessage({
+      id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: message.id, sessionID, type: "text", text,
+      metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
+    })
   })
   const summaries = (sessionID: SessionID) => SessionNs.use.messages({ sessionID }).pipe(
     Effect.map((all) => all.filter((msg) => msg.info.role === "assistant" && msg.info.summary)),
@@ -2240,8 +2253,13 @@ describe("session.compaction of a conversation larger than the model", () => {
     }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: createModel({ context: 400_000, output: 8_000 }) }) }))
   })
 
-  for (const auto of [true, false]) itCompaction.instance(
-    auto ? "is not asked for again once a person sends a prompt" : "goes on being asked for after a prompt when a person wanted it",
+  for (const [name, { auto, needed, write, stops }] of Object.entries({
+    "is put off once a person sends a prompt": { auto: true, needed: false, write: undefined, stops: true },
+    "is put off once a person's answer is delivered": { auto: true, needed: false, write: answer, stops: true },
+    "goes on being asked for after a prompt when the turn needs it": { auto: true, needed: true, write: undefined, stops: false },
+    "goes on being asked for after a prompt when a person wanted it": { auto: false, needed: false, write: undefined, stops: false },
+  })) itCompaction.instance(
+    name,
     () => {
       const stub = llm()
       const sent: string[] = []
@@ -2258,15 +2276,23 @@ describe("session.compaction of a conversation larger than the model", () => {
         const session = yield* SessionNs.use.create({})
         const prompt = yield* createUserMessage(session.id, "do the work")
         yield* addSteps(session.id, prompt.id, 30)
-        const fiber = yield* run(session.id, auto).pipe(Effect.forkChild)
+        const errors: unknown[] = []
+        const events = yield* EventV2Bridge.Service
+        const off = yield* events.listen((event) => Effect.sync(() => { if (event.type === SessionNs.Event.Error.type) errors.push(event.data) }))
+        yield* Effect.addFinalizer(() => off)
+        const fiber = yield* run(session.id, auto, needed).pipe(Effect.forkChild)
         yield* Deferred.await(started)
-        yield* createUserMessage(session.id, "wait, one more thing")
-        if (!auto) yield* Deferred.succeed(release, undefined)
+        yield* write ? write(session.id) : createUserMessage(session.id, "wait, one more thing")
+        if (!stops) yield* Deferred.succeed(release, undefined)
 
-        expect(yield* Fiber.join(fiber)).toBe(auto ? "stop" : "continue")
+        expect(yield* Fiber.join(fiber)).toBe(stops ? "stop" : "continue")
         expect(sent).toHaveLength(2)
         const [stored] = yield* summaries(session.id)
-        if (auto) expect(stored.info).toMatchObject({ finish: "error", error: { name: "ContextOverflowError" } })
+        // It says why it stopped, and nothing announces an abort or a failure.
+        if (stops) expect(stored.info).toMatchObject({
+          finish: "error", error: { data: { message: expect.stringContaining("put off because you sent a message") } },
+        })
+        expect(errors).toEqual([])
       }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
     },
     10_000,

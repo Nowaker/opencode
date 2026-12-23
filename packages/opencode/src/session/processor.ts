@@ -72,6 +72,11 @@ type SnapshotSkip = {
   readonly unmark: Effect.Effect<void>
 }
 
+export interface ProcessOptions {
+  readonly draft?: boolean
+  readonly dropped?: Effect.Effect<boolean>
+}
+
 export interface Handle {
   readonly message: SessionV1.Assistant
   /**
@@ -117,9 +122,10 @@ export interface Handle {
   readonly overflow?: string | undefined
   /**
    * A `draft` leaves the message unfinished and its text to the caller: one part of a summary that others follow. Plugins
-   * get to complete only the text that stays.
+   * get to complete only the text that stays. Once `dropped` holds, an interruption is the caller's own doing, which then
+   * says on the message why it ended. A cancel still counts as one.
    */
-  readonly process: (streamInput: LLM.StreamInput, options?: { readonly draft?: boolean }) => Effect.Effect<Result>
+  readonly process: (streamInput: LLM.StreamInput, options?: ProcessOptions) => Effect.Effect<Result>
   /**
    * Waits for every file snapshot this session has started so far. Tools that may modify the worktree call
    * this before executing, so their changes always land after the step's "before" snapshot and after the
@@ -1445,7 +1451,7 @@ const layer = Layer.effect(
 
       const process = Effect.fn("SessionProcessor.process")(function* (
         streamInput: LLM.StreamInput,
-        options?: { readonly draft?: boolean },
+        options?: ProcessOptions,
       ) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
@@ -1599,7 +1605,8 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 aborted = true
                 abort = yield* SessionAbort.metadata
-                if (!ctx.assistantMessage.error) {
+                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+                if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
                 }
               }),

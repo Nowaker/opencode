@@ -3681,6 +3681,30 @@ it.instance("a conversation too large for its summary goes on when that compacti
   30_000,
 )
 
+it.instance("the next prompt does not try a compaction again that failed before it, until the conversation has grown", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
+    yield* ask("and this")
+
+    const attempts = messages.pipe(Effect.map((all) =>
+      all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))))
+    expect(yield* attempts).toEqual([true])
+    expect(yield* llm.hits).toHaveLength(4)
+
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
+    yield* llm.text("summary of the work")
+    yield* llm.text("the third answer")
+    yield* ask("and that")
+    expect(yield* attempts).toEqual([true, false])
+  }),
+  30_000,
+)
+
 it.instance("a failed automatic compaction is tried again once the conversation has grown", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()

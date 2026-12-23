@@ -28,7 +28,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { canceledPart, isExplicitInput, isQueuedInput, settleContinuation } from "./compaction-continuation"
+import { canceledPart, isPersonsInput, isQueuedInput, settleContinuation } from "./compaction-continuation"
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
@@ -217,6 +217,8 @@ type ProcessInput = {
   readonly turn?: Profile
   /** The prompt that turn was answering. What it asked for beyond its text goes with the continuation. */
   readonly asked?: SessionV1.User
+  /** The turn cannot go on without the summary, so a person's prompt does not stop the attempts at one. */
+  readonly needed?: boolean
   /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
   readonly ended?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
@@ -638,14 +640,14 @@ const layer = Layer.effect(
       // more attempts. One a person asked for, or without which no step fits, is tried to the end.
       const written = yield* Deferred.make<void>()
       const known = new Set(input.messages.map((item) => item.info.id))
-      const watch = auto && !overflow
+      const watch = auto && !input.needed
         ? events.listen((event) => {
             if (event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
             const { part } = event.data as typeof SessionV1.Event.PartUpdated.data.Type
             if (part.sessionID !== input.sessionID || part.messageID === msg.id || known.has(part.messageID)) return Effect.void
             return MessageV2.get({ sessionID: input.sessionID, messageID: part.messageID }).pipe(
               Effect.provideService(Database.Service, database),
-              Effect.flatMap((item) => (isExplicitInput(item) ? Deferred.succeed(written, undefined) : Effect.void)),
+              Effect.flatMap((item) => (isPersonsInput(item) ? Deferred.succeed(written, undefined) : Effect.void)),
               Effect.ignore,
             )
           })
@@ -672,7 +674,7 @@ const layer = Layer.effect(
             ask,
             send: Effect.fnUntraced(function* (request) {
               if (request.refused) {
-                if (yield* Deferred.isDone(written)) return { kind: "too-large" as const, stop: true }
+                if (yield* Deferred.isDone(written)) return { kind: "put-off" as const }
                 yield* takeText
               }
               const draft = request.part < request.parts
@@ -687,7 +689,7 @@ const layer = Layer.effect(
                   messages: [{ role: "user", content: [{ type: "text", text: request.text }] }],
                   model,
                 },
-                { draft },
+                { draft, dropped: Deferred.isDone(written) },
               )
               const result = yield* (request.refused ? untilWritten(attempt) : attempt).pipe(
                 request.parts > 1 || request.refused
@@ -697,7 +699,7 @@ const layer = Layer.effect(
                     })
                   : (effect) => effect,
               )
-              if (result === "written") return { kind: "too-large" as const, stop: true }
+              if (result === "written") return { kind: "put-off" as const }
               if (result === "compact") return { kind: "too-large" as const, message: processor.overflow }
               if (result !== "continue" || processor.message.error) return { kind: "failed" as const }
               if (!draft) return { kind: "written" as const, text: "" }
@@ -714,9 +716,21 @@ const layer = Layer.effect(
         (unlisten) => unlisten,
       )
 
-      if (summarized.kind === "too-large") {
+      if (summarized.kind === "put-off") {
+        // Not an error to tell the person about: the turn goes on, now with what they wrote.
+        processor.message.error = new NamedError.Unknown({
+          message: "Compaction was put off because you sent a message. It is tried again once the conversation has grown.",
+        }).toObject()
+        processor.message.finish = "error"
+        processor.message.time.completed ??= Date.now()
+        yield* session.updateMessage(processor.message)
+        return "stop"
+      }
+      if (summarized.kind === "too-large" || summarized.kind === "too-many") {
         const error = new SessionV1.ContextOverflowError({
-          message: replay
+          message: summarized.kind === "too-many"
+            ? `Session too large to compact: summarizing it would take more than ${SummaryRequest.MAX_PARTS} requests. Compact before an earlier message, or switch to a model with a larger context`
+            : replay
             ? "Conversation history too large to compact - exceeds model context limit"
             : "Session too large to compact - context exceeds model limit even after stripping media",
         }).toObject()

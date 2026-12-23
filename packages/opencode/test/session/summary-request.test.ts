@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { Effect } from "effect"
 import { SummaryRequest } from "../../src/session/summary-request"
 
@@ -13,8 +14,14 @@ const message = (role: "user" | "assistant", parts: Part[], info: Record<string,
   } as unknown as SessionV1.WithParts
 }
 const user = (text: string) => message("user", [{ type: "text", text }])
-const agent = (text: string) =>
-  message("user", [{ type: "text", text, metadata: { vibeterm: { provenance: { call: "prompt" } } } }])
+/** A text as Vibeterm delivers it, with the record that says who sent it. */
+const delivery = (fields: string, body: string): Part => {
+  const block = `[vibeterm_metadata]\n${fields}\n[/vibeterm_metadata]`
+  const text = `${block}\n\n---\n\n${body}`
+  return { type: "text", text, metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } } }
+}
+const longBlock = (call: string) => `call: ${call}\nfrom_session: ses_sender\n${Array.from({ length: 30 }, (_, i) => `field_${i}: ${"v".repeat(40)}`).join("\n")}`
+const agent = (text: string) => message("user", [delivery(longBlock("vibeterm_prompt_session"), text)])
 const tool = (input: string, output: string): Part => ({
   type: "tool",
   tool: "bash",
@@ -86,14 +93,54 @@ test("shortens an agent's message last, names it, and never a person's", () => {
   const mine = user(`mine ${"m".repeat(3_000)}`)
   const theirs = agent(`theirs ${"t".repeat(3_000)}`)
   const step = message("assistant", [{ type: "reasoning", text: "r".repeat(3_000) }, { type: "text", text: "a".repeat(3_000) }])
-  const [part] = SummaryRequest.fit(SummaryRequest.segments([mine, theirs, step]), 7_500)
+  const [part, ...others] = SummaryRequest.fit(SummaryRequest.segments([mine, theirs, step]), 7_500)
   const text = SummaryRequest.render(part)
 
   expect(text).toContain("m".repeat(3_000))
   expect(text).toContain("a".repeat(3_000))
+  expect(others).toEqual([])
+  // What is kept shows what it says, not the block in front of it.
+  expect(text).toContain(`[User]: [vibeterm_prompt_session from ses_sender] theirs ${"t".repeat(400)}`)
   expect(text).not.toContain("t".repeat(501))
+  expect(text).not.toContain("[vibeterm_metadata]")
   expect(text).toContain(`the whole text is stored as message ${theirs.info.id}`)
   expect(SummaryRequest.shortenedNote(part)).toContain("Shortened: 1 reasoning text, 1 message from an agent or a tool.")
+})
+
+const comment = `Comment: don't deploy it. ${"c".repeat(700)}`
+const marker = "<!-- OMO_INTERNAL_INITIATOR -->"
+const stale = (part: Part): Part => ({ ...part, text: `${part.text} edited` })
+test.each<[string, Part, boolean]>([
+  ["an answer", delivery(longBlock("vibeterm_async_question"), comment), false],
+  ["a prompt from Portal", delivery("call: vibeterm_api_prompt", comment), false],
+  ["a voice prompt", delivery("call: voice", comment), false],
+  ["a forwarded question", delivery("call: vibeterm_question_help", comment), false],
+  ["a sender nobody listed", delivery("call: something_new", comment), false],
+  ["a prompt sent from a shell", delivery("call: vibeterm_prompt_session\nfrom_session: unavailable (empty)", comment), false],
+  ["what a session was started for", delivery("call: vibeterm_spawn_session", comment), false],
+  ["the note a person left with a secret", delivery("call: vibeterm secret response", comment), false],
+  ["an answer a machine relayed", delivery("call: vibeterm_restricted_relay", delivery("call: vibeterm_async_question", comment).text as string), false],
+  ["a text its record no longer fits", stale(delivery("call: vibeterm_bash_exit", comment)), false],
+  ["a quoted delivery", { type: "text", text: delivery("call: vibeterm_bash_exit", comment).text }, false],
+  ["a bash notice", delivery("call: vibeterm_bash_exit", comment), true],
+  ["a watched session's notice", delivery("call: vibeterm_prompt_session\nreason: finished", comment), true],
+  ["a schedule the session set", delivery("call: vibeterm_schedule_prompt\nset_by: you, in this session", comment), true],
+  ["an OMO notice", { type: "text", text: `${comment}\n${marker}` }, true],
+])("decides by its sender whether to shorten %s", (_, part, shortened) => {
+  const [piece] = SummaryRequest.segments([message("user", [part])])
+  expect(piece.kind).toBe(shortened ? "message" : "kept")
+  if (shortened) expect(piece.short).toContain("Comment: don't deploy it.")
+  if (!shortened) expect(piece.short).toBeUndefined()
+})
+
+test("decides for each text of a message on its own", () => {
+  const notice = delivery("call: vibeterm_bash_exit", `done ${"n".repeat(3_000)}`)
+  const answer = delivery(longBlock("vibeterm_async_question"), comment)
+  const pieces = SummaryRequest.segments([message("user", [notice, answer])])
+  const text = SummaryRequest.render(SummaryRequest.fit(pieces, 3_500)[0])
+  expect(SummaryRequest.render(pieces)).toBe(`[User]: ${notice.text}\n${answer.text}`)
+  expect(text).toStartWith("[User]: [vibeterm_bash_exit] done nnn")
+  expect(text).toEndWith(answer.text as string)
 })
 
 test("splits what still does not fit without losing a character", () => {
@@ -155,6 +202,31 @@ test("sends at most three smaller requests, and never the same one again", async
   expect(result.kind).toBe("too-large")
   expect(sent).toHaveLength(4)
   for (const [i, text] of sent.entries()) if (i) expect(bytes(text)).toBeLessThanOrEqual(bytes(sent[i - 1]) / 2)
+})
+
+test("gives up on a conversation that needs more than twenty requests, before it sends any more", async () => {
+  const sent: string[] = []
+  const summarize = (limit: number, refuse: boolean) => Effect.runPromise(SummaryRequest.summarize({
+    messages: [user("a".repeat(400_000))], limit, previousSummary: undefined, ask,
+    send: (request) => Effect.sync(() => {
+      sent.push(request.text)
+      return refuse ? { kind: "too-large", message: "prompt is too long: 100 tokens > 1 maximum" } as const : { kind: "written", text: "s" } as const
+    }),
+  }))
+  expect((await summarize(10_000, false)).kind).toBe("too-many")
+  expect(sent).toHaveLength(0)
+  expect((await summarize(1_000_000, true)).kind).toBe("too-large")
+  expect(sent).toHaveLength(1)
+  expect((await summarize(25_000, false)).kind).toBe("written")
+  expect(sent.length).toBeLessThanOrEqual(21)
+})
+
+test.each([
+  ["@ai-sdk/anthropic", "claude-opus-5-6", 2],
+  ["@ai-sdk/openai-compatible", "anthropic/claude-opus-5-6", 2],
+  ["@ai-sdk/openai", "gpt-6.2-sol", 3],
+])("counts bytes for a token of %s %s", (npm, id, expected) => {
+  expect(SummaryRequest.density({ api: { npm, id } })).toBe(expected)
 })
 
 test("does not send a small conversation again that was refused", async () => {

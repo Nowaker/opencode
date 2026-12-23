@@ -577,6 +577,22 @@ function lastCountedStep(msgs: SessionV1.WithParts[]) {
   return MessageV2.latest(msgs.filter(({ info }) => info.role === "assistant" && (info.summary || tokenCount(info.tokens) > 0))).finished
 }
 
+/**
+ * The newest compaction that ended, if it failed, with the conversation it was for. One that a person canceled or a
+ * shutdown cut off has not failed.
+ */
+function failedCompaction(stored: SessionV1.WithParts[]) {
+  const attempt = stored
+    .flatMap(({ info }) => (info.role === "assistant" && info.summary && info.finish && !MessageV2.isCanceled(info) ? [info] : []))
+    .toSorted(compareMessageTime)
+    .at(-1)
+  const request = attempt?.error && userOf(stored, attempt)
+  if (!request) return
+  const messages = MessageV2.withoutFailedCompactions(stored).filter(({ info }) => compareMessageTime(info, attempt) < 0)
+  const counted = lastCountedStep(messages)
+  return counted && !counted.summary ? { messages, counted, model: request.model } : undefined
+}
+
 function turnAt(msgs: SessionV1.WithParts[]) {
   const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
@@ -3207,10 +3223,18 @@ const layer = Layer.effect(
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
-        // After a compaction failed in this run, how full the conversation must be for another one on the same model.
-        // Another model has its own limit.
+        // After a compaction failed, how full the conversation must be for another one on the same model. Another model
+        // has its own limit. The first step of a run takes it from what an earlier run stored: without that, a session
+        // whose compaction always fails would send all its requests again at every wake. An unpause does try again.
         let compactAgain: { readonly at: number; readonly bytes: number; readonly model: Route } | undefined
+        let readFailure = takesUp !== undefined
         const sizes: SummaryRequest.Sizes = new Map()
+        const againAfter = (messages: SessionV1.WithParts[], counted: SessionV1.Assistant, model: Provider.Model) =>
+          compaction.outgrown({ messages, model, sizes }).pipe(Effect.map((size) => ({
+            at: compactAgainAt(counted.tokens, model),
+            bytes: size.bytes + size.limit * SummaryRequest.GROWTH,
+            model: { providerID: model.providerID, modelID: model.id },
+          })))
         const mayCompact = (tokens: SessionV1.Assistant["tokens"], route: Route) =>
           !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
         const turnSpan = yield* Busy.Current
@@ -3606,6 +3630,7 @@ const layer = Layer.effect(
               asked: behind ?? (last && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
                 ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
+              needed: task.overflow === true,
               ended,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.
@@ -3633,13 +3658,7 @@ const layer = Layer.effect(
               if (Option.isNone(attempt) || attempt.value.info.role !== "assistant" || !attempt.value.info.error) break
               if (!attempt.value.info.finish) yield* sessions.updateMessage({ ...attempt.value.info, finish: "error" })
               if (!task.overflow) {
-                if (lastCounted && !lastCounted.summary)
-                  compactAgain = {
-                    at: compactAgainAt(lastCounted.tokens, model),
-                    bytes: yield* compaction.outgrown({ messages: msgs, model, sizes })
-                      .pipe(Effect.map((size) => size.bytes + size.limit * SummaryRequest.GROWTH)),
-                    model: { providerID: model.providerID, modelID: model.id },
-                  }
+                if (lastCounted && !lastCounted.summary) compactAgain = yield* againAfter(msgs, lastCounted, model)
                 continue
               }
               // The provider refused the step itself, so there is nothing left to go on with.
@@ -3668,6 +3687,12 @@ const layer = Layer.effect(
               model,
               outputTokenMax: flags.outputTokenMax,
             })
+            if (!readFailure) {
+              readFailure = true
+              const failed = compactAgain ? undefined : failedCompaction(unwithdrawn)
+              if (failed && sameRoute(failed.model, { providerID: model.providerID, modelID: model.id }))
+                compactAgain = yield* againAfter(failed.messages, failed.counted, model)
+            }
             overflowDecision =
               (yield* compaction.isOverflow({ tokens: lastCounted.tokens, model })) &&
               mayCompact(lastCounted.tokens, { providerID: model.providerID, modelID: model.id })
@@ -3705,6 +3730,15 @@ const layer = Layer.effect(
                 overflowDecision,
               },
             })
+            // The estimate behind it is a careful one, so this says how early it was.
+            if (summaryDecision && !overflowDecision)
+              yield* Effect.logInfo("compacting for the size of the summary's request", {
+                "session.id": sessionID,
+                bytes: summary?.bytes,
+                limit: summary?.limit,
+                tokens: tokenCount(lastCounted.tokens),
+                usable: usableBudget,
+              })
             overflowDecision ||= summaryDecision
           }
 
