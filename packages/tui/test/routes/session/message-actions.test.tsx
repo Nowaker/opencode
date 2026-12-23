@@ -211,3 +211,17 @@ test("text kept from the startup screen leaves a forked prompt and its attachmen
     claim.mockRestore()
   }
 })
+
+test("Enter right after Revert messages does not send the reverted prompt again", async () => {
+  await withApp({ width: 100 }, async (rig) => {
+    await rig.ready("second answer")
+    const reverted = rig.gate(revertPath)
+    await rig.actions("second question")
+    await rig.click("Revert messages")
+    reverted.resolve(json({ ...session, revert: { messageID: "msg_0003" } }))
+    await rig.until("the reverted prompt in the composer", () => rig.draft().input === "second question")
+    await rig.press("\r")
+    await rig.until("the reason nothing was sent", () => rig.frame().includes("Not sent: undo put this prompt back"))
+    expect(rig.posts(`/session/${sessionID}/message`)).toBe(0)
+  })
+})

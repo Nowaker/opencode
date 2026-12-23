@@ -1315,7 +1315,7 @@ export function Prompt(props: PromptProps) {
         if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
-        heldText = options?.holdEnter ? input.plainText : undefined
+        heldText = options?.holdEnter && input.plainText ? input.plainText : undefined
       })
     },
     reset() {
