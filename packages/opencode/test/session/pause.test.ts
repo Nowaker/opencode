@@ -1683,6 +1683,56 @@ for (const difference of ["timestamp", "source"] as const) {
   }
 }
 
+it.instance("a subagent that cannot be released does not keep the others paused", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const children = yield* Effect.forEach([1, 2, 3], (index) =>
+      ctx.sessions.create({ parentID: ctx.chat.id, title: `Child ${index}` }))
+    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+    const failing = (yield* ctx.pauses.inherited(ctx.chat.id))[0]!
+    const mutate = ctx.pauses.mutate
+    const locked = spyOn(ctx.pauses, "mutate").mockImplementation((input, change) =>
+      input.sessionID === failing ? Effect.die(new Error("SQLiteError: database is locked")) : mutate(input, change))
+    yield* Effect.addFinalizer(() => Effect.sync(() => locked.mockRestore()))
+
+    expect((yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).changed).toBe(true)
+    for (const child of children)
+      expect((yield* ctx.pauses.get(child.id))?.root).toBe(child.id === failing ? ctx.chat.id : undefined)
+  }),
+)
+
+for (const lift of ["unpause", "prompt on another model"] as const) {
+  it.instance(`a caller that goes away during its ${lift} leaves no subagent paused`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      yield* ctx.pauses.write(root, {
+        ...pause,
+        error: { code: "no_routable_account", message: "spent", model: ref, api_error: { name: "APIError" } },
+      })
+      const reached = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      yield* ctx.llm.text("answered")
+      const work: Effect.Effect<unknown, unknown> = lift === "unpause"
+        ? ctx.prompt.unpause({ sessionID: root })
+        : ctx.prompt.prompt(text(root, "go on", { model: other }))
+      const caller = yield* work.pipe(
+        Effect.provideService(BeforeRelease, () =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        ),
+        Effect.forkChild,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the caller did not start to release the subagents")
+      const leaving = yield* Fiber.interrupt(caller).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(proceed, undefined)
+      yield* Fiber.join(leaving)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  )
+}
+
 for (const again of ["the root", "the root's parent"] as const) {
   it.instance(`a subagent not released yet when ${again} is paused again is released with that pause`, () =>
     Effect.gen(function* () {
@@ -2747,6 +2797,56 @@ it.instance(
     }),
   { git: true },
   60_000,
+)
+
+it.instance(
+  "a subagent whose pause is handed over just before it starts to wait names its engine in the new pause",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const marker = path.join(ctx.directory, "release")
+      yield* ctx.llm.tool("task", { description: "child work", prompt: "do child work", subagent_type: "general" })
+      yield* ctx.llm.tool("bash", { command: `while [ ! -f '${marker}' ]; do sleep 0.01; done`, description: "wait" })
+      const turn = yield* ctx.prompt.prompt(text(root, "delegate")).pipe(Effect.forkChild)
+      yield* settledWithin(ctx, root, ctx.llm.wait(2), "the subagent's step never reached the model")
+      const child = (yield* ctx.sessions.children(root))[0]!
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      const again = { at: pause.at + 1, source: { kind: "api" as const, client: "portal" } }
+      const mutate = ctx.pauses.mutate
+      let handed = false
+      const claiming = spyOn(ctx.pauses, "mutate").mockImplementation((input, change) =>
+        Effect.gen(function* () {
+          const current = yield* ctx.pauses.get(input.sessionID)
+          if (!handed && input.sessionID === child.id && current?.stoppedAt !== undefined) {
+            handed = true
+            for (const id of [root, child.id]) yield* ctx.pauses.write(id, { ...(yield* ctx.pauses.get(id))!, ...again })
+          }
+          return yield* mutate(input, change)
+        }))
+      yield* Effect.addFinalizer(() => Effect.sync(() => claiming.mockRestore()))
+      yield* (yield* FSUtil.Service).writeWithDirs(marker, "")
+      const waiting = yield* settledWithin(
+        ctx,
+        [root, child.id],
+        pollWithTimeout(
+          ctx.pauses.get(child.id).pipe(Effect.map((held) => (held?.waiter ? held : undefined))),
+          "the waiting subagent never named its engine",
+          "20 seconds",
+        ),
+        "the waiting subagent never named its engine",
+      )
+      expect(handed).toBe(true)
+      expect(waiting).toMatchObject({ ...again, waiter: { pid: process.pid } })
+
+      yield* ctx.llm.text("child done")
+      yield* ctx.llm.text("parent done")
+      yield* ctx.prompt.unpause({ sessionID: root })
+      yield* settledWithin(ctx, [root, child.id], Fiber.join(turn), "the turn never finished after the unpause")
+      expect(yield* ctx.llm.calls).toBe(4)
+    }),
+  { git: true },
+  180_000,
 )
 
 it.instance("a subagent another living engine waits for is left to that engine", () =>

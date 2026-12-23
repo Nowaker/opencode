@@ -2339,7 +2339,11 @@ const layer = Layer.effect(
             return current
           }),
         ).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-        const pause = yield* (guarded ? live.guard(id, release) : release)
+        // One that cannot get the write lock must not keep the rest paused.
+        const pause = yield* (guarded ? live.guard(id, release) : release).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) })),
+        )
         if (pause) released.push({ sessionID: id, pause })
       }
       return released
@@ -2577,7 +2581,8 @@ const layer = Layer.effect(
       else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, changed: true, deferred }
-    })
+      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
+    }, Effect.uninterruptible)
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
@@ -2759,7 +2764,11 @@ const layer = Layer.effect(
       if (!(yield* stopForPause(sessionID, pause, cutTurn))) return
       const signal = yield* Deferred.make<void>()
       waiting.set(sessionID, signal)
-      yield* claimWaiter(sessionID, pause)
+      // Handed over to a newer pause since the stop, it has to be claimed there: the loop reads it again.
+      if (!(yield* claimWaiter(sessionID, pause))) {
+        waiting.delete(sessionID)
+        return
+      }
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
       const cleared = Effect.gen(function* () {
@@ -2776,16 +2785,17 @@ const layer = Layer.effect(
       )
     })
 
-    // Names this engine in the pause as the one whose loop waits in it.
+    // Names this engine in the pause as the one whose loop waits in it. Answers whether that pause still held.
     const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
       const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
-      yield* pauses
+      return yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
-          current && current.waiter?.owner !== waiter.owner
+          (current && current.waiter?.owner !== waiter.owner
             ? pauses.write(sessionID, { ...current, waiter })
-            : Effect.void,
+            : Effect.void
+          ).pipe(Effect.as(true)),
         )
-        .pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+        .pipe(Effect.catchTag("PauseChangedError", () => Effect.succeed(false)))
     })
 
     /*
@@ -3073,6 +3083,7 @@ const layer = Layer.effect(
         yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
           Effect.flatMap((orphans) => resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])),
           Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
+          Effect.uninterruptible,
         )
       }
       const permissions: PermissionV1.Rule[] = []
