@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test"
+import { afterAll, beforeEach, expect, spyOn, test } from "bun:test"
 import { Database } from "@opencode-ai/core/database/database"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -43,17 +43,17 @@ const source = { providerID: ProviderV2.ID.make("openai"), modelID: ModelV2.ID.m
 const target = { providerID: ProviderV2.ID.make("anthropic"), modelID: ModelV2.ID.make("claude-opus-5-5"), variant: "high" } as const
 const machineId = "parked-child-fixture"
 
+// Restored once, after the last test: a timed-out test cleans up while the next one runs, which would lose its machine.
+const hostMachineId = process.env.VIBETERM_MACHINE_ID
+beforeEach(() => { process.env.VIBETERM_MACHINE_ID = machineId })
+afterAll(() => {
+  if (hostMachineId === undefined) delete process.env.VIBETERM_MACHINE_ID
+  else process.env.VIBETERM_MACHINE_ID = hostMachineId
+})
+
 const withFixture = <A, E, R>(scenario: (fixture: ReturnType<typeof createProviderFixture>) => Effect.Effect<A, E, R>,
   configure: (config: ConfigV1.Info) => ConfigV1.Info = (config) => config) =>
   Effect.gen(function* () {
-    yield* Effect.acquireRelease(Effect.sync(() => {
-      const previous = process.env.VIBETERM_MACHINE_ID
-      process.env.VIBETERM_MACHINE_ID = machineId
-      return previous
-    }), (previous) => Effect.sync(() => {
-      if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
-      else process.env.VIBETERM_MACHINE_ID = previous
-    }))
     const fixture = yield* Effect.acquireRelease(Effect.sync(() => createProviderFixture(source.modelID)),
       (server) => Effect.promise(() => server.close()))
     const options = { apiKey: "fixture-only", baseURL: new URL("/v1", fixture.url).href }
@@ -139,25 +139,18 @@ const lostBeforeDispatch = Effect.fnUntraced(function* (fixture: ReturnType<type
 })
 
 test("a receipt owner is identified by machine and process start, never by hostname", async () => {
-  const previous = process.env.VIBETERM_MACHINE_ID
-  process.env.VIBETERM_MACHINE_ID = machineId
-  try {
-    const owner = { owner: "replaced-owner", host: "a-hostname-from-another-boot", machineId }
-    const exited = Bun.spawnSync(["true"]).pid
-    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, startedAt: Date.now() })).toBe(true)
-    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, machineId: "another-machine", startedAt: Date.now() })).toBe(false)
-    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: 1, startedAt: Date.now() })).toBe(true)
-    const running = Bun.spawn(["sleep", "30"])
-    const startedAt = Date.now()
-    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(false)
-    running.kill()
-    await running.exited
-    expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(true)
-    expect(ParkedChildRecovery.ownerGone({ owner: "legacy", host: "a-hostname-from-another-boot", pid: exited })).toBe(false)
-  } finally {
-    if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
-    else process.env.VIBETERM_MACHINE_ID = previous
-  }
+  const owner = { owner: "replaced-owner", host: "a-hostname-from-another-boot", machineId }
+  const exited = Bun.spawnSync(["true"]).pid
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, startedAt: Date.now() })).toBe(true)
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: exited, machineId: "another-machine", startedAt: Date.now() })).toBe(false)
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: 1, startedAt: Date.now() })).toBe(true)
+  const running = Bun.spawn(["sleep", "30"])
+  const startedAt = Date.now()
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(false)
+  running.kill()
+  await running.exited
+  expect(ParkedChildRecovery.ownerGone({ ...owner, pid: running.pid, startedAt })).toBe(true)
+  expect(ParkedChildRecovery.ownerGone({ owner: "legacy", host: "a-hostname-from-another-boot", pid: exited })).toBe(false)
 })
 
 for (const state of ["pending", "claimed"] as const) {
