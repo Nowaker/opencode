@@ -854,13 +854,15 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
           dialog.replace(() => <DialogModel />)
         },
       },
+      // What cycles the agent, model or variant needs a prompt to show it: during a permission or on a subagent's screen
+      // the change would go unseen, and the next prompt would be sent on it.
       {
         name: "model.cycle_recent",
         title: "Model cycle",
         category: "Agent",
         hidden: true,
         run: () => {
-          local.model.cycle(1)
+          if (promptRef.current) local.model.cycle(1)
         },
       },
       {
@@ -869,7 +871,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         category: "Agent",
         hidden: true,
         run: () => {
-          local.model.cycle(-1)
+          if (promptRef.current) local.model.cycle(-1)
         },
       },
       {
@@ -878,7 +880,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         category: "Agent",
         hidden: true,
         run: () => {
-          local.model.cycleFavorite(1)
+          if (promptRef.current) local.model.cycleFavorite(1)
         },
       },
       {
@@ -887,7 +889,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         category: "Agent",
         hidden: true,
         run: () => {
-          local.model.cycleFavorite(-1)
+          if (promptRef.current) local.model.cycleFavorite(-1)
         },
       },
       {
@@ -914,7 +916,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         category: "Agent",
         hidden: true,
         run: () => {
-          local.agent.move(1)
+          if (promptRef.current) local.agent.move(1)
         },
       },
       {
@@ -922,7 +924,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         title: "Variant cycle",
         category: "Agent",
         run: () => {
-          local.model.variant.cycle()
+          if (promptRef.current) local.model.variant.cycle()
         },
       },
       {
@@ -948,7 +950,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
         category: "Agent",
         hidden: true,
         run: () => {
-          local.agent.move(-1)
+          if (promptRef.current) local.agent.move(-1)
         },
       },
       {

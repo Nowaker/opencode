@@ -577,9 +577,22 @@ export const {
       })
     })
 
+    // The session choice the prompt last followed. Kept here because a permission or question takes the prompt away for
+    // a while: the one that mounts afterwards must not take the same session for a newly opened one.
+    const adopted = {
+      sessionID: undefined as string | undefined,
+      row: undefined as string | undefined,
+      message: undefined as string | undefined,
+      /** The pick that following it left; a different one now was made by hand. */
+      pick: undefined as string | undefined,
+      /** The pick a change had to wait on, behind a dialog or while there was no prompt. */
+      held: undefined as string | undefined,
+    }
+
     const result = {
       model,
       agent,
+      adopted,
       mcp,
       session,
       permission,

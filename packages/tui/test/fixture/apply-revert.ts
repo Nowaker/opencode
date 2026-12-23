@@ -85,6 +85,8 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
+    subagent?: boolean
     /** Answers `GET /session/{id}/auto-switch`; without it the engine is an older one that does not advertise it. */
     autoSwitch?: () => Response
     /** Answers `GET /session/{id}/cybersec-preservation`; without it the engine does not advertise it. */
@@ -132,7 +134,7 @@ export async function withApp(
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
     // The empty session a fork leaves for.
-    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID })
+    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID, ...(options.subagent ? { parentID: sessionID } : {}) })
     if (url.pathname === `/session/${forkID}/message` || url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {

@@ -729,7 +729,8 @@ export function Prompt(props: PromptProps) {
   // from Portal, a delivery whose ticket rewrote its row under the same ID, or a Vibeterm model bump, which changes
   // only the session row. Opening a session takes the row, which opencode keeps current on every submission, and
   // falls back to the newest user message. After that, whichever of the two changes moves the pick; a re-render never
-  // does. While a dialog is open the move waits, and a pick the person changed meanwhile wins.
+  // does. While a dialog is open the move waits, and a pick the person changed meanwhile wins. A permission or question
+  // takes this prompt away until it is answered; a change during that time loses to a pick made by hand before it.
   const sessionPick = createMemo(() => {
     const model = props.sessionID ? sync.session.get(props.sessionID)?.model : undefined
     if (!model) return
@@ -753,28 +754,36 @@ export function Prompt(props: PromptProps) {
     if (!msg) return
     return { id: msg.id, agent: msg.agent, model: msg.model }
   })
-  const adopted = {
-    sessionID: undefined as string | undefined,
-    row: undefined as string | undefined,
-    message: undefined as string | undefined,
-    held: undefined as string | undefined,
-  }
+  const adopted = local.adopted
+  onCleanup(() => {
+    adopted.held ??= adopted.pick
+  })
   createEffect(() => {
     const sessionID = props.sessionID
     const row = sessionPick()
     const message = messagePick()
+    // Home, or a session that names no choice yet, such as an empty fork: a pick made there is not the last session's.
+    if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
     const identity = (pick?: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
-    const keys = { row: identity(row), message: message && [message.id, identity(message)].join("\0") }
     const switched = sessionID !== adopted.sessionID
-    if (!switched && keys.row === adopted.row && keys.message === adopted.message) return
+    // What is not loaded, as after another screen was open, is no change.
+    const known = switched ? undefined : adopted
+    const keys = {
+      row: identity(row) ?? known?.row,
+      message: message ? [message.id, identity(message)].join("\0") : known?.message,
+    }
+    if (!switched && keys.row === adopted.row && keys.message === adopted.message) {
+      adopted.held = undefined
+      return
+    }
     if (!switched && dialog.stack.length > 0) {
       adopted.held ??= untrack(currentPick)
       return
     }
     const next = switched || keys.row !== adopted.row ? (row ?? message) : message
-    const held = adopted.held
+    const held = switched ? undefined : adopted.held
     Object.assign(adopted, { sessionID, ...keys, held: undefined })
     if (!next || (held !== undefined && held !== untrack(currentPick))) return
     untrack(() => {
@@ -790,6 +799,7 @@ export function Prompt(props: PromptProps) {
       local.model.set({ providerID: model.providerID, modelID: model.modelID })
       local.model.variant.set(model.variant)
     })
+    adopted.pick = untrack(currentPick)
   })
 
   function currentPick() {
