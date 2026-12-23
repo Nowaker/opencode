@@ -1121,6 +1121,23 @@ it.instance("a prompt stored between a recovery's read and its write is answered
   })),
 )
 
+it.instance("an approved action's result that arrives under a final recovery pause is kept and answered at once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child } = yield* crashedClaimed(fixture, "approved-under-final")
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    expect(ParkedChildRecovery.isFinal(yield* pauses.get(child.id))).toBe(true)
+    const receipt = { sessionID: child.id, actionID: "qac_FinalPause01", messageID: MessageID.ascending(),
+      outcome: { kind: "exited" as const, exitCode: 0, output: "done" } }
+    const stored = yield* prompts.settleApprovedAction(receipt)
+    expect(stored).toMatchObject({ kind: "stored", messageID: receipt.messageID })
+    expect(yield* prompts.settleApprovedAction(receipt)).toEqual(stored)
+    yield* expectStranded(child.id, [receipt.messageID])
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+  })),
+)
+
 const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
   const { db } = yield* Database.Service
   const home = { sessionId: sessionID, jobId: "takeover-fixture", machineId, machine: "mini", sourceMachineId: "previous-home",

@@ -4659,6 +4659,14 @@ const layer = Layer.effect(
               })
               const partID = PartID.ascending()
               const part = yield* sessions.updatePart({ ...input.part, id: partID, sessionID, messageID })
+              // Nothing lifts a final recovery pause, so a result held there is never read and nobody hears of it. The
+              // action has already run: its outcome stays in the child, answered at once with the pause's reason.
+              const pause = yield* pauses.get(sessionID)
+              if (pause && ParkedChildRecovery.isFinal(pause)) {
+                yield* errorReply({ sessionID, parentID: messageID, agent: info.agent, model: info.model,
+                  error: new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject() })
+                return { result: { kind: "stored", messageID, partID } as const, wake: false }
+              }
               const held = yield* hold(sessionID, { info, parts: [part] })
               return { result: { kind: "stored", messageID, partID } as const, wake: !held }
             }).pipe(Effect.provideService(Database.Service, database)),
