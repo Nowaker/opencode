@@ -3089,8 +3089,11 @@ const layer = Layer.effect(
             .reduce<SessionV1.User | undefined>((oldest, { info }) =>
               info.role === "user" && (!oldest || compareMessageTime(info, oldest) < 0) ? info : oldest, undefined)
           if (continuation && taker && !sameProfile(continuation, taker)) {
+            // The store refuses `promptOptions` that is set to undefined.
+            const { promptOptions: _own, ...stored } = continuation
             yield* sessions.updateMessage({
-              ...continuation, agent: taker.agent, model: taker.model, promptOptions: taker.promptOptions,
+              ...stored, agent: taker.agent, model: taker.model,
+              ...(taker.promptOptions && { promptOptions: taker.promptOptions }),
               promptOrigin: MessageV2.storedPromptOrigin(continuation),
             })
           }
