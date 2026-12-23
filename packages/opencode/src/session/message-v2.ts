@@ -1162,7 +1162,8 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
  * Drops every compaction the conversation went on without: its newest attempt failed and is over, having ended with a
  * finish or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt
  * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded, and
- * one a person canceled: that one still owes the work it interrupted.
+ * one a person canceled: that one still owes the work it interrupted. A person's request an automatic one's summary served
+ * (`servedCompactions`) is dropped too.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
   let finished: Info | undefined
@@ -1185,6 +1186,8 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
         : [],
     ),
   )
+  // A person's request an automatic one's summary served was answered by it: left in, it would read as a question.
+  for (const [request, done] of servedCompactions(msgs)) if (done) settled.add(request)
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }
@@ -1277,10 +1280,8 @@ export function latest(msgs: WithParts[]) {
  * that failed for good gets its finish when the turn goes on without it; one a shutdown, a cancel or a killed engine cut
  * off has none, so its request is taken up again, as is one that failed at rest. Only tasks stored after the newest
  * finished step that answers no task count, so nothing from before the running turn starts; a summary or a subtask's step
- * does not move that bound, or a task stored beside it would be dropped.
- * Compaction requests stored directly behind each other, with no command or step between them, are one: a single summary
- * serves them all, so only one of them runs (the newest automatic one, which carries the turn's continuation or a refused
- * prompt, else the newest), and once it has a summary, or a person canceled one of them, none waits any more.
+ * does not move that bound, or a task stored beside it would be dropped. A cancelled compaction keeps its stamp, and the
+ * stamp keeps it out. A person's request that an automatic one serves (`servedCompactions`) does not run.
  */
 function waitingTasks(msgs: WithParts[]) {
   const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
@@ -1292,33 +1293,52 @@ function waitingTasks(msgs: WithParts[]) {
     if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
-  const ordered = msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
-  const canceled = (parts: Part[]) => parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)
-  // The requests that do not run: the others of their group, and every one of a group that is answered or canceled.
-  const skipped = new Set<string>()
-  let group: WithParts[] = []
-  const close = () => {
-    const done = group.some(({ info, parts }) => answered.has(info.id) || canceled(parts))
-    const runs = done ? undefined : group.findLast(({ parts }) => parts.some((part) => part.type === "compaction" && part.auto)) ?? group.at(-1)
-    for (const { info } of group) if (info !== runs?.info) skipped.add(info.id)
-    group = []
-  }
-  for (const msg of ordered) {
-    const { info, parts } = msg
-    if (info.role === "user" && !subtasks.has(info.id) && parts.some((part) => part.type === "compaction")) group.push(msg)
-    // A prompt between two requests does not part them; a command or a step does, and so does a summary that finished.
-    else if (subtasks.has(info.id) || (info.role === "assistant" && (!info.summary || info.finish))) close()
-  }
-  close()
-  return ordered
-    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && !skipped.has(info.id) &&
-      (!bound || isAfter(info, bound)) && !canceled(parts))
+  const served = servedCompactions(msgs)
+  return msgs
+    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && !served.has(info.id) &&
+      (!bound || isAfter(info, bound)) && !compactionCanceled(parts))
+    .toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
     .flatMap((m) => {
       const owner = ownedCompactionPart(m.parts)
       return m.parts.filter((p): p is CompactionPart | SubtaskPart =>
         p.type === "subtask" || (p.type === "compaction" && (!owner || p === owner)),
       )
     })
+}
+
+function compactionCanceled(parts: Part[]) {
+  return parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)
+}
+
+/*
+ * A person's /compact stored while a step ran, directly before the automatic compaction that step asked for: one summary
+ * serves both, and the automatic one runs, since it carries the turn's continuation or a refused prompt. "Directly" means
+ * no command, no step and no finished summary between them; a plain prompt, a cancelled request and an attempt that was cut
+ * off do not part them, and a cancelled request serves nothing. Every other pair runs both, a summary too many rather than
+ * a request lost. Maps each served request to whether its automatic one has a summary yet; one whose summary failed for
+ * good serves nothing, and the person's request runs on its own.
+ */
+export function servedCompactions(msgs: readonly WithParts[]) {
+  const summaries = new Map<string, Assistant[]>()
+  for (const { info } of msgs)
+    if (info.role === "assistant" && info.summary) summaries.set(info.parentID, [...(summaries.get(info.parentID) ?? []), info])
+  const served = new Map<MessageID, boolean>()
+  let waiting: MessageID | undefined
+  for (const { info, parts } of msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))) {
+    const request = parts.find((part): part is CompactionPart => part.type === "compaction")
+    if (info.role === "user" && request && compactionCanceled(parts)) continue
+    if (info.role === "user" && request) {
+      const attempts = summaries.get(info.id) ?? []
+      if (waiting && request.auto && !attempts.some((attempt) => attempt.finish && attempt.error))
+        served.set(waiting, attempts.some((attempt) => attempt.finish && !attempt.error))
+      waiting = request.auto ? undefined : info.id
+      continue
+    }
+    if (info.role === "user" && !parts.some((part) => part.type === "subtask")) continue
+    if (info.role === "assistant" && info.summary && !info.finish) continue
+    waiting = undefined
+  }
+  return served
 }
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
