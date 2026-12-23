@@ -25,6 +25,7 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - A person's /compact stored directly before the automatic compaction a step asked for (no command, no step and no finished summary between them; a plain prompt, a cancelled request or a cut-off attempt do not part them) is served by the automatic one, which runs, since it carries the turn's continuation or a refused prompt. Once that summary finished, the served request is dropped from the history the loop and the model read, as a settled one is (`withoutSettledCompactions`), so it is never read as an unanswered "What did we do so far?". If the automatic one's summary fails for good, the person's request runs on its own. Every other pair runs both, oldest first: a summary too many in a rare case rather than a request lost.
 - A cancelled request serves nothing and parts nothing: a /compact typed after an ESC during a summary runs.
 - A cancelled compaction keeps its stamp, and the stamp keeps it out.
+- A subtask command's step is known by its own parts as well as by its command: the loop stores it with the `task` call and no `step-start`, which a model step writes before any call. A summary that keeps no tail cuts the history at its /compact, so a command stored before it goes while its step, stored later, stays; known only by its command, that step became the bound and hid every command stored before it.
 - `latestWork` leaves out a step that answers a subtask command, as it leaves out a failed summary. The profile, format and system text after a summary, and the step a failed overflow compaction answers with its error, come from the turn's own newest step, not from the subtask's.
 
 ## Restart, ESC, revert and fork
@@ -38,6 +39,7 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 
 - A task stored after a step read its history but before that step was created is older than the step, so the bound drops it. Bounding by the message that step answered would let a task a killed run stored in that window start again, so it stays a limit.
 - Every caller of one run still gets that run's final answer, not its own command's step. That answer is newer than its own command's step.
+- If a command waits behind a prompt refused as too large, that prompt's caller gets the command's answer, not the error: the error is stored under the prompt and published, and the run goes on to answer the command. For a subagent the parent then sees an answer although its task was refused; it takes a command typed in the child at that moment.
 
 ## Verification
 

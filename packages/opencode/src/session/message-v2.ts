@@ -1287,9 +1287,9 @@ function waitingTasks(msgs: WithParts[]) {
   const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
   const answered = new Set<string>()
   let bound: Assistant | undefined
-  for (const { info } of msgs) {
+  for (const { info, parts } of msgs) {
     if (info.role !== "assistant") continue
-    const ofSubtask = subtasks.has(info.parentID)
+    const ofSubtask = subtasks.has(info.parentID) || ranSubtask({ info, parts })
     if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
@@ -1342,8 +1342,19 @@ export function servedCompactions(msgs: readonly WithParts[]) {
 }
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
-export function answersSubtask(step: Info, msgs: readonly WithParts[]) {
-  return step.role === "assistant" && msgs.some(({ info, parts }) => info.id === step.parentID && parts.some((part) => part.type === "subtask"))
+export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
+  return step.info.role === "assistant" && (ranSubtask(step) ||
+    msgs.some(({ info, parts }) => info.id === step.info.parentID && parts.some((part) => part.type === "subtask")))
+}
+
+/*
+ * The step that ran a stored subtask command, told by its own parts: the loop stores it with the `task` call and no
+ * step-start, which a model step writes before any call. A summary that kept no tail cuts its command out of the history
+ * while the step, stored later, stays; it must still not pass for a step of the turn.
+ */
+function ranSubtask({ info, parts }: WithParts) {
+  return info.role === "assistant" && !info.summary && parts.some((part) => part.type === "tool" && part.tool === "task") &&
+    !parts.some((part) => part.type === "step-start")
 }
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left

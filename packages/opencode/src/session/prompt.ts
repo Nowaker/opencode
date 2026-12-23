@@ -549,7 +549,7 @@ function latestWork(msgs: SessionV1.WithParts[]) {
     msgs.filter(
       ({ info, parts }) =>
         !(info.role === "assistant" && info.summary && (info.error || !info.finish)) &&
-        !MessageV2.answersSubtask(info, msgs) &&
+        !MessageV2.answersSubtask({ info, parts }, msgs) &&
         !parts.some((part) => part.type === "compaction"),
     ),
   )
@@ -3241,7 +3241,7 @@ const layer = Layer.effect(
           // call is settled as interrupted, which the model reads in the turn that goes on.
           let interrupted = false
           for (const { info, parts } of unwithdrawn) {
-            if (info.role !== "assistant" || info.finish || !MessageV2.answersSubtask(info, unwithdrawn)) continue
+            if (info.role !== "assistant" || info.finish || !MessageV2.answersSubtask({ info, parts }, unwithdrawn)) continue
             const now = Date.now()
             for (const part of parts) {
               if (part.type !== "tool" || part.tool !== TaskTool.id || (part.state.status !== "running" && part.state.status !== "pending")) continue
