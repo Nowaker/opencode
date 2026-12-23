@@ -172,7 +172,10 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (format?.type === "json_schema" && (original.tools?.StructuredOutput === false ||
           Permission.disabled(["StructuredOutput"], Permission.merge(agent.permission, session.permission ?? [])).has("StructuredOutput")))
         return refused("unsafe")
-      const answered = new Set(history.flatMap(({ info }) => info.role === "assistant" && info.finish === "stop" && !info.error ? [info.parentID] : []))
+      // A prompt is answered once a step of it ended its turn by the loop's rule: a stop, a rejection, a cancel or a structured
+      // answer, not a step that still asked for more.
+      const answered = new Set(history.flatMap((msg) => msg.info.role === "assistant" && !!msg.info.finish && !msg.info.error &&
+        !MessageV2.hasOutstandingTurn(msg) ? [msg.info.parentID] : []))
       if (history.some((entry) => entry.info.role === "user" && entry.info.id !== retry.id &&
           entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID &&
           !MessageV2.isNotice(entry) && !answered.has(entry.info.id))) return refused("competing-input")

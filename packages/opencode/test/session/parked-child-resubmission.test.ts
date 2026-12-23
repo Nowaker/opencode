@@ -1208,6 +1208,35 @@ it.instance("a linked step that stops after a tool call goes on after its receip
   })),
 )
 
+// An earlier prompt whose turn the person ended (here by rejecting its tool) is answered: it is no competing input for a
+// later resubmission in the same child.
+it.instance("a resubmission is admitted after an earlier prompt of the child ended by a rejected tool", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const permission = yield* Permission.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child",
+      permission: [{ permission: "glob", pattern: "*", action: "ask" }] })
+    fixture.enqueue("openai", { tool: glob }, { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", "Linked answer")
+    const earlier = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "Earlier request" }] }).pipe(Effect.forkChild)
+    const asked = yield* pollWithTimeout(permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === child.id))),
+      "the earlier prompt's tool never asked", "10 seconds")
+    yield* permission.reply({ requestID: asked.id, reply: "reject" })
+    const ended = yield* awaitWithTimeout(Fiber.join(earlier), "the earlier prompt never ended", "10 seconds")
+    expect(ended.info).toMatchObject({ role: "assistant", finish: "tool-calls", ended: "reject" })
+    const originalID = MessageID.ascending()
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "after-rejected-prompt", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+  })),
+)
+
 it.instance("a /compact stored while a linked step runs compacts on the linked route and answers the waiter once", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
