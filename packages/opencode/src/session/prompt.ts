@@ -578,12 +578,15 @@ function lastCountedStep(msgs: SessionV1.WithParts[]) {
 }
 
 /**
- * The newest compaction that ended, if it failed, with the conversation it was for. One that a person canceled or a
- * shutdown cut off has not failed.
+ * The compaction since the last summary that was refused for its size or put off for a person's message, with the
+ * conversation it was for: the next one would end the same way. Any other failure may be over by the next run.
  */
 function failedCompaction(stored: SessionV1.WithParts[]) {
+  const lasts = (error: SessionV1.Assistant["error"]) => SessionV1.ContextOverflowError.isInstance(error) ||
+    (NamedError.Unknown.isInstance(error) && error.data.message === SessionCompaction.PUT_OFF)
   const attempt = stored
-    .flatMap(({ info }) => (info.role === "assistant" && info.summary && info.finish && !MessageV2.isCanceled(info) ? [info] : []))
+    .flatMap(({ info }) =>
+      info.role === "assistant" && info.summary && info.finish && (!info.error || lasts(info.error)) ? [info] : [])
     .toSorted(compareMessageTime)
     .at(-1)
   const request = attempt?.error && userOf(stored, attempt)

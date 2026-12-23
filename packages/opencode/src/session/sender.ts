@@ -2,7 +2,6 @@ import { LEADING_BLOCK, splitVibetermHead } from "@opencode-ai/core/util/vibeter
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { humanDeliveryKind, isAutomatedVtCall } from "@opencode-ai/tui/util/content-class/deliveries"
 import { readPartProvenance } from "@opencode-ai/tui/util/vibeterm-provenance"
-import { isDerivedInput } from "./prompt-profile"
 
 export type Sender =
   | { readonly kind: "person" | "unknown" }
@@ -16,7 +15,13 @@ const KEPT_WHOLE = new Set([
   "vibeterm_held_prompt",
   "vibeterm_queued_action_outcome",
   "vibeterm secret response",
+  "vibeterm_meridian_redelivery",
 ])
+// Anyone can send these from a shell, a person too, so they have to say which session or watch they come from.
+const NEEDS_SENDER = new Set(["vibeterm_prompt_session", "vibeterm_notify_session"])
+// OMO writes its marker as the last line, or right before its other one. A person who quotes a notice writes something
+// before or behind it.
+const OMO_NOTICE = /^(?:<system-reminder>|\[SYSTEM DIRECTIVE)[\s\S]*\n<!--\s*OMO_INTERNAL_INITIATOR\s*-->\s*(?:<!--\s*OMO_INTERNAL_NOREPLY\s*-->\s*)?$/
 
 /**
  * Who wrote a text of a user message. `isMachineInput` answers another question, who chose the message's profile, and so
@@ -25,7 +30,7 @@ const KEPT_WHOLE = new Set([
  */
 export function senderOf(part: SessionV1.TextPart): Sender {
   const head = splitVibetermHead(part.text)
-  if (!head) return isDerivedInput([part]) ? { kind: "machine", body: part.text } : { kind: "person" }
+  if (!head) return OMO_NOTICE.test(part.text) ? { kind: "machine", body: part.text } : { kind: "person" }
   const entries = readPartProvenance(part)?.entries ?? []
   const field = (key: string) =>
     entries.flatMap((entry) => (entry.key === key && entry.value.kind === "scalar" ? [entry.value.value] : [])).at(0)
@@ -36,8 +41,7 @@ export function senderOf(part: SessionV1.TextPart): Sender {
   // A second block is a delivery inside this one, which can be a person's.
   if (LEADING_BLOCK.exec(part.text)?.[0] !== head.head || LEADING_BLOCK.test(head.body)) return { kind: "unknown" }
   const from = field("from_session") ?? field("set_by")
-  // Sent from a shell or by a script, which may have been a person.
-  if (call === "vibeterm_prompt_session" && !field("reason") && !from?.startsWith("ses_")) return { kind: "unknown" }
+  if (NEEDS_SENDER.has(call) && !field("reason") && !from?.startsWith("ses_")) return { kind: "unknown" }
   if (call === "vibeterm_schedule_prompt" && !/^(ses_|you\b)/.test(from ?? "")) return { kind: "unknown" }
   return { kind: "machine", name: from ? `${call} from ${from}` : call, body: head.body }
 }

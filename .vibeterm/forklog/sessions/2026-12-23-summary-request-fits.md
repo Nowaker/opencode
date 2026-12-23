@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fit-summary-request`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `d90e338280`, `dfe46e8a47`, `ed0014a2fd`
+- Source result commit(s): `d90e338280`, `dfe46e8a47`, `ed0014a2fd`, `72d50ae850`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -20,7 +20,7 @@
 
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
-| `webapps/opencode` | `fit-summary-request` | `87e4caa472` | `ed0014a2fd` | three fix commits. Rewritten once after a review rejected `8e2788e63e`: without the cherry-pick of `acfbf40fda`, which stays with its own branch |
+| `webapps/opencode` | `fit-summary-request` | `87e4caa472` | `72d50ae850` | four fix commits. Rewritten once after a review rejected `8e2788e63e`: without the cherry-pick of `acfbf40fda`, which stays with its own branch |
 
 ## Features touched
 
@@ -37,6 +37,7 @@
 - `d90e338280` - a very long session can be compacted
 - `dfe46e8a47` - tell the summarizer when more of the conversation follows
 - `ed0014a2fd` - shorten only what a known machine wrote; the other review points
+- `72d50ae850` - remember only compactions that failed for their size; follow-ups of the second review
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification
