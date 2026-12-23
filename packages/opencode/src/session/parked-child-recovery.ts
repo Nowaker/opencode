@@ -20,6 +20,8 @@ const client = "parked-child-recovery"
 // OMO matches error text for transient failures ("not found", "try again", "quota", status numbers): keep those out.
 const RELAUNCH = "so the step may already have run. It was not sent again. Relaunch the subagent."
 const OUTCOME_UNKNOWN = `The engine running this subagent stopped after sending its input, ${RELAUNCH}`
+/** The linked input was never sent, but its source changed since admission, so it cannot be sent as it was. */
+export const NOT_RESENDABLE = "This subagent's resubmitted input can no longer be sent as it was. Relaunch the subagent."
 /** The route refused the input, but its refusal does not prove the step never ran. */
 export const REFUSED_UNPROVEN = `The model's route refused this subagent's resubmitted input without proof that it had not run, ${RELAUNCH}`
 /**
@@ -27,8 +29,14 @@ export const REFUSED_UNPROVEN = `The model's route refused this subagent's resub
  * its reason, which tells the parent to relaunch. It keeps the prompts the pause it replaces held.
  */
 export function outcomeUnknownPause(replaced: SessionPause.Info | undefined, reason = OUTCOME_UNKNOWN): SessionPause.Info {
+  return finalPause(replaced, "outcome-unknown", reason)
+}
+
+/** A recovery pause nothing lifts, keeping the prompts the pause it replaces held. */
+export function finalPause(replaced: SessionPause.Info | undefined, recovery: NonNullable<SessionPause.Info["recovery"]>,
+  reason: string): SessionPause.Info {
   const at = Date.now()
-  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason, recovery: "outcome-unknown",
+  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason, recovery,
     ...(replaced?.held && { held: replaced.held }) }
 }
 
@@ -341,7 +349,7 @@ const settle = Effect.fnUntraced(function* (input: {
   const reason = recovery === "outcome-unknown"
     ? OUTCOME_UNKNOWN
     : !resendable
-      ? "This subagent's resubmitted input can no longer be sent as it was. Relaunch the subagent."
+      ? NOT_RESENDABLE
       : recovery === "source-changed"
         ? "The original input changed after admission. The selected provider was not sent the request."
         : refused

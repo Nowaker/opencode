@@ -2827,6 +2827,20 @@ const layer = Layer.effect(
           return { pause: next, created: true }
         }
         if (!linked || !resubmissionEvidence || current.error) return { pause: current, created: false }
+        // Only when the reconcile above could not finish, kept busy by other writes. The proof names the source as it
+        // reads now: once that is not the text admitted, no unpause can send the input, so the child stops for a relaunch.
+        if (resubmissionEvidence.sourceDigest !== linked.sourceDigest) {
+          const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
+          const journal = ParkedChildResubmission.receipts(session)
+          const settles = (entry: ParkedChildResubmission.Receipt) => entry.messageID === linked.messageID && entry.state === "claimed"
+          if (!journal?.some(settles)) return { pause: current, created: false }
+          yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => !settles(entry) ? entry
+            : { ...entry, state: "settled" as const, recovery: "never-dispatched" as const, refusedAssistantID: input.messageID }))
+          const final = yield* answerStranded(session,
+            ParkedChildRecovery.finalPause(current, "never-dispatched", ParkedChildRecovery.NOT_RESENDABLE), linked.messageID)
+          yield* pauses.write(sessionID, final)
+          return { pause: final, created: false }
+        }
         const next = { ...current, error: refusal }
         yield* pauses.write(sessionID, next)
         return { pause: next, created: false }

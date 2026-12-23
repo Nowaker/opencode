@@ -1256,12 +1256,19 @@ it.instance("a linked first step refused after its source was edited ends its ca
 )
 
 // The pause cannot take the refusal's proof: the input it would send is no longer the one admitted, so no unpause lifts it.
-for (const held of ["a user pause", "an inherited pause"] as const) {
-  it.instance(`a linked first step refused after its source was edited under ${held} ends its caller`, () =>
+// That holds too when other writes keep the refusal's reconcile busy and the pause in place takes the proof itself.
+for (const held of ["a user pause", "an inherited pause"] as const) for (const busy of [false, true] as const) {
+  it.instance(`a linked first step refused after its source was edited under ${held}${busy ? ", its reconcile kept busy," : ""} ends its caller`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
       const pauses = yield* SessionPause.Service
+      if (busy) {
+        const reconcile = ParkedChildRecovery.reconcile
+        const kept = spyOn(ParkedChildRecovery, "reconcile").mockImplementation(((input: Parameters<typeof reconcile>[0],
+          deps: Parameters<typeof reconcile>[1]) => input.refused ? Effect.succeed("busy" as const) : reconcile(input, deps)) as typeof reconcile)
+        yield* Effect.addFinalizer(() => Effect.sync(() => kept.mockRestore()))
+      }
       const parent = yield* sessions.create({ title: "Parent" })
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const originalID = MessageID.ascending()
@@ -1271,7 +1278,7 @@ for (const held of ["a user pause", "an inherited pause"] as const) {
       fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted" })
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
-      const handoff = yield* request(child.id, originalID, { model: target, operationID: `edited-under-${held}`, waiter })
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `edited-under-${held}-${busy}`, waiter })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
