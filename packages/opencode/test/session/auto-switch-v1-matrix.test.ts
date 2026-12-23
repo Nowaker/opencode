@@ -551,6 +551,41 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
     }))
   }
 
+  it.instance(`a ${name} session too large to come back as it is comes back and is compacted first`, () => Effect.gen(function* () {
+    const ctx = yield* switched(roomy, { text: "away answer", inputTokens: 250_000 })
+    expect(yield* ctx.pause).toBeUndefined()
+    expect(ctx.posts()).toHaveLength(2)
+
+    ctx.fixture.enqueue(homeWire, "the summary", "home again")
+    const result = yield* ctx.submit(submission(ctx.sessionID, home, "Go on."))
+    expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+    expect(yield* ctx.pause).toBeUndefined()
+    expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "returned" })
+    expect(ctx.posts().slice(2).map((request) => request.path)).toEqual([paths[homeWire], paths[homeWire]])
+    expect(JSON.stringify(ctx.posts().at(-1)?.body)).toContain("Go on.")
+  }))
+
+  for (const [when, replies, cause] of [
+    ["fills the context with a tool call", [{ tool: todo, inputTokens: 250_000 }], "will not fit"],
+    ["is refused as too large after a tool call", [{ tool: todo }, { tooLarge: true }], "too large"],
+  ] as const) {
+    // A Claude route can't go on from its own tool call yet, whatever its size.
+    if (awayWire === "anthropic" && replies.length === 2) continue
+    it.instance(`a ${name} session that ${when} away says so instead of ending its turn`, () => Effect.gen(function* () {
+      const ctx = yield* switched(roomy, ...replies)
+      expect(yield* ctx.pause).toContain(cause)
+      expect(ctx.posts()).toHaveLength(1 + replies.length)
+      expect(AutoSwitch.stored(yield* ctx.sessions.get(ctx.sessionID)).episode).toMatchObject({ state: "active" })
+
+      yield* awaitFreshAdmission(ctx.sessionID)
+      ctx.fixture.enqueue(homeWire, ...(cause === "will not fit" ? ["the summary"] : []), "home again")
+      const result = yield* ctx.submit({ ...submission(ctx.sessionID, home, "Go on."), unpause: true })
+      expect(result.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["home again"])
+      expect(ctx.posts().at(-1)?.path).toBe(paths[homeWire])
+      expect(yield* ctx.pause).toBeUndefined()
+    }))
+  }
+
   it.instance(`a ${name} session back from a switch sends the same from an engine that doesn't own it`, () => Effect.gen(function* () {
     const ctx = yield* switched({}, { reasoning: thought[awayWire], text: "away answer" })
     ctx.fixture.enqueue(homeWire, "home again", "elsewhere")
