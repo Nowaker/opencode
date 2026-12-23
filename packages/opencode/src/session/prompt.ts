@@ -32,6 +32,7 @@ import {
   isExplicitInput,
   isQueuedInput,
   owedContinuation,
+  pendingCompactions,
   recoveredHistory,
   settleContinuation,
   waitForPrompt,
@@ -1894,7 +1895,15 @@ const layer = Layer.effect(
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const abort = yield* SessionAbort.metadata
-            if (abort?.cause !== "cancel" || !run.continuation) return
+            if (abort?.cause !== "cancel") return
+            // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
+            // canceled work back with it.
+            yield* live.guard(sessionID, Effect.gen(function* () {
+              const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+              for (const { info } of pendingCompactions(history))
+                yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume: leftUnfinished(history) }))
+            }))
+            if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {
               const stored = yield* sessions.getPart({ sessionID, messageID: part.messageID, partID: part.id })

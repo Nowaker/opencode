@@ -162,6 +162,14 @@ function compactionRequest(msg: SessionV1.WithParts) {
     msg.parts.find((item): item is SessionV1.CompactionPart => item.type === "compaction")
 }
 
+/** The compactions still waiting to start after the last step: a cancel there finds no attempt to abort. */
+export function pendingCompactions(messages: SessionV1.WithParts[]) {
+  const last = MessageV2.latest(messages).assistant
+  if (last && MessageV2.isCanceled(last)) return []
+  return messages.filter((msg) => msg.info.role === "user" && (!last || compareMessageTime(msg.info, last) > 0) &&
+    compactionRequest(msg) !== undefined && canceledStamp(msg) === undefined)
+}
+
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
   return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
 }

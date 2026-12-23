@@ -2929,6 +2929,59 @@ it.instance("two compactions a full conversation needed, canceled in a row, are 
   30_000,
 )
 
+for (const auto of [true, false]) {
+  it.instance(`a cancel between two steps, with ${auto ? "an automatic compaction" : "/compact"} pending, leaves the work to a person's next prompt`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+      const compaction = yield* SessionCompaction.Service
+      const events = yield* EventV2Bridge.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const requested = yield* Deferred.make<void>()
+      const between = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      // The loop says so as a step begins, before it reads the history.
+      const off = yield* events.listen((event) => {
+        if (event.type !== SessionStatus.Event.Status.type) return Effect.void
+        const { status } = event.data as { status: SessionStatus.Info }
+        if (status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "2") return Effect.void
+        return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      })
+      yield* Effect.addFinalizer(() => off)
+      yield* llm.push(reply().tool("first", { value: "a" }).wait(deferredAsPromise(requested)))
+      const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto })
+      yield* Deferred.succeed(requested, undefined)
+      yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "20 seconds")
+      const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(cancel)
+      yield* Fiber.await(turn)
+      const stopped = (yield* sessions.messages({ sessionID })).filter((msg) => msg.info.role === "assistant")
+      expect(stopped.map(({ info }) => info.role === "assistant" && [info.finish, info.error])).toEqual([["tool-calls", undefined]])
+      expect(yield* llm.calls).toBe(1)
+
+      yield* llm.text("wake answered")
+      yield* llm.text("the answer")
+      yield* llm.text("unexpected extra response")
+      yield* prompt.prompt(typedInput(sessionID, "machine wake <!-- OMO_INTERNAL_INITIATOR -->"))
+      const woken = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+      expect(woken).toHaveLength(1)
+      expect(woken[0]).toContain("machine wake")
+      expect(woken[0]).not.toContain(goOn)
+
+      yield* prompt.prompt(typedInput(sessionID, "the person's prompt"))
+      const last = JSON.stringify((yield* llm.inputs).at(-1))
+      expect(yield* llm.calls).toBe(3)
+      expect(occurrences(last, goOn)).toBe(1)
+      expect(last.indexOf(goOn)).toBeLessThan(last.indexOf("the person's prompt"))
+    }),
+    30_000,
+  )
+}
+
 it.instance("canceling again before the recovered continuation's first step keeps one continuation", () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID, ask, requests, continuations } = yield* canceledCompaction({})
