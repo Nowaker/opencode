@@ -18,6 +18,8 @@ export type Reply = string | boolean | {
   readonly wait?: Promise<void>
   /** An Anthropic stop_reason in place of the one the reply implies, such as one the SDK does not know. */
   readonly stopReason?: string
+  /** Anthropic only: the stream stops after its tool call and, once `wait` resolves, ends with this error instead. */
+  readonly breakAfterTool?: { readonly error: "refusal" | "overloaded"; readonly wait?: Promise<void> }
 }
 export type Captured = {
   readonly wire: Wire
@@ -60,6 +62,7 @@ function anthropic(reply: StreamReply, id: number) {
     )
     index++
   }
+  if (reply.breakAfterTool) return events
   if (reply.text !== undefined) {
     events.push(
       { type: "content_block_start", index, content_block: { type: "text", text: "" } },
@@ -115,10 +118,26 @@ function openai(reply: StreamReply, id: number) {
   return events
 }
 
+const streamHeaders = { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" }
+
 function eventStream(events: ReadonlyArray<Record<string, unknown>>) {
-  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-    headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
-  })
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: streamHeaders })
+}
+
+function brokenStream(events: ReadonlyArray<Record<string, unknown>>, broken: NonNullable<StreamReply["breakAfterTool"]>) {
+  const encoder = new TextEncoder()
+  const line = (event: Record<string, unknown>) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`)
+  const error = broken.error === "refusal"
+    ? { type: "rate_limit_error", message: "No routable Claude account: 3 accounts spent (incident inc_1763330000000_7)" }
+    : { type: "overloaded_error", message: "Overloaded" }
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const event of events) controller.enqueue(line(event))
+      await broken.wait
+      controller.enqueue(line({ type: "error", error }))
+      controller.close()
+    },
+  }), { headers: streamHeaders })
 }
 
 async function requestBody(request: Request) {
@@ -221,6 +240,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
             },
           }, { status: 429, headers: reply.omitResponseMarker ? {} : { "x-meridian-route-refusal": "1" } })
         }
+        if (wire === "anthropic" && reply.breakAfterTool) return brokenStream(anthropic(reply, id), reply.breakAfterTool)
         return eventStream(wire === "anthropic" ? anthropic(reply, id) : openai(reply, id))
       } catch (error) {
         return Response.json({ error: String(error) }, { status: 400 })
