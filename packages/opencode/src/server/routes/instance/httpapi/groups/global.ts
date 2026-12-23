@@ -27,6 +27,10 @@ const GlobalHealth = Schema.Struct({
     description:
       "The TUI draws a `vibeterm-questions` block that ends an answer as a list. An older one shows its comment markers",
   }),
+  mcpTools: Schema.optionalKey(Schema.Literal(1)).annotate({
+    description:
+      "Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there",
+  }),
   "inbox.admission.unpaused-guard.v1": Schema.optionalKey(Schema.Literal(true)),
   "session.unpause.archived-guard.v2": Schema.optionalKey(Schema.Literal(true)),
 })

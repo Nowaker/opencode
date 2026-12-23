@@ -2724,6 +2724,25 @@ export type McpServerNotFoundError = {
   message: string
 }
 
+export type McpToolInfo = {
+  name: string
+  description?: string
+  inputSchema: {
+    [key: string]: unknown
+  }
+}
+
+export type McpToolListConnected = {
+  status: "connected"
+  tools: Array<McpToolInfo>
+}
+
+export type McpToolListNotConnected = {
+  status: "disabled" | "failed" | "needs_auth" | "needs_client_registration"
+}
+
+export type McpToolList = McpToolListConnected | McpToolListNotConnected
+
 export type Project = {
   id: string
   worktree: string
@@ -8168,6 +8187,10 @@ export type GlobalHealthResponses = {
      * The TUI draws a `vibeterm-questions` block that ends an answer as a list. An older one shows its comment markers
      */
     openQuestionList?: 1
+    /**
+     * Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there
+     */
+    mcpTools?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
   }
@@ -9744,6 +9767,40 @@ export type McpDisconnectResponses = {
 }
 
 export type McpDisconnectResponse = McpDisconnectResponses[keyof McpDisconnectResponses]
+
+export type McpToolsData = {
+  body?: never
+  path: {
+    name: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/mcp/{name}/tools"
+}
+
+export type McpToolsErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * McpServerNotFoundError
+   */
+  404: McpServerNotFoundError
+}
+
+export type McpToolsError = McpToolsErrors[keyof McpToolsErrors]
+
+export type McpToolsResponses = {
+  /**
+   * The server's tools, or why it has no list
+   */
+  200: McpToolList
+}
+
+export type McpToolsResponse = McpToolsResponses[keyof McpToolsResponses]
 
 export type ProjectListData = {
   body?: never

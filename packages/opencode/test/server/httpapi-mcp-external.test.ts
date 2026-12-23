@@ -163,3 +163,24 @@ it.instance("HTTP silent external start returns the connected discriminant consu
     expect(provider.exchanges).toHaveLength(0)
   }),
 )
+
+it.instance("HTTP tools route lists a server's tools once its sign-in completes, without credentials or config", () =>
+  Effect.gen(function* () {
+    const { provider, name, request, sdk } = yield* setup()
+    yield* request("/connect")
+    expect((yield* Effect.promise(() => sdk.mcp.tools({ name }))).data).toEqual({ status: "needs_auth" })
+
+    const start = yield* Effect.promise(() => sdk.mcp.auth.start({ name, ...options }))
+    const authorizationUrl = start.data?.authorizationUrl
+    if (!authorizationUrl) throw new Error("Missing authorization response")
+    const callback = yield* Effect.promise(() => provider.authorize(authorizationUrl))
+    yield* Effect.promise(() => sdk.mcp.auth.callback({ name, ...callback }))
+
+    const listed = yield* Effect.promise(() => sdk.mcp.tools({ name }))
+    expect(listed.response.status).toBe(200)
+    expect(listed.data).toEqual({
+      status: "connected",
+      tools: [{ name: "fixture", inputSchema: { type: "object" } }],
+    })
+  }),
+)
