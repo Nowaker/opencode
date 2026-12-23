@@ -121,7 +121,7 @@ const live: Layer.Layer<
 
       const beforeDispatch = input.beforeDispatch
       const validateRequest = input.validateRequest
-      if (input.preferredReturn && (!beforeDispatch || !validateRequest)) {
+      if (input.preferredReturn && !beforeDispatch) {
         return yield* Effect.fail(new MeridianRouting.DispatchBlocked())
       }
       const trust = yield* MeridianRouting.resolvedTrust()

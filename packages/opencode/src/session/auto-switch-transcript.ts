@@ -42,8 +42,17 @@ type BudgetInput = {
 const blocked = (reason: BlockReason): Blocked => ({ kind: "blocked", reason })
 const toolName = /^[A-Za-z0-9_-]{1,64}$/
 
-// Keep this projection independent of destination identity. A mixed history
-// uses the same portable representation on sticky GPT steps and manual return.
+/** What a session that has switched before sends on its own route: all it holds but what the other provider thought. */
+export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
+  const destination = MeridianRouting.routeProvider(model.providerID)
+  return messages.map((message) => {
+    const origin = message.info.role === "assistant" && MeridianRouting.routeProvider(message.info.providerID)
+    if (!origin || origin === destination) return message
+    return { ...message, parts: message.parts.filter((part) => part.type !== "reasoning") }
+  })
+}
+
+// What a session sends while the other provider serves it. Keep this independent of destination identity.
 export function project(
   input: ProjectionInput,
 ): Blocked | { readonly kind: "projected"; readonly messages: ModelMessage[] } {

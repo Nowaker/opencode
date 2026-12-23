@@ -3494,7 +3494,7 @@ const layer = Layer.effect(
           }
 
           if (task?.type === "compaction") {
-            if (episode && AutoSwitch.same(episode.source, preferredRoute)) {
+            if (sticky) {
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
@@ -3676,7 +3676,7 @@ const layer = Layer.effect(
                 providerID: lastUser.model.providerID,
               },
             })
-            if (episode && AutoSwitch.same(episode.source, preferredRoute)) {
+            if (sticky) {
               yield* pause({
                 sessionID,
                 source: { kind: "api", client: "auto-switch" },
@@ -3851,7 +3851,10 @@ const layer = Layer.effect(
                 beforeTransform !== undefined && beforeTransform !== routeHistory(attemptMessages)
               // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
               // preferred and alternate attempts get the same request.
-              const requestMessages = RecoveryPointerProjection.project(attemptMessages)
+              const recovered = RecoveryPointerProjection.project(attemptMessages)
+              const requestMessages = episode && !input.projectHistory
+                ? AutoSwitchTranscript.withoutForeignReasoning(recovered, model)
+                : recovered
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -4025,7 +4028,8 @@ const layer = Layer.effect(
             agent: selectedAgent,
             model,
             route: effectiveRoute,
-            projectHistory: !!episode && AutoSwitch.same(episode.source, preferredRoute),
+            // Back on its own route, the session is an ordinary one again.
+            projectHistory: !!sticky && !returning,
             preferredReturn: !!returning,
             beforeDispatch: returning ? () => Effect.gen(function* () {
               if (!(yield* latestInputIsCurrent())) return false
