@@ -538,6 +538,34 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+/*
+ * What the model still gets of a step that ended with an error. A tool that ran has done its work, whatever became of
+ * the step: without its call the model did not know and nearly sent two prompts to other sessions a second time
+ * (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-23). A step without one stays out, so that a request the provider refused
+ * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left.
+ *
+ * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
+ * OpenAI refuses it without the item that followed.
+ */
+function replayable({ info, parts }: WithParts) {
+  if (info.role !== "assistant" || (info.finish && !info.error)) return parts
+  const refused = info.error && !AbortedError.isInstance(info.error)
+  if (refused && !parts.some(mayHaveRun)) return []
+  const end = parts.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
+  return parts.slice(0, end + 1)
+}
+
+// The processor settles a call whose input never arrived in full like one it interrupted, with no time between start
+// and end. One that was running had at least the grace period to finish in. A tool that may write notes when it starts,
+// which tells even when the stream broke before the processor got to its call.
+function mayHaveRun(part: Part) {
+  if (part.type !== "tool") return false
+  if (part.state.status !== "completed" && part.state.metadata?.engine?.phase === "running") return true
+  if (part.state.status === "pending") return false
+  return !(part.state.status === "error" && part.state.metadata?.interrupted === true &&
+    part.state.time.start === part.state.time.end)
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
@@ -689,15 +717,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
-      if (
-        msg.info.error &&
-        !(
-          AbortedError.isInstance(msg.info.error) &&
-          msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
-        )
-      ) {
-        continue
-      }
+      const parts = replayable(msg)
+      if (parts.length === 0) continue
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -714,11 +735,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       // here is the only safe replay point we have.
       // Use a single space so the separator survives replay without changing
       // the neighboring signed reasoning blocks.
-      const hasSignedReasoning = msg.parts.some((part) => {
+      const hasSignedReasoning = parts.some((part) => {
         if (part.type !== "reasoning") return false
         return part.metadata?.anthropic?.signature != null
       })
-      for (const part of msg.parts) {
+      for (const part of parts) {
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({

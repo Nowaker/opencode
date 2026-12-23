@@ -3820,12 +3820,18 @@ const layer = Layer.effect(
               // re-dispatched with no new user turn. That makes the request end
               // on an assistant message, which claude-opus-4.x and gpt-5.x-codex
               // reject as an unsupported prefill (HTTP 400). Drop that tail so
-              // the request ends on the preceding user/tool content.
+              // the request ends on the preceding user/tool content. What ends
+              // on the results of its tools stays: the model must know what is
+              // already done.
               const lastMsg = requestMessages[requestMessages.length - 1]
-              const promptMsgs =
-                lastMsg && lastMsg.info.role === "assistant" && (!lastMsg.info.finish || lastMsg.info.error)
-                  ? requestMessages.slice(0, -1)
-                  : requestMessages
+              const cutOff = lastMsg?.info.role === "assistant" && (!lastMsg.info.finish || !!lastMsg.info.error)
+              const convert = Effect.gen(function* () {
+                const converted = yield* MessageV2.toModelMessagesEffect(requestMessages, model)
+                if (!cutOff || converted.at(-1)?.role !== "assistant") return converted
+                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, -1), model)
+                const end = converted.findLastIndex((message) => message.role !== "assistant") + 1
+                return converted.slice(0, Math.max(before.length, end))
+              })
 
               const projected = input.projectHistory
                 ? AutoSwitchTranscript.project({ messages: requestMessages, model })
@@ -3843,9 +3849,9 @@ const layer = Layer.effect(
                 sys.mcp(agent, session.permission).pipe(Busy.track("prompt.system", { detail: "mcp" })),
                 projected
                   ? Effect.succeed(projected.messages)
-                  : MessageV2.toModelMessagesEffect(promptMsgs, model).pipe(
+                  : convert.pipe(
                       Busy.track("prompt.messages", {
-                        detail: `${promptMsgs.length} messages · ${promptMsgs.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
+                        detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
                       }),
                     ),
               ]).pipe(Busy.track("prompt.build"))
