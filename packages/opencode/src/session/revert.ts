@@ -8,6 +8,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { Snapshot } from "../snapshot"
+import { keptReasons, type Kept } from "../snapshot/revert"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
@@ -172,12 +173,18 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const reportKept = Effect.fnUntraced(function* (sessionID: SessionID, files: string[]) {
+    const reportKept = Effect.fnUntraced(function* (sessionID: SessionID, kept: Kept[]) {
       const ctx = yield* InstanceState.context
-      const names = files.map((file) => path.relative(ctx.worktree, file).replaceAll("\\", "/"))
-      const listed = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "")
-      const count = names.length === 1 ? "1 file" : `${names.length} files`
-      const message = `Revert kept ${count} as is because the snapshot store no longer has the earlier version: ${listed}`
+      const message = [...Map.groupBy(kept, (item) => item.reason)]
+        .map(([reason, items]) => {
+          const names = items.map((item) =>
+            reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll("\\", "/"),
+          )
+          const listed = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "")
+          const count = names.length === 1 ? "1 file" : `${names.length} files`
+          return `Revert kept ${count} as is because ${keptReasons[reason]}: ${listed}`
+        })
+        .join("\n")
       yield* events.publish(Session.Event.Error, {
         sessionID,
         error: new NamedError.Unknown({ message }).toObject(),
