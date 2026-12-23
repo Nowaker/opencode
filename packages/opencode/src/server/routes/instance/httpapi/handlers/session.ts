@@ -786,7 +786,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         }),
       )
       .handle("cybersecPreservationUpdate", (ctx) =>
-        AutoSwitch.withOwnerDispatch(
+        AutoSwitch.withOwnerDispatch(ctx.params.sessionID)(
           Effect.gen(function* () {
             const sessionID = ctx.params.sessionID
             const result = yield* SessionError.mapStorageNotFound(
