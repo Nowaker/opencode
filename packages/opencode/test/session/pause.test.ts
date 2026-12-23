@@ -2358,10 +2358,10 @@ it.instance(
  */
 const refusedAfterTool = Effect.fn("test.refusedAfterTool")(function* (
   before: (ctx: Effect.Success<ReturnType<typeof setup>>, input: SessionPrompt.PromptInput) => Effect.Effect<unknown, unknown, any>,
-  queued_prompts: ConfigV1.Info["queued_prompts"] = "next_step",
+  { queued_prompts = "next_step", subagent = false }: Pick<ConfigV1.Info, "queued_prompts"> & { subagent?: boolean } = {},
 ) {
   const ctx = yield* setup({ queued_prompts })
-  const sessionID = ctx.chat.id
+  const sessionID = subagent ? (yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Pinned" })).id : ctx.chat.id
   const refuse = yield* Deferred.make<void>()
   const step = reply().tool("bash", { command: "echo sent >> marker; printf 'sent %s' once", description: "send" }).item()
   if (step.type !== "sse") throw new Error("expected a streamed step")
@@ -2379,7 +2379,8 @@ const refusedAfterTool = Effect.fn("test.refusedAfterTool")(function* (
   )
   yield* before(ctx, input)
   yield* Deferred.succeed(refuse, undefined)
-  yield* Fiber.await(turn)
+  // A subagent waits in its turn for the unpause.
+  if (!subagent) yield* Fiber.await(turn)
   const { directory } = yield* TestInstance
   const check = Effect.gen(function* () {
     const [, ...inputs] = stepInputs(yield* ctx.llm.inputs)
@@ -2390,7 +2391,7 @@ const refusedAfterTool = Effect.fn("test.refusedAfterTool")(function* (
     expect(step.info.role === "assistant" && step.info.error).toBeUndefined()
     return inputs.map((item) => item.model)
   })
-  return { ...ctx, sessionID, check }
+  return { ...ctx, sessionID, turn, check }
 })
 
 it.instance(
@@ -2405,6 +2406,26 @@ it.instance(
       yield* prompt.unpause({ sessionID })
       yield* llm.wait(2)
       yield* idle(sessionID)
+      expect(yield* check).toEqual([ref.modelID])
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a refusal after a tool ran keeps the step of a subagent, which waits with its turn cut",
+  () =>
+    Effect.gen(function* () {
+      const { llm, pauses, prompt, sessionID, turn, check } = yield* refusedAfterTool(() => Effect.void, { subagent: true })
+      const pause = yield* pollWithTimeout(
+        pauses.get(sessionID).pipe(Effect.map((pause) => pause?.stoppedAt === undefined ? undefined : pause)),
+        "the subagent never paused",
+        "10 seconds",
+      )
+      expect(pause.cutTurn).toBe(true)
+      yield* llm.text("answered after unpause")
+      yield* prompt.unpause({ sessionID })
+      yield* Fiber.join(turn)
       expect(yield* check).toEqual([ref.modelID])
     }),
   { git: true },
@@ -2437,7 +2458,7 @@ it.instance(
           yield* ctx.llm.text("answered after switching routes")
           yield* ctx.prompt.pause({ sessionID: ctx.chat.id })
           yield* ctx.prompt.unpause({ sessionID: ctx.chat.id, selection: { agent: "plan", model: other } })
-        }), "turn_end")
+        }), { queued_prompts: "turn_end" })
       yield* idle(sessionID)
       expect(yield* pauses.get(sessionID)).toBeUndefined()
       expect(yield* check).toEqual([other.modelID])
