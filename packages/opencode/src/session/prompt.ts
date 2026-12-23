@@ -199,30 +199,13 @@ function compactionDebug(input: {
   }).pipe(Effect.ignore)
 }
 
-function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
-  // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
-  // They are not pending work and must not trigger an assistant-prefill request.
-  return part.state.status === "error" && part.state.metadata?.interrupted === true
-}
-
 function modelNotFound(err: Provider.ModelNotFoundError) {
   const hint = err.suggestions?.length ? ` Did you mean: ${err.suggestions.join(", ")}?` : ""
   return new NamedError.Unknown({ message: `Model not found: ${err.providerID}/${err.modelID}.${hint}` }).toObject()
 }
 
-// A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
-function endsTurn(step: SessionV1.Assistant) {
-  return !!step.ended || step.structured !== undefined
-}
-
-function hasOutstandingTurn(msg: SessionV1.WithParts) {
-  return (
-    msg.info.role === "assistant" && !endsTurn(msg.info) &&
-    (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
-      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
-    ))
-  )
-}
+// The end-of-turn rule lives with the messages, so admission of a resubmission reads it the same way.
+const { endsTurn, hasOutstandingTurn, isOrphanedInterruptedTool } = MessageV2
 
 function isLoopTask(msg: SessionV1.WithParts) {
   return msg.parts.some((part) => part.type === "compaction" || part.type === "subtask")

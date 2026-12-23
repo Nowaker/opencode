@@ -1193,6 +1193,26 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
 }
 
 /** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
+export function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
+  // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
+  // They are not pending work and must not trigger an assistant-prefill request.
+  return part.state.status === "error" && part.state.metadata?.interrupted === true
+}
+
+// A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
+export function endsTurn(step: SessionV1.Assistant) {
+  return !!step.ended || step.structured !== undefined
+}
+
+export function hasOutstandingTurn(msg: SessionV1.WithParts) {
+  return (
+    msg.info.role === "assistant" && !endsTurn(msg.info) &&
+    (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
+      (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+    ))
+  )
+}
+
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
