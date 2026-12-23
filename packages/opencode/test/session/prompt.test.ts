@@ -1856,7 +1856,7 @@ it.instance("a command stored during a step that fills the context runs first, a
     const result = yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
     yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
     // The subtask runs on its own model and context; no step of the parent runs between the full step and the summary.
-    const order = (yield* llm.hits).map((hit) => isSummaryHit(hit) ? "summary" : hit.body.model === other.modelID ? "subtask" : "parent")
+    const order = (yield* llm.hits).map((hit): string => isSummaryHit(hit) ? "summary" : hit.body.model === other.modelID ? "subtask" : "parent")
     expect(order.slice(0, order.indexOf("summary") + 1)).toEqual(["parent", ...order.slice(1, order.indexOf("summary")).map(() => "subtask"), "summary"])
     expect(order.indexOf("summary")).toBeGreaterThan(1)
     const all = yield* messages
@@ -1873,7 +1873,9 @@ it.instance("a command stored during a step that fills the context runs first, a
 )
 
 // A step the provider refuses as too large asks for an overflow compaction. A command stored while that request is in
-// flight runs first, so its step is the newest; when the summary then fails, the error still goes to the refused prompt.
+// flight runs first, so its step is the newest; when the summary then fails, the error still goes to the refused prompt,
+// stored once under it. The turn goes on to answer the command's output, and every caller of the run gets its final answer,
+// as any caller of a run does: there is no answer per caller.
 it.instance("a command stored during a step refused as too large runs once, and the refused prompt gets the error when the summary fails", () =>
   Effect.gen(function* () {
     const { llm, turn, turnID, command, release, messages } = yield* heldTurn()
@@ -1892,9 +1894,10 @@ it.instance("a command stored during a step refused as too large runs once, and 
     const steps = subtaskSteps(all)
     expect(steps.map((step) => step.parentID)).toEqual([stored.messageID])
     expect(steps[0]?.error).toBeUndefined()
-    const overflow = all.filter(({ info }) => info.role === "assistant" && info.error?.name === "ContextOverflowError")
-    expect(overflow.map(({ info }) => info.role === "assistant" && info.parentID)).toContain(turnID)
-    expect(result.info.role === "assistant" && result.info.error?.name).toBe("ContextOverflowError")
+    const overflow = all.filter(({ info }) => info.role === "assistant" && !info.summary && info.error?.name === "ContextOverflowError")
+    expect(overflow.map(({ info }) => info.role === "assistant" && info.parentID)).toEqual([turnID])
+    expect(result.info.role).toBe("assistant")
+    expect(MessageV2.isAfter(result.info, steps[0])).toBe(true)
   }),
   { git: true },
   30_000,

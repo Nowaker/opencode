@@ -2371,12 +2371,36 @@ describe("session.message-v2.latest", () => {
     })
   }
 
+  // A summary that kept no tail cuts the history at its /compact. A command stored before the /compact is cut away with it, but
+  // the step that ran it, stored later, stays: it is still a subtask's step, and a command stored after the /compact waits.
+  // A model step that called the task tool itself has a step-start, and ends the running turn's tasks as before.
+  for (const ran of ["the command's own step", "a model step that called the task tool"] as const) {
+    test(`after a summary cut away a command, ${ran} ${ran === "the command's own step" ? "leaves the next command waiting" : "is a step of the turn"}`, () => {
+      const command = (id: string, created: number): SessionV1.WithParts => ({
+        info: { ...userInfo(id), time: { created } },
+        parts: [{ ...basePart(id, "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[],
+      })
+      const call = { ...basePart("msg_e_ran", "t"), type: "tool", tool: "task", callID: "call_task",
+        state: { status: "completed", input: {}, output: "done", title: "inspect", metadata: {}, time: { start: 500, end: 510 } } }
+      const ranStep: SessionV1.WithParts = {
+        info: { ...assistantInfo("msg_e_ran", "msg_b_first"), time: { created: 500 }, finish: "tool-calls" } as SessionV1.Assistant,
+        parts: (ran === "the command's own step" ? [call] : [{ ...basePart("msg_e_ran", "s"), type: "step-start" }, call]) as SessionV1.Part[],
+      }
+      const summary: SessionV1.WithParts = {
+        info: { ...assistantInfo("msg_f_summary", "msg_c_compact"), time: { created: 600 }, summary: true, finish: "stop" } as SessionV1.Assistant,
+        parts: [],
+      }
+      const state = MessageV2.latest([request("msg_c_compact", 300, false), command("msg_d_second", 400), ranStep, summary])
+      expect(state.tasks.map((task): string => task.messageID)).toEqual(ran === "the command's own step" ? ["msg_d_second"] : [])
+    })
+  }
+
   // Only a person's request stored directly before an automatic one is served by it; the other way round both run.
   test("a /compact directly before an automatic compaction is served by it, and one after it is not", () => {
     const served = MessageV2.latest([step, request("msg_b_typed", 200, false), request("msg_c_auto", 300, true)])
-    expect(served.tasks.map((task) => task.messageID)).toEqual(["msg_c_auto"])
+    expect(served.tasks.map((task): string => task.messageID)).toEqual(["msg_c_auto"])
     const both = MessageV2.latest([step, request("msg_b_auto", 200, true), request("msg_c_typed", 300, false)])
-    expect(both.tasks.map((task) => task.messageID)).toEqual(["msg_b_auto", "msg_c_typed"])
+    expect(both.tasks.map((task): string => task.messageID)).toEqual(["msg_b_auto", "msg_c_typed"])
   })
 })
 
