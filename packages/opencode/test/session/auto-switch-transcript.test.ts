@@ -259,6 +259,24 @@ for (const model of [target, claudeTarget]) {
   )
 }
 
+test("a call that failed several steps back does not block a later prompt", () => {
+  const failed = { ...call, state: { ...failedState, error: "File not found" } }
+  const later = { ...assistant, id: MessageID.make("msg_later"), time: { created: 4, completed: 5 } }
+  const messages = [
+    question,
+    { info: assistant, parts: [failed] },
+    { info: later, parts: [{ ...call, ...base(later.id, "later"), callID: "source_later" }] },
+    { info: { ...later, id: MessageID.make("msg_answer"), finish: "stop" }, parts: [
+      { ...base(later.id, "answer"), type: "text", text: "Only the second file exists." } as const,
+    ] },
+    { info: nextUser, parts: [nextPrompt] },
+  ]
+  const result = AutoSwitchTranscript.project({ messages, model: target })
+  if (result.kind !== "projected") throw new Error(`blocked: ${result.reason}`)
+  expect(result.messages.map((message) => message.role)).toEqual(["user", "assistant", "tool", "assistant", "tool", "assistant", "user"])
+  expect(result.messages[2]?.content).toMatchObject([{ output: { type: "error-text", value: "File not found" } }])
+})
+
 test.each([target, claudeTarget])(
   "blocks open tool continuations requiring unsupported reasoning replay on $providerID",
   (model) => {
