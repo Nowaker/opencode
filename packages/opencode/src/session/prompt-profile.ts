@@ -1,3 +1,4 @@
+import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
 import { isRecord } from "@/util/record"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -12,6 +13,28 @@ export function sameRoute(left: Route, right: Route) {
 export function sameProfile(left: Profile, right: Profile) {
   return left.agent === right.agent && sameRoute(left.model, right.model) &&
     (left.model.variant ?? "default") === (right.model.variant ?? "default")
+}
+
+// When a running turn reads what was sent during it: `queued_prompts` and `queued_prompts_match`.
+export type QueueRule = { readonly turnEnd: boolean; readonly match: "model" | "profile" }
+
+export function queueRule(cfg: Pick<ConfigV1.Info, "queued_prompts" | "queued_prompts_match">): QueueRule {
+  return { turnEnd: cfg.queued_prompts === "turn_end", match: cfg.queued_prompts_match ?? "model" }
+}
+
+/** Whether a turn on `running` reads a prompt that asked for `asked` at its next step. */
+export function readsMidTurn(rule: QueueRule, asked: Profile, running: Profile) {
+  if (rule.turnEnd) return false
+  return rule.match === "model" ? sameRoute(asked.model, running.model) : sameProfile(asked, running)
+}
+
+/**
+ * Of a person's waiting prompts, oldest first, the one whose profile interrupted work goes on with. Matching by model,
+ * that is the newest on the model the work ran on: they went back to it, so the ones before it are read there too.
+ */
+export function takerOf(rule: QueueRule, prompts: readonly SessionV1.User[], running: Profile | undefined) {
+  const byModel = running && !rule.turnEnd && rule.match === "model"
+  return (byModel ? prompts.findLast((prompt) => sameRoute(prompt.model, running.model)) : undefined) ?? prompts[0]
 }
 
 export function compareMessageTime(left: SessionV1.Info, right: SessionV1.Info) {

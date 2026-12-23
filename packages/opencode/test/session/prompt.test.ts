@@ -2425,7 +2425,11 @@ for (const timing of ["before summary", "before summary with turn_end", "during 
   it.instance(`a profile chosen ${timing} receives the continuation and its prompt in the first post-summary request`, () =>
     Effect.gen(function* () {
       const paused = timing === "during summary while paused"
-      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, timing === "before summary" ? "next_step" : "turn_end"))
+      // Matching by model, the later prompt would take the selected one back to the turn's own model.
+      const { llm } = yield* useServerConfig((url) => ({
+        ...takeoverConfig(url, timing === "before summary" ? "next_step" : "turn_end"),
+        queued_prompts_match: "profile" as const,
+      }))
       const sessions = yield* Session.Service
       const prompt = yield* SessionPrompt.Service
       const compaction = yield* SessionCompaction.Service
@@ -2730,6 +2734,7 @@ const otherProfile = { agent: "plan", model: takeover, variant: "high" }
 for (const [queued_prompts, name, override] of [
   ["next_step", "another", otherProfile],
   ["next_step", "the same", {}],
+  ["next_step", "another agent's", { agent: "plan" }],
   ["turn_end", "the same", {}],
 ] as const) {
   it.instance(
@@ -2784,6 +2789,34 @@ for (const queued_prompts of ["next_step", "turn_end"] as const) {
     30_000,
   )
 }
+
+it.instance("a person who goes back to a machine turn's model has the canceled work and both prompts read there", () =>
+  Effect.gen(function* () {
+    const { llm, sessionID, ask, wake, step, requests, continuations } = yield* canceledCompaction({})
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(step(gate))
+    yield* llm.text("one answer")
+    yield* llm.text("unexpected extra response")
+    const machine = yield* wake("machine wake").pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    const people = yield* queueInputs([
+      typedInput(sessionID, "for the other model", otherProfile), typedInput(sessionID, "back on the first model"),
+    ])
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(machine)
+    for (const person of people) yield* Fiber.join(person)
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(2)
+    expect((yield* llm.hits).at(-1)?.body.model).toBe(ref.modelID)
+    const at = [goOn, "for the other model", "back on the first model"].map((text) => sent[1]!.indexOf(text))
+    expect(at[0]).toBeGreaterThan(0)
+    expect(at).toEqual(at.toSorted((left, right) => left - right))
+    expect(occurrences(sent[1]!, goOn)).toBe(1)
+    expect(yield* continuations).toHaveLength(1)
+  }),
+  30_000,
+)
 
 it.instance("a delivery for another model after a canceled compaction is answered on it, not held behind the canceled turn", () =>
   Effect.gen(function* () {
@@ -6114,6 +6147,44 @@ for (const [name, usage] of [["/compact sent during", 100], ["an automatic compa
         expect(run.inputs[3]).toContain("the summary")
         expect(occurrences(run.inputs[3], "for the other model")).toBe(1)
         expect(stepProfiles(run.messages).at(-1)).toEqual(["plan", other.modelID, undefined])
+      }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const waited of [false, true]) {
+  it.instance(
+    `a compaction keeps both prompts of a person who went back to the turn's model on it${waited ? ", also when the first waited through a step" : ""}`,
+    () =>
+      Effect.gen(function* () {
+        const compaction = yield* SessionCompaction.Service
+        const away = (sessionID: SessionID) => typedInput(sessionID, "for the other model", { agent: "plan", model: other })
+        const back = (sessionID: SessionID) => typedInput(sessionID, "back on the first model", { variant: "high" })
+        const compact = (sessionID: SessionID) => compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+        const run = yield* sendDuringStep({
+          first: reply().tool("first", { value: "a" }),
+          send: (sessionID) => waited ? queueInputs([away(sessionID)])
+            : queueInputs([away(sessionID), back(sessionID)]).pipe(Effect.tap(() => compact(sessionID))),
+          ...(waited && {
+            second: {
+              reply: reply().tool("first", { value: "b" }),
+              send: (sessionID) => queueInputs([back(sessionID)]).pipe(Effect.tap(() => compact(sessionID))),
+            },
+          }),
+          then: [reply().text("the summary").stop(), reply().tool("first", { value: "c" }), reply().text("done").stop()],
+        })
+
+        const [summary, next, last] = run.inputs.slice(waited ? 2 : 1)
+        expect(run.inputs).toHaveLength(waited ? 5 : 4)
+        const texts = ["Continue if you have next steps", "for the other model", "back on the first model"]
+        for (const text of texts) expect(summary).not.toContain(text)
+        for (const body of [next!, last!]) {
+          const at = texts.map((text) => body.indexOf(text))
+          expect(at[0]).toBeGreaterThan(0)
+          expect(at).toEqual(at.toSorted((left, right) => left - right))
+        }
+        expect(stepProfiles(run.messages).slice(-2)).toEqual(Array(2).fill(["build", model("test-model"), "high"]))
       }),
     { git: true },
     30_000,

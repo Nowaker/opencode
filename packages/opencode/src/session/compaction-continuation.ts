@@ -10,7 +10,7 @@ import { LiveEvents } from "./live-events"
 import { MachineProvenance } from "./machine-provenance"
 import { MessageV2 } from "./message-v2"
 import { SessionPause } from "./pause"
-import { compareMessageTime, isMachineInput, sameProfile, type Profile } from "./prompt-profile"
+import { compareMessageTime, isMachineInput, readsMidTurn, sameProfile, takerOf, type Profile, type QueueRule } from "./prompt-profile"
 import { MessageID, PartID, type SessionID } from "./schema"
 import { Session } from "./session"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -172,12 +172,19 @@ export function withoutOwed(messages: SessionV1.WithParts[], owed: Owed) {
 }
 
 type Boundary =
-  | { readonly kind: "canceled"; readonly owed: Owed; readonly ready?: (prompt: SessionV1.User) => boolean }
+  | {
+      readonly kind: "canceled"
+      readonly owed: Owed
+      /** What a machine's turn in progress runs on. A person's prompt it does not read waits for its end. */
+      readonly running?: Profile
+    }
   | {
       readonly kind: "summarized"
       readonly after: MessageID
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
+      /** What the turn it cut into ran on. */
+      readonly turn?: Profile
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
       readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
@@ -188,6 +195,7 @@ type Boundary =
 type Input = {
   readonly sessionID: SessionID
   readonly source: SessionV1.User
+  readonly rule: QueueRule
   readonly origin?: SessionV1.PromptOrigin
   /** What the interrupted turn asked for beyond its profile; it goes with the continuation while that profile does. */
   readonly promptOptions?: SessionV1.User["promptOptions"]
@@ -232,11 +240,13 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const pending = [...new Map([...initial.filter((msg) => msg !== undefined), ...late].map((msg) => [msg.info.id, msg])).values()]
       .sort((left, right) => compareMessageTime(left.info, right.info))
     const queue = (input.claim?.(pending, false) ?? pending).filter(isRequeueable)
-    const explicit = queue.find(isExplicitInput)
-    if (boundary.kind === "canceled" && (!explicit || boundary.ready?.(explicit.info) === false)) return "idle" as const
+    const prompts = queue.filter(isExplicitInput)
+    const explicit = prompts[0]
+    const taker = takerOf(input.rule, prompts.map((msg) => msg.info), boundary.kind === "canceled" ? boundary.running : boundary.turn)
+    if (boundary.kind === "canceled" &&
+      (!taker || (boundary.running && !readsMidTurn(input.rule, taker, boundary.running)))) return "idle" as const
     const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
-    const replacement = explicit && (boundary.kind === "canceled" || !sameProfile(explicit.info, input.source))
-      ? explicit.info : undefined
+    const replacement = taker && (boundary.kind === "canceled" || !sameProfile(taker, input.source)) ? taker : undefined
     const profile = replacement ?? input.source
     const promptOptions = replacement ? replacement.promptOptions : input.promptOptions
     const resumed = boundary.kind === "summarized" && boundary.resume

@@ -433,7 +433,7 @@ With `"next_step"`, `queued_prompts_match` sets which prompts match the running 
 
 Notes a machine sends, such as a background task's update, take the turn's agent and model unless their sender chose one, and never bring a waiting prompt back to the turn's model.
 
-The option covers everything stored while a turn runs: prompts typed in the TUI, prompts and `noReply` notes sent over the server API or the SDK, and messages a plugin sends that way. Two prompts are read in the order they were sent. A `noReply` note never starts a turn, so on an idle session it waits for the next one. A prompt that arrives while the turn [compacts](#compaction) is kept as it is, after the summary, under either setting.
+The option covers everything stored while a turn runs: prompts typed in the TUI, prompts and `noReply` notes sent over the server API or the SDK, and messages a plugin sends that way. Two prompts are read in the order they were sent. A `noReply` note never starts a turn, so on an idle session it waits for the next one. A prompt still waiting when the turn [compacts](#compaction) is kept as it is, after the summary, under either setting. The interrupted work then goes on with the agent and model that the oldest waiting prompt asked for, or, when prompts match by model and one of them is on the turn's model, with those of the newest such prompt.
 
 ---
 
