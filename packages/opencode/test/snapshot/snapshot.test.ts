@@ -12,6 +12,7 @@ import { TestClock } from "effect/testing"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { Config } from "../../src/config/config"
 import { Snapshot } from "../../src/snapshot"
+import { revertFiles } from "../../src/snapshot/revert"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { existsSync } from "fs"
@@ -1152,6 +1153,138 @@ it.instance(
     expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
   }),
   { git: true },
+)
+
+// A cut-off object still has a readable header, so git finds the damage only while it writes the file.
+const cutObject = (object: string) =>
+  Effect.promise(async () => {
+    const content = await fs.readFile(object)
+    await fs.chmod(object, 0o644)
+    await fs.writeFile(object, content.subarray(0, content.length / 2))
+  })
+const incompressible = () => Buffer.from(crypto.getRandomValues(new Uint8Array(60_000))).toString("base64")
+
+for (const damage of ["gone", "cut off"])
+  it.instance(
+    `revert keeps created files below an earlier .gitignore whose content is ${damage}`,
+    Effect.gen(function* () {
+      const tmp = yield* bootstrap()
+      yield* write(`${tmp.path}/sub/.gitignore`, `.env\n#${incompressible()}\n`)
+      yield* write(`${tmp.path}/sub/.env`, "SECRET")
+      const snapshot = yield* Snapshot.Service
+      const before = yield* snapshot.track()
+      const object = yield* looseObject(yield* snapshotStore(tmp.path), "sub/.gitignore")
+      yield* write(`${tmp.path}/sub/.gitignore`, "\n")
+      yield* write(`${tmp.path}/sub/deep/new.txt`, "NEW")
+      yield* write(`${tmp.path}/top.txt`, "NEW")
+      const patch = yield* snapshot.patch(before!)
+      expect(patch.files).toContain(fwd(tmp.path, "sub/.env"))
+      yield* damage === "gone" ? rm(object) : cutObject(object)
+
+      const kept = yield* snapshot.revert([patch])
+
+      expect(kept.toSorted((a, b) => a.file.localeCompare(b.file))).toEqual(
+        [
+          { file: path.join(tmp.path, "sub/.env"), reason: "rules" as const },
+          { file: path.join(tmp.path, "sub/.gitignore"), reason: damage === "gone" ? ("missing" as const) : ("lost" as const) },
+          { file: path.join(tmp.path, "sub/deep/new.txt"), reason: "rules" as const },
+        ].toSorted((a, b) => a.file.localeCompare(b.file)),
+      )
+      expect(yield* readText(`${tmp.path}/sub/.env`)).toBe("SECRET")
+      expect(yield* exists(`${tmp.path}/sub/deep/new.txt`)).toBe(true)
+      expect(yield* exists(`${tmp.path}/top.txt`)).toBe(false)
+    }),
+    { git: true },
+  )
+
+nonWindowsIt(
+  "revert keeps created files below a created .gitignore that it cannot remove",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrapScoped()
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      const before = yield* snapshot.track()
+      yield* write(`${tmp.path}/sub/.gitignore`, "other\n")
+      yield* write(`${tmp.path}/sub/deep/new.txt`, "NEW")
+      const patch = yield* snapshot.patch(before!)
+      yield* Effect.acquireRelease(
+        Effect.promise(() => fs.chmod(`${tmp.path}/sub`, 0o555)),
+        () => Effect.promise(() => fs.chmod(`${tmp.path}/sub`, 0o755)),
+      )
+
+      expect(yield* snapshot.revert([patch])).toEqual([
+        { file: path.join(tmp.path, "sub/.gitignore"), reason: "failed" },
+        { file: path.join(tmp.path, "sub/deep/new.txt"), reason: "rules" },
+      ])
+      expect(yield* readText(`${tmp.path}/sub/deep/new.txt`)).toBe("NEW")
+    }).pipe(provideInstance(tmp.path))
+  }),
+)
+
+it.instance(
+  "revert says when a failed restore left a file missing",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/big.txt`, incompressible())
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    const object = yield* looseObject(yield* snapshotStore(tmp.path), "big.txt")
+    yield* write(`${tmp.path}/big.txt`, "CURRENT")
+    yield* write(`${tmp.path}/a.txt`, "CURRENT")
+    const patch = yield* snapshot.patch(before!)
+    yield* cutObject(object)
+
+    expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, "big.txt"), reason: "lost" }])
+    expect(yield* exists(`${tmp.path}/big.txt`)).toBe(false)
+    expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+  }),
+  { git: true },
+)
+
+for (const wrote of [true, false])
+  it.live(
+    `revert says ${wrote ? "when a failed restore changed a file" : "a file is as it was when a failed restore left it alone"}`,
+    Effect.gen(function* () {
+      const dir = yield* scopedTmpdir()
+      yield* write(`${dir}/a.txt`, "CURRENT")
+      const id = "a".repeat(40)
+      const result = (code: number, text = "") => ({ code, text, stderr: "" })
+      const kept = yield* revertFiles({
+        worktree: dir,
+        patches: [{ hash: "b".repeat(40), files: [fwd(dir, "a.txt")] }],
+        // git cannot be made to stop halfway through a write on purpose, as it does on a full disk.
+        git: (_, command) =>
+          Effect.promise(async () => {
+            if (command[0] === "ls-tree") return result(0, `100644 blob ${id}\ta.txt\0`)
+            if (command[0] === "cat-file") return result(0, `${id} blob 9\n`)
+            if (wrote) await fs.writeFile(path.join(dir, "a.txt"), "PART")
+            return result(128)
+          }),
+        ignored: () => Effect.succeed(new Set<string>()),
+      })
+      expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: wrote ? "changed" : "failed" }])
+    }),
+  )
+
+nonWindowsIt(
+  "patch and revert take a backslash as part of a name",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrapScoped()
+    yield* write(`${tmp.path}/dir/x.txt`, "ORIGINAL")
+    yield* Effect.gen(function* () {
+      const snapshot = yield* Snapshot.Service
+      const before = yield* snapshot.track()
+      yield* write(`${tmp.path}/dir\\x.txt`, "NEW")
+      yield* write(`${tmp.path}/dir/x.txt`, "THE USER'S")
+      const patch = yield* snapshot.patch(before!)
+      expect(patch.files.toSorted()).toEqual([`${tmp.path}/dir/x.txt`, `${tmp.path}/dir\\x.txt`])
+
+      const files = patch.files.filter((file) => file.includes("\\"))
+      expect(yield* snapshot.revert([{ hash: before!, files }])).toEqual([])
+      expect(yield* exists(`${tmp.path}/dir\\x.txt`)).toBe(false)
+      expect(yield* readText(`${tmp.path}/dir/x.txt`)).toBe("THE USER'S")
+    }).pipe(provideInstance(tmp.path))
+  }),
 )
 
 it.instance(
