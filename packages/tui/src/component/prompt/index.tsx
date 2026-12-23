@@ -543,7 +543,11 @@ export function Prompt(props: PromptProps) {
       } else {
         refreshModelDefaults(target, input.sessionID)
       }
-      if (reply.kind === "ready") return catalog?.sessionID === input.sessionID
+      if (reply.kind === "ready") {
+        // The prompt line's glyphs come from the other catalog, which now differs too.
+        readSessionOptions()
+        return catalog?.sessionID === input.sessionID
+      }
       toast.show({ message: reply.error === "stale_revision" ? "Model defaults changed. Open this option again to edit it." : "The session moved. Open its current owner to edit model defaults.", variant: "error", duration: 5000 })
       return false
     } catch (error) {
