@@ -987,6 +987,37 @@ describe("revert + compact workflow", () => {
     ),
   )
 
+  for (const made of ["before the session", "between two steps"])
+    it.live(
+      `a revert keeps a file made ${made} that one step's .gitignore hid and a later one showed again`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const kept = path.join(dir, "build.ts")
+            const early = made === "before the session"
+            if (early) yield* write(kept, "THE USER'S")
+            const sid = (yield* session.create({})).id
+            const u = yield* user(sid)
+            yield* text(sid, u.id, "tidy up")
+            const a = yield* assistant(sid, u.id, dir)
+            yield* fileStep(a, path.join(dir, "first.txt"), { next: "NEW" })
+            if (!early) yield* write(kept, "THE USER'S")
+            yield* fileStep(a, path.join(dir, ".gitignore"), { next: "build*\n" })
+            yield* fileStep(a, path.join(dir, ".gitignore"), { next: "build/\n" })
+            yield* fileStep(a, path.join(dir, "last.txt"), { next: "NEW" })
+
+            yield* revert.revert({ sessionID: sid, messageID: u.id })
+
+            expect(existsSync(kept)).toBe(true)
+            expect(yield* read(kept)).toBe("THE USER'S")
+            for (const name of ["first.txt", ".gitignore", "last.txt"]) expect(existsSync(path.join(dir, name))).toBe(false)
+          }),
+        { git: true },
+      ),
+    )
+
   it.live(
     "exact reverts from a step inside a turn, keeping the steps before it with their tool results",
     provideTmpdirInstance(

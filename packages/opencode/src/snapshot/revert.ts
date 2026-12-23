@@ -11,6 +11,7 @@ export type KeptReason =
   | "repository"
   | "ignored"
   | "rules"
+  | "hidden"
   | "folder"
   | "file"
   | "unreadable"
@@ -28,6 +29,7 @@ export const keptReasons: Record<KeptReason, string> = {
   repository: "another repository or worktree is there",
   ignored: "git ignores such files",
   rules: "the earlier .gitignore could not be restored, so git might have ignored such files",
+  hidden: "an earlier snapshot already has it, so the session did not create it",
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
@@ -35,6 +37,8 @@ export const keptReasons: Record<KeptReason, string> = {
 }
 
 interface Op {
+  /** The place of its patch in the list. */
+  readonly step: number
   readonly hash: string
   readonly rel: string
 }
@@ -75,14 +79,14 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   const locate = yield* locator(input.worktree)
   const ops: Op[] = []
   const seen = new Set<string>()
-  for (const patch of input.patches) {
+  for (const [step, patch] of input.patches.entries()) {
     for (const file of patch.files) {
       const rel = yield* locate(file)
       const key = rel === undefined ? file : fold(rel)
       if (seen.has(key)) continue
       seen.add(key)
       if (rel === undefined) yield* keep(file, "outside", { hash: patch.hash })
-      if (rel !== undefined) ops.push({ hash: patch.hash, rel })
+      if (rel !== undefined) ops.push({ step, hash: patch.hash, rel })
     }
   }
 
@@ -91,62 +95,86 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
       const match = /^\d+ (\w+) ([0-9a-f]+)\t([^]+)$/.exec(line)
       return match ? [{ rel: match[3]!, entry: { type: match[1]!, id: match[2]! } satisfies Entry }] : []
     })
-  const entries = new Map<Op, Entry | "unreadable">()
-  const lookup = Effect.fnUntraced(function* (hash: string, list: Op[]) {
+  const listTree = Effect.fnUntraced(function* (hash: string, list: Op[]) {
     const result = yield* input.git(literal, ["ls-tree", "-z", hash, "--", ...list.map((op) => op.rel)])
-    if (result.code !== 0) return false
-    const found = new Map(parse(result.text).map((item) => [item.rel, item.entry]))
-    for (const op of list) {
-      const entry = found.get(op.rel)
-      if (entry) entries.set(op, entry)
-    }
-    return true
+    return result.code === 0 ? new Map(parse(result.text).map((item) => [item.rel, item.entry])) : undefined
   })
-  for (const [hash, list] of Map.groupBy(ops, (op) => op.hash)) {
+  // Where the disk takes two spellings for one file, a name the snapshot lacks can be a file it has. One listing is
+  // held at a time, because it names every file of the snapshot.
+  const listing: { hash?: string; files?: Map<string, { rel: string; entry: Entry }> } = {}
+  const twin = Effect.fnUntraced(function* (hash: string, rel: string) {
+    if (!fold.applies(rel)) return
+    if (listing.hash !== hash) {
+      const result = yield* input.git(literal, ["ls-tree", "-r", "-z", hash])
+      listing.hash = hash
+      listing.files =
+        result.code === 0 ? new Map(parse(result.text).map((item) => [fold(item.rel), item])) : undefined
+    }
+    if (!listing.files) return { rel, entry: "unreadable" as const }
+    return listing.files.get(fold(rel))
+  })
+  /** What a snapshot has under these paths. A path that was a folder then was not this file. */
+  const find = Effect.fnUntraced(function* (hash: string, list: Op[]) {
+    const result = new Map<Op, { rel: string; entry: Entry | "unreadable" }>()
     for (const chunk of chunks(list)) {
-      if (yield* lookup(hash, chunk)) continue
-      // One damaged folder in the snapshot must not hide the rest.
-      for (const op of chunk) if (!(yield* lookup(hash, [op]))) entries.set(op, "unreadable")
+      const all = yield* listTree(hash, chunk)
+      for (const op of chunk) {
+        // One damaged folder in the snapshot must not hide the rest.
+        const names = all ?? (yield* listTree(hash, [op]))
+        const direct = names?.get(op.rel)
+        const found = !names
+          ? { rel: op.rel, entry: "unreadable" as const }
+          : direct
+            ? { rel: op.rel, entry: direct }
+            : yield* twin(hash, op.rel)
+        if (found && (found.entry === "unreadable" || found.entry.type !== "tree")) result.set(op, found)
+      }
     }
-  }
-
-  // Where the disk takes two spellings for one file, a name the snapshot lacks can be a file it has.
-  const listings = new Map<string, Map<string, { rel: string; entry: Entry }> | undefined>()
-  const twin = Effect.fnUntraced(function* (op: Op) {
-    if (!fold.applies(op.rel)) return { ...op, entry: undefined }
-    if (!listings.has(op.hash)) {
-      const result = yield* input.git(literal, ["ls-tree", "-r", "-z", op.hash])
-      listings.set(
-        op.hash,
-        result.code === 0 ? new Map(parse(result.text).map((item) => [fold(item.rel), item])) : undefined,
-      )
-    }
-    const listing = listings.get(op.hash)
-    if (!listing) return { ...op, entry: "unreadable" as const }
-    const item = listing.get(fold(op.rel))
-    return { hash: op.hash, rel: item?.rel ?? op.rel, entry: item?.entry }
+    return result
   })
 
-  const created: Op[] = []
+  const isRule = (rel: string) => path.posix.basename(fold(rel)) === ".gitignore"
+  const absent: Op[] = []
   const tracked: (Op & { readonly id: string })[] = []
-  for (const op of ops) {
-    const direct = entries.get(op)
-    const found = direct ? { ...op, entry: direct } : yield* twin(op)
-    // A path that was a folder then was not this file.
-    if (!found.entry || (found.entry !== "unreadable" && found.entry.type === "tree")) {
-      created.push(op)
-      continue
+  for (const [hash, list] of Map.groupBy(ops, (op) => op.hash)) {
+    const found = yield* find(hash, list)
+    for (const op of list) {
+      const item = found.get(op)
+      if (!item) {
+        absent.push(op)
+        continue
+      }
+      if (item.entry === "unreadable") {
+        yield* keep(at(op.rel), "missing", { hash })
+        continue
+      }
+      if (item.entry.type !== "blob") {
+        yield* keep(at(op.rel), "repository", { hash })
+        continue
+      }
+      tracked.push({ ...op, rel: item.rel, id: item.entry.id })
     }
-    if (found.entry === "unreadable") {
-      yield* keep(at(op.rel), "missing", { hash: op.hash })
-      continue
-    }
-    if (found.entry.type !== "blob") {
-      yield* keep(at(op.rel), "repository", { hash: op.hash })
-      continue
-    }
-    tracked.push({ hash: op.hash, rel: found.rel, id: found.entry.id })
   }
+  // Steps restore in their own order.
+  tracked.sort((a, b) => a.step - b.step)
+
+  // One step can hide a file from the snapshots, mostly by a new .gitignore, and a later one show it again. It then looks
+  // created there, but the snapshot from before it was hidden has it. The first snapshot also covers the files that were
+  // hidden by other means.
+  const hidden = new Set<Op>()
+  const looked = new Set<string>()
+  for (const [step, patch] of input.patches.entries()) {
+    const rule = patch.files.some((file) => isRule(file.replaceAll(path.sep, "/")))
+    if ((!rule && step > 0) || looked.has(patch.hash)) continue
+    looked.add(patch.hash)
+    const later = absent.filter((op) => op.step > step && op.hash !== patch.hash && !hidden.has(op))
+    for (const [op, item] of yield* find(patch.hash, later)) {
+      if (item.entry === "unreadable" && !rule) continue
+      hidden.add(op)
+      yield* keep(at(op.rel), item.entry === "unreadable" ? "missing" : "hidden", { hash: patch.hash })
+    }
+  }
+  const created = absent.filter((op) => !hidden.has(op))
 
   // git removes the current file before it finds that the earlier content is gone.
   const blobs = tracked.length
@@ -229,10 +257,9 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
 
   // The earlier .gitignore files come first. A file they ignore was there unseen before the session listed it, so the
   // session need not have made it.
-  const isRule = (op: { readonly rel: string }) => path.posix.basename(fold(op.rel)) === ".gitignore"
-  yield* remove(created.filter(isRule))
+  yield* remove(created.filter((op) => isRule(op.rel)))
   const rules: Op[] = []
-  for (const op of restorable.filter(isRule)) {
+  for (const op of restorable.filter((op) => isRule(op.rel))) {
     if (!(yield* restoreBlocked(input.worktree, op.rel, restored))) rules.push(op)
   }
   yield* restore(rules)
@@ -243,10 +270,10 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
         .map((item) => ({ rel: path.relative(input.worktree, item.file).split(path.sep).join("/") })),
       ...restorable.filter((op) => !rules.includes(op)),
     ]
-      .filter(isRule)
+      .filter((item) => isRule(item.rel))
       .map((item) => path.posix.dirname(item.rel)),
   )
-  yield* remove(created.filter((op) => !isRule(op)))
+  yield* remove(created.filter((op) => !isRule(op.rel)))
   yield* restore(restorable.filter((op) => !rules.includes(op)))
   return kept
 })

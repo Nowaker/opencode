@@ -1288,6 +1288,63 @@ nonWindowsIt(
 )
 
 it.instance(
+  "revert keeps a file that an exclude outside the snapshots hid for a while",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const exclude = path.join(tmp.path, ".git", "info", "exclude")
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      const first = yield* snapshot.patch(before)
+      yield* write(exclude, "a.txt\n")
+      const middle = yield* snapshot.track()
+      yield* write(exclude, "\n")
+      const second = yield* snapshot.patch(middle!)
+      expect(second.files).toEqual([fwd(tmp.path, "a.txt")])
+
+      expect(yield* snapshot.revert([first, second])).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "hidden" }])
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+      expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
+    }),
+  ),
+  { git: true },
+)
+
+for (const rule of [true, false])
+  it.instance(
+    `revert ${rule ? "keeps" : "deletes"} a created file when an earlier snapshot ${rule ? "with a changed .gitignore " : ""}cannot be read`,
+    withTrackedSnapshot(({ tmp, snapshot, before }) =>
+      Effect.gen(function* () {
+        yield* write(`${tmp.path}/new.txt`, "NEW")
+        const patch = yield* snapshot.patch(before)
+        const gone = { hash: "0".repeat(39) + "1", files: [fwd(tmp.path, rule ? ".gitignore" : "other.txt")] }
+
+        expect(yield* snapshot.revert([gone, patch])).toContainEqual({
+          file: path.join(tmp.path, rule ? "new.txt" : "other.txt"),
+          reason: "missing",
+        })
+        expect(yield* exists(`${tmp.path}/new.txt`)).toBe(rule)
+      }),
+    ),
+    { git: true },
+  )
+
+it.instance(
+  "revert deletes a created file although a later step changed .gitignore",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      const first = yield* snapshot.patch(before)
+      const middle = yield* snapshot.track()
+      yield* write(`${tmp.path}/.gitignore`, "other\n")
+      const second = yield* snapshot.patch(middle!)
+
+      expect(yield* snapshot.revert([first, second])).toEqual([])
+      expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
   "revert deletes a created file that only a created .gitignore ignores",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {
