@@ -411,7 +411,8 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
   const input = (step: SessionV1.Info | undefined) =>
     step?.role === "assistant" ? msgs.find((msg) => msg.info.id === step.parentID)?.info : undefined
   const parent = input(running)
-  const answered = input(before)
+  // A summary moves an input to a new ID, which a kept step does not follow. What came after that step is unread too.
+  const answered = input(before) ?? before
   if (!parent) return []
   // The step before can have answered `parent` too, when it failed and was tried again.
   return msgs.filter((msg) => msg.info.id === parent.id || (
