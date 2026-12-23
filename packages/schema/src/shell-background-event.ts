@@ -15,7 +15,7 @@ export const Started = define({
     id: Schema.String,
     command: Schema.String,
     outputPath: Schema.String,
-    reason: Schema.Literals(["requested", "timeout", "user"]),
+    reason: Schema.Literals(["requested", "timeout", "user", "message"]),
     /** The longest it may run, counted from its start, or null for no limit. */
     timeoutMs: Schema.NullOr(NonNegativeInt),
     cancelToolReceipt: optional(Schema.Literal(1)),

@@ -402,13 +402,28 @@ The `bash` tool runs a command in the background when the model sets `run_in_bac
   "$schema": "https://opencode.ai/config.json",
   "bash_background": {
     "timeout": 7200000,
-    "on_timeout": "background"
+    "on_timeout": "background",
+    "on_message": {
+      "prompt": true,
+      "wake_now": true,
+      "wake_later": false,
+      "wake_never": false,
+      "min_runtime": 10000
+    }
   }
 }
 ```
 
 - `timeout` - The longest a background command may run, in milliseconds counted from its start. It is then stopped and reported as timed out. Defaults to `1800000` (30 minutes); `false` removes the limit.
 - `on_timeout` - What a foreground command still running at its timeout does: `"background"` (default) keeps it running in the background, `"kill"` stops it.
+- `on_message` - Which messages move the session's running foreground commands to the background, so the turn reads the message at its next step while they keep running. Each kind of message has its own switch:
+  - `prompt` - A prompt from a person: typed, sent over the API, or delivered for them by Vibeterm. Defaults to `true`.
+  - `wake_now` - A message from another session, a schedule or a notice that would start a turn on an idle session, such as a Vibeterm delivery with `wake=now`. Defaults to `true`.
+  - `wake_later` - A Vibeterm delivery with `wake=later`. Defaults to `false`.
+  - `wake_never` - A message that never starts a turn: a Vibeterm delivery with `wake=never`, or any other `noReply` note. Defaults to `false`.
+  - `min_runtime` - How long a command must have run before a message moves it, in milliseconds. Defaults to `10000`. A message that arrives sooner moves the command when it reaches that age, unless it has exited.
+
+A message moves every foreground command of the current step, and the tool result tells the model why. The command keeps its time limit, output file and exit notice. Other tools in the same step still finish before the message is read. Each early read costs one more model request, which is why `wake_later` and `wake_never` are off by default. A message the running turn would not read next moves nothing: with [`queued_prompts`](#queued-prompts) set to `"turn_end"`, for a prompt that `queued_prompts_match` keeps waiting (by default, one on another model), or while the session is paused.
 
 ---
 
@@ -423,7 +438,7 @@ A prompt sent while a turn is running is stored at once. The `queued_prompts` op
 }
 ```
 
-- `"next_step"` (default) - The turn reads a prompt that matches it before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A prompt that does not match waits for its own turn, including when the running turn is paused and resumed.
+- `"next_step"` (default) - The turn reads a prompt that matches it before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A running `bash` command can [move to the background](#background-commands) to let it read the prompt sooner. A prompt that does not match waits for its own turn, including when the running turn is paused and resumed.
 - `"turn_end"` - The turn finishes without it, then answers it as a turn of its own.
 
 With `"next_step"`, `queued_prompts_match` sets which prompts match the running turn:

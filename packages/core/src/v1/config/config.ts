@@ -174,9 +174,34 @@ export const Info = Schema.Struct({
         description:
           "What a foreground bash command still running at its timeout does. 'background' (default): it keeps running in the background and the model is told when it exits. 'kill': it is stopped. A bare sleep is always stopped.",
       }),
+      on_message: Schema.optional(
+        Schema.Struct({
+          prompt: Schema.optional(Schema.Boolean).annotate({
+            description: "A prompt from a person: typed, sent over the API, or delivered for them by Vibeterm (default: true).",
+          }),
+          wake_now: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "A message from another session, a schedule or a notice that starts a turn on an idle session, such as a Vibeterm delivery with wake=now (default: true).",
+          }),
+          wake_later: Schema.optional(Schema.Boolean).annotate({
+            description: "A Vibeterm delivery with wake=later (default: false).",
+          }),
+          wake_never: Schema.optional(Schema.Boolean).annotate({
+            description:
+              "A message that never starts a turn: a Vibeterm delivery with wake=never, or any other noReply note (default: false).",
+          }),
+          min_runtime: Schema.optional(NonNegativeInt).annotate({
+            description:
+              "How long a command must have run before a message moves it, in milliseconds (default: 10000). A message that arrives sooner moves the command when it reaches that age, unless it has exited.",
+          }),
+        }),
+      ).annotate({
+        description:
+          "Which messages move a session's running foreground bash commands to the background, so the turn reads the message at its next step while they keep running. Each early read costs one more model request. A message the running turn would not read next moves nothing: queued_prompts 'turn_end', a prompt queued_prompts_match keeps waiting, or a paused session.",
+      }),
     }),
   ).annotate({
-    description: "Bash commands that run in the background, started with run_in_background or moved there at their timeout.",
+    description: "Bash commands that run in the background, started with run_in_background or moved there at their timeout or by a message.",
   }),
   compaction: Schema.optional(
     Schema.Struct({

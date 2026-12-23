@@ -83,6 +83,7 @@ import { EffectBridge } from "@/effect/bridge"
 import { LLM } from "./llm"
 import { Shell } from "@opencode-ai/core/shell"
 import { ShellID } from "@/tool/shell/id"
+import { ShellHandoff } from "@/tool/shell/handoff"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Truncate } from "@/tool/truncate"
 import { Image } from "@/image/image"
@@ -126,6 +127,7 @@ globalThis.AI_SDK_LOG_WARNINGS = false
 const decodeMessageInfo = Schema.decodeUnknownExit(SessionV1.Info)
 const decodeMessagePart = Schema.decodeUnknownExit(SessionV1.Part)
 const decodePromptOrigin = Schema.decodeUnknownOption(SessionV1.PromptOrigin)
+const decodeArrival = Schema.decodeUnknownOption(Schema.Literals(["prompt", "wake_now", "wake_later", "wake_never"]))
 
 function routeHistory(messages: SessionV1.WithParts[]) {
   return JSON.stringify(messages.map((msg) =>
@@ -429,6 +431,19 @@ function newestUser(msgs: SessionV1.WithParts[], accept: (msg: SessionV1.WithPar
     if (!newest || compareMessageTime(user, newest) > 0) newest = user
   }
   return newest
+}
+
+/*
+ * How a message reached the session. Vibeterm names it on its inbox receipt part, the only place that tells wake=later
+ * from wake=never (both are stored without starting a turn) and a prompt a person typed in Portal from a notice.
+ */
+function arrivalOf(msg: SessionV1.WithParts, noReply: boolean): ShellHandoff.Arrival {
+  const named = msg.parts.flatMap((part) =>
+    part.type === "text" ? Option.toArray(decodeArrival(part.metadata?.vibetermInboxArrival)) : [],
+  )
+  if (named[0]) return named[0]
+  if (noReply) return "wake_never"
+  return isMachineInput(msg) ? "wake_now" : "prompt"
 }
 
 /*
@@ -1879,6 +1894,9 @@ const layer = Layer.effect(
       readonly seen: Set<MessageID>
       readonly withdrawn: Set<MessageID>
       continuation?: SessionV1.TextPart
+      // Messages stored since the run's last read, and the signal that another one came.
+      readonly arrivals: Map<MessageID, ShellHandoff.Arrival>
+      arrived: Deferred.Deferred<void>
       resume?: PendingResume
       drained?: boolean
     }
@@ -1900,7 +1918,12 @@ const layer = Layer.effect(
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
+        const run: Run = {
+          seen: new Set(),
+          withdrawn: withdrawn(sessionID),
+          arrivals: new Map(),
+          arrived: Deferred.makeUnsafe(),
+        }
         runs.set(sessionID, run)
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
@@ -1939,7 +1962,11 @@ const layer = Layer.effect(
       })
 
     const pickUp = (run: Run, msgs: SessionV1.WithParts[]) => {
-      for (const msg of msgs) if (msg.info.role === "user") run.seen.add(msg.info.id)
+      for (const msg of msgs) {
+        if (msg.info.role !== "user") continue
+        run.seen.add(msg.info.id)
+        run.arrivals.delete(msg.info.id)
+      }
     }
 
     const claimQueued = (run: Run) => (msgs: SessionV1.WithParts[], commit: boolean) => {
@@ -1947,6 +1974,44 @@ const layer = Layer.effect(
       if (commit) pickUp(run, pending)
       return pending
     }
+
+    const announceArrival = (message: SessionV1.WithParts, noReply: boolean) => {
+      const run = runs.get(message.info.sessionID)
+      if (!run || run.seen.has(message.info.id) || MessageV2.isNotice(message)) return
+      run.arrivals.set(message.info.id, arrivalOf(message, noReply))
+      const arrived = run.arrived
+      run.arrived = Deferred.makeUnsafe()
+      Deferred.doneUnsafe(arrived, Effect.void)
+    }
+
+    /*
+     * Completes once a stored message should move the running step's foreground bash commands to the background: its
+     * `bash_background.on_message` switch is on and the turn reads it at its next step. One the turn holds back
+     * (`queued_prompts: "turn_end"`, no match under `queued_prompts_match`, a pause) would gain nothing from it.
+     */
+    const waitingMessage = Effect.fn("SessionPrompt.waitingMessage")(function* (sessionID: SessionID) {
+      const run = runs.get(sessionID)
+      if (!run) return yield* Effect.never
+      while (true) {
+        const arrived = run.arrived
+        const cfg = yield* config.get()
+        const rule = queueRule(cfg)
+        const enabled = ShellHandoff.onMessage(cfg)
+        const asking = [...run.arrivals].filter(([id, arrival]) => enabled[arrival] && !run.withdrawn.has(id))
+        if (asking.length > 0 && !rule.turnEnd && !(yield* pauses.get(sessionID))) {
+          const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.orDie,
+          )
+          const stored = recoveredHistory(MessageV2.withoutSettledCompactions(history))
+          const chosen = chosenProfile(yield* sessions.get(sessionID).pipe(Effect.orDie))
+          const read = new Set(projectTurnHistory(stored, rule, undefined, chosen).map((msg) => msg.info.id))
+          const next = asking.find(([id]) => read.has(id))
+          if (next) return next[1]
+        }
+        yield* Deferred.await(arrived)
+      }
+    })
 
     const unqueue = Effect.fn("SessionPrompt.unqueue")(function* (input: {
       sessionID: SessionID
@@ -2877,6 +2942,7 @@ const layer = Layer.effect(
         bypassAgentCheck: false,
         messages: input.msgs,
         promptOps: yield* ops(),
+        waitingMessage: waitingMessage(input.sessionID),
       }).pipe(
         Effect.provideService(Plugin.Service, plugin),
         Effect.provideService(Permission.Service, permission),
@@ -3046,6 +3112,7 @@ const layer = Layer.effect(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
       yield* Deferred.succeed(admission, undefined)
+      if (!held) announceArrival(message, input.noReply === true)
       if (cleared) {
         yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
           Effect.flatMap((orphans) => resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])),
@@ -3688,6 +3755,7 @@ const layer = Layer.effect(
                 bypassAgentCheck,
                 messages: msgs,
                 promptOps,
+                waitingMessage: waitingMessage(sessionID),
                 autoSwitch: routeContext,
                 sourcePermission: agent.name !== sourceAgent.name ? sourceAgent.permission : undefined,
               }).pipe(
@@ -4297,16 +4365,16 @@ const layer = Layer.effect(
             db,
             Effect.gen(function* () {
               const prior = yield* ApprovedActionReceiptPart.lookup(input)
-              if (prior.kind !== "missing") return { result: prior, wake: false }
+              if (prior.kind !== "missing") return { result: prior, wake: undefined }
               const session = yield* sessions.requireExecutionHome(sessionID).pipe(
                 Effect.catchDefect((error) => NotFoundError.isInstance(error) ? Effect.void : Effect.die(error)),
               )
-              if (!session) return { result: ApprovedActionReceiptPart.refuse("session-not-found"), wake: false }
+              if (!session) return { result: ApprovedActionReceiptPart.refuse("session-not-found"), wake: undefined }
               if (session.time.archived !== undefined)
-                return { result: ApprovedActionReceiptPart.refuse("archived"), wake: false }
+                return { result: ApprovedActionReceiptPart.refuse("archived"), wake: undefined }
               const writable = yield* MessageHistoryState.assertWritable(session).pipe(Effect.option)
               if (session.revert || Option.isNone(writable))
-                return { result: ApprovedActionReceiptPart.refuse("armed-revert"), wake: false }
+                return { result: ApprovedActionReceiptPart.refuse("armed-revert"), wake: undefined }
 
               const info = yield* sessions.createMessage({
                 id: messageID,
@@ -4318,15 +4386,19 @@ const layer = Layer.effect(
               })
               const partID = PartID.ascending()
               const part = yield* sessions.updatePart({ ...input.part, id: partID, sessionID, messageID })
-              const held = yield* hold(sessionID, { info, parts: [part] })
-              return { result: { kind: "stored", messageID, partID } as const, wake: !held }
+              const message = { info, parts: [part] }
+              const held = yield* hold(sessionID, message)
+              return { result: { kind: "stored", messageID, partID } as const, wake: held ? undefined : message }
             }).pipe(Effect.provideService(Database.Service, database)),
           ),
         ).pipe(Effect.catch((error) => MachineProvenance.isExecutionError(error)
-          ? Effect.succeed({ result: ApprovedActionReceiptPart.refuse("stale-owner"), wake: false })
+          ? Effect.succeed({ result: ApprovedActionReceiptPart.refuse("stale-owner"), wake: undefined })
           : Effect.die(error)))
 
-        if (settled.wake) yield* OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible), scope)
+        if (settled.wake) {
+          announceArrival(settled.wake, false)
+          yield* OwnerQuiescence.fork(drive(sessionID, messageID).pipe(Effect.interruptible), scope)
+        }
         return settled.result
       },
       Effect.uninterruptible,

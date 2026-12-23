@@ -461,6 +461,7 @@ export const ShellTool = Tool.define(
         runInBackground: boolean
         onTimeout: ShellPrompt.OnTimeout
         backgroundTimeoutMs: number | false
+        messageMinRuntimeMs: number
         observation: Effect.Success<ReturnType<typeof ShellBackgroundOutput.prepare>>
       },
       ctx: Tool.Context,
@@ -788,7 +789,7 @@ export const ShellTool = Tool.define(
         (worker) => Effect.sync(() => worker.interruptUnsafe()),
       )
 
-      const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user") {
+      const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user" | "message") {
         const outputPath = yield* outputFile()
         releaseJob()
         yield* events.publish(ShellBackgroundEvent.Started, {
@@ -804,7 +805,7 @@ export const ShellTool = Tool.define(
         })
         return outputPath
       })
-      const started = (reason: "requested" | "timeout" | "user") =>
+      const started = (reason: "requested" | "timeout" | "user" | "message") =>
         announce(reason).pipe(Effect.ensuring(Deferred.succeed(announced, undefined)))
 
       const notice = (outputPath: string) =>
@@ -884,6 +885,21 @@ export const ShellTool = Tool.define(
           callID: ctx.callID,
         }).pipe(Effect.andThen(Effect.fail(error)))
 
+      const waitingMessage = yield* ShellHandoff.WaitingMessage
+      if (handoff && waitingMessage) {
+        yield* handoff.opened.pipe(
+          Effect.andThen(Effect.sleep(input.messageMinRuntimeMs)),
+          Effect.andThen(waitingMessage),
+          Effect.flatMap(handoff.move),
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Effect.logWarning("shell could not check for a waiting message", { id, cause }),
+          ),
+          Effect.forkScoped,
+        )
+      }
+
       const deadline = performance.now() + input.timeout + 100
       const wait = (control?: typeof handoff) =>
         Effect.raceAll([
@@ -913,7 +929,7 @@ export const ShellTool = Tool.define(
             )
             if (!prepared) return
             if (!(yield* background.promote(id))) return
-            const outputPath = yield* started("user")
+            const outputPath = yield* started(handoff.movedBy() ? "message" : "user")
             yield* handoff.confirm
             return outputPath
           }),
@@ -1001,11 +1017,14 @@ export const ShellTool = Tool.define(
         )
       }
       if (aborted) meta.push("User aborted the command")
+      const movedBy = outcome.kind === "user" ? handoff?.movedBy() : undefined
       if (movedTo) {
         meta.push(
-          outcome.kind === "user"
-            ? `The user moved the command to the background as ${id}. ${notice(movedTo)}`
-            : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
+          movedBy
+            ? `${movedBy === "prompt" ? "A message from the user" : "A message for this session"} is waiting for you, so the command moved to the background as ${id} to let you read it now. The command is still running: do not start it again. ${notice(movedTo)}`
+            : outcome.kind === "user"
+              ? `The user moved the command to the background as ${id}. ${notice(movedTo)}`
+              : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
         )
       }
       const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(snapshotOutput)))
@@ -1029,7 +1048,7 @@ export const ShellTool = Tool.define(
           output: snapshot.preview || preview(output),
           exit: movedTo ? null : exited.code,
           truncated,
-          ...(movedTo ? { background: true, jobId: id, outputPath: movedTo } : truncated && outputPath ? { outputPath } : {}),
+          ...(movedTo ? { background: true, jobId: id, outputPath: movedTo, ...(movedBy && { movedBy }) } : truncated && outputPath ? { outputPath } : {}),
         },
         output,
       }
@@ -1083,6 +1102,7 @@ export const ShellTool = Tool.define(
                     runInBackground: params.run_in_background === true,
                     onTimeout,
                     backgroundTimeoutMs: cfg.bash_background?.timeout ?? BACKGROUND_TIMEOUT_MS,
+                    messageMinRuntimeMs: ShellHandoff.onMessage(cfg).min_runtime,
                     observation,
                   },
                   ctx,

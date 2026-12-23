@@ -50,6 +50,7 @@ import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { SessionV2 } from "@opencode-ai/core/session"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { SessionExecution } from "@opencode-ai/core/session/execution"
 import { Skill } from "../../src/skill"
 import { SystemPrompt } from "../../src/session/system"
@@ -7364,6 +7365,367 @@ it.instance(
   { git: true },
   30_000,
 )
+
+describe.skipIf(process.platform === "win32")("bash_background.on_message", () => {
+  type OnMessage = NonNullable<NonNullable<ConfigV1.Info["bash_background"]>["on_message"]>
+  type Kind = Exclude<keyof OnMessage, "min_runtime">
+  type Started = typeof ShellBackgroundEvent.Started.data.Type
+  type Exited = typeof ShellBackgroundEvent.Exited.data.Type
+  const words = "words sent during bash"
+  const only = (kind: Kind, on: boolean) => ({
+    ...{ prompt: false, wake_now: false, wake_later: false, wake_never: false },
+    [kind]: on,
+  })
+
+  /*
+   * Runs a turn whose first step is `commands` foreground bash calls that run until `release`, and calls `send` once
+   * they all run. `moved` completes when every one of them went to the background, for whatever reason: a command no
+   * message moves goes there at its own `timeout`, so a test that expects no move waits for an event too.
+   */
+  const sendDuringBash = <R>(input: {
+    send: (sessionID: SessionID) => Effect.Effect<unknown, unknown, R>
+    on_message?: OnMessage
+    config?: Partial<ConfigV1.Info>
+    commands?: number
+    timeout?: number
+  }) =>
+    Effect.gen(function* () {
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...twoModelCfg(url),
+        ...input.config,
+        bash_background: { on_message: { min_runtime: 0, ...input.on_message } },
+      }))
+      const count = input.commands ?? 1
+      const started: Started[] = []
+      const exited: Exited[] = []
+      const allStarted = yield* Deferred.make<Started[]>()
+      const allExited = yield* Deferred.make<Exited[]>()
+      const events = yield* EventV2Bridge.Service
+      const off = yield* events.listen((event) =>
+        Effect.gen(function* () {
+          if (event.type === ShellBackgroundEvent.Started.type) {
+            started.push(event.data as Started)
+            if (started.length === count) yield* Deferred.succeed(allStarted, started)
+          }
+          if (event.type === ShellBackgroundEvent.Exited.type) {
+            exited.push(event.data as Exited)
+            if (exited.length === count) yield* Deferred.succeed(allExited, exited)
+          }
+        }),
+      )
+      yield* Effect.addFinalizer(() => off)
+
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const running = Array.from({ length: count }, (_, index) => path.join(dir, `running-${index}`))
+      yield* llm.push(
+        running.reduce(
+          (step, file) =>
+            step.tool("bash", {
+              command: `: > '${file}'; while [ -e '${file}' ] && [ ! -e release ]; do sleep 0.02; done; echo finished`,
+              timeout: input.timeout ?? 30_000,
+              workdir: dir,
+            }),
+          reply(),
+        ),
+        reply().text("first answer").stop(),
+        reply().text("second answer").stop(),
+      )
+      const turn = yield* prompt
+        .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+        .pipe(Effect.forkChild)
+      yield* Effect.forEach(running, (file) =>
+        pollWithTimeout(
+          Effect.promise(() => Bun.file(file).exists()).pipe(Effect.map((exists) => (exists ? true : undefined))),
+          "bash never started",
+          "20 seconds",
+        ),
+      )
+      yield* input.send(chat.id)
+      return {
+        llm,
+        sessionID: chat.id,
+        moved: awaitWithTimeout(Deferred.await(allStarted), "bash was not moved to the background", "10 seconds"),
+        release: Effect.promise(() => Bun.write(path.join(dir, "release"), "")),
+        exited: awaitWithTimeout(Deferred.await(allExited), "background bash did not report its exit", "10 seconds"),
+        turn: awaitWithTimeout(Fiber.join(turn), "the turn did not end", "10 seconds"),
+        tools: sessions
+          .messages({ sessionID: chat.id })
+          .pipe(Effect.map((msgs) => msgs.flatMap((msg) => msg.parts.filter((part) => part.type === "tool")))),
+      }
+    })
+
+  const delivery = (arrival?: Kind): SessionPrompt.PromptInput["parts"] => [
+    { type: "text", text: words, metadata: { vibeterm: { schema: 1, provenance: { modelText: words } } } },
+    ...(arrival
+      ? [{ type: "text" as const, text: "", ignored: true, synthetic: true, metadata: { vibetermInboxArrival: arrival } }]
+      : []),
+  ]
+  const typed: SessionPrompt.PromptInput["parts"] = [{ type: "text", text: words }]
+  const send =
+    (parts: SessionPrompt.PromptInput["parts"], noReply?: true) =>
+    (sessionID: SessionID) =>
+      Effect.gen(function* () {
+        const prompt = yield* SessionPrompt.Service
+        const id = MessageID.ascending()
+        yield* prompt.prompt({ ...queuedPrompt(sessionID, id, words), parts, noReply }).pipe(Effect.forkChild)
+        yield* stored(sessionID, id)
+      })
+
+  const messages: { name: string; kind: Kind; parts: SessionPrompt.PromptInput["parts"]; noReply?: true }[] = [
+    { name: "a typed prompt", kind: "prompt", parts: typed },
+    { name: "a person's prompt Vibeterm delivered", kind: "prompt", parts: delivery("prompt") },
+    { name: "a wake=now delivery", kind: "wake_now", parts: delivery("wake_now") },
+    { name: "a delivery that starts a turn and names no wake", kind: "wake_now", parts: delivery() },
+    { name: "a wake=later delivery", kind: "wake_later", parts: delivery("wake_later"), noReply: true },
+    { name: "a wake=never delivery", kind: "wake_never", parts: delivery("wake_never"), noReply: true },
+    { name: "a note that names no wake", kind: "wake_never", parts: typed, noReply: true },
+  ]
+
+  for (const message of messages) {
+    it.instance(
+      `${message.name} moves a running command and is read while it still runs with only ${message.kind} on`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            on_message: only(message.kind, true),
+            send: send(message.parts, message.noReply),
+          })
+          const [started] = yield* run.moved
+          expect(started.reason).toBe("message")
+          yield* run.llm.wait(2)
+          expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain(words)
+          const [tool] = yield* run.tools
+          expect(tool.state).toMatchObject({
+            status: "completed",
+            metadata: { background: true, jobId: started.id, movedBy: message.kind, outputPath: started.outputPath },
+            output: expect.stringContaining(started.id),
+          })
+
+          yield* run.release
+          expect(yield* run.exited).toMatchObject([{ id: started.id, status: "completed", output: "finished\n" }])
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  for (const message of messages.filter((item) => item.parts !== typed || item.kind === "prompt")) {
+    it.instance(
+      `${message.name} leaves a running command alone with only ${message.kind} off`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            on_message: { prompt: true, wake_now: true, wake_later: true, wake_never: true, [message.kind]: false },
+            timeout: 1_500,
+            send: send(message.parts, message.noReply),
+          })
+          expect((yield* run.moved)[0].reason).toBe("timeout")
+          yield* run.release
+          yield* run.exited
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "by default a prompt and a wake=now delivery move a command, wake=later and wake=never do not",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              yield* send(delivery("wake_later"), true)(sessionID)
+              yield* send(delivery("wake_never"), true)(sessionID)
+              yield* send(delivery("wake_now"))(sessionID)
+            }),
+        })
+        expect((yield* run.moved)[0].reason).toBe("message")
+        yield* run.llm.wait(2)
+        expect((yield* run.tools)[0].state).toMatchObject({ metadata: { movedBy: "wake_now" } })
+        yield* run.release
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves every foreground command of the step",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ commands: 2, send: send(typed) })
+        expect((yield* run.moved).map((started) => started.reason)).toEqual(["message", "message"])
+        yield* run.llm.wait(2)
+        expect((yield* run.tools).map((tool) => tool.state.status === "completed" && tool.state.metadata.movedBy)).toEqual([
+          "prompt",
+          "prompt",
+        ])
+        yield* run.release
+        expect((yield* run.exited).map((exited) => exited.status)).toEqual(["completed", "completed"])
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves a command younger than min_runtime once it reaches that age",
+    () =>
+      Effect.gen(function* () {
+        const jobs = yield* BackgroundJob.Service
+        const run = yield* sendDuringBash({ on_message: { min_runtime: 1_000 }, send: send(typed) })
+        const [started] = yield* run.moved
+        const age = Date.now() - ((yield* jobs.get(started.id))?.started_at ?? Infinity)
+        expect(started.reason).toBe("message")
+        expect(age).toBeGreaterThanOrEqual(1_000)
+        yield* run.release
+        yield* run.exited
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "keeps a command that exits before min_runtime in the foreground",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({ on_message: { min_runtime: 60_000 }, send: send(typed) })
+        yield* run.release
+        yield* run.turn
+        const [tool] = yield* run.tools
+        expect(tool.state).toMatchObject({ status: "completed", output: "finished\n", metadata: { exit: 0 } })
+        expect(tool.state.status === "completed" && tool.state.metadata.background).toBeUndefined()
+        expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain(words)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "moves a command that starts after the message was stored",
+    () =>
+      Effect.gen(function* () {
+        const { dir, llm } = yield* useServerConfig((url) => ({
+          ...providerCfg(url),
+          bash_background: { on_message: { min_runtime: 0 } },
+        }))
+        const streamed = yield* Deferred.make<void>()
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+        yield* llm.push(
+          reply()
+            .tool("bash", {
+              command: ": > running; while [ -e running ] && [ ! -e release ]; do sleep 0.02; done",
+              timeout: 30_000,
+              workdir: dir,
+            })
+            .wait(deferredAsPromise(streamed)),
+          reply().text("answer").stop(),
+        )
+        const turn = yield* prompt
+          .prompt(queuedPrompt(chat.id, MessageID.ascending(), "do the work"))
+          .pipe(Effect.forkChild)
+        yield* llm.wait(1)
+        yield* send(typed)(chat.id)
+        yield* Deferred.succeed(streamed, undefined)
+
+        yield* llm.wait(2)
+        expect(JSON.stringify((yield* llm.inputs)[1])).toContain(words)
+        yield* Effect.promise(() => Bun.write(path.join(dir, "release"), ""))
+        yield* Fiber.join(turn)
+      }),
+    { git: true },
+    30_000,
+  )
+
+  it.instance(
+    "queued_prompts turn_end moves nothing",
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringBash({
+          config: { queued_prompts: "turn_end" },
+          timeout: 1_500,
+          send: send(typed),
+        })
+        expect((yield* run.moved)[0].reason).toBe("timeout")
+        yield* run.release
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+
+  const selections: {
+    name: string
+    selection: Pick<SessionPrompt.PromptInput, "agent" | "model">
+    match?: ConfigV1.Info["queued_prompts_match"]
+    reason: Started["reason"]
+  }[] = [
+    { name: "another agent on the turn's model moves a command", selection: { agent: "plan" }, reason: "message" },
+    {
+      name: "another agent moves nothing with queued_prompts_match profile",
+      selection: { agent: "plan" },
+      match: "profile",
+      reason: "timeout",
+    },
+    { name: "another model moves nothing", selection: { model: other }, reason: "timeout" },
+  ]
+  for (const { name, selection, match, reason } of selections) {
+    it.instance(
+      `a prompt for ${name}`,
+      () =>
+        Effect.gen(function* () {
+          const run = yield* sendDuringBash({
+            config: match && { queued_prompts_match: match },
+            timeout: reason === "timeout" ? 1_500 : undefined,
+            send: (sessionID) =>
+              Effect.gen(function* () {
+                const prompt = yield* SessionPrompt.Service
+                const id = MessageID.ascending()
+                yield* prompt.prompt({ ...queuedPrompt(sessionID, id, words), ...selection }).pipe(Effect.forkChild)
+                yield* stored(sessionID, id)
+              }),
+          })
+          expect((yield* run.moved)[0].reason).toBe(reason)
+          yield* run.release
+          yield* run.turn
+        }),
+      { git: true },
+      30_000,
+    )
+  }
+
+  it.instance(
+    "a paused session's messages move nothing",
+    () =>
+      Effect.gen(function* () {
+        const prompt = yield* SessionPrompt.Service
+        const run = yield* sendDuringBash({
+          on_message: { wake_never: true },
+          timeout: 1_500,
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              yield* prompt.pause({ sessionID })
+              yield* send(typed)(sessionID)
+              yield* send(delivery("wake_never"), true)(sessionID)
+            }),
+        })
+        expect((yield* run.moved)[0].reason).toBe("timeout")
+        yield* run.release
+        yield* prompt.unpause({ sessionID: run.sessionID })
+        yield* run.turn
+      }),
+    { git: true },
+    30_000,
+  )
+})
 
 describe("busy stage", () => {
   const stageOf = (sessionID: SessionID, last: string) =>
