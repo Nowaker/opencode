@@ -3862,12 +3862,8 @@ it.instance("an overflow compaction left pending says the refused prompt was not
   30_000,
 )
 
-/** A turn whose first step runs a command and whose second one the provider refuses as too large. `during` runs in the first. */
-const overflowAfterTool = Effect.fn("test.overflowAfterTool")(function* (input: {
-  readonly text: string
-  readonly parts?: SessionPrompt.PromptInput["parts"]
-  readonly during?: (sessionID: SessionID) => Effect.Effect<unknown, unknown, any>
-}) {
+/** A session whose first model reads images and whose compactions keep a short tail. */
+const imageTurn = Effect.fn("test.imageTurn")(function* () {
   const { dir, llm } = yield* useServerConfig((url) => {
     const config = twoModelCfg(url)
     const models = config.provider.test.models
@@ -3880,6 +3876,16 @@ const overflowAfterTool = Effect.fn("test.overflowAfterTool")(function* (input: 
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
   const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  return { dir, llm, prompt, sessions, sessionID }
+})
+
+/** A turn whose first step runs a command and whose second one the provider refuses as too large. `during` runs in the first. */
+const overflowAfterTool = Effect.fn("test.overflowAfterTool")(function* (input: {
+  readonly text: string
+  readonly parts?: SessionPrompt.PromptInput["parts"]
+  readonly during?: (sessionID: SessionID) => Effect.Effect<unknown, unknown, any>
+}) {
+  const { dir, llm, prompt, sessions, sessionID } = yield* imageTurn()
   yield* llm.text("earlier answer")
   yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
   const gate = yield* Deferred.make<void>()
@@ -3993,9 +3999,9 @@ it.instance("a prompt for another model takes over a turn that grew too large, w
   30_000,
 )
 
-for (const [name, part, replayed] of [
-  ["a notice", { text: "what came in", ignored: true }, true],
-  ["a background result", { text: "what came in", synthetic: true }, false],
+for (const [name, part, sent] of [
+  ["a notice", { text: "what came in", ignored: true }, false],
+  ["a background result", { text: "what came in", synthetic: true }, true],
 ] as const) {
   it.instance(`${name} behind the prompt of a turn that grew too large takes nothing from it and is not lost`, () =>
     Effect.gen(function* () {
@@ -4018,8 +4024,111 @@ for (const [name, part, replayed] of [
 
       const [summary, after] = (yield* llm.inputs).slice(2).map((body) => JSON.stringify(body))
       expect(after).toContain("the question")
-      expect(after!.includes(goOn)).toBe(!replayed)
-      expect(`${summary}${after}`.includes("what came in")).toBe(!replayed)
+      expect(after).not.toContain(goOn)
+      expect(summary!.includes("what came in")).toBe(sent)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a prompt whose image is too large is asked again without it, and only once", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* imageTurn()
+    // Too long for the kept tail, which then begins at the short one.
+    yield* llm.text("long answer ".repeat(1_000))
+    yield* prompt.prompt(typedInput(sessionID, "a long time ago"))
+    yield* llm.text("earlier answer")
+    yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+    yield* prompt.prompt({ ...typedInput(sessionID, ""), parts: [
+      { type: "text", text: "look at this" },
+      { type: "file", mime: "image/png", filename: "cat.png", url: `data:image/png;base64,${noisePNG(150).toString("base64")}` },
+    ] })
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs).toHaveLength(5)
+    expect(inputs[2]).toContain("data:image/png")
+    expect(inputs[4]).not.toContain("data:image/png")
+    expect(occurrences(inputs[4]!, "look at this")).toBe(1)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a prompt that waited behind another one's tools is asked again when its own first step grew too large", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* imageTurn()
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("bash", { command: "printf 'sent %s' once", description: "send" }).wait(deferredAsPromise(gate)))
+    // This one is stored behind the prompt that waits.
+    yield* llm.push(reply().tool("bash", { command: "printf 'told %s' twice", description: "tell" }))
+    yield* llm.text("the first answer")
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the summary")
+    yield* llm.text("the second answer")
+    const first = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* llm.wait(1)
+    const id = MessageID.ascending()
+    const second = yield* prompt.prompt({ ...queuedPrompt(sessionID, id, "on the other model"), model: other }).pipe(Effect.forkChild)
+    yield* stored(sessionID, id)
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(first)
+    yield* Fiber.join(second)
+    const hits = yield* llm.hits
+    expect(hits.map((hit) => hit.body.model).slice(0, 4)).toEqual([ref.modelID, ref.modelID, ref.modelID, other.modelID])
+    expect(hits).toHaveLength(6)
+    const [summary, after] = hits.slice(4).map((hit) => JSON.stringify(hit.body))
+    expect(summary).toContain("sent once")
+    expect(summary).toContain("told twice")
+    expect(summary).not.toContain("on the other model")
+    expect(after).toContain("on the other model")
+    expect(after).not.toContain(goOn)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a stored prompt that asks for a structured answer can be stored again", () =>
+  Effect.gen(function* () {
+    const { prompt, sessions, sessionID } = yield* imageTurn()
+    const format = new SessionV1.OutputFormatJsonSchema({ type: "json_schema", schema: { type: "object" }, retryCount: 0 })
+    yield* prompt.prompt({ ...typedInput(sessionID, "answer"), format, noReply: true })
+    const { info } = (yield* sessions.messages({ sessionID })).at(-1)!
+    if (info.role !== "user") throw new Error("expected the prompt")
+    yield* sessions.updateMessage({ ...info, agent: "plan" })
+    expect((yield* sessions.messages({ sessionID })).at(-1)!.info).toMatchObject({ agent: "plan", format: { ...format } })
+  }),
+)
+
+for (const refused of [false, true]) for (const structured of [false, true]) {
+  it.instance(`${refused ? "a compaction after a refusal" : "an automatic compaction"} goes on with the ${structured ? "format, " : ""}system text and model of a one-turn prompt`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID } = yield* imageTurn()
+      yield* llm.text("earlier answer")
+      yield* prompt.prompt(typedInput(sessionID, "an earlier prompt"))
+      yield* llm.push(reply().tool("bash", { command: "echo sent", description: "send" }).usage({ input: refused ? 100 : 95_000, output: 10 }))
+      if (refused) yield* llm.error(413, tooLarge)
+      yield* llm.text("the summary")
+      yield* llm.push(structured ? reply().tool("StructuredOutput", { answer: 42 }) : reply().text("the answer").stop())
+      const answer = yield* prompt.prompt({
+        ...typedInput(sessionID, "send it"), system: "mind the gap", promptOptions: { model: other },
+        ...(structured && { format: new SessionV1.OutputFormatJsonSchema({
+          type: "json_schema", schema: { type: "object", properties: { answer: { type: "number" } } }, retryCount: 0,
+        }) }),
+      })
+      expect(answer.info.role === "assistant" && answer.info.structured).toEqual(structured ? { answer: 42 } : undefined)
+      const last = (yield* llm.hits).at(-1)!
+      expect(last.body.model).toBe(other.modelID)
+      expect(JSON.stringify(last.body)).toContain("mind the gap")
+      if (structured) return
+
+      yield* llm.text("the next answer")
+      yield* prompt.prompt({ sessionID, parts: [{ type: "text", text: "the next prompt" }] })
+      const next = (yield* llm.hits).at(-1)!
+      expect(next.body.model).toBe(ref.modelID)
+      expect(JSON.stringify(next.body)).not.toContain("mind the gap")
     }),
     { git: true },
     30_000,

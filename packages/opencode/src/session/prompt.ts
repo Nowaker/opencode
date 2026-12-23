@@ -559,6 +559,12 @@ function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.In
   return !!tail && compareMessageTime(tail.info, answered) > 0
 }
 
+/** The prompt a step answered. */
+function userOf(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
+  const info = msgs.find((msg) => msg.info.id === step.parentID)?.info
+  return info?.role === "user" ? info : undefined
+}
+
 /** The last finished step that says how full the conversation is. The count comes last, so a stream that broke has none. */
 function lastCountedStep(msgs: SessionV1.WithParts[]) {
   return MessageV2.latest(msgs.filter(({ info }) => info.role === "assistant" && (info.summary || tokenCount(info.tokens) > 0))).finished
@@ -3483,6 +3489,7 @@ const layer = Layer.effect(
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
+              asked: behind ?? (last && userOf(history, last)),
               resume: resume || meanwhile !== undefined,
               ended,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer

@@ -206,13 +206,15 @@ type Boundary =
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
     }
 
+type Asked = Pick<SessionV1.User, "promptOptions" | "format" | "system">
+
 type Input = {
   readonly sessionID: SessionID
   readonly source: SessionV1.User
   readonly rule: QueueRule
   readonly origin?: SessionV1.PromptOrigin
   /** What the interrupted turn asked for beyond its profile; it goes with the continuation while that profile does. */
-  readonly promptOptions?: SessionV1.User["promptOptions"]
+  readonly asked?: Asked
   readonly claim?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onCommit?: () => void
@@ -262,7 +264,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
     const replacement = taker && (boundary.kind === "canceled" || !sameProfile(taker, input.source)) ? taker : undefined
     const profile = replacement ?? input.source
-    const promptOptions = replacement ? replacement.promptOptions : input.promptOptions
+    const asked = replacement ?? input.asked
     const resumed = boundary.kind === "summarized" && boundary.resume
     const replay = boundary.kind === "summarized" && boundary.resume ? boundary.replay : undefined
     const waiting = boundary.kind === "summarized" &&
@@ -292,12 +294,12 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       let continuation: SessionV1.TextPart | undefined
       if (replay) yield* copyPrompt(replay, replacement, true)
       for (const msg of requeue) {
-        if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, { ...profile, promptOptions }, waiting)
+        if (carry && msg.info.id === explicit?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
         const movedID = yield* copyPrompt(msg)
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
-      if (carry && !explicit) continuation = yield* writeContinuation(input, { ...profile, promptOptions }, waiting)
+      if (carry && !explicit) continuation = yield* writeContinuation(input, profile, asked, waiting)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
         const end = tail && copies.get(tail.info.id)
@@ -368,14 +370,16 @@ function rebindReceipt(part: SessionV1.Part, ids: ReadonlyMap<string, PartID>): 
   } } }
 }
 
-const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, waits: boolean) {
+const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, asked: Asked | undefined, waits: boolean) {
   const session = yield* Session.Service
   const now = Date.now()
   const { sessionID, boundary } = input
   const message = yield* session.createMessage({
     id: MessageID.ascending(), role: "user", sessionID, time: { created: now },
     agent: profile.agent, model: profile.model, promptOrigin: input.origin,
-    ...(profile.promptOptions !== undefined && { promptOptions: profile.promptOptions }),
+    ...(asked?.promptOptions !== undefined && { promptOptions: asked.promptOptions }),
+    ...(asked?.format !== undefined && { format: asked.format }),
+    ...(asked?.system !== undefined && { system: asked.system }),
   })
   const overflow = boundary.kind === "summarized" && boundary.tooLarge === "media"
     ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"

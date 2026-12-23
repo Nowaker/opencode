@@ -638,6 +638,8 @@ export type ModelSwitch =
   | { readonly applied: true }
   | { readonly applied: false; readonly observed: { readonly agent: string | null; readonly model: NonNullable<Info["model"]> | null } }
 
+const decodeFormat = Schema.decodeUnknownSync(SessionV1.Format)
+
 const sameVariant = (a: string | undefined, b: string | undefined) =>
   (a === "default" ? undefined : a) === (b === "default" ? undefined : b)
 
@@ -905,7 +907,9 @@ const layer: Layer.Layer<
 
     const updateMessage = <T extends SessionV1.Info>(msg: T): Effect.Effect<T> =>
       Effect.gen(function* () {
-        yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info: msg }, {
+        // The event takes a format only as an instance of its class, and one read back from the database is plain.
+        const info = msg.role === "user" && msg.format ? { ...msg, format: decodeFormat(msg.format) } : msg
+        yield* events.publish(SessionV1.Event.MessageUpdated, { sessionID: msg.sessionID, info }, {
           commit: () => DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetInfo(msg.id))),
         })
         return msg
