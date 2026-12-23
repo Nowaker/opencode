@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import path from "path"
+import { Deferred, Effect, Logger } from "effect"
 import { WriteHold } from "../src/database/write-hold"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -167,4 +168,87 @@ describe("WriteHold.classify", () => {
     expect(WriteHold.threshold("0")).toBe(0)
     expect(WriteHold.threshold("nope")).toBe(5000)
   })
+})
+
+/*
+ * Holds of 0.5-0.9 s back to back kept mini's writer busy for over 90% of the time while turns died waiting for it
+ * (2026-12-22), and no log showed it, because each hold on its own is far under the threshold.
+ */
+describe("WriteHold totals", () => {
+  const totals = (thresholdMs: number, holds: readonly { readonly span: string; readonly ms: number }[]) =>
+    Effect.gen(function* () {
+      const logged = yield* Deferred.make<unknown>()
+      const windowEnded = yield* Deferred.make<void>()
+      let open = false
+      let clock = 1_000_000
+      const hold = WriteHold.make(() => open, {
+        thresholdMs,
+        windowMs: 20,
+        now: () => clock,
+        onWindow: () => Effect.runSync(Deferred.succeed(windowEnded, undefined)),
+      })
+      const statement = (query: string, after: boolean, ms: number) =>
+        Effect.withFiber<void>((fiber) =>
+          Effect.sync(() =>
+            hold(fiber, query, () => {
+              clock += ms
+              open = after
+            }),
+          ),
+        )
+      yield* Effect.forEach(holds, (item) =>
+        statement("BEGIN IMMEDIATE", true, 0).pipe(
+          Effect.andThen(statement("INSERT INTO item VALUES (1)", true, item.ms)),
+          Effect.andThen(statement("COMMIT", false, 0)),
+          Effect.withSpan(item.span),
+        ),
+      ).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make<unknown, void>((options) => {
+              if (Array.isArray(options.message) && options.message[0] === "sqlite write lock time")
+                Effect.runSync(Deferred.succeed(logged, options.message[1]))
+            }),
+          ]),
+        ),
+      )
+      yield* Deferred.await(windowEnded).pipe(Effect.timeout("5 seconds"))
+      return { logged: yield* Deferred.isDone(logged), entry: logged }
+    })
+
+  test("short holds that add up to the threshold are logged together, by operation", () =>
+    Effect.gen(function* () {
+      const { entry } = yield* totals(5000, [
+        ...Array.from({ length: 9 }, () => ({ span: "Many.short", ms: 600 })),
+        { span: "One.other", ms: 100 },
+      ])
+      expect(yield* Deferred.await(entry).pipe(Effect.timeout("5 seconds"))).toMatchObject({
+        "sqlite.lock": {
+          pid: process.pid,
+          // From the first hold's start to when it was logged, not the 20 ms asked for.
+          windowMs: 5500,
+          holds: 10,
+          heldMs: 5500,
+          longestMs: 600,
+          operations: "Many.short 9x 5400ms, One.other 1x 100ms",
+        },
+      })
+    }).pipe(Effect.runPromise))
+
+  test("a clock set back during a hold takes nothing off the total", () =>
+    Effect.gen(function* () {
+      const { entry } = yield* totals(5000, [
+        { span: "Long", ms: 4900 },
+        { span: "Set.back", ms: -60_000 },
+        { span: "Short", ms: 200 },
+      ])
+      expect(yield* Deferred.await(entry).pipe(Effect.timeout("5 seconds"))).toMatchObject({
+        "sqlite.lock": { windowMs: 0, holds: 3, heldMs: 5100, longestMs: 4900 },
+      })
+    }).pipe(Effect.runPromise))
+
+  test("a minute whose holds stay under the threshold logs nothing", () =>
+    Effect.gen(function* () {
+      expect((yield* totals(5000, [{ span: "Few.short", ms: 600 }])).logged).toBe(false)
+    }).pipe(Effect.runPromise))
 })

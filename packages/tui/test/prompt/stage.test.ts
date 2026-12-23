@@ -55,6 +55,11 @@ describe("formatStage", () => {
     expect(model).toBe("request anthropic/claude-opus-5-5 › waiting for model 12s")
   })
 
+  test("names a wait for the database and how long it has lasted", () => {
+    const path = [{ name: "session.step", detail: "3", since: now - 90_000 }, { name: "sqlite.wait", since: now - 75_000 }]
+    expect(formatStage({ path }, now, 200)).toBe("step 3 › waiting for the database 1m 15s")
+  })
+
   test("shows an unknown span by its engine name", () => {
     expect(formatStage({ path: [{ name: "custom.work", detail: "x", since: now }] }, now, 200)).toBe("custom.work x")
   })

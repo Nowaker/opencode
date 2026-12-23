@@ -785,6 +785,9 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
+    // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
+    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean }>()
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
@@ -792,6 +795,7 @@ const layer = Layer.effect(
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
+      for (const start of starting) if (start.sessionID === sessionID) start.stopped = true
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
     })
@@ -1833,7 +1837,7 @@ const layer = Layer.effect(
           const chosen = isDerivedInput(parts)
             ? { agent: current.agent ?? stamped.agent, model: current.model ?? stamped.model }
             : stamped
-          if (
+          const profiled =
             !pauseNotice &&
             // A one-turn profile (promptOptions) runs this turn only; the session keeps its own agent and model.
             !MessageV2.isOneTurn(info) &&
@@ -1842,7 +1846,7 @@ const layer = Layer.effect(
               current.model?.id !== chosen.model.id ||
               (current.model?.variant === "default" ? undefined : current.model?.variant) !==
                 (chosen.model.variant === "default" ? undefined : chosen.model.variant))
-          ) {
+          if (profiled) {
             yield* sessions.setAgentModel({
               sessionID: input.sessionID,
               agent: chosen.agent,
@@ -1864,6 +1868,13 @@ const layer = Layer.effect(
             yield* sessions.updatePart(receipt.part)
           }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
+          // to show or stop. A new profile, a cleared pause or a held prompt has already updated the session's time.
+          const permission = Object.entries(input.tools ?? {}).map(
+            ([permission, enabled]): PermissionV1.Rule => ({ permission, action: enabled ? "allow" : "deny", pattern: "*" }),
+          )
+          if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
+          else if (!profiled && !cleared && !held) yield* sessions.touch(input.sessionID)
           return { message, held, cleared }
         }).pipe((write) =>
           expectedPause
@@ -1905,6 +1916,7 @@ const layer = Layer.effect(
       continuation?: SessionV1.TextPart
       resume?: PendingResume
       drained?: boolean
+      pauseRead?: boolean
     }
     const runs = new Map<SessionID, Run>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
@@ -2160,6 +2172,12 @@ const layer = Layer.effect(
       return yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
     })
 
+    // A run marks a pending pause as paused when it stops; one past its last look at the pause no longer does.
+    const pauseState = (sessionID: SessionID) => {
+      const run = runs.get(sessionID)
+      return run && !run.pauseRead ? ("pending" as const) : ("paused" as const)
+    }
+
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
@@ -2170,12 +2188,20 @@ const layer = Layer.effect(
       const next: SessionPause.Info = {
         at,
         mode: "soft",
-        state: runs.has(input.sessionID) ? "pending" : "paused",
+        state: "paused",
         source,
         ...(input.reason !== undefined && { reason: input.reason }),
         ...(error && { error }),
       }
-      yield* pauses.write(input.sessionID, next)
+      // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
+      const written = yield* pauses
+        .mutate({ sessionID: input.sessionID }, (current) => {
+          if (current) return Effect.succeed({ pause: current, changed: false })
+          const pause = { ...next, state: pauseState(input.sessionID) }
+          return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true }))
+        })
+        .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+      if (!written.changed) return { sessionID: input.sessionID, ...written }
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
@@ -2193,7 +2219,7 @@ const layer = Layer.effect(
                 const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
                 if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(id))) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
-                yield* pauses.write(id, { ...inherited, state: runs.has(id) ? "pending" : "paused", root: input.sessionID })
+                yield* pauses.write(id, { ...inherited, state: pauseState(id), root: input.sessionID })
               }),
             ),
           )
@@ -2205,7 +2231,7 @@ const layer = Layer.effect(
           { action: "pause", source, at },
         )
       }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-      return { sessionID: input.sessionID, pause: next, changed: true }
+      return { sessionID: input.sessionID, ...written }
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -2391,7 +2417,16 @@ const layer = Layer.effect(
             progress = yield* Clock.currentTimeMillis
             return false
           }))
-      const skipped = yield* pass(yield* pass(yield* pauses.inherited(sessionID, own)))
+      const outer = yield* DatabaseTransaction.Deadline
+      const skipped = yield* pauses.inherited(sessionID, own).pipe(
+        Effect.flatMap(pass),
+        Effect.flatMap(pass),
+        // The write that waits when the time is up ends too, however long the caller would wait for one.
+        Effect.provideService(DatabaseTransaction.Deadline, {
+          ...outer,
+          until: (from, now) => Math.min(progress + RELEASE_STALL_MS, started + RELEASE_LIMIT_MS, outer.until(from, now)),
+        }),
+      )
       if (skipped.length)
         yield* Effect.logWarning("subagents left paused", { "session.id": sessionID, skipped: skipped.join(", ") })
       return { released, skipped: skipped.length }
@@ -3139,34 +3174,39 @@ const layer = Layer.effect(
       const { message, held, cleared } = yield* createUserMessage(input, expectedPause).pipe(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
+      if (input.noReply === true || held) {
+        yield* Deferred.succeed(admission, undefined)
+        return message
+      }
+      const start = { sessionID: input.sessionID, stopped: false }
+      starting.add(start)
       yield* Deferred.succeed(admission, undefined)
-      if (cleared) {
-        yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
-          Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== input.sessionID))),
-          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
-          Effect.uninterruptible,
-        )
-      }
-      const permissions: PermissionV1.Rule[] = []
-      for (const [t, enabled] of Object.entries(input.tools ?? {})) {
-        permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
-      }
-      const touch = sessions.touch(input.sessionID)
-      yield* (permissions.length > 0
-        ? live.guard(input.sessionID, DatabaseTransaction.batch(db, touch.pipe(
-            Effect.andThen(sessions.setPermission({ sessionID: input.sessionID, permission: permissions })),
-          ))).pipe(Effect.catchTag("SqlError", Effect.die))
-        : touch).pipe(
-          Effect.mapError(MachineProvenance.afterAdmission),
-          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
-        )
-
-      if (input.noReply === true || held) return message
-      return yield* drive(input.sessionID, message.info.id).pipe(
+      let driven = false
+      return yield* Effect.gen(function* () {
+        if (cleared) yield* releaseAdmitted(input.sessionID, cleared)
+        driven = true
+        return yield* drive(input.sessionID, message.info.id, undefined, false, () => start.stopped)
+      }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         // A caller that went away leaves its run going, which takes the entry itself.
         Effect.onExit((exit) =>
-          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+          driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+        Effect.ensuring(Effect.sync(() => starting.delete(start))),
+        // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
+        // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
+        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
+      )
+    })
+
+    // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
+    const releaseAdmitted = Effect.fnUntraced(function* (sessionID: SessionID, cleared: SessionPause.Info) {
+      const idle = (yield* status.get(sessionID)).type === "idle"
+      if (idle) yield* status.set(sessionID, { type: "busy" })
+      return yield* finishRelease({ sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
+        Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== sessionID))),
+        Effect.uninterruptible,
+        Busy.track("session.start", { session: sessionID, root: true }),
+        Effect.onError(() => (idle && !runs.has(sessionID) ? status.set(sessionID, { type: "idle" }) : Effect.void)),
       )
     })
 
@@ -4358,6 +4398,8 @@ const layer = Layer.effect(
         // A turn that ended on its own while a pause was pending leaves the session paused, with nothing cut. The
         // pause is read after the snapshots settle, so one taken while they ran is marked too.
         yield* settleForPause(sessionID)
+        // Set before the read: a pause written before this is seen by it, one written after is stored as paused.
+        run.pauseRead = true
         const pending = yield* pauses.get(sessionID)
         if (pending?.state === "pending") yield* markPaused(sessionID, pending)
         yield* processor.settle(sessionID)
@@ -4402,14 +4444,16 @@ const layer = Layer.effect(
       messageID?: MessageID,
       again?: () => boolean,
       executionRecorded = false,
+      stopped: () => boolean = () => false,
     ) {
+      if (stopped()) return yield* lastAssistant(sessionID)
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
+        Effect.suspend(() => stopped() ? lastAssistant(sessionID) : tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
-        )),
+        ))),
         again ?? (messageID ? unread(sessionID, messageID) : undefined),
         executionRecorded,
       )

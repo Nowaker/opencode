@@ -467,6 +467,48 @@ describe("tool.task", () => {
     }),
   )
 
+  it.instance("execute ends when the turn was stopped before the child started", () =>
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed()
+      const jobs = yield* BackgroundJob.Service
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+      const cancelled: SessionID[] = []
+      const abort = new AbortController()
+      const promptOps: TaskPromptOps = {
+        cancel: (sessionID) => Effect.sync(() => void cancelled.push(sessionID)),
+        resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
+        prompt: () => Effect.never,
+      }
+
+      const exit = yield* def
+        .execute(
+          {
+            description: "inspect bug",
+            prompt: "look into the cache key path",
+            subagent_type: "general",
+          },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "build",
+            abort: abort.signal,
+            extra: { promptOps },
+            messages: [],
+            // The child's ID is published before its job starts, so a stop can arrive in between.
+            metadata: () => Effect.sync(() => abort.abort()),
+            ask: () => Effect.void,
+          },
+        )
+        .pipe(Effect.exit, Effect.timeout("10 seconds"))
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      const [job] = yield* jobs.list()
+      expect(job?.status).toBe("cancelled")
+      expect(cancelled).toContain(SessionID.make(job!.id))
+    }),
+  )
+
   it.instance("execute creates a child when task_id does not exist", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service
