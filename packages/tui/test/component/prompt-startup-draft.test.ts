@@ -555,3 +555,12 @@ test("a session that fails to load leaves the text of a waiting Enter on the hom
     expect(rig.prompts).toHaveLength(0)
   })
 })
+
+test.each(["/init", "/init with arguments"])("slash text says so when the server fails to list its commands: %s", async (text) => {
+  const commands = async () => Response.json({ message: "no commands" }, { status: 500 })
+  await takenOver({ text, commands }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.commands)
+    expect(rig.api.prompt.read().input).toBe(text)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})

@@ -106,6 +106,8 @@ export const {
       provider_auth: Record<string, ProviderAuthMethod[]>
       agent: Agent[]
       command: Command[]
+      /** The server did not answer with its commands, so an empty `command` does not mean it has none. */
+      command_failed: boolean
       permission: {
         [sessionID: string]: PermissionRequest[]
       }
@@ -162,6 +164,7 @@ export const {
       permission: {},
       question: {},
       command: [],
+      command_failed: false,
       provider: [],
       provider_default: {},
       session: [],
@@ -760,7 +763,12 @@ export const {
               .then((x) => setStore("provider_next", reconcile(x.data!))),
             ...(args.continue ? [] : [sessionListPromise.then((sessions) => setStore("session", reconcile(sessions)))]),
             consoleStatePromise.then((consoleState) => setStore("console_state", reconcile(consoleState))),
-            sdk.client.command.list({ workspace }).then((x) => setStore("command", reconcile(x.data ?? []))),
+            sdk.client.command.list({ workspace }).then((x) =>
+              batch(() => {
+                setStore("command", reconcile(x.data ?? []))
+                setStore("command_failed", !x.data)
+              }),
+            ),
             sdk.client.lsp.status({ workspace }).then((x) => setStore("lsp", reconcile(x.data ?? []))),
             sdk.client.mcp.status({ workspace }).then((x) => setStore("mcp", reconcile(x.data ?? {}))),
             sdk.client.experimental.resource

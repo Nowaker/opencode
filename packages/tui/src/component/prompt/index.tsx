@@ -2805,9 +2805,10 @@ export function Prompt(props: PromptProps) {
     if (own || sync.data.command.some((item) => `/${item.name}` === name)) return own
     return slashes().find((item) => item.aliases?.includes(name))
   }
-  const startupCommandsPending = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
-    store.prompt.input.startsWith("/") && !sync.data.command.length && sync.status !== "complete" &&
-    !slashes().some((item) => item.display === store.prompt.input.trim()))
+  const startupNeedsCommands = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
+    store.prompt.input.startsWith("/") && !slashes().some((item) => item.display === store.prompt.input.trim()))
+  const startupCommandsPending = createMemo(() => startupNeedsCommands() && !sync.data.command_failed &&
+    !sync.data.command.length && sync.status !== "complete")
   createEffect(() => {
     if (!startupCommandsPending()) return
     const timer = setTimeout(() => setStartupNotice({ type: "commands" }), STARTUP_COMMANDS_MS)
@@ -2869,6 +2870,7 @@ export function Prompt(props: PromptProps) {
     const profileReady = !request || resolveStartupProfile(request)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     if (startupCommandsPending()) return
+    if (startupNeedsCommands() && sync.data.command_failed) return setStartupNotice({ type: "commands" })
     const current = startupSelection()
     if (!current) return
     const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
