@@ -1035,6 +1035,54 @@ it.instance("a linked first step refused after its source was edited ends its ca
   })),
 )
 
+// The pause cannot take the refusal's proof: the input it would send is no longer the one admitted, so no unpause lifts it.
+for (const held of ["a user pause", "an inherited pause"] as const) {
+  it.instance(`a linked first step refused after its source was edited under ${held} ends its caller`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted" })
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `edited-under-${held}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      const queued = MessageID.ascending()
+      if (held === "a user pause") {
+        yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+        yield* prompts.prompt({ sessionID: child.id, messageID: queued, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: "A prompt held by the user's pause" }] })
+      } else {
+        yield* prompts.pause({ sessionID: parent.id, source: { kind: "tui" } })
+        expect(yield* pauses.get(child.id)).toMatchObject({ root: parent.id })
+      }
+      const part = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)?.parts.find((entry) => entry.type === "text")
+      if (part?.type !== "text") return yield* Effect.die(new Error("fixture source text is missing"))
+      yield* sessions.updatePart({ ...part, text: "Edited in flight" })
+      yield* boundary.open
+      yield* expectRelaunchReply(waiter, child.id, handoff.messageID, "never-dispatched")
+      const pause = yield* pauses.get(child.id)
+      expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" } })
+      expect(pause?.error).toBeUndefined()
+      expect(pause?.root).toBeUndefined()
+      expect(pause?.held?.map(({ messageID }) => messageID)).toEqual(held === "a user pause" ? [queued] : undefined)
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+        .toMatchObject({ state: "settled", recovery: "never-dispatched" })
+      if (held === "an inherited pause") yield* prompts.unpause({ sessionID: parent.id, source: { kind: "tui" } })
+      expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+    })),
+  )
+}
+
 // A child whose engine crashed while a person's or its parent's pause held an input whose first step was refused unsent.
 const crashedUnderPause = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string,
   held: "user" | "inherited") {

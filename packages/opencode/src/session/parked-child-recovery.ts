@@ -269,13 +269,14 @@ const settle = Effect.fnUntraced(function* (input: {
   const existing = yield* deps.pauses.get(input.sessionID)
   // A dead owner's claimed receipt under the Meridian park of its own linked step. A person's or parent's pause that took
   // the refusal's proof stays theirs, and lifting it reopens the receipt; only a takeover, after which it can never
-  // reopen, replaces it.
+  // reopen, or a refusal of an input that can no longer be sent replaces it.
   const parked = existing && !input.changedSource && !input.refused && receipt?.state === "claimed" &&
     existing.error?.retryMessageID === receipt.messageID &&
     ((existing.source.kind === "api" && existing.source.client === SessionPause.REFUSAL_CODE) ||
       (moved && refusedUnsent(session, existing)?.messageID === receipt.messageID)) ? existing.error : undefined
+  const another = existing !== undefined && !parked
   if (!journal || !receipt || JSON.stringify(receipt) !== JSON.stringify(candidate) ||
-      !session.parentID || session.revert || (existing && !parked) ||
+      !session.parentID || session.revert || (another && !input.refused) ||
       Option.isNone(yield* MessageHistoryState.assertWritable(session).pipe(Effect.option))) return "none" as Outcome
   const parkedEvidence = parked?.resubmissionEvidence
   const refusedFirstStep = parkedEvidence?.kind === "first-step-no-effects" && parkedEvidence.retryUserID === receipt.messageID
@@ -303,6 +304,9 @@ const settle = Effect.fnUntraced(function* (input: {
   const resendable = recovery !== "outcome-unknown" && user?.role === "user" && user.resubmittedFrom === receipt.sourceID &&
     refusedAssistantID !== undefined && emptyAttempts && digest !== undefined &&
     (recovery === "source-changed" || digest === receipt.sourceDigest)
+  // A person's or parent's pause takes a refusal's proof, and lifting it sends the input once. An input that can no
+  // longer be sent as admitted leaves that pause nothing to lift, so the relaunch pause replaces it.
+  if (another && (resendable || isRecovery(existing))) return "none" as Outcome
   const reason = recovery === "outcome-unknown"
     ? OUTCOME_UNKNOWN
     : !resendable
