@@ -1941,10 +1941,26 @@ const layer = Layer.effect(
             // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
             // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
             const resume = leftUnfinished(history)
-            for (const { info } of pendingCompactions(history, canceled))
+            const pending = pendingCompactions(history, canceled)
+            for (const { info } of pending)
               yield* live.guard(sessionID, sessions.updatePart(canceledPart({
                 sessionID, messageID: info.id, resume, ended: canceled.endsTurn,
               })))
+            // A person who ends the turn also ends the work that an earlier cancel left waiting for their next prompt.
+            const owed = canceled.endsTurn
+              ? owedContinuation(recoveredHistory(MessageV2.withoutSettledCompactions(history))) : undefined
+            for (const debt of owed?.debts ?? []) {
+              if (debt.ended || pending.some(({ info }) => info.id === debt.info.id)) continue
+              yield* live.guard(sessionID, Effect.gen(function* () {
+                if (!debt.waits)
+                  return yield* sessions.updatePart(canceledPart({ sessionID, messageID: debt.info.id, resume: false, ended: true }))
+                const waiting = history.find((msg) => msg.info.id === debt.info.id)
+                const part = waiting && continuationPart(waiting)
+                // Read again: a prompt sent since the cancel can have taken it up.
+                const current = part && (yield* sessions.getPart({ sessionID, messageID: part.messageID, partID: part.id }))
+                if (current?.type === "text") yield* sessions.updatePart(waitForPrompt(current, true))
+              }))
+            }
             if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {

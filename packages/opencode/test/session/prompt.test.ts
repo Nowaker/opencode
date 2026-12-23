@@ -3206,6 +3206,29 @@ it.instance("a person's ESC also ends work that an earlier cancel only stopped",
   30_000,
 )
 
+for (const ends of [true, false]) for (const usage of [undefined, 95_000]) {
+  it.instance(`${ends ? "a person's ESC" : "a cancel"} in a wake's step ${ends ? "also ends" : "keeps"} the work that an earlier cancel left waiting${usage ? " and a summary since then carried over" : ""}`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID, ask, wake, requests } = yield* canceledCompaction({ usage })
+      if (usage) yield* llm.text("the summary")
+      yield* llm.push(reply().hang())
+      const woken = yield* wake("machine wake").pipe(Effect.forkChild)
+      const before = usage ? 2 : 1
+      yield* llm.wait(2 + before)
+      yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: ends })
+      yield* Fiber.await(woken)
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* ask("the person's prompt")
+
+      const sent = (yield* requests).slice(before)
+      expect(sent).toHaveLength(1)
+      expect(sent[0]).toContain("the person's prompt")
+      expect(occurrences(sent[0]!, goOn)).toBe(ends ? 0 : 1)
+    }),
+    30_000,
+  )
+}
+
 for (const ends of [true, false]) for (const auto of [true, false]) {
   it.instance(`${ends ? "a person's ESC" : "a cancel"} between two steps, with ${auto ? "an automatic compaction" : "/compact"} pending, ${ends ? "ends the work" : "leaves the work to a person's next prompt"}`, () =>
     Effect.gen(function* () {
