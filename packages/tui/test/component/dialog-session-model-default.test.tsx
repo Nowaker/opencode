@@ -150,6 +150,16 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
   }
 }
 
+test("says a subtask default is used only by categories without their own model", async () => {
+  await using app = await mount({ agent: null, model: "test/model", variant: null })
+  const rig = app.rig
+  rig.setRow({ ...catalog, key: "session.subtaskModel", stored: { agent: null, model: "test/model", variant: null } })
+  await rig.until("the editor", () => rig.frame().includes("Subtask model"))
+  expect(rig.frame()).toContain("Used by categories without their own model:")
+  expect(rig.frame()).toContain("test/model · from a rule")
+  expect(rig.frame()).not.toContain("In effect")
+})
+
 test("shows the saved profile and what is in effect, and never offers a saved choice the owner no longer has", async () => {
   await using app = await mount({ agent: "gone", model: "test/retired", variant: "high" })
   const rig = app.rig

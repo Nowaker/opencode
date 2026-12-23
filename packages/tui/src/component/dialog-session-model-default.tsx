@@ -178,7 +178,9 @@ export function DialogSessionModelDefault(props: Props) {
       footer={
         props.row() ? (
           <text fg={theme.textMuted}>
-            In effect: {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
+            {/* A category's own model, and the built-in categories tied to one, come before a subtask default. */}
+            {props.row()!.key === "session.subtaskModel" ? "Used by categories without their own model:\n" : "In effect: "}
+            {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
           </text>
         ) : undefined
       }
