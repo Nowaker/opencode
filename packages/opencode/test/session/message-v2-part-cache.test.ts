@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
 import { EventSequenceTable } from "@opencode-ai/core/event/sql"
@@ -6,12 +6,13 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { PartTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { eq } from "drizzle-orm"
 import { Effect } from "effect"
+import { createPartCache } from "@/session/message-part-cache"
 import { MessageV2 } from "@/session/message-v2"
-import { MessageID, PartID } from "@/session/schema"
+import { MessageID, PartID, SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { testEffect } from "../lib/effect"
 
@@ -206,3 +207,125 @@ it.instance("serves a replayed part write on the next read, from the newest page
     expect(yield* texts).toEqual(["replayed", "replayed", "replayed"])
   }),
 )
+
+const MINUTE = 60_000
+
+// Part rows of one new session that report `dataBytes` as their stored size, so a full cache needs no large text.
+function sizedRows(count: number, dataBytes: number) {
+  const sessionID = SessionID.descending()
+  const messageID = MessageID.ascending()
+  return Array.from({ length: count }, () => ({
+    id: PartID.ascending(),
+    session_id: sessionID,
+    message_id: messageID,
+    time_created: 1,
+    time_updated: 1,
+    data: { type: "text" as const, text: "part" },
+    dataBytes,
+  }))
+}
+
+function clockedCache() {
+  const clock = { now: 0 }
+  const cache = createPartCache(
+    (row) => ({ id: row.id, sessionID: row.session_id, messageID: row.message_id, type: "text", text: "part" }),
+    () => clock.now,
+  )
+  return { cache, clock }
+}
+
+test("lets another session's older pages into a cache full of parts nobody has read for five minutes", () => {
+  const { cache, clock } = clockedCache()
+  const idle = sizedRows(50, 800 * 1024)
+  const older = sizedRows(92, 40 * 1024)
+  const walk = () => older.map((row) => cache.read(row, "fill"))
+  idle.forEach((row) => cache.read(row))
+
+  // The first session was read just now: its parts stay, and at most the free room is filled.
+  const early = walk()
+  expect(walk().filter((part, index) => part === early[index]).length).toBeLessThan(older.length)
+  expect(cache.cached(idle.at(-1)!)).toBeDefined()
+
+  clock.now = 5 * MINUTE + 1
+  const first = walk()
+  expect(walk().every((part, index) => part === first[index])).toBe(true)
+  // Only as many idle parts left as the older pages needed.
+  expect(cache.cached(idle.at(-1)!)).toBeDefined()
+})
+
+test("an older page evicts idle parts only up to the first one read within five minutes", () => {
+  const { cache, clock } = clockedCache()
+  // 40 parts of 800 KB fill the cache; there is no room for a 41st.
+  const parts = sizedRows(40, 800 * 1024)
+  parts.forEach((row) => cache.read(row))
+  clock.now = 4 * MINUTE
+  parts.slice(2).forEach((row) => cache.cached(row))
+
+  clock.now = 5 * MINUTE + 1
+  const older = sizedRows(4, 800 * 1024)
+  older.forEach((row) => cache.read(row, "fill"))
+
+  expect(older.map((row) => cache.cached(row) !== undefined)).toEqual([true, true, false, false])
+  expect(parts.map((row) => cache.cached(row) !== undefined)).toEqual(parts.map((_, index) => index >= 2))
+})
+
+// A session with one message and one text part, stored with a fixed time_updated and already in the part cache.
+const cachedPart = Effect.fnUntraced(function* () {
+  const { db } = yield* Database.Service
+  const message = yield* createMessage()
+  const row = {
+    id: PartID.ascending(),
+    session_id: message.sessionID,
+    message_id: message.id,
+    time_created: 1,
+    time_updated: 1,
+    data: { type: "text" as const, text: "before" },
+  }
+  yield* Effect.addFinalizer(() => Effect.sync(() => MessageV2.forgetPart(row.id)))
+  yield* db.insert(PartTable).values(row).run().pipe(Effect.orDie)
+  yield* MessageV2.parts(message.id)
+  return { message, row }
+})
+
+for (const [path, read] of [
+  ["a page", (message: SessionV1.Info) =>
+    MessageV2.page({ sessionID: message.sessionID, limit: 1 }).pipe(Effect.map((page) => page.items[0]?.parts[0]))],
+  ["an exact read", (message: SessionV1.Info) => MessageV2.parts(message.id).pipe(Effect.map((parts) => parts[0]))],
+] as const)
+  it.instance(`${path} re-reads a cached part whose stored size changed under the same time_updated`, () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const { message, row } = yield* cachedPart()
+      yield* db.update(PartTable).set({ data: { type: "text", text: "rewritten" }, time_updated: row.time_updated })
+        .where(eq(PartTable.id, row.id)).run().pipe(Effect.orDie)
+
+      expect(yield* read(message)).toMatchObject({ id: row.id, text: "rewritten" })
+    }),
+  )
+
+// Storing the removed rows again with other text of the same size and the same time_updated tells a forgotten part from
+// one still held: the cache would answer with the old text.
+for (const [name, remove] of [
+  ["removePart", (sessions: Session.Interface, message: SessionV1.Info, partID: PartID) =>
+    sessions.removePart({ sessionID: message.sessionID, messageID: message.id, partID })],
+  ["removeMessage", (sessions: Session.Interface, message: SessionV1.Info) =>
+    sessions.removeMessage({ sessionID: message.sessionID, messageID: message.id })],
+  ["remove", (sessions: Session.Interface, message: SessionV1.Info) => sessions.remove(message.sessionID)],
+] as const)
+  it.instance(`Session.${name} drops the removed parts from the part cache`, () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { db } = yield* Database.Service
+      const { message, row } = yield* cachedPart()
+      const session = yield* db.select().from(SessionTable).where(eq(SessionTable.id, message.sessionID)).get().pipe(Effect.orDie)
+      const stored = yield* db.select().from(MessageTable).where(eq(MessageTable.id, message.id)).get().pipe(Effect.orDie)
+
+      yield* remove(sessions, message, row.id)
+      expect(yield* MessageV2.parts(message.id)).toEqual([])
+
+      yield* db.insert(SessionTable).values(session!).onConflictDoNothing().run().pipe(Effect.orDie)
+      yield* db.insert(MessageTable).values(stored!).onConflictDoNothing().run().pipe(Effect.orDie)
+      yield* db.insert(PartTable).values({ ...row, data: { type: "text", text: "after!" } }).run().pipe(Effect.orDie)
+      expect(yield* MessageV2.parts(message.id)).toMatchObject([{ id: row.id, text: "after!" }])
+    }),
+  )

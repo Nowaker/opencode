@@ -889,6 +889,7 @@ const layer: Layer.Layer<
             yield* events.publish(SessionV1.Event.Deleted, { sessionID: info.id, info })
             yield* events.remove(info.id)
           }
+          yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetSessionParts(ids)))
         })).pipe(Effect.catchTag("SqlError", Effect.die))
         yield* [...ids].sort().reduceRight((work, id) => live.guard(id, work), batch)
       }))
@@ -1375,6 +1376,7 @@ const layer: Layer.Layer<
         sessionID: input.sessionID,
         messageID: input.messageID,
       })
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
       return input.messageID
     })
 
@@ -1388,6 +1390,7 @@ const layer: Layer.Layer<
         messageID: input.messageID,
         partID: input.partID,
       })
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetPart(input.partID)))
       return input.partID
     })
 
