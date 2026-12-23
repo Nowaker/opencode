@@ -6750,6 +6750,50 @@ for (const held of [false, true]) {
   )
 }
 
+for (const next of ["the next prompt", "the same turn run again", "the run after a killed engine"] as const) {
+  it.instance(`${next} still sees a tool that completed before its step ended with an error`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const ran = yield* Deferred.make<void>()
+      const step = reply().text("sending it").tool("bash", { command: "printf 'sent %s' once", description: "send" }).item()
+      if (step.type !== "sse") throw new Error("expected a streamed step")
+      yield* llm.push({
+        ...step, head: [...step.head, ...step.tail.slice(0, 3)], wait: deferredAsPromise(ran),
+        tail: [{ error: { message: "invalid request", type: "invalid_request_error" } }],
+      })
+      const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+      yield* pollWithTimeout(
+        sessions.messages({ sessionID }).pipe(Effect.map((msgs) =>
+          msgs.flatMap((msg) => msg.parts).some((part) => part.type === "tool" && part.state.status === "completed") || undefined)),
+        "the tool never completed",
+      )
+      yield* Deferred.succeed(ran, undefined)
+      yield* Fiber.await(turn)
+      const failed = (yield* sessions.messages({ sessionID })).at(-1)!.info
+      if (failed.role !== "assistant") throw new Error("expected the failed step")
+      expect(failed.error).toBeTruthy()
+      if (next === "the run after a killed engine") {
+        const { error: _error, finish: _finish, ...unfinished } = failed
+        yield* sessions.updateMessage(unfinished)
+      }
+
+      for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* next === "the next prompt" ? prompt.prompt(typedInput(sessionID, "what happened?")) : prompt.loop({ sessionID })
+      const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+      expect(sent).toHaveLength(1)
+      expect(occurrences(sent[0]!, "sent once")).toBe(1)
+      expect(occurrences(sent[0]!, "sending it")).toBe(1)
+      const tools = (yield* sessions.messages({ sessionID })).flatMap((msg) => msg.parts).filter((part) => part.type === "tool")
+      expect(tools).toHaveLength(1)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 it.instance("a /compact canceled before it starts does not bring rejected work back", () =>
   Effect.gen(function* () {
     const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn()
