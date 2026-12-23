@@ -211,6 +211,10 @@ const gatedSnapshot = LayerNode.make({
 const pauseReadGate: {
   current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
 } = {}
+// Runs once an unpause has listed the subagents it is about to release, before it releases the first.
+const BeforeRelease = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeRelease", {
+  defaultValue: () => () => Effect.void,
+})
 const gatedPause = LayerNode.make({
   service: SessionPause.Service,
   layer: Layer.effect(
@@ -219,6 +223,10 @@ const gatedPause = LayerNode.make({
       const real = yield* SessionPause.Service
       return SessionPause.Service.of({
         ...real,
+        inherited: (sessionID, pause) =>
+          real
+            .inherited(sessionID, pause)
+            .pipe(Effect.tap(() => Effect.flatMap(BeforeRelease, (beforeRelease) => beforeRelease(sessionID)))),
         get: (sessionID) =>
           Effect.gen(function* () {
             const gate = pauseReadGate.current
@@ -1633,6 +1641,192 @@ it.instance("unpausing a root whose own pause is already gone releases the subag
   }),
 )
 
+for (const difference of ["timestamp", "source"] as const) {
+  for (const lift of ["unpause", "guarded unpause", "prompt on another model"] as const) {
+    it.instance(`${lift} leaves a subagent held by a pause of the same root with another ${difference}`, () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const root = ctx.chat.id
+        const old = yield* ctx.sessions.create({ parentID: root, title: "Paused by a restart a day ago" })
+        const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+        const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "api", client: "portal" } })
+        if (lift === "prompt on another model")
+          yield* ctx.pauses.write(root, {
+            ...pause,
+            error: { code: "no_routable_account", message: "spent", model: ref, api_error: { name: "APIError" } },
+          })
+        const leftover: SessionPause.Info = {
+          ...pause,
+          state: "paused",
+          root,
+          ...(difference === "timestamp" ? { at: pause.at - 1 } : { source: { kind: "api", client: "restart" } }),
+        }
+        yield* ctx.pauses.write(old.id, leftover)
+
+        if (lift === "prompt on another model") {
+          yield* ctx.llm.text("answered")
+          yield* ctx.prompt.prompt(text(root, "go on", { model: other }))
+        } else
+          yield* ctx.prompt.unpause({
+            sessionID: root,
+            ...(lift === "guarded unpause" && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+          })
+
+        expect(yield* ctx.pauses.get(root)).toBeUndefined()
+        expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+        expect(yield* ctx.pauses.get(old.id)).toEqual(leftover)
+        // With no pause of the root's own left to tell them apart by, an unpause still releases every one.
+        expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+        expect(yield* ctx.pauses.get(old.id)).toBeUndefined()
+      }),
+    )
+  }
+}
+
+/** Three subagents paused with their root. `release` stands in for the write that releases one, in the order they come up. */
+const pausedTree = Effect.fn("test.pausedTree")(function* (
+  release: (id: SessionID, real: Effect.Effect<never>) => Effect.Effect<never>,
+) {
+  const ctx = yield* setup()
+  for (const index of [1, 2, 3]) yield* ctx.sessions.create({ parentID: ctx.chat.id, title: `Child ${index}` })
+  yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+  const children = yield* ctx.pauses.inherited(ctx.chat.id)
+  const mutate = ctx.pauses.mutate
+  const writes = spyOn(ctx.pauses, "mutate").mockImplementation((input, change) => {
+    const real = mutate(input, change)
+    return children.includes(input.sessionID) ? release(input.sessionID, real as Effect.Effect<never>) : real
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => writes.mockRestore()))
+  const paused = Effect.map(ctx.pauses.list(), (all) => children.filter((id) => all.has(id)))
+  const notices = Effect.map(ctx.sessions.messages({ sessionID: ctx.chat.id }), (msgs) =>
+    msgs.flatMap((msg) => msg.parts).flatMap((part) =>
+      part.type === "text" && part.metadata?.pause?.action === "unpause" ? [part.text] : []))
+  return { ...ctx, children, paused, notices }
+})
+
+const locked = Effect.die(new Error("SQLiteError: database is locked"))
+
+it.instance("a subagent that cannot be released does not keep the others paused, and the unpause says so", () =>
+  Effect.gen(function* () {
+    let first: SessionID | undefined
+    const ctx = yield* pausedTree((id, real) => (id === (first ??= id) ? locked : real))
+
+    expect(yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).toEqual({
+      sessionID: ctx.chat.id, changed: true, deferred: 0, skipped: 1,
+    })
+    expect(yield* ctx.paused).toEqual([ctx.children[0]!])
+    const [notice] = yield* ctx.notices
+    expect(notice).toContain("1 subagent")
+  }),
+)
+
+it.instance("a subagent that could not be released at first is tried again after the others", () =>
+  Effect.gen(function* () {
+    const tried: SessionID[] = []
+    const ctx = yield* pausedTree((id, real) => (tried.push(id) === 1 ? locked : real))
+
+    expect(yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })).toEqual({
+      sessionID: ctx.chat.id, changed: true, deferred: 0,
+    })
+    expect(tried).toEqual([...ctx.children, ctx.children[0]!])
+    expect(yield* ctx.paused).toEqual([])
+  }),
+)
+
+it.instance("subagents share one time limit while they are released", () =>
+  Effect.gen(function* () {
+    const clock = yield* Clock.Clock
+    let waited = 0
+    const tried: SessionID[] = []
+    const ctx = yield* pausedTree((id) => {
+      tried.push(id)
+      waited += 40_000
+      return locked
+    })
+    const result = yield* ctx.prompt.unpause({ sessionID: ctx.chat.id }).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeNanos: clock.currentTimeNanos,
+        currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+        sleep: (duration) => clock.sleep(duration),
+        currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + waited,
+        currentTimeMillis: Effect.suspend(() => Effect.map(clock.currentTimeMillis, (now) => now + waited)),
+      }),
+    )
+    expect(result.skipped).toBe(3)
+    expect(tried).toEqual(ctx.children.slice(0, 2))
+  }),
+)
+
+for (const lift of ["unpause", "prompt on another model"] as const) {
+  it.instance(`a caller that goes away during its ${lift} leaves no subagent paused`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      yield* ctx.pauses.write(root, {
+        ...pause,
+        error: { code: "no_routable_account", message: "spent", model: ref, api_error: { name: "APIError" } },
+      })
+      const reached = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      yield* ctx.llm.text("answered")
+      const work: Effect.Effect<unknown, unknown> = lift === "unpause"
+        ? ctx.prompt.unpause({ sessionID: root })
+        : ctx.prompt.prompt(text(root, "go on", { model: other }))
+      const caller = yield* work.pipe(
+        Effect.provideService(BeforeRelease, () =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        ),
+        Effect.forkChild,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the caller did not start to release the subagents")
+      const leaving = yield* Fiber.interrupt(caller).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(proceed, undefined)
+      yield* Fiber.join(leaving)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  )
+}
+
+for (const again of ["the root", "the root's parent"] as const) {
+  it.instance(`a subagent not released yet when ${again} is paused again is released with that pause`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Root" })
+      const child = yield* ctx.sessions.create({ parentID: root.id, title: "Child" })
+      const pausedAgain = again === "the root" ? root.id : ctx.chat.id
+      yield* ctx.prompt.pause({ sessionID: root.id, source: { kind: "tui" }, reason: "first" })
+      const held = [{ messageID: MessageID.ascending(), at: 1 }]
+      yield* ctx.pauses.write(child.id, { ...(yield* ctx.pauses.get(child.id))!, held })
+      const reached = yield* Deferred.make<void>()
+      const proceed = yield* Deferred.make<void>()
+      const releasing = yield* ctx.prompt.unpause({ sessionID: root.id }).pipe(
+        Effect.provideService(BeforeRelease, () =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed))),
+        ),
+        Effect.forkChild,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the unpause did not list its subagents")
+      const { pause } = yield* ctx.prompt.pause({ sessionID: pausedAgain, source: { kind: "api", client: "portal" } })
+      yield* Deferred.succeed(proceed, undefined)
+      yield* Fiber.join(releasing)
+
+      expect(yield* ctx.pauses.get(child.id)).toEqual({
+        at: pause.at,
+        mode: "soft",
+        state: "paused",
+        source: { kind: "api", client: "portal" },
+        root: pausedAgain,
+        held,
+      })
+      yield* ctx.prompt.unpause({ sessionID: pausedAgain })
+      expect(yield* ctx.pauses.get(root.id)).toBeUndefined()
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+  )
+}
+
 for (const change of ["unpause", "new timestamp", "new source"] as const) {
   it.instance(`a tree pause does not propagate or announce its old pause after root ${change}`, () =>
     Effect.gen(function* () {
@@ -1731,6 +1925,13 @@ it.instance(
       yield* settledWithin(ctx, both, ctx.llm.wait(2), "the subagent's step never reached the model")
       yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
       expect((yield* ctx.pauses.get(child.id))?.root).toBe(ctx.chat.id)
+      const stops: SessionPause.Info[] = []
+      const write = ctx.pauses.write
+      const writes = spyOn(ctx.pauses, "write").mockImplementation((id, pause) => {
+        if (id === child.id && pause?.stoppedAt !== undefined) stops.push(pause)
+        return write(id, pause)
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => writes.mockRestore()))
       yield* (yield* FSUtil.Service).writeWithDirs(marker, "")
       yield* settledWithin(
         ctx,
@@ -1743,6 +1944,8 @@ it.instance(
         "the subagent never stopped at its step boundary",
       )
       expect((yield* ctx.pauses.get(child.id))?.root).toBe(ctx.chat.id)
+      // One write says that it stopped and who waits: an engine reading in between would resume the turn as well.
+      expect(stops.map((stop) => stop.waiter?.pid)).toEqual([process.pid])
       expect(yield* ctx.llm.calls).toBe(2)
 
       yield* ctx.llm.text("child done")
@@ -2660,6 +2863,60 @@ it.instance(
   { git: true },
   60_000,
 )
+
+for (const claim of ["is handed over", "cannot be written"] as const) {
+  it.instance(
+    `a subagent finds a pause it had already stopped for, which ${claim} as it starts to wait`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* setup()
+        const root = ctx.chat.id
+        const marker = path.join(ctx.directory, "release")
+        yield* ctx.llm.tool("task", { description: "child work", prompt: "do child work", subagent_type: "general" })
+        yield* ctx.llm.tool("bash", { command: `while [ ! -f '${marker}' ]; do sleep 0.01; done`, description: "wait" })
+        const turn = yield* ctx.prompt.prompt(text(root, "delegate")).pipe(Effect.forkChild)
+        yield* settledWithin(ctx, root, ctx.llm.wait(2), "the subagent's step never reached the model")
+        const child = (yield* ctx.sessions.children(root))[0]!
+        const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+        const mutate = ctx.pauses.mutate
+        let writes = 0
+        // What an engine that is gone left: the pause says that the turn stopped, but nobody waits in it.
+        const replace = Effect.gen(function* () {
+          const again = { at: pause.at + writes, source: { kind: "api" as const, client: "portal" } }
+          for (const id of [root, child.id])
+            yield* ctx.pauses.write(id, { ...(yield* ctx.pauses.get(id))!, ...again, state: "paused", stoppedAt: Date.now() })
+        })
+        const claiming = spyOn(ctx.pauses, "mutate").mockImplementation((input, change) => {
+          if (input.sessionID !== child.id || ++writes > 2) return mutate(input, change)
+          if (writes === 2 && claim === "cannot be written") return Effect.die(new Error("SQLiteError: database is locked"))
+          return replace.pipe(Effect.andThen(mutate(input, change)))
+        })
+        yield* Effect.addFinalizer(() => Effect.sync(() => claiming.mockRestore()))
+        yield* (yield* FSUtil.Service).writeWithDirs(marker, "")
+        if (claim === "is handed over") {
+          const waiting = yield* pollWithTimeout(
+            ctx.pauses.get(child.id).pipe(Effect.map((held) => (held?.waiter ? held : undefined))),
+            "the waiting subagent never named its engine",
+            "20 seconds",
+          )
+          expect(waiting).toMatchObject({ at: pause.at + 2, waiter: { pid: process.pid } })
+        } else yield* settledWithin(ctx, [root, child.id], Fiber.await(turn), "the paused turn never ended")
+
+        yield* ctx.llm.text("child done")
+        yield* ctx.llm.text("parent done")
+        yield* ctx.prompt.unpause({ sessionID: root })
+        // The subagent's turn goes on exactly once, and so does its parent's.
+        yield* settledWithin(ctx, [root, child.id], ctx.llm.wait(4), "the subagent was never resumed")
+        yield* Fiber.await(turn)
+        yield* idle(child.id)
+        yield* idle(root)
+        const resumed = (yield* ctx.llm.inputs).slice(2).filter((body) => !JSON.stringify(body).includes("delegate"))
+        expect(resumed).toHaveLength(1)
+      }),
+    { git: true },
+    180_000,
+  )
+}
 
 it.instance("a subagent another living engine waits for is left to that engine", () =>
   Effect.gen(function* () {

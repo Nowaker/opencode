@@ -63,6 +63,10 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
 }
 
+export function sameSource(a: Source, b: Source) {
+  return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
+}
+
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
   return part.type === "tool" && part.state?.status === "pending" && !!part.state.metadata?.deferred
@@ -189,6 +193,8 @@ export function noticeText(input: {
   count?: number
   parked?: boolean
   preserved?: boolean
+  /** Subagents an unpause could not release. */
+  skipped?: number
 }) {
   const call = { pause: "/pause", unpause: "/unpause", discard: "/discard" }[input.action]
   const lines = [
@@ -214,7 +220,11 @@ export function noticeText(input: {
     unpause: `Unpaused by ${who}.`,
     discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded by ${who}.`,
   }[input.action]
-  return `${lines.join("\n")}\n\n${text}`
+  return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
+}
+
+export function skippedText(count: number) {
+  return `${count} subagent${count === 1 ? "" : "s"} could not be released and stay${count === 1 ? "s" : ""} paused: unpause this session once more.`
 }
 
 function describe(source: Source) {
@@ -236,8 +246,8 @@ export interface Interface {
   ) => Effect.Effect<A, E | ChangedError, R>
   /** Every paused session of this project, read from the database. */
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
-  /** The sessions below this one that hold a pause inherited from it, found in one indexed query. */
-  readonly inherited: (sessionID: SessionID) => Effect.Effect<SessionID[]>
+  /** The sessions below this one that hold a pause inherited from it, or only those as old as `pause`, in one indexed query. */
+  readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPause") {}
@@ -272,11 +282,8 @@ const layer = Layer.effect(
           const current = yield* get(input.sessionID)
           if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
             return yield* new ChangedError({ sessionID: input.sessionID })
-          if (input.expectedPauseSource !== undefined) {
-            const fields = ["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const
-            if (!current || fields.some((key) => current.source[key] !== input.expectedPauseSource?.[key]))
-              return yield* new ChangedError({ sessionID: input.sessionID })
-          }
+          if (input.expectedPauseSource !== undefined && !(current && sameSource(current.source, input.expectedPauseSource)))
+            return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
       ).pipe(Effect.catchTag("SqlError", Effect.die))
@@ -340,14 +347,15 @@ const layer = Layer.effect(
       return new Map(pauses)
     })
 
-    const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID) {
+    const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID, pause?: Info) {
       const rows = yield* db
         .all<{ id: string }>(sql`with recursive tree(id) as (
             select id from ${SessionTable} where parent_id = ${sessionID}
             union select child.id from ${SessionTable} as child join tree on child.parent_id = tree.id
           )
           select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
-          where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}`)
+          where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}
+            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}`)
         .pipe(Effect.orDie)
       return rows.map((row) => SessionID.make(row.id))
     })
