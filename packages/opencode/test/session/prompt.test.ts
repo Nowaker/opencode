@@ -40,7 +40,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
 import { SessionPause } from "../../src/session/pause"
 import { pendingCompactions } from "../../src/session/compaction-continuation"
-import type { SessionAbort } from "../../src/session/abort"
+import { SessionAbort } from "../../src/session/abort"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
@@ -446,6 +446,24 @@ const useServerConfig = Effect.fn("test.useServerConfig")(function* (config: (ur
 // Wait for a session's runner to enter a busy state. SessionStatus is flipped
 // inside Runner.startShell's serialized transition, so cancel can't no-op once
 // we observe it.
+/** Cancels a run that a test holds at `release`, and lets it go only once the cancel has reached it. */
+const cancelHeld = Effect.fn("test.cancelHeld")(function* (
+  sessionID: SessionID,
+  release: Deferred.Deferred<void>,
+  options: SessionAbort.CancelOptions = { requester: "tui", endsTurn: true },
+) {
+  const prompt = yield* SessionPrompt.Service
+  // Called right before the interrupt, in the same turn of the event loop.
+  const marked = yield* Effect.acquireRelease(
+    Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  )
+  const cancel = yield* prompt.cancel(sessionID, options).pipe(Effect.forkChild)
+  yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+  yield* Deferred.succeed(release, undefined)
+  yield* Fiber.join(cancel)
+}, Effect.scoped)
+
 const waitForBusy = (sessionID: SessionID, duration: Duration.Input = "2 seconds") =>
   pollWithTimeout(
     Effect.gen(function* () {
@@ -2959,9 +2977,7 @@ for (const auto of [true, false]) {
       yield* compaction.create({ sessionID, agent: "build", model: ref, auto })
       yield* Deferred.succeed(requested, undefined)
       yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "20 seconds")
-      const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
-      yield* Deferred.succeed(release, undefined)
-      yield* Fiber.join(cancel)
+      yield* cancelHeld(sessionID, release)
       yield* Fiber.await(turn)
       const stopped = (yield* sessions.messages({ sessionID })).filter((msg) => msg.info.role === "assistant")
       expect(stopped.map(({ info }) => info.role === "assistant" && [info.finish, info.error])).toEqual([["tool-calls", undefined]])
@@ -6535,9 +6551,7 @@ const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: P
   yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "20 seconds")
   const cancel = (options: SessionAbort.CancelOptions) =>
     Effect.gen(function* () {
-      const canceling = yield* prompt.cancel(sessionID, options).pipe(Effect.forkChild)
-      yield* Deferred.succeed(release, undefined)
-      yield* Fiber.join(canceling)
+      yield* cancelHeld(sessionID, release, options)
       yield* Fiber.await(turn)
       yield* off
     })
@@ -6710,9 +6724,7 @@ it.instance("a /compact canceled before it starts does not bring rejected work b
     yield* Effect.addFinalizer(() => off)
     const run = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
     yield* awaitWithTimeout(Deferred.await(starting), "the compaction's run never started", "20 seconds")
-    const cancel = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
-    yield* Deferred.succeed(release, undefined)
-    yield* Fiber.join(cancel)
+    yield* cancelHeld(sessionID, release)
     yield* Fiber.await(run)
     yield* off
     for (const text of ["the answer", "unexpected extra response"]) yield* llm.text(text)
@@ -6780,7 +6792,7 @@ it.instance("a second /compact keeps the continuation of the first when a pause 
   30_000,
 )
 
-it.instance("/compact after a cancel between an unpause and its run starts no turn on a note", () =>
+for (const [name, abandoned] of [["an unpause", false], ["a prompt that unpaused and whose sender left", true]] as const) it.instance(`/compact after a cancel between ${name} and its run starts no turn`, () =>
   Effect.gen(function* () {
     // Only a machine with an identity records what runs there.
     yield* Effect.acquireRelease(
@@ -6821,12 +6833,13 @@ it.instance("/compact after a cancel between an unpause and its run starts no tu
       return Deferred.succeed(starting, undefined).pipe(Effect.andThen(Deferred.await(release)))
     })
     yield* Effect.addFinalizer(() => off)
-    yield* prompt.unpause({ sessionID })
+    const sender = yield* (abandoned
+      ? prompt.prompt({ ...typedInput(sessionID, "go on"), unpause: true }).pipe(Effect.asVoid)
+      : prompt.unpause({ sessionID }).pipe(Effect.asVoid)
+    ).pipe(Effect.forkChild)
     yield* awaitWithTimeout(Deferred.await(starting), "the run never started", "20 seconds")
-    const cancel = yield* prompt.cancel(sessionID, { requester: "tui" }).pipe(Effect.forkChild)
-    yield* Effect.yieldNow
-    yield* Deferred.succeed(release, undefined)
-    yield* Fiber.join(cancel)
+    if (abandoned) yield* Fiber.interrupt(sender)
+    yield* cancelHeld(sessionID, release)
     expect(yield* llm.calls).toBe(1)
 
     yield* prompt.prompt({ ...typedInput(sessionID, "a note"), noReply: true })

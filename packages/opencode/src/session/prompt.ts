@@ -768,7 +768,10 @@ const layer = Layer.effect(
       options?: SessionAbort.CancelOptions,
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
+      // The run this ends may not have taken its entry yet, and whoever started it may be gone.
+      const pause = takingUp.get(sessionID)
       yield* state.cancel(sessionID, options)
+      yield* dropTakingUp(sessionID, pause)
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -2518,7 +2521,9 @@ const layer = Layer.effect(
         yield* resumeOrphans(orphans)
         return { sessionID: input.sessionID, changed: true, deferred: 0 }
       }
-      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID)).length
+      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID).pipe(
+        Effect.onError(() => dropTakingUp(input.sessionID, current)),
+      )).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
@@ -3030,8 +3035,10 @@ const layer = Layer.effect(
       )
       yield* Deferred.succeed(admission, undefined)
       if (cleared) {
-        const orphans = yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared)
-        yield* resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])
+        yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
+          Effect.flatMap((orphans) => resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])),
+          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
+        )
       }
       const permissions: PermissionV1.Rule[] = []
       for (const [t, enabled] of Object.entries(input.tools ?? {})) {
