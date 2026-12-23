@@ -277,7 +277,7 @@ type StashedStartup = {
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" }
+  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -2934,7 +2934,11 @@ export function Prompt(props: PromptProps) {
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
+    const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
+    // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
+    if (applying && !profileReady && !notice) return setStartupNotice({ type: "unavailable" })
+    if (applying && profileReady && notice?.type === "unavailable") return setStartupNotice(undefined)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     if (startupCommandsPending()) return
     if (startupNeedsCommands() && sync.data.command_status === "failed") return setStartupNotice({ type: "commands" })

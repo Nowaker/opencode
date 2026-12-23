@@ -709,3 +709,32 @@ test("a mounted, empty prompt takes the text when the startup screen expires", a
     watch.mockRestore()
   }
 })
+
+test.each([
+  { choice: "an agent that is gone", agent: "gone", refused: true },
+  { choice: "an agent with its own model", agent: "deep", refused: false },
+])("a draft handed over without an Enter says when its choice is not available: $choice", async ({ agent, refused }) => {
+  const draft = { ...drafted("think about it"), profile: { agent } }
+  await handedOver({ draft, secondAgent: true }, async (rig, commit) => {
+    expect(await commit(false)).toBe("accepted")
+    if (refused) await shows(rig, TuiLayout.StartupNotice.unavailable)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect((await rig.show()).includes(TuiLayout.StartupNotice.unavailable)).toBe(refused)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressKey("x")
+    await hides(rig, TuiLayout.StartupNotice.unavailable)
+    rig.input.pressEnter()
+    expect((await rig.post()).sent).toMatchObject({ agent: refused ? "build" : "deep" })
+  })
+})
+
+test("an Enter handed over with a choice that is not available says only that nothing was submitted", async () => {
+  await handedOver({ draft: { ...drafted("send it"), profile: { agent: "gone" } }, hydrate: true }, async (rig, commit) => {
+    const history = await rig.history()
+    expect(await commit(true)).toBe("accepted")
+    await history.answer(Response.json([]))
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.unavailable)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})

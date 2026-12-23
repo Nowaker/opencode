@@ -109,6 +109,7 @@ export const StartupNotice = {
   interrupted: "Not submitted: press Enter to send it",
   elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
+  unavailable: "Agent/model you chose is not available here",
   sessionLoading: "Loading session…",
   gap: 1,
 } as const
