@@ -1204,6 +1204,15 @@ export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
 
+/** A summary whose engine died, in the state of one whose engine shut down: over, without a result, to be made again. */
+export function cutOffSummary({ finish: _, ...info }: Assistant): Assistant {
+  return {
+    ...info,
+    error: new AbortedError({ message: "OpenCode stopped before this compaction was complete" }).toObject(),
+    time: { ...info.time, completed: info.time.completed ?? Date.now() },
+  }
+}
+
 export function filterCompacted(msgs: Iterable<WithParts>) {
   const stop = compactionCut()
   const result: WithParts[] = []

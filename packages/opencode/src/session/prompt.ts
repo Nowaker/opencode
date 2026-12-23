@@ -33,6 +33,7 @@ import {
   isExplicitInput,
   isQueuedInput,
   isRequeueable,
+  openSummary,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -3402,6 +3403,22 @@ const layer = Layer.effect(
         Busy.track("retry.wait", { session: sessionID, detail: `attempt ${attempt}` }),
       )
 
+    // The engine that wrote this summary died before it stored what follows it. Cut off, the summary leaves its request
+    // pending, so the compaction runs once more and leaves out the same prompts. The history was read before the write lock,
+    // so another run or machine may have gone on since.
+    const reopenCompaction = Effect.fnUntraced(function* (sessionID: SessionID) {
+      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+        yield* sessions.requireExecutionHome(sessionID)
+        const open = openSummary(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+        ))
+        if (!open) return
+        for (const part of open.request.parts.filter(MessageV2.isCompactionNote))
+          yield* sessions.removePart({ sessionID, messageID: open.request.info.id, partID: part.id })
+        yield* sessions.updateMessage(MessageV2.cutOffSummary(open.summary))
+      })).pipe(Effect.catchTag("SqlError", Effect.die))
+    })
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -3455,6 +3472,10 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
+          if (openSummary(storedHistory)) {
+            yield* reopenCompaction(sessionID)
+            continue
+          }
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
           // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
