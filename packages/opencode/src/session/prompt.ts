@@ -3384,6 +3384,8 @@ const layer = Layer.effect(
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             const held = visible ? history.filter((msg) => !visible.has(msg.info.id)) : []
             const interrupted = lastAssistant && profileOf(lastAssistant)
+            // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
+            const behind = pendingContinuation(history, latestWork(history).assistant)
             const override = rule.turnEnd && interrupted ? held.filter(isExplicitInput)
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
@@ -3397,8 +3399,8 @@ const layer = Layer.effect(
             }
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
-            if (continuation) for (const msg of history) {
-              if (isQueuedInput(msg) && compareMessageTime(msg.info, continuation) > 0) profileDeferred.add(msg.info.id)
+            if (behind) for (const msg of history) {
+              if (isQueuedInput(msg) && compareMessageTime(msg.info, behind) > 0) profileDeferred.add(msg.info.id)
             }
             const result = yield* compaction.process({
               messages: rule.turnEnd || visible ? history : msgs,
@@ -3411,7 +3413,7 @@ const layer = Layer.effect(
               deferQueued: inflight || takesUp,
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
-              turn: inflight || task.auto || resume ? continuation ?? interrupted : undefined,
+              turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
               resume: resume || meanwhile !== undefined,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.

@@ -2984,15 +2984,18 @@ for (const auto of [true, false]) {
   )
 }
 
-for (const [name, override, killed] of [
-  ["the same profile that needs a compaction of its own keeps its place when a pause", {}, false],
-  ["another profile that needs a compaction of its own keeps its place when a pause", otherProfile, false],
-  ["the same profile that needs a compaction of its own keeps its place when a restart", {}, true],
-  ["another profile that needs a compaction of its own keeps its place when a restart", otherProfile, true],
+for (const [name, override, cut, away] of [
+  ["the same profile that needs a compaction of its own keeps its place when a pause comes before", {}, "pause", false],
+  ["another profile that needs a compaction of its own keeps its place when a pause comes before", otherProfile, "pause", false],
+  ["the same profile that needs a compaction of its own keeps its place when a restart comes before", {}, "before", false],
+  ["another profile that needs a compaction of its own keeps its place when a restart comes before", otherProfile, "before", false],
+  ["the same profile that needs a compaction of its own keeps its place when a restart cuts off", {}, "during", false],
+  ["another profile that needs a compaction of its own keeps its place when a restart cuts off", otherProfile, "during", false],
+  ["the work's own model, after one for the model that summarizes, keeps the work there when a restart cuts off", {}, "during", true],
 ] as const) {
-  it.instance(`a prompt on ${name} comes before the summary`, () =>
+  it.instance(`a prompt on ${name} the summary`, () =>
     Effect.gen(function* () {
-      const { llm, prompt, sessionID, ask, requests } = yield* canceledCompaction({ usage: 95_000 })
+      const { llm, sessions, prompt, sessionID, ask, requests } = yield* canceledCompaction({ usage: 95_000 })
       const events = yield* EventV2Bridge.Service
       const pauses = yield* SessionPause.Service
       const pausing = yield* Deferred.make<void>()
@@ -3007,20 +3010,34 @@ for (const [name, override, killed] of [
       yield* llm.text("the summary")
       yield* llm.text("the answer")
       yield* llm.text("unexpected extra response")
+      if (away) yield* ask("for the other model", { ...otherProfile, noReply: true })
       yield* ask("do this instead", override)
       yield* awaitWithTimeout(Deferred.await(pausing), "no compaction was requested", "20 seconds")
       yield* off
       expect(yield* llm.calls).toBe(2)
       // What a killed engine leaves is the same history without a pause to clear.
-      if (killed) yield* pauses.mutate({ sessionID }, () => pauses.write(sessionID, undefined))
-      else yield* prompt.unpause({ sessionID })
+      if (cut === "pause") yield* prompt.unpause({ sessionID })
+      else yield* pauses.mutate({ sessionID }, () => pauses.write(sessionID, undefined))
+      if (cut === "during") {
+        const request = (yield* sessions.messages({ sessionID })).findLast((msg) => msg.parts.some((part) => part.type === "compaction"))
+        yield* sessions.createMessage({
+          id: MessageID.ascending(), sessionID, role: "assistant", parentID: request!.info.id, summary: true,
+          mode: "compaction", agent: "compaction", modelID: takeover.modelID, providerID: takeover.providerID, cost: 0,
+          path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: Date.now() },
+        })
+      }
       yield* prompt.loop({ sessionID })
 
       const sent = yield* requests
       expect(sent).toHaveLength(2)
-      expect(sent[0]).not.toContain("do this instead")
+      expect((yield* llm.hits).at(-1)?.body.model).toBe(override === otherProfile ? takeover.modelID : ref.modelID)
       expect(occurrences(sent[1]!, goOn)).toBe(1)
-      expect(sent[1]!.indexOf(goOn)).toBeLessThan(sent[1]!.indexOf("do this instead"))
+      const texts = [goOn, ...(away ? ["for the other model"] : []), "do this instead"]
+      for (const text of texts.slice(1)) expect(sent[0]).not.toContain(text)
+      const at = texts.map((text) => sent[1]!.indexOf(text))
+      expect(at[0]).toBeGreaterThan(0)
+      expect(at).toEqual(at.toSorted((left, right) => left - right))
     }),
     30_000,
   )
