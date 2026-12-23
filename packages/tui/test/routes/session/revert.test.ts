@@ -112,6 +112,17 @@ describe("messagePrompt", () => {
     expect(spans([text("看 three pasted lines [Image 1] end"), file("[Image 1]", 4)])).toEqual([{ start: 22, end: 31, value: "[Image 1]" }])
     // A stored position that is right decides between two places with the same text.
     expect(spans([text("not @a.tsx but @a.ts"), file("@a.ts", 15)])).toEqual([{ start: 15, end: 20, value: "@a.ts" }])
+    // A tab before the label takes two cells, as in the composer that stored the position.
+    expect(spans([text("a\tb [Image 1]"), file("[Image 1]", 5)])).toEqual([{ start: 5, end: 14, value: "[Image 1]" }])
+    // An expanded paste moves a label to the right, so one typed by hand before the stored position is not it.
+    expect(spans([text("not [Image 1] but pasted lines [Image 1]"), file("[Image 1]", 18)])).toEqual([
+      { start: 31, end: 40, value: "[Image 1]" },
+    ])
+    // A paste that got shorter moves it to the left.
+    expect(spans([text("x [Image 1]"), file("[Image 1]", 9)])).toEqual([{ start: 2, end: 11, value: "[Image 1]" }])
+    // A mention is not part of a longer one, but a full stop may follow it.
+    expect(spans([text("pasted lines @a.tsx and @a.ts."), file("@a.ts", 9)])).toEqual([{ start: 24, end: 29, value: "@a.ts" }])
+    expect(spans([text("pasted lines @a.ts.bak and @a.ts"), file("@a.ts", 9)])).toEqual([{ start: 27, end: 32, value: "@a.ts" }])
     // Two files never share one label.
     const twice = [text("see [Image 1]"), file("[Image 1]", 4), file("[Image 1]", 0)]
     expect(messagePrompt(twice).input).toBe("see [Image 1] [Image 2] ")

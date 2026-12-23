@@ -10,7 +10,7 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 function referenceWidth(value: string) {
   let width = 0
   for (const part of graphemes.segment(value)) {
-    width += part.segment === "\n" ? 1 : Bun.stringWidth(part.segment)
+    width += part.segment === "\n" ? 1 : part.segment === "\t" ? 2 : Bun.stringWidth(part.segment)
   }
   return width
 }
@@ -68,6 +68,10 @@ describe("prompt display", () => {
     expect(mentionTriggerIndex("@file1\nfoo @file2", 17)).toBe(11)
     expect(mentionTriggerIndex("中文 @one\n@two", 14)).toBe(10)
     expect(displaySlice("中文 @one\n@two", 11, 14)).toBe("two")
+    // The composer's cursor moves two places over a tab, wherever it stands.
+    expect(promptOffsetWidth("a\tb\t\tc")).toBe(9)
+    expect(mentionTriggerIndex("a\t@src")).toBe(3)
+    expect(displaySlice("a\tb [Image 1]", 5, 14)).toBe("[Image 1]")
     expect(mentionTriggerIndex("中文@")).toBeUndefined()
     expect(mentionTriggerIndex("こんにちは@")).toBeUndefined()
     expect(mentionTriggerIndex("한국어@")).toBeUndefined()

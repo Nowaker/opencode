@@ -62,13 +62,23 @@ export function messagePrompt(parts: readonly Part[]) {
   return { input, parts: files as PromptInfo["parts"] }
 }
 
-// Where a file's label stands in the text: at its stored position when it is there, else the first place no other file has.
+// Where a file's label stands in the text: at its stored position when it is there, else the next place after it that no
+// other file has, as an expanded paste moves a label to the right, else the first such place.
 function placeOf(label: { start: number; end: number; value: string }, text: string, taken: ReadonlySet<number>) {
   const stored = displaySlice(text, 0, label.start).length
   if (!taken.has(stored) && text.startsWith(label.value, stored)) return stored
-  let at = text.indexOf(label.value)
-  while (taken.has(at)) at = text.indexOf(label.value, at + 1)
-  return at
+  const next = (from: number) => {
+    let at = text.indexOf(label.value, from)
+    while (at !== -1 && (taken.has(at) || continues(label.value, text, at))) at = text.indexOf(label.value, at + 1)
+    return at
+  }
+  const after = next(stored)
+  return after === -1 ? next(0) : after
+}
+
+// Whether the mention found here is only the start of a longer one, as `@a.ts` is in `@a.tsx`.
+function continues(value: string, text: string, at: number) {
+  return value.startsWith("@") && /^(?:[\w/\\#-]|\.\w)/.test(text.slice(at + value.length, at + value.length + 2))
 }
 
 /** A message's prompt on one line, for a list. One that is only files goes by their names, which their labels hide. */
