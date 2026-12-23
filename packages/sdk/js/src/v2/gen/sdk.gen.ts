@@ -125,6 +125,8 @@ import type {
   McpRemoteConfig,
   McpStatusErrors,
   McpStatusResponses,
+  McpToolsErrors,
+  McpToolsResponses,
   ModelRef,
   MoveSessionDestination,
   NextTurnUpdate,
@@ -2706,6 +2708,38 @@ export class Mcp extends HeyApiClient {
     )
     return (options?.client ?? this.client).post<McpDisconnectResponses, McpDisconnectErrors, ThrowOnError>({
       url: "/mcp/{name}/disconnect",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * List an MCP server's tools
+   *
+   * List the tools this server holds for a Model Context Protocol (MCP) server, under the names the MCP server gave them. A server that is not connected answers its status without `tools`.
+   */
+  public tools<ThrowOnError extends boolean = false>(
+    parameters: {
+      name: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "name" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<McpToolsResponses, McpToolsErrors, ThrowOnError>({
+      url: "/mcp/{name}/tools",
       ...options,
       ...params,
     })
