@@ -2535,13 +2535,18 @@ const layer = Layer.effect(
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
       // read history for the last time, so it is joined and told to go again as it ends rather than left to end. So has
       // one whose turn ended by itself, whatever the pause held since.
+      // A loop between its last read and its end cannot be told from one that goes on, so that one goes again only for
+      // a held prompt it has not read by then.
       const run = runs.get(input.sessionID)
+      const over = current.stoppedAt !== undefined || !run || run.drained === true
+      const unreadHeld = () => !!current.held?.some(({ messageID }) =>
+        !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
       if (
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
-        (current.stoppedAt !== undefined || !run || run.drained)
+        (over || !!current.held?.length)
       )
-        yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(
+        yield* drive(input.sessionID, undefined, over ? () => true : unreadHeld, guarded !== undefined).pipe(
           Effect.ignore,
           Effect.ensuring(dropTakingUp(input.sessionID, current)),
           (run) => OwnerQuiescence.fork(run, scope),
@@ -3420,13 +3425,14 @@ const layer = Layer.effect(
             })
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             const held = visible ? history.filter((msg) => !visible.has(msg.info.id)) : []
-            const interrupted = lastAssistant && profileOf(lastAssistant)
+            const interrupted = last && profileOf(last)
             const override = rule.turnEnd && interrupted ? held.filter(isExplicitInput)
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
-            // What came in since a person ended the turn is answered behind the summary, without a continuation that would
-            // take the ended work up again. Input that cannot move behind the summary still needs one to be answered.
-            const unread = last?.ended ? unreadAfter(history, last) : []
+            // What no step has read is answered behind the summary, also in a run that finds the request of a killed one.
+            const unread = last ? unreadAfter(history, last) : []
+            // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
+            // Input that cannot move behind the summary still needs one to be answered.
             const ended = !!last?.ended && !owed?.resume && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
@@ -3437,7 +3443,9 @@ const layer = Layer.effect(
               if (isExplicitInput(msg) && compareMessageTime(msg.info, request) > 0) profileDeferred.add(msg.info.id)
             }
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
-            if (ended && (inflight || task.auto)) for (const msg of unread) profileDeferred.add(msg.info.id)
+            if (inflight || task.auto) for (const msg of unread) {
+              if (ended || isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            }
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (behind) for (const msg of history) {
               if (isQueuedInput(msg) && compareMessageTime(msg.info, behind) > 0) profileDeferred.add(msg.info.id)

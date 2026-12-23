@@ -6834,6 +6834,36 @@ for (const cancels of [1, 2]) {
   )
 }
 
+it.instance("a prompt waiting for an automatic compaction is answered when a killed engine cut off the summary", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const compaction = yield* SessionCompaction.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    for (const text of ["the first answer", "the summary", "the second answer", "unexpected extra response"]) yield* llm.text(text)
+    yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+    // What the engine leaves: the prompt, the compaction it needed, and a summary that never finished.
+    yield* prompt.prompt({ ...typedInput(sessionID, "the waiting prompt"), noReply: true })
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    const request = (yield* sessions.messages({ sessionID })).at(-1)!
+    yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID, role: "assistant", parentID: request.info.id, summary: true,
+      mode: "compaction", agent: "compaction", modelID: takeover.modelID, providerID: takeover.providerID, cost: 0,
+      path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now() },
+    })
+    yield* prompt.loop({ sessionID })
+
+    const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).not.toContain("the waiting prompt")
+    expect(sent[1]).toContain("the waiting prompt")
+    expect((yield* llm.hits).at(-1)?.body.model).toBe(ref.modelID)
+  }),
+  30_000,
+)
+
 for (const failed of [false, true]) {
   it.instance(`a turn that /compact and a pause cut together goes on after the unpause${failed ? ", also when the summary fails" : ""}`, () =>
     Effect.gen(function* () {
