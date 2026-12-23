@@ -36,6 +36,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
+- [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
 - [A prompt sent around a compaction takes the interrupted work over](./features/2026-12-22-compaction-prompt-takeover.md)
 - [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
 - [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
