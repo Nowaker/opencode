@@ -131,9 +131,11 @@ test("each part updates the summary of the ones before it", async () => {
   }))
 
   expect(result).toEqual({ kind: "written", note: undefined })
-  expect(sent.map((item) => [item.part, item.parts, item.text.slice(0, item.text.indexOf(">") + 1)])).toEqual([
+  expect(sent.map((item) => [item.part, item.parts, item.text.match(/<.*?>/)?.[0]])).toEqual([
     [1, 3, "<earlier>"], [2, 3, "<summary 1>"], [3, 3, "<summary 2>"],
   ])
+  // Without this a model takes the end of a part for the end of the work.
+  expect(sent.map((item) => item.text.includes("the rest follows in another request"))).toEqual([true, true, false])
   for (const item of sent) expect(bytes(item.text)).toBeLessThanOrEqual(9_000)
 })
 

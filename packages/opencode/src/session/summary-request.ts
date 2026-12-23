@@ -22,6 +22,8 @@ const MIN_CONVERSATION_BYTES = 4_000
 // took 2 bytes or more for a token (2026-12-23); 1.7 would have shortened 27 of them for nothing, 2 only 5. A refused
 // request is followed by a smaller one. GPT took 3.3 or more.
 const BYTES_PER_TOKEN = { claude: 2, gpt: 3 }
+const MORE_FOLLOWS =
+  "The conversation below is only a part: the rest follows in another request. Where it ends, the work was not over and nothing was cut off.\n\n"
 /** How much has to be new, as a share of the largest request, before a conversation is compacted for its size again. */
 export const GROWTH = 0.25
 
@@ -235,9 +237,9 @@ export const summarize = Effect.fnUntraced(function* <E, R>(input: {
   let refused = 0
   const read: Segment[] = []
   while (true) {
-    const room = limit - Buffer.byteLength(input.ask("", summary, part))
+    const room = limit - Buffer.byteLength(MORE_FOLLOWS + input.ask("", summary, part))
     const parts = fit(rest, Math.max(room, MIN_CONVERSATION_BYTES))
-    const text = input.ask(render(parts[0]), summary, part)
+    const text = (parts.length > 1 ? MORE_FOLLOWS : "") + input.ask(render(parts[0]), summary, part)
     const outcome = yield* input.send({ text, part, parts: part + parts.length - 1, refused })
     if (outcome.kind === "failed") return outcome
     if (outcome.kind === "too-large") {
