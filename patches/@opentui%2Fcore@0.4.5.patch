@@ -1274,3 +1274,25 @@ index 6df69c6187dde50eff907aa9975eb76bf35a562d..980c6f39f5cfd3f0cb719e7bcc477a6a
      currentFocusedRenderable: Renderable | null;
      currentFocusedEditor: EditBufferRenderable | null;
      focusRenderable: (renderable: Renderable) => void;
+diff --git a/runtime-plugin.js b/runtime-plugin.js
+index c50cf3b..8024ef3 100644
+--- a/runtime-plugin.js
++++ b/runtime-plugin.js
+@@ -335,7 +335,7 @@ export function createRuntimePlugin(input = {}) {
+                 installedRewriteLoaders.add(canonicalTargetPath);
+                 // Register both the resolved path spelling and its canonical realpath so Bun
+                 // can reach the loader even if it reports the same file through a different alias.
+-                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, async (args) => {
++                build.onLoad({ filter: exactPathFilter([resolvedTargetPath, canonicalTargetPath]) }, (args) => {
+                     const loadedPath = normalizeSourcePath(args.path);
+                     if (loadedPath !== canonicalTargetPath) {
+                         return undefined;
+@@ -347,7 +347,7 @@ export function createRuntimePlugin(input = {}) {
+                     if (!loader) {
+                         throw new Error(`Unable to determine runtime loader for path: ${args.path}`);
+                     }
+-                    const contents = await Bun.file(loadedPath).text();
++                    const contents = readFileSync(loadedPath, "utf8");
+                     const runtimeRewrittenContents = shouldRewriteRuntimeSpecifiers
+                         ? rewriteRuntimeSpecifiers(contents, runtimeModuleIdsBySpecifier)
+                         : contents;

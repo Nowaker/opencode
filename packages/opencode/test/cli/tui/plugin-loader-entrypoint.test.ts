@@ -75,6 +75,50 @@ test("loads npm tui plugin from package ./tui export", async () => {
   }
 })
 
+test("a local tui plugin can require() its own modules, before and after they are loaded", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const marker = path.join(dir, "required.json")
+      await Bun.write(path.join(dir, "value.ts"), "export const value: number = 41\n")
+      await Bun.write(path.join(dir, "lazy.ts"), 'import { value } from "./value.ts"\nexport const next = value + 1\n')
+      await Bun.write(path.join(dir, "loaded.ts"), "export const loaded: boolean = true\n")
+      await Bun.write(
+        path.join(dir, "plugin.ts"),
+        `export default {
+  id: "demo.tui.require",
+  tui: async (_api: unknown, options: { marker: string }) => {
+    const { next } = require("./lazy.ts") as typeof import("./lazy.ts")
+    await import("./loaded.ts")
+    const { loaded } = require("./loaded.ts") as typeof import("./loaded.ts")
+    await Bun.write(options.marker, JSON.stringify({ next, loaded }))
+  },
+}
+`,
+      )
+      return { marker, spec: pathToFileURL(path.join(dir, "plugin.ts")).href }
+    },
+  })
+
+  process.env.OPENCODE_PLUGIN_META_FILE = path.join(tmp.path, "plugin-meta.json")
+  const plugin: [string, { marker: string }] = [tmp.extra.spec, { marker: tmp.extra.marker }]
+  const config = createTuiResolvedConfig({
+    plugin: [plugin],
+    plugin_origins: [{ spec: plugin, scope: "local", source: path.join(tmp.path, "tui.json") }],
+  })
+  const wait = spyOn(TuiConfig, "waitForDependencies").mockResolvedValue()
+  const cwd = spyOn(process, "cwd").mockImplementation(() => tmp.path)
+
+  try {
+    await TuiPluginRuntime.init({ api: createTuiPluginApi(), config })
+    await expect(fs.readFile(tmp.extra.marker, "utf8")).resolves.toBe('{"next":42,"loaded":true}')
+  } finally {
+    await TuiPluginRuntime.dispose()
+    cwd.mockRestore()
+    wait.mockRestore()
+    delete process.env.OPENCODE_PLUGIN_META_FILE
+  }
+})
+
 test("does not use npm package exports dot for tui entry", async () => {
   await using tmp = await tmpdir({
     init: async (dir) => {
