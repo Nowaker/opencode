@@ -3627,8 +3627,8 @@ const layer = Layer.effect(
     /*
      * The prompts a final recovery pause leaves waiting for a run that never comes: the ones it holds, and the ones stored
      * since the linked input with no reply of their own. A note, the loop's own requests and the receipts' inputs and
-     * sources are not among them. Every prompt from before the linked input has a finished reply of its own, since
-     * admission refuses a competing input, so stored order is never needed to tell the two apart: with a history ahead
+     * sources are not among them, nor a prompt from before the linked input that a finished turn read: admission names it
+     * in the receipt (`earlierInputs`), so stored order is never needed to tell the two apart: with a history ahead
      * of this machine's clock, rows stored since sort before the linked input. Reads only the rows from the receipt's
      * bound on, through the session's time index, so it is cheap enough for the write lock.
      */
@@ -3657,7 +3657,8 @@ const layer = Layer.effect(
         if (Option.isSome(held)) msgs.push(held.value)
       }
       const replied = (id: MessageID) => msgs.some(({ info }) => info.role === "assistant" && info.parentID === id)
-      return msgs.filter((msg) => asksForRun(msg, linkedIDs) && !replied(msg.info.id))
+      const earlier = ParkedChildResubmission.earlierInputs(journal ?? [])
+      return msgs.filter((msg) => asksForRun(msg, linkedIDs) && !replied(msg.info.id) && earlier.get(msg.info.id) !== false)
     }, (work) => work.pipe(Effect.provideService(Database.Service, database)))
 
     /*
@@ -3803,13 +3804,14 @@ const layer = Layer.effect(
               const answered = MessageV2.withoutSettledCompactions(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
                 Effect.provideService(Database.Service, database)))
               pickUp(run, answered)
-              // The prompts the pause answered are the ones whose replies are all errors: one from before the linked input
-              // has a finished reply of its own. Stored order cannot say which came after it, since with a history ahead of
-              // this machine's clock they sort before it.
+              // The prompts the pause answered are the ones whose replies are all errors, but for those from before the linked
+              // input, which their receipt names (`earlierInputs`). Stored order cannot say which came after it, since with a
+              // history ahead of this machine's clock they sort before it.
               const linkedIDs = new Set<string>(journal.flatMap(({ messageID, sourceID, retryUserID }) => [messageID, sourceID, retryUserID]))
+              const earlier = ParkedChildResubmission.earlierInputs(journal)
               const replies = (msg: SessionV1.WithParts) =>
                 answered.filter(({ info }) => info.role === "assistant" && info.parentID === msg.info.id)
-              const newest = answered.findLast((msg) => asksForRun(msg, linkedIDs) &&
+              const newest = answered.findLast((msg) => asksForRun(msg, linkedIDs) && !earlier.has(msg.info.id) &&
                 replies(msg).length > 0 && replies(msg).every(({ info }) => info.role === "assistant" && !!info.error))
               const own = newest && replies(newest).at(-1)
               if (own) handoffResult = own

@@ -49,6 +49,16 @@ const Receipt = Schema.Struct({
   waiterID: Schema.String,
   waiterOwner: Schema.optional(SessionPause.Info.fields.waiter),
   refusedAssistantID: Schema.optional(MessageID),
+  /**
+   * Prompts from before the linked input that a final recovery pause must tell apart from the ones stored since, which stored
+   * order cannot do with a history ahead of this machine's clock: those whose replies were all errors at admission (a cancel
+   * included), and those with no reply of their own. Neither is ever the run's result. One with no reply that a finished turn
+   * read gets no relaunch answer either; one no finished turn read (also in `unreadInputs`) does, since its sender may still wait. Names
+   * only what no earlier receipt of the journal names the same way; the newest naming counts.
+   */
+  earlierInputs: Schema.optional(Schema.Array(MessageID)),
+  /** The ones of `earlierInputs` that no finished turn read. Vibeterm's message-id repair protects the ids in `earlierInputs`. */
+  unreadInputs: Schema.optional(Schema.Array(MessageID)),
   /** This machine's clock when the linked input was admitted; the input itself may be stamped later, after its history. */
   admittedAt: Schema.optional(Schema.Finite),
   recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
@@ -58,6 +68,14 @@ const Receipt = Schema.Struct({
 export type Receipt = typeof Receipt.Type
 const Journal = Schema.Struct({ sessionID: SessionID, receipts: Schema.Array(Receipt) })
 const decode = Schema.decodeUnknownOption(Journal)
+
+/** The journal's earlier inputs, each with whether its sender may still wait for it (`unreadInputs`); the newest naming counts. */
+export function earlierInputs(journal: readonly Receipt[]) {
+  const named = new Map<string, boolean>()
+  for (const { earlierInputs, unreadInputs } of journal)
+    for (const messageID of earlierInputs ?? []) named.set(messageID, unreadInputs?.includes(messageID) === true)
+  return named
+}
 
 export function receipts(session: Session.Info): readonly Receipt[] | undefined {
   const raw = session.metadata?.parkedChildResubmissions
@@ -172,13 +190,49 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (format?.type === "json_schema" && (original.tools?.StructuredOutput === false ||
           Permission.disabled(["StructuredOutput"], Permission.merge(agent.permission, session.permission ?? [])).has("StructuredOutput")))
         return refused("unsafe")
-      // A prompt is answered once a step of it ended its turn by the loop's rule: a stop, a rejection, a cancel or a structured
-      // answer, not a step that still asked for more.
-      const answered = new Set(history.flatMap((msg) => msg.info.role === "assistant" && !!msg.info.finish && !msg.info.error &&
-        !MessageV2.hasOutstandingTurn(msg) ? [msg.info.parentID] : []))
-      if (history.some((entry) => entry.info.role === "user" && entry.info.id !== retry.id &&
-          entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID &&
-          !MessageV2.isNotice(entry) && !answered.has(entry.info.id))) return refused("competing-input")
+      // An earlier input competes while its turn is still open (MessageV2.endedInputs); one a cancel or an error ended does
+      // not. One with no reply of its own does not compete when it was stored before the refused prompt: the refused request
+      // held it, since a turn's request leaves out only input stored after its newest prompt, and the linked step reads it
+      // again. A refused step under a loop task could leave an older prompt out, since a compaction or subtask request stays
+      // in whatever the cutoff, but such a park carries no evidence: resolveResubmittedText fails for any part that is not
+      // text, so it is never resubmitted. The loop's own waiting work (a compaction request, a subtask command, a continuation) always competes. A linked
+      // retry is dated after its whole history, so input stored since can sort before it: its admission time decides, and
+      // without one every earlier input with no reply competes, as before.
+      const ended = MessageV2.endedInputs(history)
+      const replied = new Set(history.flatMap(({ info }) => info.role === "assistant" ? [info.parentID] : []))
+      const linkedRetry = retry.resubmittedFrom ? journal.find(({ messageID }) => messageID === retry.id) : undefined
+      const earlier = history.filter((entry) => entry.info.role === "user" && entry.info.id !== retry.id &&
+          entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID && !MessageV2.isNotice(entry))
+      const competes = ({ info, parts }: SessionV1.WithParts) => {
+        if (ended.has(info.id)) return false
+        if (replied.has(info.id) || MessageV2.isAfter(info, retry)) return true
+        if (parts.some((part) => part.type === "compaction" || part.type === "subtask" ||
+            (part.type === "text" && !!part.metadata?.compaction_continue))) return true
+        return !!retry.resubmittedFrom && (linkedRetry?.admittedAt === undefined || info.time.created >= linkedRetry.admittedAt)
+      }
+      if (earlier.some(competes)) return refused("competing-input")
+      // A turn that finished read every input stored before the prompt it answered, and a summary what came before its
+      // request, so the newest such prompt decides for all. One pass over the history: this runs under the write lock.
+      const byID = new Map(history.map(({ info }) => [info.id, info]))
+      const replies = new Map<string, SessionV1.Assistant[]>()
+      let newestRead: SessionV1.Info | undefined
+      for (const msg of history) {
+        const info = msg.info
+        if (info.role !== "assistant") continue
+        replies.set(info.parentID, [...(replies.get(info.parentID) ?? []), info])
+        const read = info.finish && !info.error && info.parentID !== retry.id && (info.summary || !MessageV2.hasOutstandingTurn(msg))
+          ? byID.get(info.parentID) : undefined
+        if (read && MessageV2.isAfter(read, newestRead)) newestRead = read
+      }
+      const named = earlierInputs(journal)
+      const earlierNamed = earlier.flatMap(({ info, parts }) => {
+        if (info.role !== "user" || info.noReply || parts.some((part) => part.type === "compaction" || part.type === "subtask")) return []
+        const own = replies.get(info.id) ?? []
+        if (own.length > 0 && !own.every((reply) => !!reply.error)) return []
+        const unread = own.length === 0 && !(newestRead && MessageV2.isAfter(newestRead, info))
+        return named.get(info.id) === unread ? [] : [{ messageID: info.id, unread }]
+      })
+      const unreadInputs = earlierNamed.flatMap(({ messageID, unread }) => unread ? [messageID] : [])
       const text = yield* resolveResubmittedText({ sessionID: input.sessionID, messageID: sourceID }).pipe(Effect.option)
       if (Option.isNone(text) || evidence.sourceDigest !== sourceDigest(text.value)) return refused("unsafe")
       const existing = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(eq(MessageTable.id, input.messageID)).get()
@@ -192,7 +246,9 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
         retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: evidence.sourceDigest,
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
-        refusedAssistantID: evidence.refusedAssistantID, admittedAt, fence: input.fence, state: "pending" }
+        refusedAssistantID: evidence.refusedAssistantID, ...(earlierNamed.length > 0 && { earlierInputs: earlierNamed.map(({ messageID }) => messageID) }),
+        ...(unreadInputs.length > 0 && { unreadInputs }), admittedAt,
+        fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
         ...input.selection, tools: original.tools, system: original.system, format,
         ...(promptOptions !== undefined && { promptOptions }),

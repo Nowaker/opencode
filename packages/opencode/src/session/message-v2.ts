@@ -1364,6 +1364,43 @@ export function servedCompactions(msgs: readonly WithParts[]) {
   return served
 }
 
+/*
+ * The user messages whose turn is over: their newest reply ended it, by a finished step with nothing outstanding, a cancel or a
+ * final error. One with no reply, one whose newest reply a shutdown or a killed engine cut off (an error of cause "dispose",
+ * or neither an error nor a finish), and one whose newest step asked for more are still open. A subtask command is over once
+ * its own step settled. A compaction request is over only once a summary of it has a finish, a person cancelled it (its
+ * stamp), or an automatic compaction's finished summary served it: a summary that failed without a finish leaves it waiting,
+ * as the loop's task list does.
+ */
+export function endedInputs(msgs: readonly WithParts[]) {
+  const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
+  const newest = new Map<string, WithParts>()
+  for (const msg of msgs) {
+    const info = msg.info
+    if (info.role === "assistant" && isAfter(info, newest.get(info.parentID)?.info)) newest.set(info.parentID, msg)
+  }
+  const ended = new Set<string>()
+  for (const [request, done] of servedCompactions(msgs)) if (done) ended.add(request)
+  const summarized = new Set(msgs.flatMap(({ info }) => info.role === "assistant" && info.summary && info.finish ? [info.parentID] : []))
+  for (const { info, parts } of msgs) {
+    if (info.role !== "user") continue
+    if (compactionCanceled(parts) || summarized.has(info.id)) {
+      ended.add(info.id)
+      continue
+    }
+    if (parts.some((part) => part.type === "compaction")) continue
+    const reply = newest.get(info.id)
+    if (reply?.info.role !== "assistant") continue
+    const step = reply.info
+    if (step.error) {
+      if (!(AbortedError.isInstance(step.error) && step.error.data.cause === "dispose")) ended.add(info.id)
+      continue
+    }
+    if (step.finish && (subtasks.has(info.id) || step.summary || !hasOutstandingTurn(reply))) ended.add(info.id)
+  }
+  return ended
+}
+
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
 export function answersSubtask(step: Info, msgs: readonly WithParts[]) {
   return step.role === "assistant" && msgs.some(({ info, parts }) => info.id === step.parentID && parts.some((part) => part.type === "subtask"))
