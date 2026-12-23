@@ -1904,10 +1904,20 @@ it.instance("a command stored during a step refused as too large runs once, and 
 // get the stopped run's result, and the next run takes both up: the command runs once, and the prompt is read.
 it.instance("a subtask command that had not started when ESC came waits like a queued prompt, and the next run runs it once", () =>
   Effect.gen(function* () {
-    const { llm, prompt, chat, turn, command, messages } = yield* heldTurn()
+    const makeRunner = spyOn(Runner, "make")
+    const { llm, prompt, chat, turn, command, messages, runner } = yield* heldTurn().pipe(
+      Effect.map((held) => {
+        const made = makeRunner.mock.results[0]
+        if (made?.type !== "return") throw new Error("the held turn did not create a runner")
+        return { ...held, runner: made.value }
+      }),
+      Effect.ensuring(Effect.sync(() => makeRunner.mockRestore())),
+    )
     const stored = yield* command()
-    const queuedID = MessageID.ascending()
-    const queued = yield* prompt.prompt(queuedPrompt(chat.id, queuedID, "the queued prompt")).pipe(Effect.forkChild)
+    const queued = yield* prompt.prompt(queuedPrompt(chat.id, MessageID.ascending(), "the queued prompt")).pipe(Effect.forkChild)
+    // A caller that joins only after the ESC would start a run of its own.
+    yield* pollWithTimeout(Effect.sync(() => runner.state._tag === "Running" && runner.state.run.again.length === 2 ? true : undefined),
+      "the command's and the queued prompt's callers never joined the held turn")
     yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
     yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
     const stopped = [
