@@ -5,7 +5,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { SessionTable } from "@opencode-ai/core/session/sql"
+import { MessageTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -984,6 +984,105 @@ it.instance("a linked turn refused on a later step parks as usual and carries on
       .toEqual(["openai", "anthropic", "anthropic", "anthropic"])
   })),
 )
+
+// Admission stamps a linked input after the newest row of its history; every row stored since gets this machine's clock.
+// A history an hour ahead of it, after the clock stepped back or the child moved from a machine running ahead, sorts all
+// of them before the linked input.
+const HOUR = 60 * 60 * 1000
+const clocks = ["this machine's clock", "a history an hour ahead"] as const
+const restamp = Effect.fnUntraced(function* (messageID: MessageID, created: number) {
+  const { db } = yield* Database.Service
+  yield* db.update(MessageTable).set({ time_created: created, data: sql`json_set(${MessageTable.data}, '$.time.created', ${created})` })
+    .where(eq(MessageTable.id, messageID)).run()
+  MessageV2.forgetInfo(messageID)
+})
+const shiftHistory = Effect.fnUntraced(function* (sessionID: Session.Info["id"], by: number, earlier: ReadonlySet<string> = new Set()) {
+  const sessions = yield* Session.Service
+  for (const { info } of yield* sessions.messages({ sessionID }))
+    yield* restamp(info.id, info.time.created + by - (earlier.has(info.id) ? 5 * 60_000 : 0))
+})
+
+for (const clock of clocks) {
+  it.instance(`a linked turn refused without proof after a finished step parks as usual, with ${clock}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } },
+        { refusal: "quota_exhausted", claudeFailure: "missing-proof" }, "Answer after the later step")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `unproven-later-${clock}`, waiter })
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+        pause && pause.source.kind === "api" && (pause.source.client === SessionPause.REFUSAL_CODE || ParkedChildRecovery.isRecovery(pause))
+          ? pause : undefined)), "the later step never parked", "10 seconds")
+      // The finished step is stored since the linked input, so the refusal of the next one is an ordinary park.
+      expect(pause.source).toEqual({ kind: "api", client: SessionPause.REFUSAL_CODE })
+      expect(pause.recovery).toBeUndefined()
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+        .toMatchObject({ state: "settled" })
+      expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID)?.recovery)
+        .toBeUndefined()
+      if (clock === "this machine's clock") {
+        expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+        const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never finished", "10 seconds")
+        expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer after the later step" }))
+        return
+      }
+      yield* prompts.cancel(child.id)
+      yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
+    })),
+  )
+}
+
+for (const clock of clocks) {
+  it.instance(`prompts queued behind a linked first step refused without proof are each answered once, an earlier one never, with ${clock}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" })
+      const earlierID = MessageID.ascending()
+      const earlier = yield* prompts.prompt({ sessionID: child.id, messageID: earlierID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "An earlier request" }] })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `queued-behind-unproven-${clock}`, waiter })
+      // The earlier prompt and its answer, a few minutes before the linked input, are inside the lookups' margin.
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, earlier.info.id]))
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      const queued = [MessageID.ascending(), MessageID.ascending()]
+      const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
+      for (const [index, messageID] of queued.entries())
+        callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+      yield* boundary.open
+      yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+      const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
+      for (const caller of callers) {
+        const answer = yield* awaitWithTimeout(Fiber.join(caller), "a queued prompt's caller was never answered", "10 seconds")
+        expect(answer.info).toMatchObject({ role: "assistant", finish: "error", error: { name: "UnknownError", data: { message: reason } } })
+      }
+      yield* expectStranded(child.id, queued)
+      const replies = (yield* sessions.messages({ sessionID: child.id })).filter(({ info }) => info.role === "assistant" && info.parentID === earlierID)
+      expect(replies.map(({ info }) => info.role === "assistant" && [info.finish, info.error])).toEqual([["stop", undefined]])
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "openai", "anthropic"])
+    })),
+  )
+}
 
 const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
   const { db } = yield* Database.Service

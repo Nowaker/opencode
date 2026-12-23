@@ -2807,7 +2807,7 @@ const layer = Layer.effect(
           const journal = ParkedChildResubmission.receipts(session)
           const settles = (entry: ParkedChildResubmission.Receipt) => entry.messageID === linked.messageID && entry.state === "claimed"
           const earlier = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-            ParkedChildRecovery.storedSince(sessionID, linked.messageID), ne(MessageTable.id, input.messageID),
+            ParkedChildRecovery.storedSince(sessionID, linked), ne(MessageTable.id, input.messageID),
             sql`json_extract(${MessageTable.data}, '$.parentID') = ${linked.messageID}`,
           )).get().pipe(Effect.orDie)
           if (journal?.some(settles)) {
@@ -3300,21 +3300,27 @@ const layer = Layer.effect(
 
     /*
      * The prompts a final recovery pause leaves waiting for a run that never comes: the ones it holds, and the ones stored
-     * behind the linked input that no step read. A note, the loop's own requests, the linked inputs and a prompt that
-     * has a reply of its own are not among them. Reads only the rows stored since the linked input, through the
-     * session's time index, so it is cheap enough for the write lock.
+     * since the linked input with no reply of their own. A note, the loop's own requests and the receipts' inputs and
+     * sources are not among them. Every prompt from before the linked input has a finished reply of its own, since
+     * admission refuses a competing input, so stored order is never needed to tell the two apart: with a history ahead
+     * of this machine's clock, rows stored since sort before the linked input. Reads only the rows from the receipt's
+     * bound on, through the session's time index, so it is cheap enough for the write lock.
      */
     const strandedPrompts = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID) {
       const sessionID = session.id
-      const linkedIDs = new Set<string>(ParkedChildResubmission.receipts(session)?.map(({ messageID }) => messageID))
+      const journal = ParkedChildResubmission.receipts(session)
+      const linkedIDs = new Set<string>(journal?.flatMap(({ messageID, sourceID, retryUserID }) => [messageID, sourceID, retryUserID]))
       linkedIDs.add(linkedID)
       const linked = yield* MessageV2.get({ sessionID, messageID: linkedID }).pipe(Effect.option)
-      const msgs = Option.toArray(linked)
-      let after: string | undefined = Option.isSome(linked) ? linkedID : undefined
-      while (after !== undefined) {
+      const receipt = journal?.find(({ messageID }) => messageID === linkedID)
+      const from = Option.isSome(linked) && receipt ? ParkedChildRecovery.storedFrom(receipt, linked.value.info.time.created) : undefined
+      const msgs: SessionV1.WithParts[] = []
+      let after: string | undefined = from === undefined ? undefined : MessageV2.cursor.encode({ id: linkedID, time: Math.max(0, from - 1) })
+      while (Option.isSome(linked)) {
         const page = yield* MessageV2.page({ sessionID, limit: 100, after, order: "asc" }).pipe(Effect.orDie)
         msgs.push(...page.items)
         after = page.cursor
+        if (after === undefined) break
       }
       const heldIDs = new Set(pause.held?.map(({ messageID }) => messageID))
       for (const messageID of heldIDs) {
@@ -3323,8 +3329,7 @@ const layer = Layer.effect(
         if (Option.isSome(held)) msgs.push(held.value)
       }
       const replied = (id: MessageID) => msgs.some(({ info }) => info.role === "assistant" && info.parentID === id)
-      return msgs.filter((msg) => asksForRun(msg, linkedIDs) && !replied(msg.info.id) &&
-        (heldIDs.has(msg.info.id) || !MessageV2.answered(msgs, msg.info.id)))
+      return msgs.filter((msg) => asksForRun(msg, linkedIDs) && !replied(msg.info.id))
     }, (work) => work.pipe(Effect.provideService(Database.Service, database)))
 
     /*
@@ -3427,10 +3432,15 @@ const layer = Layer.effect(
               const answered = MessageV2.withoutSettledCompactions(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
                 Effect.provideService(Database.Service, database)))
               pickUp(run, answered)
-              const behindLinked = answered.slice(answered.findIndex(({ info }) => info.id === lost.messageID) + 1)
-              const linkedIDs = new Set<string>(journal.map(({ messageID }) => messageID))
-              const newest = behindLinked.findLast((msg) => asksForRun(msg, linkedIDs))
-              const own = newest && behindLinked.findLast(({ info }) => info.role === "assistant" && info.parentID === newest.info.id)
+              // The prompts the pause answered are the ones whose replies are all errors: one from before the linked input
+              // has a finished reply of its own. Stored order cannot say which came after it, since with a history ahead of
+              // this machine's clock they sort before it.
+              const linkedIDs = new Set<string>(journal.flatMap(({ messageID, sourceID, retryUserID }) => [messageID, sourceID, retryUserID]))
+              const replies = (msg: SessionV1.WithParts) =>
+                answered.filter(({ info }) => info.role === "assistant" && info.parentID === msg.info.id)
+              const newest = answered.findLast((msg) => asksForRun(msg, linkedIDs) &&
+                replies(msg).length > 0 && replies(msg).every(({ info }) => info.role === "assistant" && !!info.error))
+              const own = newest && replies(newest).at(-1)
               if (own) handoffResult = own
               break
             }

@@ -49,6 +49,8 @@ const Receipt = Schema.Struct({
   waiterID: Schema.String,
   waiterOwner: Schema.optional(SessionPause.Info.fields.waiter),
   refusedAssistantID: Schema.optional(MessageID),
+  /** This machine's clock when the linked input was admitted; the input itself may be stamped later, after its history. */
+  admittedAt: Schema.optional(Schema.Finite),
   recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
   fence: ExactOwnerFence,
   state: Schema.Literals(["pending", "claimed", "settled"]),
@@ -179,11 +181,12 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!currentDeadline()) return refused("expired")
       const current = yield* deps.pauses.get(input.sessionID)
       if (!current || !deps.waiter.current(current) || JSON.stringify(current) !== JSON.stringify(pause)) return refused("stale")
-      const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), Date.now()) }
+      const admittedAt = Date.now()
+      const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), admittedAt) }
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
         retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: evidence.sourceDigest,
         constraintsDigest: originalConstraints, waiterID: deps.waiter.id, waiterOwner: current.waiter,
-        refusedAssistantID: evidence.refusedAssistantID, fence: input.fence, state: "pending" }
+        refusedAssistantID: evidence.refusedAssistantID, admittedAt, fence: input.fence, state: "pending" }
       yield* deps.sessions.createMessage({ sessionID: session.id, id: input.messageID, role: "user", time,
         ...input.selection, tools: original.tools, system: original.system, format,
         ...(promptOptions !== undefined && { promptOptions }),

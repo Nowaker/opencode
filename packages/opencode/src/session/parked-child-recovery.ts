@@ -127,19 +127,32 @@ export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
+// How long before its linked input a row stored after that input may be stamped. Admission stamps the input after the
+// newest row of its history, so a history ahead of this machine's clock puts it ahead too, by any amount; a row stored
+// since gets this clock. The bound therefore starts from the earlier of the input's time and the receipt's admission.
+const STORED_SINCE_MARGIN_MS = 60 * 60 * 1000
+
+/** The time from which every row stored since a receipt's linked input was admitted is stamped; none for an old receipt. */
+export function storedFrom(receipt: Pick<ParkedChildResubmission.Receipt, "admittedAt">, linkedCreated: number) {
+  return receipt.admittedAt === undefined ? undefined : Math.min(linkedCreated, receipt.admittedAt) - STORED_SINCE_MARGIN_MS
+}
+
 /**
- * The rows of a session stored since `messageID`, through the session/time index. Every reply to it is among them, so a
- * lookup of one under the write lock reads the linked turn's rows, not the json of every row of a long child.
+ * The rows of a session that may have been stored since a receipt's linked input, through the session/time index. Every
+ * reply to it is among them, so a lookup of one under the write lock reads the linked turn's rows, not the json of every
+ * row of a long child. A receipt from before `admittedAt` was recorded bounds nothing: the whole session is read.
  */
-export function storedSince(sessionID: SessionID, messageID: MessageID) {
-  return and(eq(MessageTable.session_id, sessionID),
-    sql`${MessageTable.time_created} >= (SELECT linked.time_created FROM ${MessageTable} AS linked WHERE linked.id = ${messageID})`)
+export function storedSince(sessionID: SessionID, receipt: Pick<ParkedChildResubmission.Receipt, "messageID" | "admittedAt">) {
+  const session = eq(MessageTable.session_id, sessionID)
+  if (receipt.admittedAt === undefined) return session
+  return and(session, sql`${MessageTable.time_created} >= (SELECT min(linked.time_created, ${receipt.admittedAt}) - ${STORED_SINCE_MARGIN_MS}
+    FROM ${MessageTable} AS linked WHERE linked.id = ${receipt.messageID})`)
 }
 
 /** Whether a step of the refused input is stored although the pause says it is gone: a synced copy can bring one back. */
 const attempted = (db: Database.Interface["db"], sessionID: SessionID, pause: SessionPause.Info, receipt: ParkedChildResubmission.Receipt) =>
   db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-    storedSince(sessionID, receipt.messageID),
+    storedSince(sessionID, receipt),
     or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? receipt.messageID),
       sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
   )).get().pipe(Effect.orDie, Effect.map((row) => row !== undefined))
