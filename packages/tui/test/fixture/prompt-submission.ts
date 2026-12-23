@@ -76,6 +76,8 @@ type Pushed = Extract<
       | "message.part.removed"
       | "session.deleted"
       | "session.status"
+      | "permission.asked"
+      | "permission.replied"
   }
 >
 

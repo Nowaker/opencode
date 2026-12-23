@@ -102,12 +102,12 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; sessionID?: string; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; agent?: string; sessionID?: string; expired?: boolean; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
   const claims = [
-    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3 },
+    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
@@ -203,7 +203,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; commands?: () => Response },
+  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; commands?: () => Response },
   body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -217,7 +217,7 @@ async function handedOver(
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? state : undefined))
   try {
-    await whileRunning({ commands: input.commands }, async (rig) => {
+    await whileRunning({ commands: input.commands, hydrate: input.hydrate }, async (rig) => {
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
@@ -416,5 +416,77 @@ test("a space typed right after a queued Enter on an unknown command shows no me
       resume.resolve()
       deferred.mockRestore()
     }
+  })
+})
+
+// A permission replaces the prompt until it is answered.
+async function answerPermission(rig: Rig) {
+  await rig.emit({
+    id: "evt_asked",
+    type: "permission.asked",
+    properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
+  })
+  await shows(rig, "Permission required")
+  await rig.emit({ id: "evt_replied", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+  await hides(rig, "Permission required")
+}
+
+test.each(["typed before the TUI loaded", "look at @foo", "/models"])(
+  "a permission that takes the prompt from a waiting Enter leaves the text and says it was not submitted: %s",
+  async (text) => {
+    await takenOver({ text, sessionID }, async (rig) => {
+      const history = await rig.history()
+      await shows(rig, TuiLayout.StartupNotice.queued)
+      await answerPermission(rig)
+      await shows(rig, TuiLayout.StartupNotice.interrupted)
+      await history.answer(Response.json([]))
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(await rig.show()).toContain(TuiLayout.StartupNotice.interrupted)
+      expect(rig.api.prompt.read().input).toBe(text)
+      expect(rig.prompts).toHaveLength(0)
+      // The next Enter does what the lost one would have done.
+      rig.input.pressEnter()
+      if (text === "/models") {
+        await shows(rig, "Select model")
+        return expect(rig.prompts).toHaveLength(0)
+      }
+      expect(typed((await rig.post()).sent)?.text).toBe(text)
+    })
+  },
+)
+
+test.each([
+  { state: "as handed over", edited: false },
+  { state: "edited here", edited: true },
+])("a permission that takes the prompt from a waiting Enter keeps a handed-over draft and its options, $state", async ({ edited }) => {
+  const promptOptions = { agent: "build", priority: "P1" } as const
+  await handedOver({ draft: { ...drafted("a draft to keep"), promptOptions }, hydrate: true }, async (rig, commit) => {
+    const history = await rig.history()
+    if (!edited) expect(await commit(true)).toBe("accepted")
+    if (edited) {
+      rig.input.pressKey("x")
+      await rig.advance(0)
+      rig.input.pressEnter()
+    }
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await answerPermission(rig)
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    await history.answer(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    const post = await rig.post()
+    expect(typed(post.sent)?.text).toBe(edited ? "a draft to keepx" : "a draft to keep")
+    expect(post.sent).toMatchObject({ promptOptions })
+  })
+})
+
+test("text the instant screen had to give up reaches the next prompt, unsent and with a message", async () => {
+  await takenOver({ text: "waited too long", expired: true }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    expect(rig.api.prompt.read().input).toBe("waited too long")
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressKey("x")
+    await hides(rig, TuiLayout.StartupNotice.interrupted)
   })
 })

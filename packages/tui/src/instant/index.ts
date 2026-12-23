@@ -49,6 +49,8 @@ export type Handoff = {
   action?: string
   entry?: InstantCache.Directory
   homeBottomRows: number
+  // No prompt claimed it in time; an Enter queued on it is no longer carried out.
+  expired?: boolean
 }
 
 // What the TUI provides once its renderer owns the terminal: a repaint request,
@@ -82,6 +84,7 @@ type Session = {
 
 let session: Session | undefined
 let startupDraft: Transfer | undefined
+let unclaimed: Handoff | undefined
 let startupProgress: boolean | undefined
 
 const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const
@@ -515,7 +518,12 @@ export function frame(width: number, height: number) {
 // The typed state, once, for the prompt that takes over; ends the session.
 export function claim(target?: { sessionID: string | null }): Handoff | undefined {
   const self = session
-  if (!self) return
+  if (!self) {
+    const left = target && unclaimed
+    if (!left) return
+    unclaimed = undefined
+    return { ...left, draft: left.draft?.draft.sessionID === target.sessionID ? left.draft : undefined }
+  }
   if (target && startupDraft && target.sessionID !== startupDraft.sessionID) return
   if (self.phase !== "gap") {
     startupDraft = undefined
@@ -541,13 +549,16 @@ export function claim(target?: { sessionID: string | null }): Handoff | undefine
   }
 }
 
+// Ends the instant prompt when no prompt mounted in time, as while a permission is pending. Text typed on it waits for
+// the first prompt that does mount.
 export function expireUnclaimed() {
   const self = session
   if (!self) return
   const draft = startupDraft
   if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
-  claim()
+  const left = claim()
+  if (left?.text) unclaimed = { ...left, action: undefined, expired: true }
   if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
 }
 
