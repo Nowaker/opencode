@@ -3369,7 +3369,9 @@ const layer = Layer.effect(
               sessionID,
               // A pause or a restart can leave the compaction to a new run, with the turn it cut into just as unfinished.
               deferQueued: inflight || stoppedAtTools(msgs),
-              turn: inflight ? interrupted : undefined,
+              // What the work ran on: a summary since then may have run on another model, and a pause or a restart
+              // leaves it to a new run.
+              turn: inflight || task.auto || resume ? continuation ?? interrupted : undefined,
               resume: resume || meanwhile !== undefined,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.
