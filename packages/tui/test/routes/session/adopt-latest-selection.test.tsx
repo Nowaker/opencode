@@ -170,7 +170,7 @@ test("a message naming an agent that is not a primary one leaves the pick alone"
 /** A model bump: the session's own engine republishes its row with a new model, and no message. */
 function bump(rig: Rig, modelID: string, variant = "default", agent = "build") {
   rig.emit({
-    id: `evt_bump_${modelID}_${variant}`,
+    id: `evt_bump_${agent}_${modelID}_${variant}`,
     type: "session.updated",
     properties: { sessionID, info: { ...session, agent, model: { id: modelID, providerID: "test", variant } } },
   })
@@ -199,6 +199,8 @@ test("a user message after the bump moves the pick again", async () => {
     await rig.ready("second answer")
     bump(rig, "other", "max")
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Other"))
+    // As the server does for a prompt on another choice than the row's: the row first, then the message.
+    bump(rig, "model")
     arrive(rig, "msg_0010", 200, "build", "model")
     await rig.until("the footer to leave the bumped model", () => !rig.frame().includes("Other"))
     expect(await picked(rig, 1)).toEqual(initial)
@@ -508,26 +510,125 @@ test("a prompt from another client leaves a pick made by hand alone until that h
   })
 })
 
-test("leaving plan mode is no pick made by hand, so the message after it still brings its model", async () => {
+function planExit(rig: Rig) {
+  rig.emit({
+    id: "evt_plan_exit",
+    type: "message.part.updated",
+    properties: {
+      sessionID,
+      part: {
+        id: "prt_plan_exit", sessionID, messageID: "msg_0004", type: "tool", callID: "call_plan_exit", tool: "plan_exit",
+        state: { status: "completed", input: {}, output: "", title: "", metadata: {}, time: { start: created, end: created } },
+      },
+      time: created,
+    },
+  })
+  return rig.until("the finished tool to sync", () => rig.api.state.part("msg_0004").some((part) => part.id === "prt_plan_exit"))
+}
+
+const synced = (rig: Rig, modelID: string, agent = "build") =>
+  rig.until("the row to sync", () => {
+    const row = rig.api.state.session.get(sessionID)
+    return row?.model?.id === modelID && row.agent === agent
+  })
+
+test.each(["before", "after"])(
+  "leaving plan mode is no pick made by hand, and one made after it holds, the tool's message arriving %s it completes",
+  async (order) => {
+    await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+      await rig.ready("second answer")
+      bump(rig, "model", "default", "plan")
+      await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
+      if (order === "after") await planExit(rig)
+      arrive(rig, "msg_0011", 11, "build", "other", "high")
+      await rig.until("the footer to show the message's model", () => rig.frame().includes("Build · Other"))
+      if (order === "before") await planExit(rig)
+      expect(await picked(rig, 1)).toEqual(bumped("high"))
+
+      await byHand.agent(rig)
+      bump(rig, "other", "max")
+      await synced(rig, "other")
+      expect(await picked(rig, 2)).toEqual({ ...initial, agent: "plan" })
+    })
+  },
+)
+
+test.each([
+  { what: "model", gone: "other", from: { modelID: "other", variant: "max", agent: "build" }, to: { modelID: "model", variant: "default", agent: "plan" } },
+  { what: "agent", gone: "plan", from: { modelID: "model", variant: "default", agent: "plan" }, to: { modelID: "other", variant: "max", agent: "build" } },
+])("a $what the server no longer lists is no pick made by hand", async ({ gone, from, to }) => {
+  const missing: string[] = []
+  await withApp({ width: 100, turns: true, choices: true, gone: missing }, async (rig) => {
+    // The transcript names agents and models too, so this asks the prompt itself.
+    const on = (label: string, agent: string, modelID: string) =>
+      rig.until(label, () => {
+        const profile = rig.api.prompt.profile?.()
+        return profile?.agent === agent && profile.model?.modelID === modelID
+      })
+    await rig.ready("second answer")
+    bump(rig, from.modelID, from.variant, from.agent)
+    await on("the prompt to follow the bump", from.agent, from.modelID)
+    missing.push(gone)
+    rig.emit({ id: "evt_disposed", type: "server.instance.disposed", properties: { directory: session.directory } })
+    await on("the prompt to fall back", "build", "model")
+    bump(rig, to.modelID, to.variant, to.agent)
+    await on("the prompt to follow the next bump", to.agent, to.modelID)
+  })
+})
+
+test("a change a pick made by hand kept out is followed once the person goes back to the old choice", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
-    arrive(rig, "msg_0010", 10, "plan", "model")
-    await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
-    rig.emit({
-      id: "evt_plan_exit",
-      type: "message.part.updated",
-      properties: {
-        sessionID,
-        part: {
-          id: "prt_plan_exit", sessionID, messageID: "msg_0004", type: "tool", callID: "call_plan_exit", tool: "plan_exit",
-          state: { status: "completed", input: {}, output: "", title: "", metadata: {}, time: { start: created, end: created } },
-        },
-        time: created,
-      },
-    })
-    await rig.until("the agent to change", () => rig.frame().includes("Build · Model"))
-    arrive(rig, "msg_0011", 11, "build", "other", "high")
-    await rig.until("the footer to show the message's model", () => rig.frame().includes("Build · Other"))
-    expect(await picked(rig, 1)).toEqual(bumped("high"))
+    bump(rig, "model")
+    await synced(rig, "model")
+    await byHand.agent(rig)
+    bump(rig, "other", "max")
+    await synced(rig, "other")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+    await rig.press("\t")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 2)).toEqual(bumped("max"))
+  })
+})
+
+test("a send the server refuses leaves the pick made by hand in force", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    const refused = rig.gate(promptPath)
+    rig.setDraft("refused")
+    await rig.press(ENTER)
+    await rig.until("the prompt to leave for the server", () => rig.posts(promptPath) === 1 && rig.api.prompt.read().input === "")
+    refused.resolve(json({ message: "no" }, { status: 400 }))
+    await rig.until("the draft to come back", () => rig.api.prompt.read().input === "refused")
+    bump(rig, "other", "max")
+    await synced(rig, "other")
+    const again = rig.gate(promptPath)
+    await rig.press(ENTER)
+    await rig.until("the prompt to reach the server again", () => rig.posts(promptPath) === 2)
+    again.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
+    expect(rig.bodies(promptPath).at(-1)).toMatchObject({ agent: "plan", model: { modelID: "model" } })
+  })
+})
+
+test("a !command, whose message names no variant, leaves the variant alone", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    arrive(rig, "msg_0020", 300, "build", "other")
+    await rig.until("the message to sync", () => rig.messageIDs().includes("msg_0020"))
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+test("a prompt compaction copies under a new ID does not take back a model bump", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    arrive(rig, "msg_0020", 300, "build", "model")
+    await rig.until("the copy to sync", () => rig.messageIDs().includes("msg_0020"))
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
   })
 })

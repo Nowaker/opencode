@@ -85,6 +85,8 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** Agents and models, by name or ID, the server no longer lists; read on every request, so a test can add to it. */
+    gone?: string[]
     /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
     subagent?: boolean
     /** Answers `GET /session/{id}/auto-switch`; without it the engine is an older one that does not advertise it. */
@@ -156,7 +158,7 @@ export async function withApp(
     if (url.pathname === cybersecPath && options.cybersecPreservation) return options.cybersecPreservation()
     if (url.pathname === "/agent")
       return json(
-        ["build", ...(options.choices ? ["plan"] : [])].map((name) => ({
+        ["build", ...(options.choices ? ["plan"] : [])].filter((name) => !options.gone?.includes(name)).map((name) => ({
           name,
           mode: "primary",
           permission: [],
@@ -175,7 +177,7 @@ export async function withApp(
             options: {},
             models: {
               [model.modelID]: { id: model.modelID, name: "Model", providerID: model.providerID },
-              ...(options.choices
+              ...(options.choices && !options.gone?.includes("other")
                 ? {
                     other: {
                       id: "other",

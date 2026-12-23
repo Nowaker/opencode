@@ -704,16 +704,15 @@ export function Session(props: {
     if (part.state.status !== "completed") return
     if (part.id === lastSwitch) return
 
-    if (part.tool === "plan_exit") {
-      local.agent.set("build")
-      // Not picked by hand: the message the tool writes next can still bring its model.
-      local.adopted.pick = undefined
-      lastSwitch = part.id
-    } else if (part.tool === "plan_enter") {
-      local.agent.set("plan")
-      local.adopted.pick = undefined
-      lastSwitch = part.id
-    }
+    const name = part.tool === "plan_exit" ? "build" : part.tool === "plan_enter" ? "plan" : undefined
+    if (!name) return
+    lastSwitch = part.id
+    // Not picked by hand: the message the tool writes, before or after this, can still bring its model.
+    batch(() => {
+      const before = local.chosen()
+      local.agent.set(name)
+      if (local.chosen() !== before) local.adopted.pick = local.chosen()
+    })
   })
 
   let seeded = false

@@ -24,7 +24,7 @@ import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, 
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
-import { useLocal } from "../../context/local"
+import { useLocal, type SessionPick } from "../../context/local"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { tint, useTheme } from "../../context/theme"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
@@ -782,37 +782,51 @@ export function Prompt(props: PromptProps) {
     // Home, or a session that names no choice yet, such as an empty fork: a pick made there is not the last session's.
     if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
-    const identity = (pick?: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }) =>
+    const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
+    const chosen = local.chosen()
     const switched = sessionID !== adopted.sessionID
     // What is not loaded, as after another screen was open, is no change.
     const known = switched ? undefined : adopted
+    const choice = identity(message)
     const keys = {
       row: identity(row) ?? known?.row,
-      message: message ? [message.id, identity(message)].join("\0") : known?.message,
+      message: message ? [message.id, choice].join("\0") : known?.message,
     }
-    if (!switched && keys.row === adopted.row && keys.message === adopted.message) return
+    const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
+    // Back on the choice from before a pick made by hand, the change that pick kept out is due.
+    const due = !changed && chosen === adopted.pick ? adopted.missed : undefined
+    if (!changed && !due) return
     if (!switched && dialog.stack.length > 0) return
     const moved = switched || keys.row !== adopted.row
-    const next = moved ? (row ?? message) : message
     // Applying a revert leaves an older message as the newest; that is not a choice made now.
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
-    Object.assign(adopted, { sessionID, ...keys, at: message?.at ?? known?.at })
-    if (!next || older) return
+    // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
+    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant.
+    const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
+      (message.model.variant === undefined &&
+        choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
+    const next = due ?? (moved ? (row ?? message) : message)
+    Object.assign(adopted, {
+      sessionID,
+      ...keys,
+      at: message?.at ?? known?.at,
+      choice: repeats ? adopted.choice : (choice ?? known?.choice),
+      ...(switched ? { missed: undefined } : {}),
+    })
+    if (!next || (!due && (older || repeats))) return
     untrack(() => {
-      // A submission from here names the pick it was made with; setting it again would rewrite model.json each turn.
-      if (identity(next) !== currentPick()) {
-        if (!switched && adopted.pick !== undefined && adopted.pick !== currentPick()) return
-        follow(next, switched)
+      if (!switched && chosen !== adopted.pick && identity(next) !== currentPick()) {
+        adopted.missed = next
+        return
       }
-      adopted.pick = currentPick()
+      follow(next, switched)
+      adopted.pick = local.chosen()
+      adopted.missed = undefined
     })
   })
 
-  function follow(
-    next: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } },
-    switched: boolean,
-  ) {
+  function follow(next: SessionPick, switched: boolean) {
     // Only a primary agent, not a subagent, and never over a command line --agent.
     if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
     if (!args.agent) local.agent.set(next.agent)
@@ -821,7 +835,8 @@ export function Prompt(props: PromptProps) {
     // Opening a session reports a model this TUI does not have; following another client skips it quietly.
     if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
     local.model.set({ providerID: model.providerID, modelID: model.modelID })
-    local.model.variant.set(model.variant)
+    // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
+    if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
   }
 
   function currentPick() {
@@ -1578,6 +1593,10 @@ export function Prompt(props: PromptProps) {
   // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text
   // typed there since stays, below the draft, with the caret on the same character it was on.
   function giveBack(draft: PromptInfo): keyof typeof givenBack {
+    // Not sent after all, so a pick made by hand holds again, unless a change was followed since.
+    const sent = adopted.sent
+    if (sent && sent.draftID === draft.draftID && sent.sessionID === adopted.sessionID && sent.as === adopted.pick)
+      Object.assign(adopted, { pick: sent.pick, missed: adopted.missed ?? sent.missed, sent: undefined })
     if (!input.plainText && store.prompt.parts.length === 0) {
       typing.replace(draft.draftID)
       input.setText(draft.input)
@@ -2089,6 +2108,7 @@ export function Prompt(props: PromptProps) {
     }
 
     const variant = local.model.variant.current()
+    const chosen = local.chosen()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
@@ -2289,7 +2309,9 @@ export function Prompt(props: PromptProps) {
       if (editorParts.length > 0) editor.markSelectionSent()
     }
     // Sent on, a pick made by hand is the session's choice, and what comes after can move it again.
-    adopted.pick = [agent.name, selectedModel.providerID, selectedModel.modelID, variant].join("\0")
+    adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
+    adopted.pick = chosen
+    adopted.missed = undefined
     setUnsent(undefined)
     history.append(
       {

@@ -51,6 +51,9 @@ export function recentModels(
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
 }
 
+/** An agent, model and variant a session's row or a message in it names. */
+export type SessionPick = { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }
+
 export const {
   use: useLocal,
   provider: LocalProvider,
@@ -106,6 +109,10 @@ export const {
         },
         current() {
           return agents().find((x) => x.name === agentStore.current) ?? agents().at(0)
+        },
+        /** The agent as it was set, also while the server does not list it. */
+        chosen() {
+          return agentStore.current ?? agents().at(0)?.name
         },
         set(name: string) {
           if (!agents().some((x) => x.name === name))
@@ -277,6 +284,13 @@ export const {
       return {
         current: currentModel,
         valid: isModelValid,
+        /** The model set for this agent and that model's variant, also while the server does not list them. */
+        chosen(name: string | undefined) {
+          const set = name === undefined ? undefined : modelStore.model[name]
+          const model = set ?? currentModel()
+          const variant = model && modelStore.variant[`${model.providerID}/${model.modelID}`]
+          return { model: set, variant: variant === "default" ? undefined : variant }
+        },
         /** The model a switch to this agent would select. */
         forAgent(name: string) {
           return modelFor(agent.list().find((x) => x.name === name))
@@ -585,14 +599,31 @@ export const {
       message: undefined as string | undefined,
       /** When that message was created. */
       at: undefined as number | undefined,
-      /** The pick as it was last followed or sent on; a different one now was made by hand. */
+      /** What that message chose; a copy of it under another ID chooses nothing new. */
+      choice: undefined as string | undefined,
+      /** `chosen()` as it was last followed or sent on; a different one now was made by hand. */
       pick: undefined as string | undefined,
+      /** The newest change a pick made by hand kept out. It is followed once the person goes back to `pick`. */
+      missed: undefined as SessionPick | undefined,
+      /** The last prompt sent, and what it let go of: the server can still refuse it and give the draft back. */
+      sent: undefined as
+        | { draftID?: string; sessionID?: string; as: string; pick?: string; missed?: SessionPick }
+        | undefined,
+    }
+
+    // The agent, model and variant as they were set. What they resolve to also changes when the server's list does,
+    // and nobody picks anything then.
+    function chosen() {
+      const name = agent.chosen()
+      const set = model.chosen(name)
+      return [name, set.model?.providerID, set.model?.modelID, set.variant].join("\0")
     }
 
     const result = {
       model,
       agent,
       adopted,
+      chosen,
       mcp,
       session,
       permission,
