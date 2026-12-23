@@ -60,5 +60,6 @@ test("the instant screen reads agent_display.prompt and keeps the default look f
     name: "full",
     square: false,
   })
-  expect((await read({})).agentPrompt).toEqual({ name: "full", square: false })
+  // An explicit empty value, because `read` also merges the global tui.json of whoever runs the test.
+  expect((await read({ agent_display: { prompt: {} } })).agentPrompt).toEqual({ name: "full", square: false })
 })
