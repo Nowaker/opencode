@@ -273,6 +273,7 @@ function fake(
     routeRefusal: undefined,
     hasEffects: false,
     dispatchBlocked: false,
+    toolCalled: false,
     retry: undefined,
     updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
     completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),

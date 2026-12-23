@@ -205,7 +205,7 @@ export function next(input: {
 }
 
 /** What a message stores of a retry, whose error may be one the provider sent without the form of an API error. */
-export function stored(retry: Retry): Pick<SessionV1.RetryPart, "type" | "attempt" | "error"> {
+export function stored(retry: Pick<Retry, "attempt" | "error" | "message">): Pick<SessionV1.RetryPart, "type" | "attempt" | "error"> {
   return {
     type: "retry",
     attempt: retry.attempt,

@@ -2581,6 +2581,121 @@ it.instance(
   60_000,
 )
 
+/*
+ * A refusal after a tool ran: the step cannot be thrown away, or the model asks for the tool again. The refusal
+ * waits until the command has returned and `before` is done.
+ */
+const refusedAfterTool = Effect.fn("test.refusedAfterTool")(function* (
+  before: (ctx: Effect.Success<ReturnType<typeof setup>>, input: SessionPrompt.PromptInput) => Effect.Effect<unknown, unknown, any>,
+  { queued_prompts = "next_step", subagent = false }: Pick<ConfigV1.Info, "queued_prompts"> & { subagent?: boolean } = {},
+) {
+  const ctx = yield* setup({ queued_prompts })
+  const sessionID = subagent ? (yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Pinned" })).id : ctx.chat.id
+  const refuse = yield* Deferred.make<void>()
+  const step = reply().tool("bash", { command: "echo sent >> marker; printf 'sent %s' once", description: "send" }).item()
+  if (step.type !== "sse") throw new Error("expected a streamed step")
+  yield* ctx.llm.push({
+    ...step, head: [...step.head, ...step.tail.slice(0, 2)], wait: Effect.runPromise(Deferred.await(refuse)),
+    tail: [{ error: { type: "rate_limit_error", message: refusalMessage } }],
+  })
+  const input = text(sessionID, "send it")
+  const turn = yield* ctx.prompt.prompt(input).pipe(Effect.forkChild)
+  yield* pollWithTimeout(
+    ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) => messages.flatMap((msg) => msg.parts)
+      .some((part) => part.type === "tool" && part.state.status === "completed") || undefined)),
+    "the tool never completed",
+    "10 seconds",
+  )
+  yield* before(ctx, input)
+  yield* Deferred.succeed(refuse, undefined)
+  // A subagent waits in its turn for the unpause.
+  if (!subagent) yield* Fiber.await(turn)
+  const { directory } = yield* TestInstance
+  const check = Effect.gen(function* () {
+    const [, ...inputs] = stepInputs(yield* ctx.llm.inputs)
+    expect(JSON.stringify(inputs[0]?.messages).split("sent once")).toHaveLength(2)
+    expect(yield* Effect.promise(() => Bun.file(path.join(directory, "marker")).text())).toBe("sent\n")
+    const step = assistants(yield* ctx.sessions.messages({ sessionID }))[0]!
+    expect(step.info).toMatchObject({ finish: "tool-calls" })
+    expect(step.info.role === "assistant" && step.info.error).toBeUndefined()
+    return inputs.map((item) => item.model)
+  })
+  return { ...ctx, sessionID, turn, check }
+})
+
+it.instance(
+  "a refusal after a tool ran keeps the step, and unpause goes on from its result",
+  () =>
+    Effect.gen(function* () {
+      const { llm, pauses, prompt, sessionID, check } = yield* refusedAfterTool(() => Effect.void)
+      expect(yield* pauses.get(sessionID)).toMatchObject({
+        state: "paused", cutTurn: true, source: { kind: "api", client: "no_routable_account" },
+      })
+      yield* llm.text("answered after unpause")
+      yield* prompt.unpause({ sessionID })
+      yield* llm.wait(2)
+      yield* idle(sessionID)
+      expect(yield* check).toEqual([ref.modelID])
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a refusal after a tool ran keeps the step of a subagent, which waits with its turn cut",
+  () =>
+    Effect.gen(function* () {
+      const { llm, pauses, prompt, sessionID, turn, check } = yield* refusedAfterTool(() => Effect.void, { subagent: true })
+      const pause = yield* pollWithTimeout(
+        pauses.get(sessionID).pipe(Effect.map((pause) => pause?.stoppedAt === undefined ? undefined : pause)),
+        "the subagent never paused",
+        "10 seconds",
+      )
+      expect(pause.cutTurn).toBe(true)
+      yield* llm.text("answered after unpause")
+      yield* prompt.unpause({ sessionID })
+      yield* Fiber.join(turn)
+      expect(yield* check).toEqual([ref.modelID])
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a refusal after a tool ran keeps the step for a newer prompt on another model",
+  () =>
+    Effect.gen(function* () {
+      const { pauses, sessionID, check } = yield* refusedAfterTool((ctx) =>
+        Effect.gen(function* () {
+          yield* ctx.llm.text("answered on the other model")
+          yield* ctx.prompt.prompt(text(ctx.chat.id, "what happened?", { model: other, noReply: true }))
+        }))
+      yield* idle(sessionID)
+      expect(yield* pauses.get(sessionID)).toBeUndefined()
+      expect(yield* check).toEqual([other.modelID])
+    }),
+  { git: true },
+  30_000,
+)
+
+it.instance(
+  "a refusal after a tool ran keeps the step for the route an unpause chose meanwhile",
+  () =>
+    Effect.gen(function* () {
+      const { pauses, sessionID, check } = yield* refusedAfterTool((ctx) =>
+        Effect.gen(function* () {
+          yield* ctx.llm.text("answered after switching routes")
+          yield* ctx.prompt.pause({ sessionID: ctx.chat.id })
+          yield* ctx.prompt.unpause({ sessionID: ctx.chat.id, selection: { agent: "plan", model: other } })
+        }), { queued_prompts: "turn_end" })
+      yield* idle(sessionID)
+      expect(yield* pauses.get(sessionID)).toBeUndefined()
+      expect(yield* check).toEqual([other.modelID])
+    }),
+  { git: true },
+  30_000,
+)
+
 it.instance(
   "a refusal arriving after manual unpause does not park a pending turn on the old route",
   () =>

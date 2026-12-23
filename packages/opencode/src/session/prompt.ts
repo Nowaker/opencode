@@ -2699,8 +2699,9 @@ const layer = Layer.effect(
     /*
      * Meridian refused the step: no Claude account can serve it. The step's message and its partial output are
      * dropped, so the history is again what the step was built from, and the session is paused with the refusal as
-     * its reason. The loop then stops at this boundary, and unpause builds the same request again. A subagent waits
-     * instead, as for an inherited pause, because its parent's task tool is still running it.
+     * its reason. The loop then stops at this boundary, and unpause builds the same request again. A step that called
+     * a tool is kept, and unpause goes on from its results. A subagent waits instead, as for an inherited pause,
+     * because its parent's task tool is still running it.
      */
     const park = Effect.fnUntraced(function* (input: {
       session: Session.Info
@@ -2754,10 +2755,12 @@ const layer = Layer.effect(
       sessionID: SessionID
       messageID: MessageID
       refusal: SessionPause.Refusal
+      toolCalled: boolean
       prompt: SessionV1.User
     }) {
       yield* processor.settle(input.sessionID)
-      yield* sessions.removeMessage({ sessionID: input.sessionID, messageID: input.messageID })
+      // The model still has to know what a tool did.
+      if (!input.toolCalled) yield* sessions.removeMessage({ sessionID: input.sessionID, messageID: input.messageID })
       yield* Effect.logWarning("refused step dropped: a different route is available", {
         "session.id": input.sessionID,
         messageID: input.messageID,
@@ -4088,7 +4091,13 @@ const layer = Layer.effect(
           if (outcome === "park" && handle.refusal) {
             const newer = yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {
-              yield* dropRefused({ sessionID, messageID: handle.message.id, refusal: handle.refusal, prompt: newer })
+              yield* dropRefused({
+                sessionID,
+                messageID: handle.message.id,
+                refusal: handle.refusal,
+                toolCalled: handle.toolCalled,
+                prompt: newer,
+              })
               // The refused turn ends here; holding prompts for its end would hide the one to answer.
               nextInput = newer.id
               continue
@@ -4104,6 +4113,7 @@ const layer = Layer.effect(
                 sessionID,
                 messageID: handle.message.id,
                 refusal: handle.refusal,
+                toolCalled: handle.toolCalled,
                 prompt: { ...lastUser, ...resume.selection },
               })
               nextInput = lastUser.id
@@ -4262,7 +4272,7 @@ const layer = Layer.effect(
                         refusal: attempt.handle.refusal,
                         route: { providerID: target.value.providerID, modelID: target.value.id },
                         preserveAttempt: attempt.handle.hasEffects,
-                        cutTurn,
+                        cutTurn: cutTurn || attempt.handle.toolCalled,
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
@@ -4279,6 +4289,7 @@ const layer = Layer.effect(
                 sessionID,
                 messageID: handle.message.id,
                 refusal: handle.refusal,
+                toolCalled: handle.toolCalled,
                 prompt: newerBeforePark,
               })
               nextInput = newerBeforePark.id
@@ -4300,9 +4311,9 @@ const layer = Layer.effect(
               parentID: handle.message.parentID,
               refusal: handle.refusal,
               route: { providerID: model.providerID, modelID: model.id },
-              preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
+              preserveAttempt: handle.toolCalled || (!!switchState?.policy?.enabled && handle.hasEffects),
               blockedReason: alternateProjectionReason,
-              cutTurn,
+              cutTurn: cutTurn || handle.toolCalled,
             })
             if (session.parentID) nextInput = lastUser.id
           }

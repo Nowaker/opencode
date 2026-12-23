@@ -76,12 +76,15 @@ export interface Handle {
   readonly message: SessionV1.Assistant
   /**
    * Meridian's no-routable-account refusal that ended the step, which `process` answers with `stop`. The step is
-   * not failed: the caller drops it and pauses the session, so unpause runs it again.
+   * not failed: the caller pauses the session and unpause runs the step again. A step without `toolCalled` is dropped
+   * for that; one with it ended like one that asked for its tools, and a new step goes on from it.
    */
   readonly refusal: SessionPause.Refusal | undefined
   readonly routeRefusal: MeridianRouting.Refusal | undefined
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
+  readonly toolCalled: boolean
   /**
    * The stream broke after a tool of the step was called. Sending the request again would run the tool again, so the
    * step ended there like one that asked for its tools, and the caller goes on with a new step after the wait.
@@ -262,7 +265,6 @@ const layer = Layer.effect(
       let routeRefusal: MeridianRouting.Refusal | undefined
       let attempts = 0
       let singleDispatch = false
-      // Whether a tool was called. `hasEffects` says so too, but also of text and reasoning.
       let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
@@ -1396,26 +1398,29 @@ const layer = Layer.effect(
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
         const refusal = ctx.assistantMessage.summary ? undefined : SessionPause.refusal(error)
-        if (refusal) {
-          ctx.refusal = refusal
-          if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
-          return
-        }
-        const retry = toolCalled && !singleDispatch
-          ? SessionRetry.next({ attempt: failures + attempts, cause: e, provider: input.model.providerID, parse })
+        const attempt = failures + attempts
+        const retry = toolCalled && !singleDispatch && !refusal
+          ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
           : undefined
-        if (retry) {
+        if (toolCalled && (retry || refusal)) {
           ctx.assistantMessage.finish = "tool-calls"
           // A rejected permission ends the turn, whatever became of the stream.
           if (ctx.blocked) return
-          ctx.retry = retry
           yield* session.updatePart({
-            ...SessionRetry.stored(retry),
+            ...SessionRetry.stored({ attempt, error, message: errorMessage(e) }),
             id: PartID.ascending(),
             messageID: ctx.assistantMessage.id,
             sessionID: ctx.sessionID,
             time: { created: Date.now() },
           })
+        }
+        if (refusal) {
+          ctx.refusal = refusal
+          if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
+          return
+        }
+        if (retry) {
+          ctx.retry = retry
           return
         }
         ctx.assistantMessage.error = error
@@ -1619,6 +1624,9 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get toolCalled() {
+          return toolCalled
         },
         get retry() {
           return ctx.retry
