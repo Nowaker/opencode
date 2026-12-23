@@ -2378,6 +2378,23 @@ describe("session.message-v2.latest", () => {
     const both = MessageV2.latest([step, request("msg_b_auto", 200, true), request("msg_c_typed", 300, false)])
     expect(both.tasks.map((task) => task.messageID)).toEqual(["msg_b_auto", "msg_c_typed"])
   })
+
+  // A compaction request's turn is over only by a summary with a finish, its cancel stamp or an automatic one that served it:
+  // a summary that failed without a finish leaves it waiting, as the loop's task list does.
+  test("a compaction request is over only by a finished summary, a stamp or being served", () => {
+    const summary = (id: string, parentID: string, created: number, extra: Partial<SessionV1.Assistant>) => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, summary: true, ...extra } as SessionV1.Assistant, parts: [] })
+    const failed = { error: new SessionV1.APIError({ message: "summary refused", isRetryable: false }).toObject() }
+    const ended = MessageV2.endedInputs([
+      step,
+      request("msg_b_failed", 200, false), summary("msg_b_attempt", "msg_b_failed", 210, failed),
+      request("msg_c_given_up", 300, false), summary("msg_c_attempt", "msg_c_given_up", 310, { ...failed, finish: "error" }),
+      request("msg_d_cancelled", 400, false, true),
+      request("msg_e_typed", 500, false), request("msg_f_auto", 510, true), summary("msg_f_summary", "msg_f_auto", 520, { finish: "stop" }),
+    ])
+    expect(["msg_b_failed", "msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"].filter((id) => ended.has(id)))
+      .toEqual(["msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"])
+  })
 })
 
 describe("session.message-v2.answered", () => {

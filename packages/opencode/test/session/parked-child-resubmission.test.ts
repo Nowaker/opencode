@@ -3048,3 +3048,460 @@ for (const ending of ["provider error", "abort"] as const) {
     })),
   )
 }
+
+// A parent whose task call is aborted (its person pressed ESC, or the call was interrupted) cancels the child, as the task tool
+// does through ops.cancel: no endsTurn. The child's prompt then has only the cancelled step as its newest reply.
+const cancelledEarlier = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, childID: Session.Info["id"],
+  during: "a step" | "an automatic compaction") {
+  const prompts = yield* SessionPrompt.Service
+  const held = yield* Latch.make()
+  yield* Effect.addFinalizer(() => held.open)
+  if (during === "a step") fixture.enqueue("openai", { text: "Never stored", wait: Effect.runPromise(held.await) })
+  else fixture.enqueue("openai", { tool: glob, inputTokens: 99_000 }, { text: "Never stored", wait: Effect.runPromise(held.await) })
+  const earlierID = MessageID.ascending()
+  const earlier = yield* prompts.prompt({ sessionID: childID, messageID: earlierID, model: source, variant: source.variant, agent: "general",
+    parts: [{ type: "text", text: "The work the parent stopped" }] }).pipe(Effect.forkChild)
+  yield* pollWithTimeout(Effect.sync(() => (during === "a step"
+    ? fixture.captured.some(({ method, wire }) => method === "POST" && wire === "openai")
+    : fixture.captured.some(isSummary)) ? true : undefined), `the earlier ${during} never started`, "10 seconds")
+  yield* prompts.cancel(childID)
+  yield* awaitWithTimeout(Fiber.await(earlier), "the cancelled caller never returned", "10 seconds")
+  return earlierID
+})
+
+const repliesTo = (sessionID: Session.Info["id"], messageID: MessageID) => Effect.gen(function* () {
+  const sessions = yield* Session.Service
+  return (yield* sessions.messages({ sessionID })).flatMap(({ info }) => info.role === "assistant" && info.parentID === messageID ? [info.id] : [])
+})
+
+// After the parent's abort, the parent's next task call on the same child is refused and parks; resubmitting it on another
+// route is admitted. The linked step runs once, the parent gets its answer once, and the stopped work does not come back.
+for (const during of ["a step", "an automatic compaction"] as const) {
+  it.instance(`a child whose parent aborted its task call during ${during} has its next input resubmitted, which runs once`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const earlierID = yield* cancelledEarlier(fixture, child.id, during)
+      const stopped = yield* repliesTo(child.id, earlierID)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", "Linked answer")
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `after-parent-abort-${during}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", providerID: target.providerID, finish: "stop" })
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      const linkedSteps = fixture.captured.filter((post) => post.method === "POST" && post.wire === "anthropic" && !isSummary(post))
+      expect(linkedSteps).toHaveLength(1)
+      // Nothing of the stopped work runs again: the refusal and the one linked step are the only requests after it.
+      expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(during === "a step" ? ["openai", "openai", "anthropic"] : ["openai", "openai summary", "openai", "anthropic"])
+      expect(JSON.stringify(linkedSteps[0]?.body)).not.toContain("Continue if you have next steps")
+      const messages = yield* sessions.messages({ sessionID: child.id })
+      expect(messages.filter(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toHaveLength(1)
+      expect(yield* repliesTo(child.id, earlierID)).toEqual(stopped)
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    }), during === "an automatic compaction" ? autoCompact : undefined),
+  )
+}
+
+// A final recovery pause after such an admission: the prompt the parent's abort cancelled gets no relaunch answer, and no
+// caller gets its old cancel as the answer, also when the history is dated ahead of this machine's clock.
+for (const clock of clocks) {
+  it.instance(`a prompt the parent's abort cancelled before a linked input gets no relaunch answer, and no caller gets its cancel, with ${clock}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      const earlierID = yield* cancelledEarlier(fixture, child.id, "a step")
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `cancelled-before-final-${clock}`, waiter })
+      const stopped = yield* repliesTo(child.id, earlierID)
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, ...stopped]))
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      const queued = [MessageID.ascending(), MessageID.ascending()]
+      const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
+      for (const [index, messageID] of queued.entries())
+        callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+      yield* boundary.open
+      yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+      const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
+      for (const caller of callers) {
+        const answer = yield* awaitWithTimeout(Fiber.join(caller), "a queued prompt's caller was never answered", "10 seconds")
+        expect(answer.info).toMatchObject({ role: "assistant", finish: "error", error: { name: "UnknownError", data: { message: reason } } })
+        expect(answer.info.role === "assistant" && answer.info.parentID).not.toBe(earlierID)
+      }
+      yield* expectStranded(child.id, queued)
+      expect(yield* repliesTo(child.id, earlierID)).toEqual(stopped)
+    })),
+  )
+}
+
+/** An earlier exchange of the child, stored as its owner left it. */
+const storedEarlier = Effect.fnUntraced(function* (sessionID: Session.Info["id"], kind: "cut by a shutdown" | "left by a killed engine" |
+  "asking for more" | "a /compact an automatic one served" | "a cancelled /compact" | "a subtask command that ran") {
+  const sessions = yield* Session.Service
+  const user = (parts: readonly Record<string, unknown>[]) => Effect.gen(function* () {
+    const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID, role: "user", time: { created: Date.now() }, agent: "general", model: source })
+    for (const part of parts) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...part } as SessionV1.Part)
+    return info
+  })
+  const reply = (parentID: MessageID, extra: Partial<SessionV1.Assistant>, parts: readonly Record<string, unknown>[] = []) => Effect.gen(function* () {
+    const info = yield* sessions.createMessage({ id: MessageID.ascending(), role: "assistant", parentID, sessionID, mode: "general", agent: "general",
+      path: { cwd: "/", root: "/" }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      modelID: source.modelID, providerID: source.providerID, time: { created: Date.now(), completed: Date.now() }, ...extra } as SessionV1.Assistant)
+    for (const part of parts) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...part } as SessionV1.Part)
+    return info
+  })
+  const text = (value: string) => ({ type: "text", text: value })
+  const tool = (name: string) => ({ type: "tool", callID: `call_${name}_${Date.now()}`, tool: name,
+    state: { status: "completed", input: {}, output: "done", title: name, metadata: {}, time: { start: 1, end: 2 } } })
+  const work = yield* user([text("Earlier work")])
+  if (kind === "cut by a shutdown")
+    yield* reply(work.id, { error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() })
+  else if (kind === "left by a killed engine") yield* reply(work.id, { time: { created: Date.now() } })
+  else if (kind === "asking for more") yield* reply(work.id, { finish: "tool-calls" }, [tool("glob")])
+  else {
+    yield* reply(work.id, { finish: "stop" }, [text("Earlier answer")])
+    if (kind === "a /compact an automatic one served") {
+      yield* user([{ type: "compaction", auto: false }])
+      const automatic = yield* user([{ type: "compaction", auto: true }])
+      yield* reply(automatic.id, { summary: true, mode: "compaction", agent: "compaction", finish: "stop" }, [text("The summary")])
+    } else if (kind === "a cancelled /compact") {
+      const typed = yield* user([{ type: "compaction", auto: false },
+        { type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_canceled: "stop" } }])
+      yield* reply(typed.id, { summary: true, mode: "compaction", agent: "compaction",
+        error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() })
+    } else {
+      const command = yield* user([{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into it" }])
+      yield* reply(command.id, { finish: "tool-calls" }, [tool("task")])
+      const summarize = yield* user([{ ...text("Summarize the task tool output above and continue with your task."), synthetic: true }])
+      yield* reply(summarize.id, { finish: "stop" }, [text("Summarized")])
+    }
+  }
+})
+
+// What an earlier exchange leaves decides whether a later resubmission in the child may skip over it: a turn that is over
+// does not compete, one that is still open does.
+for (const [kind, admitted] of [
+  ["a /compact an automatic one served", true], ["a cancelled /compact", true], ["a subtask command that ran", true],
+  ["cut by a shutdown", false], ["left by a killed engine", false], ["asking for more", false],
+] as const) {
+  it.instance(`a resubmission after an earlier exchange ${kind} is ${admitted ? "admitted" : "refused as competing input"}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      yield* storedEarlier(child.id, kind)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", "Linked answer")
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `after-earlier-${kind}`, waiter })
+      if (!admitted) {
+        expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "competing-input" })
+        return
+      }
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+    })),
+  )
+}
+
+/** Stores a user message of the child as another process would, with no run started for it. */
+const storeInput = Effect.fnUntraced(function* (sessionID: Session.Info["id"], parts: readonly Record<string, unknown>[],
+  extra: Partial<SessionV1.User> = {}) {
+  const sessions = yield* Session.Service
+  const info = yield* sessions.createMessage({ id: MessageID.ascending(), sessionID, role: "user", time: { created: Date.now() },
+    agent: "general", model: source, ...extra } as SessionV1.User)
+  for (const part of parts) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...part } as SessionV1.Part)
+  return info
+})
+// A compaction request before the refused prompt that no summary with a finish answered still waits: the loop takes it up
+// first, so it competes whatever it has. Stored before the refused prompt after the park, as a history with a summary cut
+// off before the refused turn would hold it.
+for (const attempt of ["no attempt", "an attempt that failed without a finish"] as const) {
+  it.instance(`a waiting /compact stored before the refused prompt, with ${attempt}, keeps a resubmission refused`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `waiting-compact-${attempt}`, waiter })
+      const retry = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)?.info
+      if (!retry) return yield* Effect.die(new Error("the refused prompt is missing"))
+      const at = retry.time.created - 2
+      const typed = yield* storeInput(child.id, [{ type: "compaction", auto: false }], { time: { created: at } })
+      if (attempt === "an attempt that failed without a finish") {
+        const { directory } = yield* TestInstance
+        yield* sessions.createMessage({ id: MessageID.ascending(), role: "assistant", parentID: typed.id, sessionID: child.id, summary: true,
+          mode: "compaction", agent: "compaction", path: { cwd: directory, root: directory }, cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: source.modelID, providerID: source.providerID,
+          time: { created: at + 1, completed: at + 1 },
+          error: new SessionV1.APIError({ message: "summary refused", isRetryable: false }).toObject() })
+      }
+      expect(yield* prompts.resubmitParkedChild({ ...handoff, messageID: MessageID.ascending() }))
+        .toEqual({ kind: "refused", code: "competing-input" })
+    })),
+  )
+}
+const NOTICE = "[vibeterm_metadata]\ncall: vibeterm_prompt_session\nfrom_session: ses_fixture\n[/vibeterm_metadata]\n\nA notice for the child"
+const postsOf = (fixture: ReturnType<typeof createProviderFixture>) =>
+  fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`)
+
+// An input with no reply of its own, stored before the refused prompt, was in the refused step's history, and the linked
+// step reads that history again: it does not compete. A queued notice a later turn read under a newer input, and a note
+// stored while the child was idle, are the common ones.
+for (const kind of ["a queued notice a later turn answered", "a note stored while the child was idle"] as const) {
+  it.instance(`a resubmission after ${kind} is admitted, and its one linked step reads the notice`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const notice = kind === "a note stored while the child was idle"
+        ? (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+          parts: [{ type: "text", text: NOTICE }] })).info
+        : yield* storeInput(child.id, [{ type: "text", text: NOTICE }])
+      if (kind === "a queued notice a later turn answered") {
+        const later = yield* storeInput(child.id, [{ type: "text", text: "Earlier work" }])
+        const { directory } = yield* TestInstance
+        const step = yield* sessions.createMessage({ id: MessageID.ascending(), role: "assistant", parentID: later.id, sessionID: child.id,
+          mode: "general", agent: "general", path: { cwd: directory, root: directory }, cost: 0, finish: "stop",
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: source.modelID, providerID: source.providerID,
+          time: { created: Date.now(), completed: Date.now() } })
+        yield* sessions.updatePart({ id: PartID.ascending(), messageID: step.id, sessionID: child.id, type: "text", text: "Earlier answer" })
+      }
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", "Linked answer")
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `after-${kind}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+      const linked = fixture.captured.find(({ method, wire }) => method === "POST" && wire === "anthropic")
+      expect(JSON.stringify(linked?.body)).toContain("A notice for the child")
+      expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.role === "assistant" && info.parentID === notice.id))
+        .toBe(false)
+    })),
+  )
+}
+
+// A final recovery pause after such an admission: an earlier input with no reply of its own that nobody waits on gets no
+// relaunch answer, and no caller gets a wrong one. A note asks for no run; a queued input a later finished turn read was
+// answered by that turn.
+for (const kind of ["a note stored while the child was idle", "a queued input a later finished turn read"] as const) {
+  for (const clock of clocks) {
+    it.instance(`${kind} before a linked input gets no relaunch answer from a final recovery pause, with ${clock}`, () =>
+      withFixture((fixture) => Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const prompts = yield* SessionPrompt.Service
+        const parent = yield* sessions.create({ title: "Parent" })
+        const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+        const boundary = yield* Latch.make()
+        yield* Effect.addFinalizer(() => boundary.open)
+        const shifted = new Set<string>()
+        let notice: SessionV1.Info
+        if (kind === "a note stored while the child was idle") {
+          notice = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+            parts: [{ type: "text", text: NOTICE }] })).info
+        } else {
+          notice = yield* storeInput(child.id, [{ type: "text", text: NOTICE }])
+          fixture.enqueue("openai", "Earlier answer")
+          const earlier = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+            parts: [{ type: "text", text: "Earlier work" }] })
+          shifted.add(earlier.info.id).add(earlier.info.parentID)
+        }
+        shifted.add(notice.id)
+        fixture.enqueue("openai", { refusal: "quota_exhausted" })
+        fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" })
+        const originalID = MessageID.ascending()
+        const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+          agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+        const handoff = yield* request(child.id, originalID, { model: target, operationID: `${kind}-before-final-${clock}`, waiter })
+        yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, shifted)
+        expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+        yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+          "the provider did not receive the claimed input", "10 seconds")
+        const queued = [MessageID.ascending(), MessageID.ascending()]
+        const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
+        for (const [index, messageID] of queued.entries())
+          callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
+            parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+        yield* boundary.open
+        yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+        const reason = (yield* (yield* SessionPause.Service).get(child.id))?.reason
+        for (const caller of callers) {
+          const answer = yield* awaitWithTimeout(Fiber.join(caller), "a queued prompt's caller was never answered", "10 seconds")
+          expect(answer.info).toMatchObject({ role: "assistant", finish: "error", error: { name: "UnknownError", data: { message: reason } } })
+          expect(answer.info.role === "assistant" && queued.includes(answer.info.parentID)).toBe(true)
+        }
+        yield* expectStranded(child.id, queued)
+        expect(yield* repliesTo(child.id, notice.id)).toEqual([])
+      })),
+    )
+  }
+}
+
+// A note stored after a refused linked input competes: nothing has read it, and the linked input is dated after its whole
+// history, so with a history ahead of this machine's clock the note sorts before it.
+for (const clock of clocks) {
+  it.instance(`a note stored after a refused linked input keeps its resubmission refused, with ${clock}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { refusal: "quota_exhausted" })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const first = yield* request(child.id, originalID, { model: target, operationID: `linked-retry-${clock}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
+      const note = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+        parts: [{ type: "text", text: NOTICE }] })).info
+      const linked = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === first.messageID)?.info
+      if (clock === "a history an hour ahead") expect(linked && MessageV2.isAfter(linked, note)).toBe(true)
+      const second = yield* request(child.id, first.messageID, { model: source, operationID: `second-${clock}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(second)).toEqual({ kind: "refused", code: "competing-input" })
+      expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+    })),
+  )
+}
+
+
+// A person's prompt stored while a linked step runs waits for that turn to end, so the refused request did not hold it: a
+// resubmission is refused while it waits, and it stays stored for its own turn. A prompt the park holds is refused too.
+for (const kind of ["waits for its own turn", "is held by the park"] as const) {
+  it.instance(`a person's prompt that ${kind} keeps a resubmission refused, and is not lost`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      let retryID = originalID
+      const personID = MessageID.ascending()
+      const person = () => prompts.prompt({ sessionID: child.id, messageID: personID, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "A person's question for the child" }] }).pipe(Effect.forkChild)
+      if (kind === "waits for its own turn") {
+        fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted" })
+        const first = yield* request(child.id, originalID, { model: target, operationID: "linked-before-person", waiter })
+        expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
+        yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+        yield* person()
+        yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+          messages.some(({ info }) => info.id === personID) ? true : undefined)), "the person's prompt was never stored", "10 seconds")
+        yield* boundary.open
+        retryID = first.messageID
+      } else {
+        yield* request(child.id, originalID, { model: target, operationID: "before-the-held-prompt", waiter })
+        yield* person()
+        yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.held?.some(({ messageID }) => messageID === personID) ? true : undefined)),
+          "the park never held the person's prompt", "10 seconds")
+      }
+      const handoff = yield* request(child.id, retryID, { model: kind === "waits for its own turn" ? source : target, operationID: `refused-${kind}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "competing-input" })
+      expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === personID)).toBe(true)
+      expect(yield* repliesTo(child.id, personID)).toEqual([])
+    })),
+  )
+}
+
+// A person's prompt stored while the child was idle, right before the prompt that is refused, was read with it by the refused
+// request, so a resubmission is admitted and its linked request holds the person's prompt again. Before a final recovery
+// pause it is the one earlier input that gets the relaunch answer, since no finished turn read it, and no caller gets that
+// answer as its own.
+it.instance("a person's prompt the refused request read with the refused prompt is read again by the linked step", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }], { variant: source.variant })
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", "Linked answer")
+    const originalID = MessageID.ascending()
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "read-with-the-refused", waiter })
+    expect(JSON.stringify(fixture.captured.find(({ method }) => method === "POST")?.body)).toContain("A person's question for the child")
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+    expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
+    expect(JSON.stringify(fixture.captured.find(({ method, wire }) => method === "POST" && wire === "anthropic")?.body))
+      .toContain("A person's question for the child")
+    expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ earlierInputs: [person.id], unreadInputs: [person.id] })
+  })),
+)
+
+for (const clock of clocks) {
+  it.instance(`a person's prompt the refused request read gets the relaunch answer once from a final recovery pause, with ${clock}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }], { variant: source.variant })
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `person-before-final-${clock}`, waiter })
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([person.id]))
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+        "the provider did not receive the claimed input", "10 seconds")
+      const queued = [MessageID.ascending(), MessageID.ascending()]
+      const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
+      for (const [index, messageID] of queued.entries())
+        callers.push(yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", text: `Prompt ${index + 1} queued behind the linked turn` }] }).pipe(Effect.forkChild))
+      yield* boundary.open
+      yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+      for (const caller of callers) {
+        const answer = yield* awaitWithTimeout(Fiber.join(caller), "a queued prompt's caller was never answered", "10 seconds")
+        expect(answer.info.role === "assistant" && queued.includes(answer.info.parentID)).toBe(true)
+      }
+      yield* expectStranded(child.id, [...queued, person.id])
+    })),
+  )
+}
