@@ -17,7 +17,7 @@ import { Plugin } from "@/plugin"
 import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 
-import { Effect, Layer, Context, Option, Schema } from "effect"
+import { Cause, Effect, Layer, Context, Option, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -27,7 +27,7 @@ import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
-import { canceledPart, isQueuedInput, settleContinuation } from "./compaction-continuation"
+import { canceledPart, isQueuedInput, openPart, openParts, settleContinuation } from "./compaction-continuation"
 import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
@@ -444,7 +444,12 @@ const layer = Layer.effect(
       const compactionPart = input.part ?? MessageV2.ownedCompactionPart(parent.parts) ??
         parent.parts.find((part) => part.type === "compaction")
 
-      let messages = input.messages
+      // A killed engine leaves the summary it was writing. The next one takes its place, for the model and the reader.
+      const cutOff = input.messages.filter(({ info }) =>
+        info.role === "assistant" && info.summary && info.parentID === parentID && !info.finish && !info.error)
+      for (const { info } of cutOff) yield* session.removeMessage({ sessionID: input.sessionID, messageID: info.id })
+      const all = cutOff.length ? input.messages.filter((msg) => !cutOff.includes(msg)) : input.messages
+      let messages = all
       let replay:
         | {
             info: SessionV1.User
@@ -452,12 +457,12 @@ const layer = Layer.effect(
           }
         | undefined
       if (overflow) {
-        const idx = input.messages.findIndex((m) => m.info.id === parentID)
+        const idx = all.findIndex((m) => m.info.id === parentID)
         for (let i = idx - 1; i >= 0; i--) {
-          const msg = input.messages[i]
+          const msg = all[i]
           if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
             replay = { info: msg.info, parts: msg.parts }
-            messages = input.messages.slice(0, i)
+            messages = all.slice(0, i)
             break
           }
         }
@@ -465,7 +470,7 @@ const layer = Layer.effect(
           replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
         if (!hasContent) {
           replay = undefined
-          messages = input.messages
+          messages = all
         }
       }
 
@@ -597,6 +602,8 @@ const layer = Layer.effect(
           created: Date.now(),
         },
       }
+      const open = openParts(parent)[0] ??
+        (yield* session.updatePart(openPart({ sessionID: input.sessionID, messageID: parentID })))
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
         assistantMessage: msg,
@@ -673,6 +680,7 @@ const layer = Layer.effect(
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
+          open,
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
             overflow, waits, tailStart,
@@ -691,7 +699,12 @@ const layer = Layer.effect(
       }).pipe(Effect.onInterrupt(() => Effect.gen(function* () {
         const abort = yield* SessionAbort.metadata
         if (!committed && abort?.cause === "cancel") yield* writeBoundary("canceled").pipe(Effect.orDie)
-      })))
+      })), Effect.onError((cause) =>
+        // Only an engine that went away leaves the request open. What fails here, such as a plugin's hook, would fail
+        // in every run, and each would summarize again.
+        committed || Cause.hasInterrupts(cause)
+          ? Effect.void
+          : session.removePart({ sessionID: input.sessionID, messageID: open.messageID, partID: open.id })))
       return result
     })
 

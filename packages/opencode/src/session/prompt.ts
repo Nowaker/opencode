@@ -32,6 +32,8 @@ import {
   isExplicitInput,
   isQueuedInput,
   isRequeueable,
+  openParts,
+  openSummary,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -3164,6 +3166,17 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
+    // The engine that wrote this summary died before it stored what follows it. Without the summary its request is
+    // pending again, so the compaction runs once more and leaves out the same prompts.
+    const reopenCompaction = Effect.fnUntraced(function* (open: NonNullable<ReturnType<typeof openSummary>>) {
+      const { request, summary } = open
+      yield* DatabaseTransaction.batch(db, Effect.gen(function* () {
+        for (const part of [...openParts(request), ...request.parts.filter(MessageV2.isCompactionNote)])
+          yield* sessions.removePart({ sessionID: summary.sessionID, messageID: request.info.id, partID: part.id })
+        yield* sessions.removeMessage({ sessionID: summary.sessionID, messageID: summary.id })
+      })).pipe(Effect.catchTag("SqlError", Effect.die))
+    })
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -3201,6 +3214,11 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
+          const open = openSummary(storedHistory)
+          if (open) {
+            yield* reopenCompaction(open)
+            continue
+          }
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined

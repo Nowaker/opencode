@@ -1,7 +1,7 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
 import { isRecord } from "@/util/record"
 import { Agent } from "@/agent/agent"
 import { Plugin } from "@/plugin"
@@ -79,6 +79,37 @@ function canceledStamp(msg: SessionV1.WithParts) {
   return msg.parts.find((part): part is SessionV1.TextPart =>
     part.type === "text" && part.ignored === true && part.synthetic === true && part.metadata?.compaction_canceled !== undefined,
   )?.metadata?.compaction_canceled
+}
+
+/*
+ * A compaction's request is open until what follows its summary is stored: the continuation and the queued prompts the
+ * summary left out. The summary itself is finished a moment earlier, and an engine that died in between left a session
+ * that never answered those prompts, as the summary hid them.
+ */
+export function openPart(input: { sessionID: SessionID; messageID: MessageID }): SessionV1.TextPart {
+  return {
+    id: PartID.ascending(), messageID: input.messageID, sessionID: input.sessionID,
+    type: "text", text: "", ignored: true, synthetic: true, metadata: { compaction_open: true },
+  }
+}
+
+export function openParts(msg: SessionV1.WithParts) {
+  return msg.parts.filter((part): part is SessionV1.TextPart =>
+    part.type === "text" && part.metadata?.compaction_open === true)
+}
+
+/**
+ * A finished summary whose request is still open, with that request. An engine that does not know the mark leaves it on
+ * a compaction it completed, so a step or a continuation after the summary says that this one is settled.
+ */
+export function openSummary(messages: SessionV1.WithParts[]) {
+  for (const request of messages) {
+    if (!openParts(request).length) continue
+    const summary = messages.find(({ info }) =>
+      info.role === "assistant" && info.summary && info.finish && !info.error && info.parentID === request.info.id)?.info
+    if (summary && !messages.some((msg) => compareMessageTime(msg.info, summary) > 0 &&
+      (msg.info.role === "assistant" || continuationPart(msg)))) return { request, summary }
+  }
 }
 
 type Debt = {
@@ -215,6 +246,8 @@ type Input = {
   readonly claim?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onCommit?: () => void
+  /** What keeps the compaction's request open; it goes with the commit. */
+  readonly open?: SessionV1.TextPart
   readonly boundary: Boundary
 }
 
@@ -276,7 +309,11 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const carry = boundary.kind === "canceled" || (resumed && waiting) || (continues && enabled !== false)
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
+    const close = input.open
+      ? session.removePart({ sessionID, messageID: input.open.messageID, partID: input.open.id })
+      : Effect.void
     if (!carry && !replay && !requeue.length && !tailStart) {
+      yield* close
       input.onCommit?.()
       return "idle" as const
     }
@@ -286,6 +323,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       yield* session.requireExecutionHome(sessionID)
       const committed = input.onCommit
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
+      yield* close
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
       const copies = new Map<string, MessageID>()
       let continuation: SessionV1.TextPart | undefined
@@ -331,7 +369,13 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     message: { ...input.source, ...prepared.restore },
     provider: { source: info.source, info, options: info.options },
     overflow: boundary.kind === "summarized" && boundary.overflow === true,
-  }, { enabled: true })
+  }, { enabled: true }).pipe(
+    // The summary already hides the queued prompts, so a hook that fails must not keep them from being stored again.
+    Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), (cause) =>
+      Effect.logWarning("autocontinue hook failed, going on", { "session.id": sessionID, cause: Cause.pretty(cause) }).pipe(
+        Effect.as({ enabled: true }),
+      )),
+  )
   return (yield* write(output.enabled)) === "written"
 })
 
