@@ -43,8 +43,8 @@ it.instance("marks only input admitted with noReply, in the row, the event and a
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
     const session = yield* sessions.create({ title: "Marks" })
-    const published = new Map<MessageID, SessionV1.Info>()
     const decode = Schema.decodeUnknownSync(SessionV1.Event.MessageUpdated.data)
+    const published = new Map<MessageID, ReturnType<typeof decode>["info"]>()
     const off = yield* events.listen((event) => Effect.sync(() => {
       if (event.type !== SessionV1.Event.MessageUpdated.type) return
       const { info } = decode(event.data)

@@ -589,7 +589,7 @@ for (const failure of ["on its first step", "on a later step"] as const) {
       const own = yield* awaitWithTimeout(Fiber.join(delivery), "the delivery was never answered", "10 seconds")
       expect(own.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the delivery" }))
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
-        .toEqual(["openai", ...steps.map(() => "anthropic"), "openai"])
+        .toEqual(["openai", ...steps.map(() => "anthropic" as const), "openai"])
     })),
   )
 }
@@ -899,7 +899,7 @@ for (const input of ["a waiting prompt", "a prompt that unpauses", "the TUI's cu
       expect(reads.mock.calls.length).toBeGreaterThan(0)
       expect(lockedReads).toBe(0)
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
-        .toEqual(["openai", "anthropic", "anthropic", "anthropic", ...(input === "the TUI's current model" ? [] : ["openai"])])
+        .toEqual(["openai", "anthropic", "anthropic", "anthropic", ...(input === "the TUI's current model" ? [] : ["openai" as const])])
     })),
   )
 }
@@ -1143,7 +1143,7 @@ for (const [held, scanned] of [["inherited", false], ["inherited", true], ["user
       expect(yield* pauses.get(child.id)).toBeUndefined()
       const posts = () => fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
       if (held === "user") yield* pollWithTimeout(Effect.sync(() => posts().length >= 3 ? true : undefined), "the held prompt was never answered", "10 seconds")
-      expect(posts()).toEqual(["openai", "anthropic", ...(held === "user" ? ["openai"] : [])])
+      expect(posts()).toEqual(["openai", "anthropic", ...(held === "user" ? ["openai" as const] : [])])
     })),
   )
 }
@@ -1262,6 +1262,7 @@ for (const [pausedBy, unpause] of [["a recovery", false], ["a recovery", true], 
         parts: [{ type: "text", text: "A later prompt" }] })
       const posts = () => fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)
       if (!unpause) {
+        if (!before) return yield* Effect.die(new Error("fixture pause is missing"))
         expect(sent.info.id).toBe(messageID)
         expect(yield* pauses.get(child.id)).toEqual({ ...before, held: [expect.objectContaining({ messageID })] })
         expect(posts()).toEqual(["openai"])
@@ -1416,9 +1417,10 @@ for (const caller of ["an unpause of the child", "an unpause of its parent", "a 
       }))
       yield* Effect.addFinalizer(() => off)
       const ready = yield* Latch.make()
-      const running = yield* ready.await.pipe(Effect.andThen(caller === "a prompt that unpauses"
+      const act: Effect.Effect<void, unknown> = caller === "a prompt that unpauses"
         ? prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general", unpause: true, parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.asVoid)
-        : prompts.unpause({ sessionID: caller.includes("parent") ? parentID : child.id }).pipe(Effect.asVoid)), Effect.forkChild)
+        : prompts.unpause({ sessionID: caller.includes("parent") ? parentID : child.id }).pipe(Effect.asVoid)
+      const running = yield* ready.await.pipe(Effect.andThen(act), Effect.forkChild)
       call = running
       yield* ready.open
       const exit = yield* awaitWithTimeout(Fiber.await(running), "the call never ended", "10 seconds")
