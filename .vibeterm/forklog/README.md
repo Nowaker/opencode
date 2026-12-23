@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
 - [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
