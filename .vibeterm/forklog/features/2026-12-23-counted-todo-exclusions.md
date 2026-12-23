@@ -55,4 +55,8 @@ From the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibe
 
 ## Current maintenance notes
 
+- Fix this before anyone here uses experimental remote workspaces (`OPENCODE_EXPERIMENTAL_WORKSPACES`). The full list is guaranteed in live events, but not in ones that workspace sync replays. Found in review, not tried; no machine has a workspace.
+  - `syncHistory` publishes the stored rows it replays, so subscribers get the marker even when the session row kept its list. A client that sent that `vibeterm` object back through `setMetadata` would overwrite the list. The fix is to publish the row's metadata on a replay.
+  - Warping a session to a new remote can leave the marker on the remote's row, if the session was created without the authority record. Later events can't repair it, so work there stays refused. The fix is to send the row's list along with the warp.
+  - Warping back from a remote on an older build that stored the event whole can fail with "Replay diverged". Upgrade both sides first.
 - On an upstream bump, check that `commitDurableEvent` still stores and compares `storedData(...)`, and that `mergeMetadata` still lets the row win.
