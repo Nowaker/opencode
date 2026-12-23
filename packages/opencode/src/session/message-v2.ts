@@ -1192,7 +1192,6 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }
 
-/** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isOrphanedInterruptedTool(part: SessionV1.ToolPart) {
   // cleanup() marks abandoned tool_use blocks this way after retries/aborts.
   // They are not pending work and must not trigger an assistant-prefill request.
@@ -1213,6 +1212,7 @@ export function hasOutstandingTurn(msg: SessionV1.WithParts) {
   )
 }
 
+/** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
 export function isCanceled(info: Assistant) {
   return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
