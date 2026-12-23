@@ -5935,6 +5935,16 @@ noLLMServer.instance(
       if (override.info.role !== "user") throw new Error("expected user message")
       expect(override.info.model.variant).toBe("high")
 
+      const modelDefault = yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        noReply: true,
+        variant: "default",
+        parts: [{ type: "text", text: "hello fourth" }],
+      })
+      if (modelDefault.info.role !== "user") throw new Error("expected user message")
+      expect(modelDefault.info.model.variant).toBe("default")
+
       yield* sessions.remove(session.id)
     }),
   {
