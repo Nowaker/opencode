@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `queued-prompt-match` (on `dev-nowaker` `f8770e4435`)
-- First local commit: `6d9d1ef4bc`
-- Current local commit(s): `6d9d1ef4bc`, `705b85822c`, `350d14b292`, `5841bb2e82`, `7c260bba0b`, `77f3521b67`, `b198a32f75`, `82a64f9742`, `93d3cbc339`, `fb4775ce35`
+- First local commit: `62c4e2b7df`
+- Current local commit(s): `62c4e2b7df`, `7fa9f3949d`, `f1bd98893f`, `94c963b16d`, `0cf38a5882`, `55f6ca9bcc`, `e5392ba305`, `082ea6fc72`, `2f68903fbc`, `cadcda5fbc`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -50,19 +50,19 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `6d9d1ef4bc` | 2026-12-22 | Setting and match rule; docs and SDK | `queued_prompts_match` in `packages/core/src/v1/config/config.ts`; `projectTurnHistory` in `packages/opencode/src/session/prompt.ts` |
-| `705b85822c` | 2026-12-22 | TUI shows what a prompt ran on beside what it asked for | `packages/tui/src/routes/session/prompt-delivery.ts` |
-| `350d14b292`, `5841bb2e82` | 2026-12-22 | A prompt goes after the steps that ran without it | `placeWhereRead` in `prompt.ts` |
-| `7c260bba0b`, `b198a32f75` | 2026-12-22 | A prompt that waited through a step or a pause stays out of the summary | `queuedPrompts` in `packages/opencode/src/session/compaction.ts` |
-| `93d3cbc339`, `fb4775ce35` | 2026-12-22 | A run after an unpause keeps what the pause held or left waiting out of the summary | `takingUp`, `endPause`, `dropTakingUp` in `prompt.ts` |
-| `77f3521b67`, `82a64f9742` | 2026-12-22 | The match rule after a compaction | `takerOf`, `readsMidTurn` in `packages/opencode/src/session/prompt-profile.ts`; `settleContinuation` in `compaction-continuation.ts` |
+| `62c4e2b7df` | 2026-12-22 | Setting and match rule; docs and SDK | `queued_prompts_match` in `packages/core/src/v1/config/config.ts`; `projectTurnHistory` in `packages/opencode/src/session/prompt.ts` |
+| `7fa9f3949d` | 2026-12-22 | TUI shows what a prompt ran on beside what it asked for | `packages/tui/src/routes/session/prompt-delivery.ts` |
+| `f1bd98893f`, `94c963b16d` | 2026-12-22 | A prompt goes after the steps that ran without it | `placeWhereRead` in `prompt.ts` |
+| `0cf38a5882`, `e5392ba305` | 2026-12-22 | A prompt that waited through a step or a pause stays out of the summary | `queuedPrompts` in `packages/opencode/src/session/compaction.ts` |
+| `2f68903fbc`, `cadcda5fbc` | 2026-12-22 | A run after an unpause keeps what the pause held or left waiting out of the summary | `takingUp`, `endPause`, `dropTakingUp` in `prompt.ts` |
+| `55f6ca9bcc`, `082ea6fc72` | 2026-12-22 | The match rule after a compaction | `takerOf`, `readsMidTurn` in `packages/opencode/src/session/prompt-profile.ts`; `settleContinuation` in `compaction-continuation.ts` |
 
 ## Verification
 
-- On `fb4775ce35`, on hania-arch with `--timeout 60000`: `bun test test/session/prompt.test.ts` 216 pass, 2 fail; compaction and message-v2 127 pass; pause and approved-action 96 pass; pause-refusal and async-snapshot 14 pass; pause-contention and pause-list-bound 2 pass. The two failures have limits of their own and came at load 49: "a plugin tool that never finishes..." (30 s), and "cancel with queued callers...", which waits 5 s for a first response, fails the same way on `93d3cbc339` there and passes 10 of 10 on m4max. `bun typecheck` clean in `packages/opencode`.
-- On `93d3cbc339`: `prompt-delivery.test.ts` and `queued-prompt-order.test.tsx` in `packages/tui` 33 pass.
+- On `cadcda5fbc`, on hania-arch with `--timeout 60000`: `bun test test/session/prompt.test.ts` 216 pass, 2 fail; compaction and message-v2 127 pass; pause and approved-action 96 pass; pause-refusal and async-snapshot 14 pass; pause-contention and pause-list-bound 2 pass. The two failures have limits of their own and came at load 49: "a plugin tool that never finishes..." (30 s), and "cancel with queued callers...", which waits 5 s for a first response, fails the same way on `2f68903fbc` there and passes 10 of 10 on m4max. `bun typecheck` clean in `packages/opencode`.
+- On `2f68903fbc`: `prompt-delivery.test.ts` and `queued-prompt-order.test.tsx` in `packages/tui` 33 pass.
 - Each fix after the first review was taken out again to see its test fail.
-- `fb4775ce35` in a real `opencode serve` from source, on a scratch home and a fake provider: a prompt queued behind a tool step, then an automatic compaction or `/compact`, a pause, `kill -9`, a restart and an unpause. The prompt was answered in both. The interrupted work went on after the automatic compaction, not after `/compact`. On `eed6bb5421` the prompt was only summarized in both.
+- `cadcda5fbc` in a real `opencode serve` from source, on a scratch home and a fake provider: a prompt queued behind a tool step, then an automatic compaction or `/compact`, a pause, `kill -9`, a restart and an unpause. The prompt was answered in both. The interrupted work went on after the automatic compaction, not after `/compact`. On `eed6bb5421` the prompt was only summarized in both.
 - Manual surface: not yet tried in a real tab.
 
 ## Timeline
