@@ -49,6 +49,10 @@ export type Handoff = {
   action?: string
   entry?: InstantCache.Directory
   homeBottomRows: number
+  // No prompt claimed it in time, or it lands elsewhere than where it was typed for; an Enter queued on it is no longer
+  // carried out. The session it was typed for: null is the home screen, undefined the latest session
+  // (--continue) while that is not known; see continuedSession().
+  expired?: { sessionID: string | null | undefined }
 }
 
 // What the TUI provides once its renderer owns the terminal: a repaint request,
@@ -82,7 +86,13 @@ type Session = {
 
 let session: Session | undefined
 let startupDraft: Transfer | undefined
+let unclaimed: Handoff | undefined
+let continued: string | undefined
+const unclaimedListeners = new Set<() => void>()
 let startupProgress: boolean | undefined
+
+// The session `--continue` opens on until the latest one is known.
+export const ContinuePlaceholder = "dummy"
 
 const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const
 
@@ -513,10 +523,21 @@ export function frame(width: number, height: number) {
 }
 
 // The typed state, once, for the prompt that takes over; ends the session.
-export function claim(target?: { sessionID: string | null }): Handoff | undefined {
+// Text left over from an expired screen goes to an empty prompt only; an occupied one leaves it for the next.
+export function claim(target?: { sessionID: string | null; occupied?: boolean }): Handoff | undefined {
   const self = session
-  if (!self) return
+  if (!self) {
+    const left = target && !target.occupied && unclaimed
+    if (!left) return
+    unclaimed = undefined
+    return { ...left, draft: left.draft?.draft.sessionID === target.sessionID ? left.draft : undefined }
+  }
   if (target && startupDraft && target.sessionID !== startupDraft.sessionID) return
+  const from = typedFor(self)
+  // --continue shows its placeholder first, and home once that fails. Until the latest session is known the text waits,
+  // also when something else opens another session meanwhile.
+  if (target && (from === undefined || target.sessionID === ContinuePlaceholder)) return
+  const elsewhere = target !== undefined && from !== undefined && target.sessionID !== from
   if (self.phase !== "gap") {
     startupDraft = undefined
     restore(self)
@@ -532,23 +553,44 @@ export function claim(target?: { sessionID: string | null }): Handoff | undefine
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
-    draft: state.draft,
+    draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),
-    action: state.action,
+    action: elsewhere ? undefined : state.action,
+    expired: elsewhere ? { sessionID: from } : undefined,
     entry: self.init.entry,
     homeBottomRows: self.init.entry?.homeBottomRows ?? TuiLayout.defaultHomeBottomRows,
   }
 }
 
+const typedFor = (self: Session) => (self.init.session ? (self.init.session.id ?? continued) : null)
+
+// The latest session, once --continue opens it: the only one an Enter typed on the startup screen is meant for.
+export function continueIn(sessionID: string) {
+  continued = sessionID
+}
+
+export function continuedSession() {
+  return continued
+}
+
+// Ends the instant prompt when no prompt mounted in time, as while a permission is pending. Text typed on it waits for
+// the first empty prompt that does mount, or goes to one that already has.
 export function expireUnclaimed() {
   const self = session
   if (!self) return
   const draft = startupDraft
   if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
-  claim()
+  const left = claim()
+  if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: typedFor(self) } }
   if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
+  if (unclaimed) for (const notify of unclaimedListeners) notify()
+}
+
+export function onUnclaimed(notify: () => void) {
+  unclaimedListeners.add(notify)
+  return () => void unclaimedListeners.delete(notify)
 }
 
 export function claimDraft(sessionID: string | null) {

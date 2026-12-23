@@ -750,7 +750,7 @@ export function Session(props: {
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),
     )
-    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []))
+    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }
 
@@ -968,7 +968,7 @@ export function Session(props: {
               if (child) scroll.scrollBy(child.y - scroll.y - 1)
             }}
             sessionID={boundHistory ? sessionID : route.sessionID}
-            setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+            setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
           />
         ))
       },
@@ -2013,7 +2013,7 @@ export function Session(props: {
           messages().findLastIndex((x) => x.role === "assistant") < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
-        setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+        setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
         restorePrompt={restorePrompt}
       />
     ))

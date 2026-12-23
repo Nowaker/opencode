@@ -176,7 +176,8 @@ export type PromptRef = {
   }
   focused: boolean
   current: PromptInfo & { promptOptions?: TuiPromptOptions }
-  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }): void
+  /** With `holdEnter`, Enter does not send the text until another key is pressed or the text changes. */
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }, options?: { holdEnter?: boolean }): void
   reset(): void
   blur(): void
   focus(): void
@@ -262,7 +263,21 @@ function formatEditorContext(selection: EditorSelection) {
 // How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
 const STARTUP_COMMANDS_MS = 15_000
 
-let stashed: { prompt: PromptInfo; cursor: number } | undefined
+type Stash = { prompt: PromptInfo; cursor: number; startup?: StashedStartup }
+let stashed: Stash | undefined
+// Stashes with startup text that a prompt mounted with text of its own passed over; empty prompts take them, in order.
+const keptStartup: Stash[] = []
+// What a prompt leaves with text typed before OpenCode had loaded: the session it was typed for (as in Handoff.expired),
+// why it was not sent, the Enter it was taken over with, and the draft Vibeterm handed over.
+type StashedStartup = {
+  from: string | null | undefined
+  notice?: StartupNotice
+  taken?: InstantSession.Queued
+  draft?: StartupDraft
+}
+type StartupNotice =
+  | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
+  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -1310,16 +1325,17 @@ export function Prompt(props: PromptProps) {
     blur() {
       input.blur()
     },
-    set(prompt) {
+    set(prompt, options) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        const { promptOptions: options, ...info } = prompt
+        const { promptOptions, ...info } = prompt
         setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
-        if (options !== undefined) setPromptOptions(readPromptOptions(options))
+        if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
+        heldText = options?.holdEnter && input.plainText ? input.plainText : undefined
       })
     },
     reset() {
@@ -1348,7 +1364,7 @@ export function Prompt(props: PromptProps) {
 
   onCleanup(() => {
     if (store.prompt.input) {
-      stashed = { prompt: { ...unwrap(store.prompt), draftID: typing.draftID }, cursor: input.cursorOffset }
+      stashed = { prompt: { ...unwrap(store.prompt), draftID: typing.draftID }, cursor: input.cursorOffset, startup: stashStartup() }
     }
     setInputTarget(undefined)
     props.ref?.(undefined)
@@ -2590,14 +2606,16 @@ export function Prompt(props: PromptProps) {
   // Enter pressed on the instant startup prompt submits once the TUI has
   // resolved the agent, model and variant, and only if they are the ones the
   // instant prompt showed; otherwise the user is asked to press Enter again.
-  const [startupNotice, setStartupNotice] = createSignal<
-    ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued) | { type: "changed" | "options" | "commands" | "unknown" }
-  >()
+  const [startupNotice, setStartupNotice] = createSignal<StartupNotice>()
   const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
   const [edits, setEdits] = createSignal(0)
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
-  // What the instant screen handed over with the text typed there.
-  let startupTaken: InstantPrompt.Handoff | undefined
+  // The Enter the text of this prompt was taken over with.
+  let startupTaken: InstantSession.Queued | undefined
+  // The session the text was typed for, the edit count it was taken over at, and whether this prompt has loaded.
+  let startupFrom: StashedStartup["from"]
+  let startupEdits: number | undefined
+  let startupLoaded = false
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
@@ -2606,8 +2624,9 @@ export function Prompt(props: PromptProps) {
   const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
     (sessionID === null ? route.data.type === "home" : route.data.type === "session" && route.data.sessionID === sessionID)
   const startupProfile = createPromptProfile(local, () => ({ ready: startupReady(), sessionID: startupTarget() }))
+  // A history that failed to load counts as loaded: the session's own record still says which agent and model it is on.
   const startupReady = () => sync.ready && local.model.ready &&
-    (!props.sessionID || sync.data.message[props.sessionID] !== undefined)
+    (!props.sessionID || sync.data.message[props.sessionID] !== undefined || sync.data.history_error[props.sessionID] !== undefined)
   const startupTurnOptions = () => {
     const request = startupDraft()
     if (!request?.promptOptions || request.draftID !== typing.draftID || request.sessionID !== startupTarget()) return
@@ -2632,10 +2651,16 @@ export function Prompt(props: PromptProps) {
 
   function mountStartup() {
     const target = startupTarget()
-    const instant = InstantPrompt.claim({ sessionID: target })
+    // A fork opens its session with the forked message already in the box; text kept from before waits for the next one.
+    const occupied = !!store.prompt.input || store.prompt.parts.length > 0
+    if (occupied && stashed?.startup) keptStartup.push(stashed)
+    // --continue closes its placeholder's prompt at once, which would mark the text as typed for another session.
+    const passing = target === InstantPrompt.ContinuePlaceholder
+    const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
+    if (!passing) stashed = undefined
+    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
     const transfer = InstantPrompt.claimDraft(target)
-    const saved = stashed
-    stashed = undefined
+    startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
     if (instant) {
@@ -2643,25 +2668,23 @@ export function Prompt(props: PromptProps) {
       setStartupAction(instant.action)
     }
     const offered = instant?.draft
-    const restored = offered && pristine && ownsStartup(target) && store.mode === "normal"
-    if (restored) {
-      loadStartup(offered.draft, instant.text, instant.caret, instant.selection)
-      setEdits(instant.revision)
-    } else if (instant?.text && !offered) {
-      input.setText(instant.text)
-      // Taken over, not edited: an edit would cancel the Enter queued with it.
-      lastText = input.plainText
-      startupTaken = instant
-      setStore("prompt", { input: instant.text, parts: [] })
-      InstantCaret.place(input, instant.caret, instant.selection)
-    } else if (!store.prompt.input && saved?.prompt.input) {
+    const restored = !!offered && pristine && ownsStartup(target) && store.mode === "normal"
+    if (instant && (restored || (instant.text && !offered))) takeInstant(target, instant)
+    else if (!store.prompt.input && saved?.prompt.input) {
       typing.replace(saved.prompt.draftID)
       input.setText(saved.prompt.input)
       setStore("prompt", saved.prompt)
       restoreExtmarksFromParts(saved.prompt.parts)
       input.cursorOffset = saved.cursor
+      if (saved.startup) {
+        lastText = input.plainText
+        startupTaken = saved.startup.taken
+        startupFrom = saved.startup.from
+        if (saved.startup.draft?.sessionID === target) loadStartup(saved.startup.draft, input.plainText, readCaret().offset)
+        setStartupNotice(landedNotice(target, saved.startup.notice))
+        startupEdits = edits()
+      }
     }
-    if (instant?.queued && (!offered || restored)) setStartupNotice({ type: "queued", ...instant.queued })
     const initialID = typing.draftID
     let baseline = untrack(handoffRevision)
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
@@ -2684,7 +2707,7 @@ export function Prompt(props: PromptProps) {
       if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
       batch(() => loadStartup(request, request.text, moved && caret ? caret.offset : request.caret, moved ? caret?.selection : undefined))
       if (input.plainText !== request.text || typing.draftID !== request.draftID || !ownsStartup(target)) return "conflict"
-      offeredAt = edits()
+      offeredAt = startupEdits = edits()
       baseline = untrack(handoffRevision)
       initialOptions = promptOptions()
       offeredCaret = readCaret().offset
@@ -2694,6 +2717,37 @@ export function Prompt(props: PromptProps) {
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
     })
   }
+
+  function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
+    if (instant.draft) {
+      loadStartup(instant.draft.draft, instant.text, instant.caret, instant.selection)
+      setEdits(instant.revision)
+    }
+    if (!instant.draft) {
+      input.setText(instant.text)
+      // Taken over, not edited: an edit would cancel the Enter queued with it.
+      lastText = input.plainText
+      startupTaken = instant.queued
+      setStore("prompt", { input: instant.text, parts: [] })
+      InstantCaret.place(input, instant.caret, instant.selection)
+    }
+    if (!instant.text) return
+    if (instant.expired) startupFrom = instant.expired.sessionID
+    setStartupNotice(instant.expired
+      ? landedNotice(target, instant.queued && { type: "interrupted" })
+      : instant.queued && { type: "queued", ...instant.queued })
+    startupEdits = edits()
+  }
+
+  // The startup screen gave up while this prompt was already there, as home is once the session to open has failed.
+  onCleanup(InstantPrompt.onUnclaimed(() => {
+    const target = startupTarget()
+    if (!ownsStartup(target) || target === InstantPrompt.ContinuePlaceholder || disabled() || store.mode !== "normal" ||
+      !input || input.isDestroyed || store.prompt.input || store.prompt.parts.length) return
+    const instant = InstantPrompt.claim({ sessionID: target })
+    if (instant?.text) takeInstant(target, instant)
+  }))
+
   onMount(() => {
     const target = startupTarget()
     if (!InstantPrompt.expectsStartupDraft(target)) {
@@ -2708,10 +2762,48 @@ export function Prompt(props: PromptProps) {
       onCleanup(() => {
         startupOwner++
         closeStartup?.()
-        setStartupNotice(undefined)
+        interruptStartup()
       })
     })
   })
+
+  // An Enter still waiting when this prompt closes or stops owning the draft is not carried out later: what took the
+  // prompt away, such as a permission, may have changed what the person wants to say. The text says it was not sent.
+  function interruptStartup() {
+    if (startupNotice()?.type === "queued" || (startupSubmission() !== undefined && store.prompt.input))
+      setStartupNotice({ type: "interrupted" })
+  }
+
+  // What to say about text that comes from a prompt that is gone: first of all, that it was typed for another session.
+  function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
+    if ((startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target) return { type: "elsewhere" }
+    return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
+  }
+
+  createEffect(() => {
+    if (startupReady() && ownsStartup(startupTarget())) startupLoaded = true
+  })
+
+  function stashStartup(): StashedStartup | undefined {
+    interruptStartup()
+    const notice = startupNotice()
+    const request = startupDraft()
+    // Once sent or replaced, or with an attachment added, the text is no longer that draft.
+    const draft = request?.draftID === typing.draftID && !store.prompt.parts.length ? request : undefined
+    if (!notice && !draft && startupLoaded && startupEdits !== edits()) return
+    return {
+      from: startupFrom,
+      notice,
+      taken: edits() === 0 ? startupTaken : undefined,
+      draft: draft && {
+        ...draft,
+        // An agent or model already applied is the session's now, and may have been changed since. One refused without
+        // the person knowing is tried, and refused, again.
+        profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
+        promptOptions: { ...startupTurnOptions(), ...promptOptions() },
+      },
+    }
+  }
 
   // Whether the person changed the text, as opposed to this prompt taking over text typed before it mounted.
   function startupTextChanged(value: string) {
@@ -2719,34 +2811,62 @@ export function Prompt(props: PromptProps) {
     lastText = value
     if (importingStartup) return false
     setEdits((revision) => revision + 1)
-    if (startupNotice()) setStartupNotice(undefined)
+    // A refused choice stays announced until the prompt is sent: between two keys the notice could go unseen.
+    if (startupNotice()?.type !== "unavailable") setStartupNotice(undefined)
     return true
   }
 
   function queueStartupEnter() {
     const request = startupDraft()
-    // Slash text the instant screen handed over with an Enter never opened the popup. Until it is edited, every Enter
-    // on it is queued like the first: submitting it from here would send a command of the TUI to the model.
-    if (!request && startupTaken?.queued && edits() === 0 && store.mode === "normal" && input.plainText.startsWith("/")) {
+    // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
+    // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
+    // after loading too: submitting it from here would send a command of the TUI to the model.
+    if (!request && startupTaken && edits() === 0 && store.mode === "normal" &&
+      (input.plainText.startsWith("/") || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
-        setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() ?? startupTaken.queued.selection })
+        queueMountedEnter(startupSelection() ?? startupTaken.selection)
       return true
     }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
       return false
-    if (startupSubmission() === edits()) return true
-    setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() })
+    if (startupSubmission() === edits() || startupNotice()?.type === "queued") return true
+    queueMountedEnter(startupSelection())
+    return true
+  }
+
+  function queueMountedEnter(selection: InstantCache.Selection | undefined) {
+    // Asks for the commands again when the last answer was a failure or never came.
+    if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
+      void sync.loadCommands()
+    // Early: pressed before the session had loaded or the draft's own agent, model and variant were applied, so the
+    // prompt did not show yet what it would be sent on, or before it said that they were refused.
+    const request = startupDraft()
+    const early = !startupReady() ||
+      (request?.profile && (resolvedProfile !== request || (!profileConfirmed && !refusalShown)))
+    setStartupNotice({ type: "queued", mountedEnter: early ? "early" : "settled", selection })
+  }
+
+  // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
+  // it again. Enter is held until another key shows the person is at the prompt.
+  let heldText: string | undefined
+  onCleanup(keymap.intercept("key", ({ event }) => {
+    if (event.name !== "return" && event.name !== "kpenter") heldText = undefined
+  }))
+  function enterHeld() {
+    if (heldText === undefined || heldText !== input.plainText) return false
+    toast.show({ message: "Not sent: undo put this prompt back. Press any other key first, then Enter.", variant: "info", duration: 4000 })
     return true
   }
 
   function submitTyped() {
+    if (enterHeld()) return true
     return queueStartupEnter() || submit({ typed: true })
   }
 
   // As on the instant screen, Escape takes back an Enter that is still waiting.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: startupNotice()?.type === "queued",
+    enabled: startupNotice()?.type === "queued" && !disabled(),
     priority: 2,
     bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
   }))
@@ -2767,9 +2887,10 @@ export function Prompt(props: PromptProps) {
     if (own || sync.data.command.some((item) => `/${item.name}` === name)) return own
     return slashes().find((item) => item.aliases?.includes(name))
   }
-  const startupCommandsPending = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
-    store.prompt.input.startsWith("/") && !sync.data.command.length && sync.status !== "complete" &&
-    !slashes().some((item) => item.display === store.prompt.input.trim()))
+  const startupNeedsCommands = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
+    store.prompt.input.startsWith("/") && !slashes().some((item) => item.display === store.prompt.input.trim()))
+  const startupCommandsPending = createMemo(() => startupNeedsCommands() && !sync.data.command.length &&
+    sync.data.command_status === "loading")
   createEffect(() => {
     if (!startupCommandsPending()) return
     const timer = setTimeout(() => setStartupNotice({ type: "commands" }), STARTUP_COMMANDS_MS)
@@ -2803,12 +2924,21 @@ export function Prompt(props: PromptProps) {
     return current !== undefined && current.agent === expected.agent && current.providerID === expected.providerID &&
       current.modelID === expected.modelID && current.variant === expected.variant
   }
+  // Without messages only the session's record says what it runs on; without that too, the prompt shows a default.
+  function startupPickUnknown() {
+    if (!props.sessionID || sync.data.message[props.sessionID] !== undefined) return false
+    const pick = sessionPick()
+    return !pick || !local.agent.list().some((agent) => agent.name === pick.agent) || !local.model.valid(pick.model)
+  }
   let resolvedProfile: StartupDraft | undefined
   let appliedProfile: ReturnType<typeof startupSelection>
   let profileConfirmed = false
+  // Whether the person was told that the choice in resolvedProfile was refused.
+  let refusalShown = false
   function resolveStartupProfile(request: StartupDraft) {
     if (resolvedProfile === request) return profileConfirmed
     resolvedProfile = request
+    refusalShown = false
     const profile = request.profile
     if (!profile) return (profileConfirmed = true)
     const result = untrack(() => startupProfile.setProfile({ sessionID: request.sessionID, ...profile }))
@@ -2828,9 +2958,18 @@ export function Prompt(props: PromptProps) {
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
+    const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
+    // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.
+    if (!profileReady && !refusalShown && !notice) {
+      refusalShown = true
+      return setStartupNotice({ type: "unavailable" })
+    }
+    // Without a profile the draft comes from a prompt that closed after it had said so: the notice still holds.
+    if (applying && request.profile && profileReady && notice?.type === "unavailable") return setStartupNotice(undefined)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     if (startupCommandsPending()) return
+    if (startupNeedsCommands() && sync.data.command_status === "failed") return setStartupNotice({ type: "commands" })
     const current = startupSelection()
     if (!current) return
     const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
@@ -2838,14 +2977,21 @@ export function Prompt(props: PromptProps) {
     const optionsReady = (!options?.agent || local.agent.list().some((agent) => agent.name === options.agent)) &&
       (!options?.model || local.model.valid(options.model)) && (!options?.variant ||
         local.model.variants(options.model ?? (options.agent ? local.model.forAgent(options.agent) : undefined) ?? current).includes(options.variant))
-    const explicit = notice.inherited ? request?.profile : undefined
+    const explicit = notice.inherited || notice.mountedEnter === "early" ? request?.profile : undefined
     const cached = notice.selection
+    // Another agent or model brings a model or variant of its own; what was applied is compared with appliedProfile.
+    const otherAgent = cached && explicit?.agent !== undefined && explicit.agent !== cached.agent
+    const otherModel = otherAgent || (cached && explicit?.model !== undefined &&
+      (explicit.model.providerID !== cached.providerID || explicit.model.modelID !== cached.modelID))
     const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
-      (explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
-      (explicit?.variant !== undefined || current.variant === cached.variant) : !!request
-    const same = cachedMatches && (notice.mountedEnter ||
-      (profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
-    if (!same || !optionsReady) return setStartupNotice({ type: "changed" })
+      (otherModel || explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
+      (otherModel || explicit?.variant !== undefined || current.variant === cached.variant) : !!request
+    const same = cachedMatches && (notice.mountedEnter === "settled" ||
+      (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
+    if (!same || !optionsReady) {
+      refusalShown = true
+      return setStartupNotice({ type: "changed" })
+    }
     const revision = edits()
     const draftID = typing.draftID
     const mode = store.mode
@@ -3027,7 +3173,7 @@ export function Prompt(props: PromptProps) {
               setStore("prompt", "input", value)
               // A popup would hold back the Enter queued with the text this prompt took over, or the one Vibeterm may
               // still send after its draft.
-              if (edited || !(startupDraft() || startupTaken?.queued)) auto()?.onInput(value)
+              if (edited || !(startupDraft() || startupTaken)) auto()?.onInput(value)
               syncExtmarksWithPromptParts()
               setCursorVersion((value) => value + 1)
               observeUndo()
@@ -3050,6 +3196,8 @@ export function Prompt(props: PromptProps) {
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
+                // Undo can fill an empty box during that wait.
+                if (enterHeld()) return
                 await submit({ typed: true })
               })
             }}

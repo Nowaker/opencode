@@ -264,6 +264,9 @@ export async function withApp(
       api.event.on(type, () => queueMicrotask(check))
     const rig = createRig({ api, setup, server, requests, gates, checks, copied, emit: events.emit })
     await body(rig)
+    // A prompt closed with text in it hands that text to the next one mounted, which is the next test's.
+    const { generation, sha256, partsSha256 } = api.prompt.snapshot()
+    api.prompt.replace({ generation, sha256, partsSha256, correlationId: "empty", text: "" })
     api.keymap.dispatchCommand("app.exit")
     await task
     setup.renderer.off("frame", check)

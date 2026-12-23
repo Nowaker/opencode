@@ -76,6 +76,8 @@ type Pushed = Extract<
       | "message.part.removed"
       | "session.deleted"
       | "session.status"
+      | "permission.asked"
+      | "permission.replied"
   }
 >
 
@@ -117,6 +119,10 @@ export async function whileRunning(
     sse?: boolean
     /** Plugins that take a while to start, as real ones do: agents and models are loaded before the prompt mounts. */
     slowPlugins?: boolean
+    /** Answers `GET /session/{id}`; the session itself without it. */
+    session?: () => Response | Promise<Response>
+    /** A second agent, `deep`, that brings a model of its own, `other`. */
+    secondAgent?: boolean
     /** Answers `GET /command`, the server's own commands; none without it. */
     commands?: () => Response | Promise<Response>
     /** Receives the body of each server command the TUI runs. */
@@ -164,7 +170,7 @@ export async function whileRunning(
     if (url.pathname === "/command" && options.commands) return options.commands()
     if (url.pathname === "/session") return json(request.method === "POST" ? session : [session])
     if (url.pathname === "/session/status") return json({ [sessionID]: { type: "busy" } })
-    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}`) return options.session ? options.session() : json(session)
     if (url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit")) {
       if (!options.hydrate) return json([])
       const load = withhold(url)
@@ -187,7 +193,12 @@ export async function whileRunning(
     }
     if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
     if (url.pathname === "/agent")
-      return json([{ name: "build", mode: "primary", permission: [], options: {}, hidden: false }])
+      return json([
+        { name: "build", mode: "primary", permission: [], options: {}, hidden: false },
+        ...(options.secondAgent
+          ? [{ name: "deep", mode: "primary", permission: [], options: {}, hidden: false, model: { providerID: model.providerID, modelID: "other" } }]
+          : []),
+      ])
     if (url.pathname === "/config/providers")
       return json({
         providers: [
@@ -197,7 +208,10 @@ export async function whileRunning(
             source: "config",
             env: [],
             options: {},
-            models: { [model.modelID]: { id: model.modelID, name: "Model", providerID: model.providerID } },
+            models: {
+              [model.modelID]: { id: model.modelID, name: "Model", providerID: model.providerID },
+              ...(options.secondAgent ? { other: { id: "other", name: "Other", providerID: model.providerID } } : {}),
+            },
           },
         ],
         default: { [model.providerID]: model.modelID },
