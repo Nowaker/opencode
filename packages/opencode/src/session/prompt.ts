@@ -2512,12 +2512,13 @@ const layer = Layer.effect(
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
-      // read history for the last time, so it is joined and told to go again as it ends rather than left to end.
+      // read history for the last time, so it is joined and told to go again as it ends rather than left to end. So has
+      // one whose turn ended by itself, whatever the pause held since.
       const run = runs.get(input.sessionID)
       if (
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
-        (current.stoppedAt !== undefined || !run || (input.selection && run.drained))
+        (current.stoppedAt !== undefined || !run || run.drained)
       )
         yield* drive(input.sessionID, undefined, () => true, guarded !== undefined).pipe(
           Effect.ignore,

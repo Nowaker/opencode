@@ -992,6 +992,51 @@ it.instance(
 )
 
 it.instance(
+  "a prompt held while a finished turn still saves its snapshots is answered after an unpause",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const llmGate = yield* Deferred.make<void>()
+      const settling = yield* Deferred.make<void>()
+      const gate = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(llmGate))).text("the final answer").stop())
+      yield* ctx.llm.text("the held prompt answered")
+      yield* Effect.gen(function* () {
+        const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
+        yield* ctx.llm.wait(1)
+        snapshotGate.current = gate
+        settleWatch.pending = settling
+        expect((yield* ctx.prompt.pause({ sessionID: ctx.chat.id })).pause.state).toBe("pending")
+        yield* Deferred.succeed(llmGate, undefined)
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "10 seconds")
+        yield* awaitWithTimeout(Deferred.await(settling), "the ended turn never waited for its snapshots", "10 seconds")
+
+        // The turn has read its history for the last time, and its pause is still pending.
+        const held = yield* ctx.prompt.prompt(text(ctx.chat.id, "the held prompt"))
+        expect((yield* ctx.pauses.get(ctx.chat.id))?.held?.map((item) => item.messageID)).toEqual([held.info.id])
+        yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+        snapshotGate.current = undefined
+        yield* Deferred.succeed(gate.release, undefined)
+        yield* Fiber.join(turn)
+        yield* awaitWithTimeout(ctx.llm.wait(2), "the held prompt was never sent", "10 seconds")
+        yield* idle(ctx.chat.id)
+        expect(yield* ctx.llm.calls).toBe(2)
+        expect(JSON.stringify((yield* ctx.llm.inputs)[1])).toContain("the held prompt")
+      }).pipe(
+        Effect.ensuring(
+          Effect.gen(function* () {
+            snapshotGate.current = undefined
+            settleWatch.pending = undefined
+            yield* Deferred.succeed(gate.release, undefined)
+          }),
+        ),
+      )
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance(
   "a tool already running when the pause comes finishes, a second pause changes nothing, and no model request follows",
   () =>
     Effect.gen(function* () {
