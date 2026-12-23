@@ -297,7 +297,10 @@ const BeforeRun = Context.Reference("test/BeforeRun", {
 const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeChildren", {
   defaultValue: () => () => Effect.void,
 })
-const heldChildren = LayerNode.make({
+const BeforeFindMessage = Context.Reference("test/BeforeFindMessage", {
+  defaultValue: () => Effect.void,
+})
+const heldReads = LayerNode.make({
   service: Session.Service,
   layer: Layer.effect(
     Session.Service,
@@ -308,6 +311,10 @@ const heldChildren = LayerNode.make({
         children: (sessionID) =>
           Effect.flatMap(BeforeChildren, (beforeChildren) => beforeChildren(sessionID)).pipe(
             Effect.andThen(real.children(sessionID)),
+          ),
+        findMessage: (...args) =>
+          Effect.flatMap(BeforeFindMessage, (beforeFindMessage) => beforeFindMessage).pipe(
+            Effect.andThen(real.findMessage(...args)),
           ),
       })
     }),
@@ -382,7 +389,7 @@ const replacements = [
   [SessionProcessor.node, heldSettle],
   [Snapshot.node, gatedSnapshot],
   [Plugin.node, flakyPlugin],
-  [Session.node, heldChildren],
+  [Session.node, heldReads],
   [SessionPause.node, gatedPause],
   [SessionRunState.node, heldRun],
 ] as const
@@ -3618,6 +3625,115 @@ it.instance("Stop between a prompt's admission and its run ends it without a mod
     yield* ctx.llm.text("answered")
     yield* ctx.prompt.prompt(text(ctx.chat.id, "run this"))
     expect(yield* ctx.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a prompt that joins the run a Stop ended before it began is answered", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const [ready, go, ending, end, joining] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    let armed = false
+    const stopped = yield* ctx.prompt.prompt(text(sessionID, "never run")).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      // The stopped run's only read: the message it answers its caller with.
+      Effect.provideService(BeforeFindMessage, Effect.suspend(() => {
+        if (!armed) return Effect.void
+        armed = false
+        return Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))
+      })),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(ready), "the first prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID)
+    armed = true
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Deferred.await(ending), "the stopped run never began", "15 seconds")
+
+    yield* ctx.llm.text("answered")
+    const input = text(sessionID, "run this")
+    const next = yield* ctx.prompt.prompt(input).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(joining, undefined).pipe(Effect.asVoid)),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(joining), "the next prompt never reached a run", "15 seconds")
+    // Lets it join. If it came later it would start a run of its own, which has to answer it just the same.
+    for (let turn = 0; turn < 50; turn++) yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    yield* Deferred.succeed(end, undefined)
+
+    const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: input.messageID })
+    yield* awaitWithTimeout(Fiber.join(stopped), "the stopped prompt never returned", "15 seconds")
+    expect(yield* ctx.llm.calls).toBe(1)
+    yield* idle(sessionID)
+  }),
+)
+
+it.instance("a Stop before the runs of two prompts ends both, though one joins the other", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const go = yield* Deferred.make<void>()
+    const turns = yield* Effect.forEach(["first", "second"], (body) =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>()
+        const turn = yield* ctx.prompt.prompt(text(sessionID, body)).pipe(
+          Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+          Effect.forkScoped,
+        )
+        yield* awaitWithTimeout(Deferred.await(ready), `the ${body} prompt never reached its run`, "15 seconds")
+        return turn
+      }))
+    yield* ctx.prompt.cancel(sessionID)
+    yield* Deferred.succeed(go, undefined)
+    for (const turn of turns) yield* awaitWithTimeout(Fiber.join(turn), "a stopped prompt never returned", "15 seconds")
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+fileBacked.instance("a prompt stopped before its run does not wait for SQLite's writer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const writer = yield* newSqlite(yield* databaseFile)
+    const ready = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "never run")).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(ready), "the prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.cancel(ctx.chat.id)
+    writer.run("BEGIN IMMEDIATE")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(turn), "the stopped prompt waited for the writer", "15 seconds")
+    expect(writer.inTransaction).toBe(true)
+    writer.run("ROLLBACK")
+    yield* idle(ctx.chat.id)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+it.instance("a prompt that lifted a pause and then cannot run leaves the session idle", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const statuses = yield* SessionStatus.Service
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    let before: string | undefined
+    const result = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(BeforeRun, Effect.gen(function* () {
+        before = (yield* statuses.get(sessionID)).type
+        yield* moveHome(sessionID)
+      }).pipe(Effect.provideService(Database.Service, yield* Database.Service))),
+      Effect.result,
+    )
+    expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "ExecutionHomeChangedAfterAdmission" } })
+    expect(before).toBe("busy")
+    expect((yield* statuses.get(sessionID)).type).toBe("idle")
+    expect(yield* ctx.llm.calls).toBe(0)
   }),
 )
 

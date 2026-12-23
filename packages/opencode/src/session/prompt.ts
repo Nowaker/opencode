@@ -3185,13 +3185,15 @@ const layer = Layer.effect(
       return yield* Effect.gen(function* () {
         if (cleared) yield* releaseAdmitted(input.sessionID, cleared)
         driven = true
-        return yield* drive(input.sessionID, message.info.id, undefined, false, () => start.stopped)
+        return yield* drive(input.sessionID, message.info.id, undefined, false, start)
       }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         // A caller that went away leaves its run going, which takes the entry itself.
         Effect.onExit((exit) =>
           driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
         Effect.ensuring(Effect.sync(() => starting.delete(start))),
+        // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
+        Effect.ensuring(cleared ? idleWithoutRun(input.sessionID) : Effect.void),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
@@ -3200,13 +3202,19 @@ const layer = Layer.effect(
 
     // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
     const releaseAdmitted = Effect.fnUntraced(function* (sessionID: SessionID, cleared: SessionPause.Info) {
-      const idle = (yield* status.get(sessionID)).type === "idle"
-      if (idle) yield* status.set(sessionID, { type: "busy" })
+      if ((yield* status.get(sessionID)).type === "idle") yield* status.set(sessionID, { type: "busy" })
       return yield* finishRelease({ sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
         Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== sessionID))),
         Effect.uninterruptible,
         Busy.track("session.start", { session: sessionID, root: true }),
-        Effect.onError(() => (idle && !runs.has(sessionID) ? status.set(sessionID, { type: "idle" }) : Effect.void)),
+      )
+    })
+
+    const idleWithoutRun = Effect.fnUntraced(function* (sessionID: SessionID) {
+      if ((yield* status.get(sessionID)).type === "idle") return
+      yield* state.assertNotBusy(sessionID).pipe(
+        Effect.andThen(status.set(sessionID, { type: "idle" })),
+        Effect.catchTag("SessionBusyError", () => Effect.void),
       )
     })
 
@@ -4427,24 +4435,33 @@ const layer = Layer.effect(
      * already have read history for the last time: its turn ended, and it is only finishing its snapshots. Unless
      * one of its reads picked the prompt up (or the prompt was unqueued), the run goes again as it ends and
      * answers it. `again` replaces that check, for a caller that knows the joined run has to go again.
+     *
+     * A Stop can mark `start` before its run exists. That run then ends before it records or reads anything, and takes
+     * the mark off: a prompt sent after the Stop may have joined it, and the same work runs again to answer that one.
      */
     const drive = Effect.fnUntraced(function* (
       sessionID: SessionID,
       messageID?: MessageID,
       again?: () => boolean,
       executionRecorded = false,
-      stopped: () => boolean = () => false,
+      start?: { stopped: boolean },
     ) {
-      if (stopped()) return yield* lastAssistant(sessionID)
+      if (start?.stopped) return yield* lastAssistant(sessionID)
+      const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        Effect.suspend(() => stopped() ? lastAssistant(sessionID) : tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
+        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
-        ))),
-        again ?? (messageID ? unread(sessionID, messageID) : undefined),
+        )),
+        unanswered && (() => !start?.stopped && unanswered()),
         executionRecorded,
+        () => {
+          if (!start?.stopped) return false
+          start.stopped = false
+          return true
+        },
       )
     })
 

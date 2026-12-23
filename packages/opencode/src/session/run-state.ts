@@ -39,6 +39,8 @@ export interface Interface {
     work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     again?: () => boolean,
     executionRecorded?: boolean,
+    /** Asked as each run begins, before anything is recorded. When it holds, the run ends at once with `onInterrupt`. */
+    stopped?: () => boolean,
   ) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>
   readonly startShell: (
     sessionID: SessionID,
@@ -197,6 +199,7 @@ const layer = Layer.effect(
       work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
       again?: () => boolean,
       executionRecorded = false,
+      stopped: () => boolean = () => false,
     ) {
       yield* sessions.requireExecutionHome(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
@@ -212,7 +215,10 @@ const layer = Layer.effect(
         recorded = false
         return Effect.void
       })
-      return yield* entry.runner.ensureRunning(Effect.andThen(record, work), again)
+      return yield* entry.runner.ensureRunning(
+        Effect.suspend(() => (stopped() ? onInterrupt : Effect.andThen(record, work))),
+        again,
+      )
     })
 
     const startShell = Effect.fn("SessionRunState.startShell")(function* (
