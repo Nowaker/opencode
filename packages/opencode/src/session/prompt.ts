@@ -26,6 +26,7 @@ import { type Tool as AITool, tool, jsonSchema } from "ai"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionCompaction } from "./compaction"
 import { compactAgainAt, tokenCount, usable } from "./overflow"
+import { SummaryRequest } from "./summary-request"
 import {
   canceledPart,
   continuationPart,
@@ -3208,7 +3209,8 @@ const layer = Layer.effect(
         let declinedReturn = false
         // After a compaction failed in this run, how full the conversation must be for another one on the same model.
         // Another model has its own limit.
-        let compactAgain: { readonly at: number; readonly model: Route } | undefined
+        let compactAgain: { readonly at: number; readonly bytes: number; readonly model: Route } | undefined
+        const sizes: SummaryRequest.Sizes = new Map()
         const mayCompact = (tokens: SessionV1.Assistant["tokens"], route: Route) =>
           !compactAgain || !sameRoute(compactAgain.model, route) || tokenCount(tokens) >= compactAgain.at
         const turnSpan = yield* Busy.Current
@@ -3634,6 +3636,8 @@ const layer = Layer.effect(
                 if (lastCounted && !lastCounted.summary)
                   compactAgain = {
                     at: compactAgainAt(lastCounted.tokens, model),
+                    bytes: yield* compaction.outgrown({ messages: msgs, model, sizes })
+                      .pipe(Effect.map((size) => size.bytes + size.limit * SummaryRequest.GROWTH)),
                     model: { providerID: model.providerID, modelID: model.id },
                   }
                 continue
@@ -3667,6 +3671,11 @@ const layer = Layer.effect(
             overflowDecision =
               (yield* compaction.isOverflow({ tokens: lastCounted.tokens, model })) &&
               mayCompact(lastCounted.tokens, { providerID: model.providerID, modelID: model.id })
+            // A switched session would be paused for it, though its steps still fit.
+            const summary = sticky ? undefined : yield* compaction.outgrown({ messages: msgs, model, sizes })
+            const summaryDecision = summary?.due === true &&
+              (!compactAgain || !sameRoute(compactAgain.model, { providerID: model.providerID, modelID: model.id }) ||
+                summary.bytes >= compactAgain.bytes)
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,
@@ -3690,9 +3699,13 @@ const layer = Layer.effect(
                 tokenReasoning: lastCounted.tokens.reasoning,
                 tokenCacheRead: lastCounted.tokens.cache.read,
                 tokenCacheWrite: lastCounted.tokens.cache.write,
+                summaryBytes: summary?.bytes ?? null,
+                summaryLimit: summary && Number.isFinite(summary.limit) ? summary.limit : null,
+                summaryDecision,
                 overflowDecision,
               },
             })
+            overflowDecision ||= summaryDecision
           }
 
           if (lastCounted && lastCounted.summary !== true && overflowDecision) {
