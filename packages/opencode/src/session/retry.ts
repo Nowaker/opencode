@@ -181,29 +181,59 @@ function parseJSON(value: unknown) {
   })
 }
 
+export type Retry = Retryable & {
+  readonly attempt: number
+  readonly error: Err
+  /** How long to wait before it, in milliseconds. */
+  readonly wait: number
+}
+
+/** The retry after the `attempt`th failure in a row, or nothing when another try cannot help or there were enough. */
+export function next(input: {
+  attempt: number
+  cause: unknown
+  provider: string
+  parse: (error: unknown) => Err
+}): Retry | undefined {
+  // A storage failure may happen after the model or a tool already ran.
+  if (SqliteFailure.unwrap(input.cause)) return
+  const error = input.parse(input.cause)
+  const retry = retryable(error, input.provider)
+  if (!retry || input.attempt > RETRY_MAX_RETRIES) return
+  const wait = delay(input.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
+  return { ...retry, attempt: input.attempt, error, wait }
+}
+
+/** What a message stores of a retry, whose error may be one the provider sent without the form of an API error. */
+export function stored(retry: Retry): Pick<SessionV1.RetryPart, "type" | "attempt" | "error"> {
+  return {
+    type: "retry",
+    attempt: retry.attempt,
+    error: SessionV1.APIError.isInstance(retry.error)
+      ? retry.error
+      : new SessionV1.APIError({ message: retry.message, isRetryable: true }).toObject(),
+  }
+}
+
 export function policy(opts: {
   provider: string
+  /** Failures in a row before the first one counted here. */
+  failures?: number
+  /** Whether the request may be sent again. `Effect.retry` asks its own `while` only after `set` announced the retry. */
+  while?: (error: unknown) => boolean
   parse: (error: unknown) => Err
   set: (input: { attempt: number; message: string; action?: Retryable["action"]; next: number }) => Effect.Effect<void>
 }) {
   return Schedule.fromStepWithMetadata(
     Effect.succeed((meta: Schedule.InputMetadata<unknown>) => {
-      // A storage failure may happen after the model or a tool already ran.
-      if (SqliteFailure.unwrap(meta.input)) return Cause.done(meta.attempt)
-      const error = opts.parse(meta.input)
-      const retry = retryable(error, opts.provider)
+      if (opts.while && !opts.while(meta.input)) return Cause.done(meta.attempt)
+      const attempt = (opts.failures ?? 0) + meta.attempt
+      const retry = next({ attempt, cause: meta.input, provider: opts.provider, parse: opts.parse })
       if (!retry) return Cause.done(meta.attempt)
-      if (meta.attempt > RETRY_MAX_RETRIES) return Cause.done(meta.attempt)
       return Effect.gen(function* () {
-        const wait = delay(meta.attempt, SessionV1.APIError.isInstance(error) ? error : undefined)
         const now = yield* Clock.currentTimeMillis
-        yield* opts.set({
-          attempt: meta.attempt,
-          message: retry.message,
-          action: retry.action,
-          next: now + wait,
-        })
-        return [meta.attempt, Duration.millis(wait)] as [number, Duration.Duration]
+        yield* opts.set({ attempt, message: retry.message, action: retry.action, next: now + retry.wait })
+        return [meta.attempt, Duration.millis(retry.wait)] as [number, Duration.Duration]
       })
     }),
   )

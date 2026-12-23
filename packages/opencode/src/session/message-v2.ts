@@ -529,17 +529,28 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+/** Whether the step ended before the model had finished it. */
+export function brokeOff({ info, parts }: WithParts) {
+  return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }))
+}
+
+/** Whether the step's stream broke after a tool was called, so that a new step went on instead of a second request. */
+export function isRetried({ parts }: WithParts) {
+  return parts.some((part) => part.type === "retry")
+}
+
 /*
  * What the model still gets of a step that ended with an error. A tool that ran has done its work, whatever became of
  * the step: without its call the model did not know and nearly sent two prompts to other sessions a second time
  * (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-23). A step without one stays out, so that a request the provider refused
- * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left.
+ * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left or
+ * whose stream broke after its tools were called.
  *
  * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
  * OpenAI refuses it without the item that followed.
  */
 function replayable({ info, parts }: WithParts) {
-  if (info.role !== "assistant" || (info.finish && !info.error)) return parts
+  if (info.role !== "assistant" || !brokeOff({ info, parts })) return parts
   const refused = info.error && !AbortedError.isInstance(info.error)
   if (refused && !parts.some(mayHaveRun)) return []
   const end = parts.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))

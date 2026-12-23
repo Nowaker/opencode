@@ -82,6 +82,11 @@ export interface Handle {
   readonly routeRefusal: MeridianRouting.Refusal | undefined
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /**
+   * The stream broke after a tool of the step was called. Sending the request again would run the tool again, so the
+   * step ended there like one that asked for its tools, and the caller goes on with a new step after the wait.
+   */
+  readonly retry: SessionRetry.Retry | undefined
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -124,6 +129,8 @@ type Input = {
   sessionID: SessionID
   model: Provider.Model
   stopSequences?: readonly string[]
+  /** Failures in a row that ended the steps before this one. They count towards its retries. */
+  failures?: number
 }
 
 export interface Interface {
@@ -166,6 +173,7 @@ interface ProcessorContext extends Input {
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   refusal: SessionPause.Refusal | undefined
+  retry: SessionRetry.Retry | undefined
 }
 
 type StreamEvent = LLMEvent
@@ -244,6 +252,7 @@ const layer = Layer.effect(
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       const stopSequences = input.stopSequences?.length ? input.stopSequences : undefined
+      const failures = input.failures ?? 0
       let boundary = stopSequences && textStop(stopSequences)
       let stopped: number | undefined
       let acceptedNarrative = false
@@ -252,6 +261,9 @@ const layer = Layer.effect(
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let attempts = 0
+      let singleDispatch = false
+      // Whether a tool was called. `hasEffects` says so too, but also of text and reasoning.
+      let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
@@ -322,6 +334,7 @@ const layer = Layer.effect(
         currentText: undefined,
         reasoningMap: {},
         refusal: undefined,
+        retry: undefined,
       }
       // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
       // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
@@ -1388,6 +1401,23 @@ const layer = Layer.effect(
           if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
           return
         }
+        const retry = toolCalled && !singleDispatch
+          ? SessionRetry.next({ attempt: failures + attempts, cause: e, provider: input.model.providerID, parse })
+          : undefined
+        if (retry) {
+          ctx.assistantMessage.finish = "tool-calls"
+          // A rejected permission ends the turn, whatever became of the stream.
+          if (ctx.blocked) return
+          ctx.retry = retry
+          yield* session.updatePart({
+            ...SessionRetry.stored(retry),
+            id: PartID.ascending(),
+            messageID: ctx.assistantMessage.id,
+            sessionID: ctx.sessionID,
+            time: { created: Date.now() },
+          })
+          return
+        }
         ctx.assistantMessage.error = error
         if (!replacement) {
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
@@ -1402,11 +1432,13 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         ctx.refusal = undefined
+        ctx.retry = undefined
         routeRefusal = undefined
         hasEffects = false
+        toolCalled = false
         dispatchBlocked = false
         attempts = 0
-        const singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
+        singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {
@@ -1414,6 +1446,7 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              toolCalled = true
               return Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
@@ -1506,6 +1539,13 @@ const layer = Layer.effect(
             Effect.retry({
               schedule: SessionRetry.policy({
                 provider: input.model.providerID,
+                failures,
+                // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
+                while: (error) =>
+                  !singleDispatch &&
+                  !toolCalled &&
+                  !(error instanceof MeridianRouting.DispatchBlocked) &&
+                  !SessionPause.refusal(parse(error)),
                 parse,
                 set: (info) => {
                   retryWait = Busy.swap(retryWait, "retry.wait", {
@@ -1522,11 +1562,6 @@ const layer = Layer.effect(
                   })
                 },
               }),
-              // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
-              while: (error) =>
-                !singleDispatch &&
-                !(error instanceof MeridianRouting.DispatchBlocked) &&
-                !SessionPause.refusal(parse(error)),
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {
@@ -1584,6 +1619,9 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get retry() {
+          return ctx.retry
         },
         updateToolCall,
         completeToolCall,
