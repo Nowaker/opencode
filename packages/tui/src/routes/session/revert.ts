@@ -71,6 +71,18 @@ function placeOf(label: { start: number; end: number; value: string }, text: str
   return at
 }
 
+/** A message's prompt on one line, for a list. One that is only files goes by their names, which their labels hide. */
+export function promptTitle(parts: readonly Part[]) {
+  const prompt = messagePrompt(parts)
+  const files = prompt.parts.flatMap((part) => (part.type === "file" ? [part] : []))
+  const rest = files.reduce((text, file) => text.replace(file.source?.text.value ?? "", ""), prompt.input)
+  if (rest.trim() || files.length === 0) return prompt.input.replace(/\n/g, " ")
+  // The composer names a picture from the clipboard "clipboard", which says less than its label.
+  return files
+    .map((file) => (file.filename && file.filename !== "clipboard" ? file.filename : file.source?.text.value))
+    .join(", ")
+}
+
 /** Whether a user message asks for something: a text its author typed, or a file. */
 export function holdsPrompt(parts: readonly Part[]) {
   return parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored))

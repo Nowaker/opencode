@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Part, Session } from "@opencode-ai/sdk/v2"
 import { createStore } from "solid-js/store"
-import { messagePrompt, revertChoices, revertSession, unrevertSession } from "../../../src/routes/session/revert"
+import { messagePrompt, promptTitle, revertChoices, revertSession, unrevertSession } from "../../../src/routes/session/revert"
 import { resolve, revertFiles } from "../../../src/config"
 
 const sessionID = "ses_test"
@@ -116,6 +116,26 @@ describe("messagePrompt", () => {
     const twice = [text("see [Image 1]"), file("[Image 1]", 4), file("[Image 1]", 0)]
     expect(messagePrompt(twice).input).toBe("see [Image 1] [Image 2] ")
     expect(spans(twice)).toEqual([{ start: 4, end: 13, value: "[Image 1]" }, { start: 14, end: 23, value: "[Image 2]" }])
+  })
+})
+
+describe("promptTitle", () => {
+  const text = (value: string) => ({ id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: value }) as Part
+  const image = (filename: string | undefined, label?: string) => ({
+    id: `prt_${filename}`, sessionID, messageID: "msg_1", type: "file", mime: "image/png", filename, url: "data:image/png;base64,AA==",
+    ...(label && { source: { type: "file", path: "", text: { start: 0, end: label.length, value: label } } }),
+  }) as Part
+
+  test("names the files of a prompt that holds nothing else", () => {
+    expect(promptTitle([image("shot.png"), image("plan.png")])).toBe("shot.png, plan.png")
+    expect(promptTitle([text("[Image 1] "), image("shot.png", "[Image 1]")])).toBe("shot.png")
+    // A picture pasted from the clipboard has no name of its own.
+    expect(promptTitle([text("[Image 1] "), image("clipboard", "[Image 1]")])).toBe("[Image 1]")
+    expect(promptTitle([image(undefined)])).toBe("[Image 1]")
+  })
+
+  test("keeps what was typed, on one line", () => {
+    expect(promptTitle([text("look at\n[Image 1]"), image("shot.png", "[Image 1]")])).toBe("look at [Image 1]")
   })
 })
 
