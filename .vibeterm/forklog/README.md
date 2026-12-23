@@ -1102,6 +1102,8 @@ Serve lifetime delivery by `ses_eeda1d251ffel81U5Y42j4kb33`, 2026-10-16:
   vt305 inode. The CPU coordinator received installed version and operator
   restart requirements. No default Vibeterm server or Meridian restart occurred.
 
+December 23 catch-up audit: [session record](./sessions/fork-audit.md#december-23-catch-up-audit) and [canonical ledger](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-23-live-census). Covers `2ef919ec85..9a2637208f` (428 commits) and `de18d15df7..168e030634` (4 commits), with 78 record gaps; the next audit starts at `9a2637208f`.
+
 December 2 weekly audit: [session record](./sessions/fork-audit.md#december-2-weekly-audit) and [canonical ledger](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-live-census). Verified closure of all 25 November 25 record gaps. The current audit maps 146 v1 and six v2 commits, including the paired duplicate gitlink fixes as one effort, and lists 11 new explanatory-record gaps.
 
 November 25 weekly audit: [session record](./sessions/fork-audit.md#november-25-weekly-audit) and [canonical ledger](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#november-25-live-census). Frozen history covers 60 v1 and 13 v2 commits, with record gaps listed separately from the two missing source-session trailers. The previous Bun-cache record gap is closed. Upstream v1 did not move; selected dev history improvements are partial overlaps only. No patch removal, upstream write or build occurred during the audit.
