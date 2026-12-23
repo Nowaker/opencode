@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`)
+- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`
 - First local commit: `06be22d96e`
-- Current local commit(s): `06be22d96e`
+- Current local commit(s): `06be22d96e`, `a1fc93f3ee`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -17,29 +17,39 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 ## Release note
 
 - When a turn outgrows the model after its tools have run, the AI goes on from what they did instead of starting your prompt over.
+- After an automatic compaction, a turn keeps the answer format, the system text and the one-turn model its prompt asked for.
 
 ## Rationale and constraints
 
-- `overflow` marks a compaction the provider forced by refusing a step. Its prompt is asked again, with media replaced by a placeholder, only while nothing would be lost by that: no tool of a later step may have run (`mayHaveRun`), and all input that came in since waits for a turn of its own (`profileDeferred`).
+- `overflow` marks a compaction the provider forced by refusing a step. The prompt that step answered is asked again, with media replaced by a placeholder, when none of its own steps (`parentID`) may have run a tool (`mayHaveRun`). Everything else is summarized, so a background result behind it or the turn before it is not lost.
+- A prompt that is asked again gets no kept tail. The tail reaches from its start up to the compaction, and with it the prompt was sent twice, once with the image it had been refused for.
 - Otherwise there is no replay: everything is summarized, the usual tail stays, and the ordinary continuation follows. The takeover rule for prompts around a compaction applies unchanged.
-- The prompt is the one the refused step answered, not the last user message.
+- That prompt is not always the last user message: a prompt for another model or a notice can stand behind it.
 - The prompt is not repeated behind the summary then. It is in the summary request in full, or in the tail.
 - It does not loop: the tail counts embedded media by their size, so a large image cannot stay in it.
 - The text about large media attachments is written only when the summarized part has media. The plugin hook `experimental.compaction.autocontinue` still gets `overflow` for both.
+- The continuation after any automatic compaction carries `promptOptions`, `format` and `system` of the interrupted prompt (`asked`), unless another prompt takes the work over. A one-turn prompt also keeps its own agent and model; every other one goes on on the session's chosen profile.
+- `Session.updateMessage` turns a stored `format` back into an instance of its class, which the event schema demands. Without that, storing such a prompt again failed and ended the turn.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `06be22d96e` | 2026-12-23 | Replay only while nothing is lost by it | `overflow` branch of `processCompaction` and `hasMedia` in `packages/opencode/src/session/compaction.ts`; `tooLarge` in `compaction-continuation.ts` |
+| `a1fc93f3ee` | 2026-12-23 | Own steps decide, no tail for a repeated prompt, the continuation carries format, system text and one-turn model | `own`, `asked` in `compaction.ts`; `Asked`, `writeContinuation` in `compaction-continuation.ts`; `userOf` in `prompt.ts`; `decodeFormat` in `session.ts` |
 
 ## Verification
 
 - `prompt.test.ts` (`grew too large`): a command runs, the next step is refused with 413. The command runs once, its result and the whole prompt are in the summary request, and the turn goes on. Also a large image, a prompt read mid-turn, a prompt for another model that takes over, a notice and a background result behind the prompt. `compaction.test.ts`: the text with and without media.
-- Before the change these failed: tools, large image, other model and notice. The mid-turn prompt already worked. The background result failed in an earlier form of this change.
+- Before the first commit these failed: tools, large image, other model and notice. The mid-turn prompt already worked. The background result failed in an earlier form of this change.
+- Second commit: a prompt that waited behind another one's tools and is refused on its first step, an image refused with an earlier turn in the tail, and a one-turn prompt with system text, with and without a format, after an ordinary compaction and after a refusal. All failed before.
 - Taking out a rule makes a test for it fail.
-- On m4max: `prompt` and `compaction` 350 pass, `pause` with `compaction` 167; `bun typecheck` clean. Not tried against a real provider.
+- On m4max, second commit: `prompt` and `compaction` 356 pass and one failed, the test that downloads from npm and is fixed on `prompt-tests-without-npm`; `pause` and `processor-effect` 113, `message-v2` and `auto-switch-v1-matrix` 96, structured output 23; `bun typecheck` clean. Not tried against a real provider.
 
 ## Timeline
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - written.
+
+## Current maintenance notes
+
+- A structured answer leaves its step with `finish: "tool-calls"`, so the turn still counts as unfinished. A next prompt on another model then goes unanswered. Older than this change; seen in a test.
