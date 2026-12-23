@@ -899,6 +899,7 @@ const layer = Layer.effect(
                   ...part,
                   state: {
                     status: "error",
+                    // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
                     error: "Cancelled",
                     time: { start: part.state.time.start, end: Date.now() },
                     metadata: part.state.metadata,
@@ -3078,6 +3079,7 @@ const layer = Layer.effect(
                 ),
               catch: (error) => error,
             }).pipe(
+              // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
               Effect.onInterrupt(() => fail(part.callID, "Tool execution aborted", { interrupted: true })),
               Effect.exit,
             )

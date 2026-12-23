@@ -1314,6 +1314,7 @@ const layer = Layer.effect(
                   state: {
                     ...part.state,
                     status: "error",
+                    // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
                     error: "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
