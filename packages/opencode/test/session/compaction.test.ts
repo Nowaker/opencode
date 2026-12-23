@@ -1513,32 +1513,36 @@ describe("session.compaction.process", () => {
     }),
   )
 
-  it.instance(
-    "falls back to overflow guidance when no replayable turn exists",
-    Effect.gen(function* () {
-      const ssn = yield* SessionNs.Service
-      const session = yield* ssn.create({})
-      yield* createUserMessage(session.id, "earlier")
-      const msg = yield* createUserMessage(session.id, "current")
-      const msgs = yield* ssn.messages({ sessionID: session.id })
+  for (const media of [true, false]) {
+    it.instance(
+      `an overflow without a replayable turn ${media ? "explains the missing media" : "does not blame media"}`,
+      Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const earlier = yield* createUserMessage(session.id, "earlier")
+        if (media) yield* ssn.updatePart({
+          id: PartID.ascending(), messageID: earlier.id, sessionID: session.id,
+          type: "file", mime: "image/png", filename: "cat.png", url: "https://example.com/cat.png",
+        })
+        const msg = yield* createUserMessage(session.id, "current")
 
-      const result = yield* SessionCompaction.use.process({
-        parentID: msg.id,
-        messages: msgs,
-        sessionID: session.id,
-        auto: true,
-        overflow: true,
-      })
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: true,
+          overflow: true,
+        })
 
-      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
-
-      expect(result).toBe("continue")
-      expect(last?.info.role).toBe("user")
-      if (last?.parts[0]?.type === "text") {
-        expect(last.parts[0].text).toContain("previous request exceeded the provider's size limit")
-      }
-    }),
-  )
+        const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+        const text = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+        expect(result).toBe("continue")
+        expect(last?.info.role).toBe("user")
+        expect(text).toContain("Continue if you have next steps")
+        expect(text.includes("previous request exceeded the provider's size limit")).toBe(media)
+      }),
+    )
+  }
 
   itCompaction.instance(
     "stops quickly when aborted during retry backoff",
