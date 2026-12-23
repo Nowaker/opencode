@@ -129,9 +129,10 @@ export const ripgrepLayer = Layer.effect(
 // fff's file watcher made every idle tab re-walk the tree and recompute git status after each change under it, about a
 // tenth to a fifth of a core per tab in a repository other agents keep writing into. Without the watcher the index is
 // rebuilt when a search finds that its last scan finished longer ago than this, so results are at most this old plus
-// the time a scan takes, or up to twice this when no search saw that scan finish. Two seconds lets one rescan serve a
-// burst of file-completion keystrokes: for 15,000 files the scan answers in about 50 ms, but with its git status and
-// post-scan pass it uses about 1 s of CPU over the next 2 s.
+// the time a scan takes, or up to twice this when no search saw that scan finish. The one exception is a scan that
+// outlasts the wait for it: the next search takes its index at any age. Two seconds lets one rescan serve a burst of
+// file-completion keystrokes: for 15,000 files the scan answers in about 50 ms, but with its git status and post-scan
+// pass it uses about 1 s of CPU over the next 2 s.
 export const indexMaxAge = Duration.seconds(2)
 
 export const fffLayer = Layer.effect(
@@ -170,8 +171,8 @@ export const fffLayer = Layer.effect(
         yield* rescan.withPermits(1)(
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis
-            // A scan can finish with nobody waiting, once its search was aborted or gave up. Its index is then as old as
-            // the scan's start says, however late the next search comes.
+            // A scan can finish with nobody waiting, once its search was aborted. Its index is then as old as the scan's
+            // start says, however late the next search comes.
             const running = index.scannedAt === undefined && finder.isScanning()
             if (!running && now - (index.scannedAt ?? index.startedAt) >= Duration.toMillis(indexMaxAge)) {
               // reindex swaps in a new index already marked as scanning. scanFiles is no use here: while the last
@@ -190,6 +191,9 @@ export const fffLayer = Layer.effect(
               index.scannedAt = yield* Clock.currentTimeMillis
               return
             }
+            // Rescanning a tree that takes longer than the wait would only time out again, so the next search uses this
+            // scan's index whatever its age.
+            if (scan.ok) index.startedAt = Infinity
             yield* Effect.logWarning("gave up waiting for the fff scan, so this search can miss files", {
               directory: location.directory,
               error: scan.ok ? undefined : scan.error,

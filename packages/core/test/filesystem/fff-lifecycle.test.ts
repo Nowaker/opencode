@@ -167,3 +167,36 @@ it.effect("rescans when the last scan finished after its search was aborted", ()
     }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
   }),
 )
+
+it.effect("uses the index of a scan that outlasted the wait for it", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    )
+    const { waits, scan } = yield* heldScans
+    yield* Effect.gen(function* () {
+      const search = yield* FileSystemSearch.Service
+      const find = Effect.gen(function* () {
+        const found = yield* search.find({ query: "first.ts" }).pipe(Effect.forkScoped)
+        return { found, end: yield* Queue.take(waits) }
+      })
+      const gaveUp = yield* find
+      gaveUp.end(false)
+      yield* Fiber.join(gaveUp.found)
+      scan.running = false
+
+      yield* TestClock.adjust(Duration.times(FileSystemSearch.indexMaxAge, 3))
+      const next = yield* find
+      expect(scan.restarts).toBe(0)
+      next.end(true)
+      yield* Fiber.join(next.found)
+
+      yield* TestClock.adjust(FileSystemSearch.indexMaxAge)
+      const later = yield* find
+      expect(scan.restarts).toBe(1)
+      later.end(true)
+      yield* Fiber.join(later.found)
+    }).pipe(Effect.provide(searchLayer(tmp.path, undefined, "fff")))
+  }),
+)
