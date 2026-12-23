@@ -260,7 +260,9 @@ function projectTurnHistory(
   const parentMsg = last && msgs.find((msg) => msg.info.id === last.parentID)
   const parent = parentMsg?.info
   const step = last && msgs.find((msg) => msg.info.id === last.id)
-  const active = !pinned && !canceled && parent?.role === "user" && !!step && !last?.error && hasOutstandingTurn(step)
+  // A pending continuation opens a turn of its own, though the step it was cut off after ended on tool calls.
+  const active = !pinned && !canceled && !continuation && parent?.role === "user" && !!step && !last?.error &&
+    hasOutstandingTurn(step)
   if (!pinned && turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
     return answerAfterTurn(holdForTurnEnd(msgs))
   }
