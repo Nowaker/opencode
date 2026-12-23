@@ -107,6 +107,7 @@ export const StartupNotice = {
   options: "Not run: commands can't take prompt options",
   commands: "Not submitted: commands did not load",
   interrupted: "Not submitted: press Enter to send it",
+  elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
   sessionLoading: "Loading session…",
   gap: 1,

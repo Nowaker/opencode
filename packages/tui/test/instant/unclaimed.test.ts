@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { tmpdir } from "../fixture/fixture"
 
-test("text no prompt claimed in time goes to the next prompt that mounts, once and marked expired", async () => {
+test("text no prompt claimed in time goes to the next empty prompt that mounts, once and marked expired", async () => {
   await using tmp = await tmpdir()
   const result = path.join(tmp.path, "claims.json")
   const output: string[] = []
@@ -23,7 +23,8 @@ test("text no prompt claimed in time goes to the next prompt that mounts, once a
     expect(await child.exited, output.join("")).toBe(0)
     const claims = await Bun.file(result).json()
     expect(claims.active).toBe(false)
-    expect(claims.first).toMatchObject({ text: "typed too early", caret: 15, expired: true, queued: {} })
+    expect(claims.occupied).toBeUndefined()
+    expect(claims.first).toMatchObject({ text: "typed too early", caret: 15, expired: { sessionID: null }, queued: {} })
     expect(claims.second).toBeUndefined()
   } finally {
     child.kill()

@@ -49,8 +49,9 @@ export type Handoff = {
   action?: string
   entry?: InstantCache.Directory
   homeBottomRows: number
-  // No prompt claimed it in time; an Enter queued on it is no longer carried out.
-  expired?: boolean
+  // No prompt claimed it in time; an Enter queued on it is no longer carried out. The session it was typed for: null is
+  // the home screen, undefined the latest session (--continue).
+  expired?: { sessionID: string | null | undefined }
 }
 
 // What the TUI provides once its renderer owns the terminal: a repaint request,
@@ -516,10 +517,11 @@ export function frame(width: number, height: number) {
 }
 
 // The typed state, once, for the prompt that takes over; ends the session.
-export function claim(target?: { sessionID: string | null }): Handoff | undefined {
+// Text left over from an expired screen goes to an empty prompt only; an occupied one leaves it for the next.
+export function claim(target?: { sessionID: string | null; occupied?: boolean }): Handoff | undefined {
   const self = session
   if (!self) {
-    const left = target && unclaimed
+    const left = target && !target.occupied && unclaimed
     if (!left) return
     unclaimed = undefined
     return { ...left, draft: left.draft?.draft.sessionID === target.sessionID ? left.draft : undefined }
@@ -550,7 +552,7 @@ export function claim(target?: { sessionID: string | null }): Handoff | undefine
 }
 
 // Ends the instant prompt when no prompt mounted in time, as while a permission is pending. Text typed on it waits for
-// the first prompt that does mount.
+// the first empty prompt that does mount.
 export function expireUnclaimed() {
   const self = session
   if (!self) return
@@ -558,7 +560,7 @@ export function expireUnclaimed() {
   if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
   const left = claim()
-  if (left?.text) unclaimed = { ...left, action: undefined, expired: true }
+  if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: self.init.session ? self.init.session.id : null } }
   if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
 }
 

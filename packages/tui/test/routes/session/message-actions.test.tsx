@@ -1,7 +1,9 @@
-import { expect, setDefaultTimeout, test } from "bun:test"
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import type { Message, Part } from "@opencode-ai/sdk/v2"
 import { json } from "../../fixture/tui-sdk"
-import { revertPath, session, summarizePath, unrevertPath, withApp } from "../../fixture/apply-revert"
+import { forkID, revertPath, session, sessionID, summarizePath, unrevertPath, withApp } from "../../fixture/apply-revert"
+import { InstantPrompt } from "../../../src/instant"
+import { TuiLayout } from "../../../src/layout"
 import { compactSides } from "../../../src/routes/session/compact-cut"
 
 // The first test in the file also pays for starting the whole app.
@@ -176,4 +178,36 @@ test("compactSides offers only what is still in the conversation", () => {
   expect(sides("m5")).toEqual({ before: true, after: true })
   // Compactions are not messages to cut at.
   for (const id of ["c1", "s1", "c2", "s2"]) expect(sides(id)).toEqual({ before: false, after: false })
+})
+
+test("text kept from the startup screen leaves a forked prompt and its attachment alone, and goes to the next empty prompt", async () => {
+  const text = "typed for a subagent"
+  const kept = [{ screen: true, text, caret: text.length, placeholder: 0, revision: 1, homeBottomRows: 3, expired: { sessionID: "ses_child" } }]
+  const state = { expired: false }
+  const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) =>
+    state.expired && target && !target.occupied ? kept.shift() : undefined,
+  )
+  try {
+    await withApp({ width: 100 }, async (rig) => {
+      await rig.ready("second answer")
+      const file: Part = { id: "prt_0003_file", sessionID, messageID: "msg_0003", type: "file", mime: "text/plain", filename: "notes.txt", url: "file:///notes.txt" }
+      rig.emit({ id: "evt_file", type: "message.part.updated", properties: { sessionID, part: file, time: 1 } })
+      await rig.until("the attachment", () => rig.frame().includes("notes.txt"))
+      state.expired = true
+      const forked = rig.gate(`/session/${sessionID}/fork`)
+      await rig.actions("second question")
+      await rig.click("Fork")
+      forked.resolve(json({ ...session, id: forkID }))
+      await rig.until("the forked prompt", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
+      expect(rig.draft().input).toBe("second question [File 1] ")
+      expect(rig.api.prompt.snapshot().parts).toBe(1)
+      expect(rig.frame()).not.toContain(TuiLayout.StartupNotice.elsewhere)
+      rig.setDraft("")
+      rig.api.route.navigate("home")
+      await rig.until("the kept text at home", () => rig.frame().includes(TuiLayout.StartupNotice.elsewhere))
+      expect(rig.draft().input).toBe(text)
+    })
+  } finally {
+    claim.mockRestore()
+  }
 })

@@ -264,12 +264,17 @@ function formatEditorContext(selection: EditorSelection) {
 const STARTUP_COMMANDS_MS = 15_000
 
 let stashed: { prompt: PromptInfo; cursor: number; startup?: StashedStartup } | undefined
-// What a prompt that closed before OpenCode had loaded leaves with its text: why it was not sent, the Enter it was taken
-// over with, and the draft Vibeterm handed over.
-type StashedStartup = { notice?: StartupNotice; taken?: InstantSession.Queued; draft?: StartupDraft }
+// What a prompt leaves with text typed before OpenCode had loaded: the session it was typed for (as in Handoff.expired),
+// why it was not sent, the Enter it was taken over with, and the draft Vibeterm handed over.
+type StashedStartup = {
+  from: string | null | undefined
+  notice?: StartupNotice
+  taken?: InstantSession.Queued
+  draft?: StartupDraft
+}
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" }
+  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -2587,6 +2592,10 @@ export function Prompt(props: PromptProps) {
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
+  // The session the text was typed for, the edit count it was taken over at, and whether this prompt has loaded.
+  let startupFrom: StashedStartup["from"]
+  let startupEdits: number | undefined
+  let startupLoaded = false
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
@@ -2622,10 +2631,13 @@ export function Prompt(props: PromptProps) {
 
   function mountStartup() {
     const target = startupTarget()
-    const instant = InstantPrompt.claim({ sessionID: target })
+    // A fork opens its session with the forked message already in the box; text kept from before waits for the next one.
+    const occupied = !!store.prompt.input || store.prompt.parts.length > 0
+    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || !!stashed?.prompt.input })
     const transfer = InstantPrompt.claimDraft(target)
     const saved = stashed
-    stashed = undefined
+    stashed = occupied && saved?.startup ? saved : undefined
+    startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
     if (instant) {
@@ -2653,12 +2665,19 @@ export function Prompt(props: PromptProps) {
       if (saved.startup) {
         lastText = input.plainText
         startupTaken = saved.startup.taken
+        startupFrom = saved.startup.from
         if (saved.startup.draft?.sessionID === target) loadStartup(saved.startup.draft, input.plainText, readCaret().offset)
-        setStartupNotice(saved.startup.notice)
+        setStartupNotice(landedNotice(target, saved.startup.notice))
+        startupEdits = edits()
       }
     }
-    if (instant?.queued && (!offered || restored))
-      setStartupNotice(instant.expired ? { type: "interrupted" } : { type: "queued", ...instant.queued })
+    if (instant?.text && (!offered || restored)) {
+      if (instant.expired) startupFrom = instant.expired.sessionID
+      setStartupNotice(instant.expired
+        ? landedNotice(target, instant.queued && { type: "interrupted" })
+        : instant.queued && { type: "queued", ...instant.queued })
+      startupEdits = edits()
+    }
     const initialID = typing.draftID
     let baseline = untrack(handoffRevision)
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
@@ -2681,7 +2700,7 @@ export function Prompt(props: PromptProps) {
       if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
       batch(() => loadStartup(request, request.text, moved && caret ? caret.offset : request.caret, moved ? caret?.selection : undefined))
       if (input.plainText !== request.text || typing.draftID !== request.draftID || !ownsStartup(target)) return "conflict"
-      offeredAt = edits()
+      offeredAt = startupEdits = edits()
       baseline = untrack(handoffRevision)
       initialOptions = promptOptions()
       offeredCaret = readCaret().offset
@@ -2717,14 +2736,25 @@ export function Prompt(props: PromptProps) {
       setStartupNotice({ type: "interrupted" })
   }
 
+  // What to say about text that comes from a prompt that is gone: first of all, that it was typed for another session.
+  function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
+    if (startupFrom === undefined ? target === null : startupFrom !== target) return { type: "elsewhere" }
+    return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
+  }
+
+  createEffect(() => {
+    if (startupReady() && ownsStartup(startupTarget())) startupLoaded = true
+  })
+
   function stashStartup(): StashedStartup | undefined {
     interruptStartup()
     const notice = startupNotice()
     const request = startupDraft()
     // Once sent or replaced, or with an attachment added, the text is no longer that draft.
     const draft = request?.draftID === typing.draftID && !store.prompt.parts.length ? request : undefined
-    if (!notice && !draft) return
+    if (!notice && !draft && startupLoaded && startupEdits !== edits()) return
     return {
+      from: startupFrom,
       notice,
       taken: edits() === 0 ? startupTaken : undefined,
       draft: draft && {

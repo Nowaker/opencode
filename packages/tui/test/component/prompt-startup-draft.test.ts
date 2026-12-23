@@ -102,12 +102,12 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; sessionID?: string; expired?: boolean; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; agent?: string; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
   const claims = [
-    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
+    { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
@@ -482,12 +482,22 @@ test.each([
 })
 
 test("text the instant screen had to give up reaches the next prompt, unsent and with a message", async () => {
-  await takenOver({ text: "waited too long", expired: true }, async (rig) => {
+  await takenOver({ text: "waited too long", expired: { sessionID: null } }, async (rig) => {
     await shows(rig, TuiLayout.StartupNotice.interrupted)
     expect(rig.api.prompt.read().input).toBe("waited too long")
     expect(rig.prompts).toHaveLength(0)
     rig.input.pressKey("x")
     await hides(rig, TuiLayout.StartupNotice.interrupted)
+  })
+})
+
+test.each([true, false])("text typed for another session says so where it lands, with an Enter: %p", async (enter) => {
+  await takenOver({ text: "for the subagent", enter, expired: { sessionID: "ses_child" } }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
+    expect(rig.api.prompt.read().input).toBe("for the subagent")
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("for the subagent")
   })
 })
 
@@ -549,7 +559,7 @@ test("a session that fails to load leaves the text of a waiting Enter on the hom
   await takenOver({ text: "keep me", sessionID, session }, async (rig) => {
     await shows(rig, TuiLayout.StartupNotice.queued)
     answer.resolve(Response.json({ message: "no session" }, { status: 500 }))
-    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    await shows(rig, TuiLayout.StartupNotice.elsewhere)
     expect(rig.api.route.current.name).toBe("home")
     expect(rig.api.prompt.read().input).toBe("keep me")
     expect(rig.prompts).toHaveLength(0)
