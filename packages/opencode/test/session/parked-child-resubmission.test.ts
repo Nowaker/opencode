@@ -1237,6 +1237,55 @@ it.instance("a resubmission is admitted after an earlier prompt of the child end
   })),
 )
 
+// A linked step whose held tool the person rejects ends the turn, also when that step had already asked for an automatic
+// compaction linked to the input: the next prompt is answered on its own model, and the rejected work does not come back.
+// The same with the child paused itself instead of through its parent.
+for (const pausedBy of ["the parent", "the child itself"] as const) {
+  it.instance(`a linked step whose held tool is rejected after a pause of ${pausedBy} ends the turn, with an automatic compaction waiting`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const permission = yield* Permission.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child",
+        permission: [{ permission: "glob", pattern: "*", action: "ask" }] })
+      const paused = pausedBy === "the parent" ? parent.id : child.id
+      const originalID = MessageID.ascending()
+      const arrived = yield* Latch.make()
+      yield* Effect.addFinalizer(() => arrived.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the next question", "Answer to the next question")
+      fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000, wait: Effect.runPromise(arrived.await) }, "Summary on the linked route")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `rejected-held-tool-${pausedBy}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+      yield* prompts.pause({ sessionID: paused, source: { kind: "tui" } })
+      yield* arrived.open
+      yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.state === "paused" ? pause : undefined)),
+        "the child never stopped at the step boundary", "10 seconds")
+      expect(yield* prompts.unpause({ sessionID: paused, source: { kind: "tui" } })).toMatchObject({ changed: true })
+      const asked = yield* pollWithTimeout(permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === child.id))),
+        "the held tool never asked", "10 seconds")
+      yield* permission.reply({ requestID: asked.id, reply: "reject" })
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the rejected linked turn never answered its waiter", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID,
+        finish: "tool-calls", ended: "reject" })
+      const next = yield* awaitWithTimeout(prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "20 seconds")
+      expect(next.info).toMatchObject({ role: "assistant", providerID: source.providerID })
+      expect(next.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the next question" }))
+      const steps = fixture.captured.filter((post) => post.method === "POST" && !isSummary(post))
+      expect(steps.map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
+      expect(JSON.stringify(steps.at(-1)?.body)).toContain("Next question")
+      const messages = yield* sessions.messages({ sessionID: child.id })
+      expect(messages.filter(({ info }) => info.role === "assistant" && !info.summary && info.parentID === handoff.messageID)).toHaveLength(1)
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    }), autoCompact),
+  )
+}
+
 it.instance("a /compact stored while a linked step runs compacts on the linked route and answers the waiter once", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
