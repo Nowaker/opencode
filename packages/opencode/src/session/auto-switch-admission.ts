@@ -103,7 +103,9 @@ export function routeMatches(expected: typeof RouteGuard.Type.expected, metadata
 }
 
 export function stripWireStamp(metadata: Record<string, unknown>) {
-  const { vibetermInboxReceipt: receipt, vibetermInboxRouteGuard: routeGuard, vibeterm, ...rest } = metadata
+  const {
+    vibetermInboxReceipt: receipt, vibetermInboxRouteGuard: routeGuard, vibetermInboxArrival: arrival, vibeterm, ...rest
+  } = metadata
   if (!vibeterm || typeof vibeterm !== "object" || !Object.hasOwn(vibeterm, "acceptedAt")) {
     return { ...rest, ...(vibeterm !== undefined && { vibeterm }) }
   }

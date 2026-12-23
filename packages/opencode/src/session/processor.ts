@@ -1424,7 +1424,7 @@ const layer = Layer.effect(
                   state: {
                     ...part.state,
                     status: "error",
-                    error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
+                    error: started ? yield* MessageV2.interruptedCall(part) : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },

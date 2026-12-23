@@ -13,6 +13,7 @@ import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { ToolTimeout } from "@/tool/timeout"
 import { FOREGROUND_ATTEMPT, ForegroundResultOwner } from "@/tool/shell/foreground"
+import { ShellHandoff } from "@/tool/shell/handoff"
 import { Config } from "@/config/config"
 
 import { Plugin } from "@/plugin"
@@ -64,6 +65,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   bypassAgentCheck: boolean
   messages: SessionV1.WithParts[]
   promptOps: TaskPromptOps
+  waitingMessage?: Effect.Effect<ShellHandoff.Arrival>
 }) {
   const tools: Record<string, AITool> = {}
   const switchedAgent = input.autoSwitch && input.autoSwitch.preferred.agent !== input.autoSwitch.effective.agent
@@ -300,7 +302,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
               { tool: item.id, sessionID: ctx.sessionID, callID: ctx.callID, ...routeContext },
               { args },
             )
-            const work = item.execute(args, ctx)
+            const work = item
+              .execute(args, ctx)
+              .pipe(Effect.provideService(ShellHandoff.WaitingMessage, input.waitingMessage))
             const result = yield* (owner
               ? work.pipe(Effect.provideService(ForegroundResultOwner, { ...owner, signal: call.signal }))
               : work)
