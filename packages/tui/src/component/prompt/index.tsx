@@ -263,7 +263,10 @@ function formatEditorContext(selection: EditorSelection) {
 // How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
 const STARTUP_COMMANDS_MS = 15_000
 
-let stashed: { prompt: PromptInfo; cursor: number; startup?: StashedStartup } | undefined
+type Stash = { prompt: PromptInfo; cursor: number; startup?: StashedStartup }
+let stashed: Stash | undefined
+// Stashes with startup text that a prompt mounted with text of its own passed over; empty prompts take them, in order.
+const keptStartup: Stash[] = []
 // What a prompt leaves with text typed before OpenCode had loaded: the session it was typed for (as in Handoff.expired),
 // why it was not sent, the Enter it was taken over with, and the draft Vibeterm handed over.
 type StashedStartup = {
@@ -2633,10 +2636,13 @@ export function Prompt(props: PromptProps) {
     const target = startupTarget()
     // A fork opens its session with the forked message already in the box; text kept from before waits for the next one.
     const occupied = !!store.prompt.input || store.prompt.parts.length > 0
-    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || !!stashed?.prompt.input })
+    if (occupied && stashed?.startup) keptStartup.push(stashed)
+    // --continue closes its placeholder's prompt at once, which would mark the text as typed for another session.
+    const passing = target === InstantPrompt.ContinuePlaceholder
+    const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
+    if (!passing) stashed = undefined
+    const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
     const transfer = InstantPrompt.claimDraft(target)
-    const saved = stashed
-    stashed = occupied && saved?.startup ? saved : undefined
     startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
@@ -2645,18 +2651,9 @@ export function Prompt(props: PromptProps) {
       setStartupAction(instant.action)
     }
     const offered = instant?.draft
-    const restored = offered && pristine && ownsStartup(target) && store.mode === "normal"
-    if (restored) {
-      loadStartup(offered.draft, instant.text, instant.caret, instant.selection)
-      setEdits(instant.revision)
-    } else if (instant?.text && !offered) {
-      input.setText(instant.text)
-      // Taken over, not edited: an edit would cancel the Enter queued with it.
-      lastText = input.plainText
-      startupTaken = instant.queued
-      setStore("prompt", { input: instant.text, parts: [] })
-      InstantCaret.place(input, instant.caret, instant.selection)
-    } else if (!store.prompt.input && saved?.prompt.input) {
+    const restored = !!offered && pristine && ownsStartup(target) && store.mode === "normal"
+    if (instant && (restored || (instant.text && !offered))) takeInstant(target, instant)
+    else if (!store.prompt.input && saved?.prompt.input) {
       typing.replace(saved.prompt.draftID)
       input.setText(saved.prompt.input)
       setStore("prompt", saved.prompt)
@@ -2670,13 +2667,6 @@ export function Prompt(props: PromptProps) {
         setStartupNotice(landedNotice(target, saved.startup.notice))
         startupEdits = edits()
       }
-    }
-    if (instant?.text && (!offered || restored)) {
-      if (instant.expired) startupFrom = instant.expired.sessionID
-      setStartupNotice(instant.expired
-        ? landedNotice(target, instant.queued && { type: "interrupted" })
-        : instant.queued && { type: "queued", ...instant.queued })
-      startupEdits = edits()
     }
     const initialID = typing.draftID
     let baseline = untrack(handoffRevision)
@@ -2710,6 +2700,37 @@ export function Prompt(props: PromptProps) {
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
     })
   }
+
+  function takeInstant(target: string | null, instant: InstantPrompt.Handoff) {
+    if (instant.draft) {
+      loadStartup(instant.draft.draft, instant.text, instant.caret, instant.selection)
+      setEdits(instant.revision)
+    }
+    if (!instant.draft) {
+      input.setText(instant.text)
+      // Taken over, not edited: an edit would cancel the Enter queued with it.
+      lastText = input.plainText
+      startupTaken = instant.queued
+      setStore("prompt", { input: instant.text, parts: [] })
+      InstantCaret.place(input, instant.caret, instant.selection)
+    }
+    if (!instant.text) return
+    if (instant.expired) startupFrom = instant.expired.sessionID
+    setStartupNotice(instant.expired
+      ? landedNotice(target, instant.queued && { type: "interrupted" })
+      : instant.queued && { type: "queued", ...instant.queued })
+    startupEdits = edits()
+  }
+
+  // The startup screen gave up while this prompt was already there, as home is once the session to open has failed.
+  onCleanup(InstantPrompt.onUnclaimed(() => {
+    const target = startupTarget()
+    if (!ownsStartup(target) || target === InstantPrompt.ContinuePlaceholder || disabled() || store.mode !== "normal" ||
+      !input || input.isDestroyed || store.prompt.input || store.prompt.parts.length) return
+    const instant = InstantPrompt.claim({ sessionID: target })
+    if (instant?.text) takeInstant(target, instant)
+  }))
+
   onMount(() => {
     const target = startupTarget()
     if (!InstantPrompt.expectsStartupDraft(target)) {

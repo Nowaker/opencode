@@ -355,7 +355,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                         input.args.continue
                                           ? {
                                               type: "session",
-                                              sessionID: "dummy",
+                                              sessionID: InstantPrompt.ContinuePlaceholder,
                                             }
                                           : undefined
                                       }
@@ -698,6 +698,8 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       .find((x) => x.parentID === undefined)?.id
     if (!match) {
       if (!args.sessionID) progress?.fail()
+      // No session to continue: what was typed on the startup screen has nothing left to wait for.
+      InstantPrompt.expireUnclaimed()
       return
     }
     continued = true

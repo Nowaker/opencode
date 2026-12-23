@@ -49,8 +49,8 @@ export type Handoff = {
   action?: string
   entry?: InstantCache.Directory
   homeBottomRows: number
-  // No prompt claimed it in time; an Enter queued on it is no longer carried out. The session it was typed for: null is
-  // the home screen, undefined the latest session (--continue).
+  // No prompt claimed it in time, or it lands elsewhere than where it was typed for; an Enter queued on it is no longer
+  // carried out. The session it was typed for: null is the home screen, undefined the latest session (--continue).
   expired?: { sessionID: string | null | undefined }
 }
 
@@ -86,7 +86,11 @@ type Session = {
 let session: Session | undefined
 let startupDraft: Transfer | undefined
 let unclaimed: Handoff | undefined
+const unclaimedListeners = new Set<() => void>()
 let startupProgress: boolean | undefined
+
+// The session `--continue` opens on until the latest one is known.
+export const ContinuePlaceholder = "dummy"
 
 const SIGNALS = ["SIGTERM", "SIGHUP", "SIGINT"] as const
 
@@ -527,6 +531,10 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     return { ...left, draft: left.draft?.draft.sessionID === target.sessionID ? left.draft : undefined }
   }
   if (target && startupDraft && target.sessionID !== startupDraft.sessionID) return
+  const from = typedFor(self)
+  // --continue shows its placeholder first, and home once that fails; the text waits for the latest session.
+  if (from === undefined && (target?.sessionID === null || target?.sessionID === ContinuePlaceholder)) return
+  const elsewhere = target !== undefined && from !== undefined && target.sessionID !== from
   if (self.phase !== "gap") {
     startupDraft = undefined
     restore(self)
@@ -542,17 +550,20 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
-    draft: state.draft,
+    draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),
-    action: state.action,
+    action: elsewhere ? undefined : state.action,
+    expired: elsewhere ? { sessionID: from } : undefined,
     entry: self.init.entry,
     homeBottomRows: self.init.entry?.homeBottomRows ?? TuiLayout.defaultHomeBottomRows,
   }
 }
 
+const typedFor = (self: Session) => (self.init.session ? self.init.session.id : null)
+
 // Ends the instant prompt when no prompt mounted in time, as while a permission is pending. Text typed on it waits for
-// the first empty prompt that does mount.
+// the first empty prompt that does mount, or goes to one that already has.
 export function expireUnclaimed() {
   const self = session
   if (!self) return
@@ -560,8 +571,14 @@ export function expireUnclaimed() {
   if (draft?.deadline !== undefined && draft.deadline > Date.now()) return
   const state = draft && self.phase === "gap" ? self.core.state() : undefined
   const left = claim()
-  if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: self.init.session ? self.init.session.id : null } }
+  if (left?.text) unclaimed = { ...left, action: undefined, expired: { sessionID: typedFor(self) } }
   if (draft && state?.revision === 0 && !state.text && !state.draft && !draft.finished) startupDraft = draft
+  if (unclaimed) for (const notify of unclaimedListeners) notify()
+}
+
+export function onUnclaimed(notify: () => void) {
+  unclaimedListeners.add(notify)
+  return () => void unclaimedListeners.delete(notify)
 }
 
 export function claimDraft(sessionID: string | null) {

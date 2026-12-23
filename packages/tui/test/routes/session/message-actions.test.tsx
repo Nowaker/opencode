@@ -212,6 +212,32 @@ test("text kept from the startup screen leaves a forked prompt and its attachmen
   }
 })
 
+test("text already shown again survives a forked prompt that is left with its text in the box", async () => {
+  const text = "typed for a subagent"
+  const claims = [{ screen: true, text, caret: text.length, placeholder: 0, queued: {}, revision: 1, homeBottomRows: 3, expired: { sessionID: "ses_child" } }]
+  const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
+  try {
+    await withApp({ width: 100 }, async (rig) => {
+      await rig.ready("second answer")
+      await rig.until("the kept text", () => rig.draft().input === text)
+      const forked = rig.gate(`/session/${sessionID}/fork`)
+      await rig.actions("second question")
+      await rig.click("Fork")
+      forked.resolve(json({ ...session, id: forkID }))
+      await rig.until("the forked prompt", () => rig.api.prompt.snapshot().sessionID === forkID && rig.api.prompt.snapshot().ready)
+      expect(rig.draft().input).toBe("second question")
+      rig.api.route.navigate("home")
+      await rig.until("the forked text at home", () => rig.api.prompt.snapshot().sessionID === null && rig.draft().input === "second question")
+      rig.setDraft("")
+      rig.api.route.navigate("session", { sessionID: forkID })
+      await rig.until("the kept text in the next empty prompt", () => rig.draft().input === text)
+      await rig.until("where it is from", () => rig.frame().includes(TuiLayout.StartupNotice.elsewhere))
+    })
+  } finally {
+    claim.mockRestore()
+  }
+})
+
 test("Enter right after Revert messages does not send the reverted prompt again", async () => {
   await withApp({ width: 100 }, async (rig) => {
     await rig.ready("second answer")

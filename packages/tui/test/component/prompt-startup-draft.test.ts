@@ -6,7 +6,7 @@ import { InstantPrompt } from "../../src/instant"
 import { TuiLayout } from "../../src/layout"
 import { transfer, type StartupDraft } from "../../src/instant/startup-draft"
 import { tmpdir } from "../fixture/fixture"
-import { sessionID, typed, whileRunning } from "../fixture/prompt-submission"
+import { session, sessionID, typed, whileRunning } from "../fixture/prompt-submission"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -203,7 +203,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; commands?: () => Response },
+  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; commands?: () => Response | Promise<Response> },
   body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -217,7 +217,7 @@ async function handedOver(
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? state : undefined))
   try {
-    await whileRunning({ commands: input.commands, hydrate: input.hydrate }, async (rig) => {
+    await whileRunning({ commands: input.commands, hydrate: input.hydrate, secondAgent: input.secondAgent }, async (rig) => {
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
@@ -517,8 +517,11 @@ test("a second Enter on ordinary text while the session loads does not skip the 
   })
 })
 
+// The session's own record, with the agent and model it is on.
+const recorded = async () => Response.json({ ...session, agent: "build", model: { providerID: "test", id: "model" } })
+
 test("an Enter waiting for a session whose messages fail to load is sent", async () => {
-  await takenOver({ text: "send me anyway", sessionID }, async (rig) => {
+  await takenOver({ text: "send me anyway", sessionID, session: recorded }, async (rig) => {
     const history = await rig.history()
     await shows(rig, TuiLayout.StartupNotice.queued)
     rig.input.pressEnter()
@@ -544,7 +547,7 @@ test("a session whose messages fail to load still checks the agent, and the next
 test("a slash command waiting for a session whose messages fail to load runs", async () => {
   const ran: string[] = []
   const commands = async () => Response.json([{ name: "init", template: "", hints: [] }])
-  await takenOver({ text: "/init", sessionID, commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+  await takenOver({ text: "/init", sessionID, session: recorded, commands, onCommand: (body) => ran.push(body) }, async (rig) => {
     const history = await rig.history()
     await history.answer(Response.json({ message: "no history" }, { status: 500 }))
     for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
@@ -613,4 +616,34 @@ test.each([
     rig.input.pressEnter()
     expect(typed((await rig.post()).sent)?.text).toBe("on the agent I chose")
   })
+})
+
+test("a mounted, empty prompt takes the text when the startup screen expires", async () => {
+  const kept = { screen: true, text: "for a session that failed", caret: 3, placeholder: 0, queued: {}, revision: 1, homeBottomRows: 3, expired: { sessionID: "ses_gone" } }
+  const claims: (typeof kept)[] = []
+  const expiry = { notify: () => {} }
+  const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target && !target.occupied ? claims.shift() : undefined))
+  const watch = spyOn(InstantPrompt, "onUnclaimed").mockImplementation((notify) => {
+    expiry.notify = notify
+    return () => {}
+  })
+  try {
+    await whileRunning({ home: true }, async (rig) => {
+      claims.push(kept)
+      await rig.input.typeText("mine")
+      await rig.advance(0)
+      expiry.notify()
+      expect(rig.api.prompt.read().input).toBe("mine")
+      expect(claims).toHaveLength(1)
+      await empty(rig)
+      expiry.notify()
+      await shows(rig, TuiLayout.StartupNotice.elsewhere)
+      expect(rig.api.prompt.read().input).toBe(kept.text)
+      expect(rig.prompts).toHaveLength(0)
+      await empty(rig)
+    })
+  } finally {
+    claim.mockRestore()
+    watch.mockRestore()
+  }
 })
