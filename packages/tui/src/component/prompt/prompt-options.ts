@@ -1,4 +1,4 @@
-import type { TuiPromptOptions, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
+import type { TuiPromptOptions, TuiSessionModelDefaultRow, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 
 // One prompt's own priority, auto-switch and auto-return, in the prompt's advanced options modal. The
 // vocabulary is Vibeterm's per-prompt options (opencode-tools `_lib/prompt-options/wire.ts`), sent as
@@ -95,6 +95,13 @@ export function withEngineSessionRows(
   return { ...catalog, sessionID: engine.sessionID, rows: [...rows.slice(0, at), ...missing, ...rows.slice(at)] }
 }
 
+/** What a saved model default comes to, or that the saved one is not used here: the owner then resolves to another source. */
+function modelDefaultFooter({ stored, resolved }: TuiSessionModelDefaultRow) {
+  if (stored && resolved.source.kind !== "session")
+    return `saved: ${stored.model}${stored.variant ? ` ${stored.variant}` : ""} · not used on this machine`
+  return `${resolved.label} · ${resolved.source.label}`
+}
+
 export type NextTurnAgent = { name: string; title: string }
 export type NextTurnRow = { footer: string; changed: boolean; agent?: NextTurnAgent }
 
@@ -151,7 +158,7 @@ export function advancedRows(input: {
       .map((row): AdvancedRow => {
         const current = defaults?.kind === "ready" ? defaults.rows.find((item) => item.key === row.key) : undefined
         return current
-          ? { kind: "session", row, title: row.label, footer: `${current.resolved.label} · ${current.resolved.source.label}`, changed: current.stored !== null }
+          ? { kind: "session", row, title: row.label, footer: modelDefaultFooter(current), changed: current.stored !== null }
           : { kind: "session", row, title: row.label, footer: row.summary, changed: row.changed }
       }),
   ]

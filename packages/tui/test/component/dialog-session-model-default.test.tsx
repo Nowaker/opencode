@@ -66,6 +66,7 @@ async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (pro
             if (applied && current) setRow({ ...current, stored: profile })
             return applied
           }}
+          categories="none on this machine"
           onBack={() => {
             backs++
             dialog.clear()
@@ -156,8 +157,8 @@ test("says a subtask default is used only by categories without their own model"
   rig.setRow({ ...catalog, key: "session.subtaskModel", stored: { agent: null, model: "test/model", variant: null } })
   await rig.until("the editor", () => rig.frame().includes("Subtask model"))
   expect(rig.frame()).toContain("Used by categories without their own model:")
-  expect(rig.frame()).toContain("test/model · from a rule")
-  expect(rig.frame()).not.toContain("In effect")
+  expect(rig.frame()).toContain("none on this machine")
+  expect(rig.frame()).toContain("In effect: test/model · from a rule")
 })
 
 test("shows the saved profile and what is in effect, and never offers a saved choice the owner no longer has", async () => {
@@ -218,6 +219,21 @@ test("Escape steps back one screen keeping the draft, and Save writes the whole 
   // A saved profile goes back to the advanced options, whose row shows what the owner now holds.
   await rig.until("back to the advanced options", () => rig.backs() === 1)
   expect(rig.writes).toEqual([{ agent: "plan", model: "test/other", variant: "max" }])
+})
+
+test("a saved choice the owner cannot run can only be dropped", async () => {
+  await using app = await mount({ agent: null, model: "test/model", variant: "high" })
+  const rig = app.rig
+  rig.setRow({ ...catalog, agents: [], models: [], stored: { agent: null, model: "test/model", variant: "high" } })
+  await rig.until("the unavailable choice", () => rig.line("Model").includes("test/model (unavailable)"))
+  await rig.press("down")
+  await rig.press("enter")
+  expect(rig.frame()).not.toContain("Spawn model: model")
+  await rig.press("down")
+  await rig.press("down")
+  await rig.press("enter")
+  await rig.until("back", () => rig.backs() === 1)
+  expect(rig.writes).toEqual([null])
 })
 
 test("a new model drops a variant it does not have", async () => {

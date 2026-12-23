@@ -1,6 +1,6 @@
 import type { TuiPromptOptions, TuiSessionModelDefaultWrite, TuiSessionOptionRow, TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createMemo, type Accessor } from "solid-js"
+import { createEffect, createMemo, type Accessor } from "solid-js"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
 import { escapeBack, useDialog } from "../ui/dialog"
@@ -30,6 +30,8 @@ type Props = {
   onChoose: (choice: Choice) => void
   onSession: (row: TuiSessionOptionRow, value: string) => void
   writeModelDefault?: (input: Omit<TuiSessionModelDefaultWrite, "sessionID">) => Promise<boolean>
+  /** The session's owner is still answering what `writeModelDefault` may change. */
+  modelDefaultsReading?: Accessor<boolean>
   /** The session's next-turn override; absent when its owner offers none, which leaves the row out. */
   nextTurn?: {
     state: Accessor<NextTurnState | undefined>
@@ -39,6 +41,8 @@ type Props = {
   /** The row the cursor starts on, when the modal reopens after a choice. */
   cursor?: string
 }
+
+const ModelDefaultRows = new Set(["session.spawnModel", "session.subtaskModel"])
 
 const rowKey = (row: AdvancedRow) =>
   row.kind === "prompt" ? `prompt.${row.key}` : row.kind === "nextTurn" ? "session.nextTurn" : row.row.key
@@ -94,6 +98,12 @@ export function DialogAdvancedOptions(props: Props) {
     const defaults = () => props.catalog()?.extensions?.modelDefaults?.state
     const state = defaults()
     const writeDefault = props.writeModelDefault
+    if (!state && writeDefault && props.modelDefaultsReading?.() && ModelDefaultRows.has(row.row.key)) {
+      dialog.replace(() => (
+        <DialogLoading title={row.title} loading={props.modelDefaultsReading!} onLoaded={() => open(row)} onBack={back} />
+      ))
+      return
+    }
     if (state?.kind === "ready" && writeDefault) {
       const selected = state.rows.find((item) => item.key === row.row.key)
       if (selected) {
@@ -106,6 +116,7 @@ export function DialogAdvancedOptions(props: Props) {
               }
             }}
             write={(value) => writeDefault({ key: selected.key, ifOwnerEpoch: state.ownerEpoch, ifRevision: state.revision, value })}
+            categories={row.row.details?.find((detail) => detail.label === "categories without their own model")?.value}
             onBack={back}
           />
         ))
@@ -185,6 +196,26 @@ export function DialogAdvancedOptions(props: Props) {
         const row = rows().find((item) => rowKey(item) === option.value)
         if (row) open(row)
       }}
+    />
+  )
+}
+
+// Stands in for a row's own screen until the session's owner has answered.
+function DialogLoading(props: { title: string; loading: Accessor<boolean>; onLoaded: () => void; onBack: () => void }) {
+  const { theme } = useTheme()
+  createEffect(() => {
+    if (!props.loading()) props.onLoaded()
+  })
+  return (
+    <DialogSelect<string>
+      title={props.title}
+      options={[]}
+      bindings={escapeBack(props.onBack)}
+      emptyView={
+        <box paddingLeft={4} paddingRight={4} paddingTop={1}>
+          <text fg={theme.textMuted}>Loading…</text>
+        </box>
+      }
     />
   )
 }

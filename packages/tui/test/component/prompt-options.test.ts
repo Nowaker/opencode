@@ -73,6 +73,18 @@ describe("prompt options", () => {
       .toEqual(["Priority", "Auto-switch", "Auto-return", "Subtask model"])
   })
 
+  test("a saved model default the owner cannot run says so instead of what replaces it", () => {
+    const footer = (kind: string) => {
+      const stored = { agent: null, model: "openai/gpt-6.2-sol", variant: "low" }
+      const row = { key: "session.subtaskModel" as const, stored, resolved: { profile: null, label: "shown", source: { kind, label: "why" } }, agents: [], models: [] }
+      const state = { kind: "ready" as const, ownerEpoch: "a", revision: "1", rows: [row] }
+      return advancedRows({ options: {}, defaultPriority: "P1", session: true, catalog: { ...catalog, extensions: { modelDefaults: { version: 1, state } } } })
+        .find((item) => item.title === "Subtask model")?.footer
+    }
+    expect(footer("session")).toBe("shown · why")
+    expect(footer("agent-pin")).toBe("saved: openai/gpt-6.2-sol low · not used on this machine")
+  })
+
   test("the engine's own auto-switch fills the session rows a host leaves out, and never replaces one it has", () => {
     const engine = { sessionID: "ses_a", autoSwitch: { text: "Auto-switch: On", detail: "default" }, autoReturn: { text: "Auto-return: Off" }, returnPreference: "off" as const }
     const stock = withEngineSessionRows(undefined, engine)

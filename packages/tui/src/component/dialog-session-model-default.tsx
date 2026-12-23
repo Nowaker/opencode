@@ -14,6 +14,8 @@ type Props = {
   row: Accessor<TuiSessionModelDefaultRow | undefined>
   /** Saves the profile, or drops it with null. False: refused or stale; the owner's catalog is already re-read. */
   write: (profile: TuiSessionModelDefaultProfile | null) => Promise<boolean>
+  /** For a subtask default: the categories that run on it, as the host's catalog names them. */
+  categories?: string
   /** Back to the advanced options, on this row. */
   onBack: () => void
   draft?: Draft
@@ -45,6 +47,7 @@ export function DialogSessionModelDefault(props: Props) {
       <DialogSessionModelDefault
         row={props.row}
         write={props.write}
+        categories={props.categories}
         onBack={props.onBack}
         visit={visit}
         draft={next.draft}
@@ -179,12 +182,16 @@ export function DialogSessionModelDefault(props: Props) {
         props.row() ? (
           <text fg={theme.textMuted}>
             {/* A category's own model, and the built-in categories tied to one, come before a subtask default. */}
-            {props.row()!.key === "session.subtaskModel" ? "Used by categories without their own model:\n" : "In effect: "}
-            {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
+            {props.row()!.key === "session.subtaskModel"
+              ? `Used by categories without their own model${props.categories ? `:\n${props.categories}` : ""}\n`
+              : ""}
+            In effect: {props.row()!.resolved.label} · {props.row()!.resolved.source.label}
           </text>
         ) : undefined
       }
       onSelect={(option) => {
+        // An owner that cannot run a saved model offers nothing to pick: the saved one is only shown and dropped.
+        if (option.value !== "inherit" && props.row()?.models.length === 0) return
         if (option.value === "agent") return pickAgent()
         if (option.value === "model") return pickModel()
         if (option.value === "variant") return pickVariant()

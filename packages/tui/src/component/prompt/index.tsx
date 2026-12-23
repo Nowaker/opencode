@@ -511,29 +511,34 @@ export function Prompt(props: PromptProps) {
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
   type ModelDefaults = NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]
   const [modelDefaultsResult, setModelDefaultsResult] = createSignal<{ target: OptionsTarget; value: ModelDefaults }>()
+  // The owner has not answered yet: the modal's model rows wait for it instead of opening read-only.
+  const [modelDefaultsReading, setModelDefaultsReading] = createSignal(false)
   let modelDefaultsEpoch = 0
   onCleanup(() => modelDefaultsEpoch++)
   function refreshModelDefaults(target: OptionsTarget, sessionID: string) {
     setModelDefaultsResult(undefined)
     const read = target.source?.readModelDefaults
     const epoch = ++modelDefaultsEpoch
+    setModelDefaultsReading(Boolean(read))
     if (!read) return
-    void read({ sessionID }).then(
-      (catalog) => {
-        if (target === optionsTarget() && epoch === modelDefaultsEpoch && catalog?.sessionID === sessionID) {
-          setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
-        }
-      },
-      () => {
-        if (target === optionsTarget() && epoch === modelDefaultsEpoch) setModelDefaultsResult(undefined)
-      },
-    )
+    void read({ sessionID })
+      .catch(() => undefined)
+      .then((catalog) => {
+        if (epoch !== modelDefaultsEpoch) return
+        batch(() => {
+          if (target === optionsTarget() && catalog?.sessionID === sessionID) {
+            setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
+          }
+          setModelDefaultsReading(false)
+        })
+      })
   }
   async function writeModelDefault(target: OptionsTarget, input: TuiSessionModelDefaultWrite): Promise<boolean> {
     const write = target.source?.writeModelDefault
     if (!write || target !== optionsTarget()) return false
     const current = () => target === optionsTarget()
     ++modelDefaultsEpoch
+    setModelDefaultsReading(false)
     try {
       const reply = await write(input)
       if (!current()) return false
@@ -663,6 +668,7 @@ export function Prompt(props: PromptProps) {
         writeModelDefault={sessionID && target.source?.writeModelDefault
           ? (input) => writeModelDefault(target, { ...input, sessionID })
           : undefined}
+        modelDefaultsReading={modelDefaultsReading}
         nextTurn={
           sessionID
             ? {
@@ -3466,7 +3472,7 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
-                      <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
+                      <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1} flexShrink={0}>

@@ -1,4 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import type { TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import type { Part } from "@opencode-ai/sdk/v2"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { NextTurnProfile, NextTurnSource, NextTurnState } from "../../../src/component/prompt/next-turn"
@@ -248,6 +249,67 @@ test("Escape steps back one screen at a time and closes only from the advanced o
     await rig.until("the modal to close", () => !advanced() && !rig.frame().includes("Subtask model"))
     expect(rig.draft().input).toBe("half-typed thought")
     expect(fake.writes).toEqual([])
+  })
+})
+
+test("a model default opened before the owner answered says Loading, then becomes its editor or its read-only view", async () => {
+  const catalog: TuiSessionOptions = {
+    sessionID,
+    rows: [{
+      key: "session.spawnModel", scope: "session", label: "Spawn model", value: null, resolved: "inherit", summary: "inherit",
+      source: { kind: "caller", label: "" }, changed: false, editable: false,
+    }],
+  }
+  const answer = (state: NonNullable<NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]>["state"]): TuiSessionOptions =>
+    ({ ...catalog, extensions: { modelDefaults: { version: 1, state } } })
+  let owner = Promise.withResolvers<TuiSessionOptions>()
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.late-owner",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        read: async () => catalog,
+        readModelDefaults: () => owner.promise,
+        writeModelDefault: async () => ({ kind: "conflict", error: "owner_changed" }),
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    const openRow = async () => {
+      await rig.press(CTRL_O)
+      await rig.until("the Spawn row", () => rig.frame().includes("Advanced options") && rig.frame().includes("Spawn model"))
+      await rig.click("Spawn model")
+      await rig.until("Loading", () => rig.frame().includes("Loading…") && !rig.frame().includes("read-only"))
+    }
+    await openRow()
+    owner.resolve(answer({ kind: "ready", ownerEpoch: "a", revision: "0", rows: [{
+      key: "session.spawnModel", stored: null, resolved: { profile: null, label: "test/model", source: { kind: "caller", label: "this session's model" } },
+      agents: [], models: [{ id: "test/model", label: "Model", variants: [] }],
+    }] }))
+    await rig.until("the editor", () => rig.frame().includes("Choose a model") && !rig.frame().includes("Loading…"))
+    await rig.press(ESC)
+    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the modal to close", () => !rig.frame().includes("Spawn model"))
+
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    owner.resolve(answer({ kind: "unsupported", reason: "owner-unavailable" }))
+    await rig.until("the read-only view", () => rig.frame().includes("Spawn model (read-only)"))
+
+    // Leaving while it loads stays where the user went.
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close again", () => !rig.frame().includes("Spawn model"))
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    await rig.press(ESC)
+    await rig.until("the advanced options again", () => rig.frame().includes("Advanced options"))
+    owner.resolve(answer({ kind: "ready", ownerEpoch: "b", revision: "0", rows: [{
+      key: "session.spawnModel", stored: null, resolved: { profile: null, label: "late answer", source: { kind: "caller", label: "" } }, agents: [], models: [],
+    }] }))
+    // The answer reached the modal, which shows a row its owner reports in that owner's words.
+    await rig.until("the late answer in the list", () => rig.frame().includes("Advanced options") && rig.frame().includes("late answer"))
   })
 })
 
