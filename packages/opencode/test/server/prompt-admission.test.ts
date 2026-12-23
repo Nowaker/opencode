@@ -123,6 +123,7 @@ async function fixture(guardedAnswerID?: MessageID) {
       databasePath,
       directory: tmp.path,
       request: (suffix: string, body?: unknown) => request(`/session/${session.id}${suffix}`, body),
+      events: () => request("/event"),
       health: () => request("/global/health"),
       quiescence: () => request("/global/quiescence"),
       async [Symbol.asyncDispose]() {
@@ -232,6 +233,39 @@ for (const kind of ["manual pause", "route park"] as const) {
     expect((await (await server.request("")).json()).metadata.pause).toEqual(pause)
   }, 60_000)
 }
+
+test("an async prompt whose run is refused after it was accepted reports the refusal as a session error", async () => {
+  await using server = await fixture()
+  using db = new Database(server.databasePath)
+  db.run("PRAGMA busy_timeout = 5000")
+  // A journal that does not read back: the run refuses the prompt after its admission succeeded.
+  db.run("UPDATE session SET metadata = json_set(coalesce(metadata, '{}'), '$.parkedChildResubmissions', json('{}')) WHERE id = ?", [
+    server.sessionID,
+  ])
+  const events = await server.events()
+  const reader = events.body?.getReader()
+  if (!reader) throw new Error("event stream has no body")
+  const decoder = new TextDecoder()
+  const response = await server.request("/prompt_async", { parts: [{ type: "text", text: "accepted, then refused" }] })
+  expect(response.status).toBe(204)
+  let buffer = ""
+  const deadline = Date.now() + 20_000
+  const error = await (async () => {
+    while (Date.now() < deadline) {
+      const next = await reader.read()
+      if (next.done) throw new Error("event stream ended")
+      buffer += decoder.decode(next.value)
+      for (const line of buffer.split("\n")) {
+        if (!line.startsWith("data: ")) continue
+        const event = JSON.parse(line.slice(6))
+        if (event.type === "session.error" && event.properties?.sessionID === server.sessionID) return event.properties.error
+      }
+    }
+    throw new Error("no session error was published")
+  })()
+  await reader.cancel()
+  expect(error).toMatchObject({ name: "UnknownError", data: { message: "Parked child handoff delivery is unconfirmed" } })
+}, 60_000)
 
 test("owner health advertises the atomic unpaused admission capability", async () => {
   await using server = await fixture()

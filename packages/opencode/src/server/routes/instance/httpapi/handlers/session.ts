@@ -574,16 +574,19 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             const error = Cause.squash(cause)
-            if (error instanceof SessionArchive.Error || error instanceof SessionPrompt.AdmissionRejected) return
-            if (MachineProvenance.isExecutionError(error)) {
+            if (error instanceof SessionArchive.Error) return
+            const refused = error instanceof SessionPrompt.AdmissionRejected
+            // A refusal of the admission itself is the caller's response; one that comes after it reaches the caller only here.
+            if (refused || MachineProvenance.isExecutionError(error)) {
               if (Exit.isFailure(yield* Effect.exit(Deferred.await(admission)))) return
+              if (refused) yield* Effect.logWarning("prompt_async refused after admission", { sessionID: ctx.params.sessionID, cause })
             } else {
               yield* Effect.logError("prompt_async failed", { sessionID: ctx.params.sessionID, cause })
             }
             yield* events.publish(Session.Event.Error, {
               sessionID: ctx.params.sessionID,
               error: new NamedError.Unknown({
-                message: MachineProvenance.isExecutionError(error) || error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
+                message: refused || MachineProvenance.isExecutionError(error) || error instanceof MachineProvenance.ExecutionHomeChangedAfterAdmission
                   ? error.message
                   : SqlErrorMessage.message(error) ?? Cause.pretty(cause),
               }).toObject(),
