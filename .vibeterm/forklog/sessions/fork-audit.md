@@ -15,6 +15,13 @@
 - Upstream baseline: `907b3bc518`; fetched `github/dev`: `4ac0d9c3d1`
 - Forklog commit: this file's introducing commit
 
+## December 23 catch-up audit
+
+- One audit for December 2 through December 23, run on m4max by [`ses_ea3ec7a53ffeXJgN8sQHkeA52H`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ea3ec7a53ffeXJgN8sQHkeA52H). The [anonymous census](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-23-live-census) verified 101 PRs: 77 authors (3 open, 73 closed unmerged, 1 merged) and 24 references. The cleanup closed #63062 and #63063 on December 10 and #63897 on December 14; #73621, #73622 and #73623 hold the slots. The [daily slot record](../pr-queue/00-open-slots.md) agrees with GitHub on every checked point. #55261 now returns 404.
+- The frozen `dev-nowaker` range `2ef919ec85..9a2637208f` contains 428 commits; the `v2-nowaker` range `de18d15df7..168e030634` contains 4. Both mirrors matched both tips. The range ends at `9a2637208f`, and the next audit starts there. The [canonical audit](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-23-fork-history) lists the 78 record gaps by owning session; the largest are chat Find (25) and chat visibility (16), whose drafts sit in `specs/` rather than this directory. 33 more are described without their landed SHA, some under feature-branch SHAs that were never pushed.
+- Of the eleven December 2 gaps, five are closed (`3dd5a598e5`, `2ef919ec85`, `040b850f7c`, `962df62c5b`, `de18d15df7`); `caeb46d320`, `38863a27fe`, `20dd9d1a16`, `81ae649817`, `65c0184cb3` and `bac5fbe3db` remain with the TUI and forks coordinator.
+- [Upstream source check](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-23-upstream-source-comparison): `v1` unchanged; `dev` advanced 8469 commits. Its 15-minute retry-after cap and resize windowing (#68416) overlap carried behavior only partly; no replacement was demonstrated for the retry cap, inotify preflight or hydration cache. No patch was removed, and nothing was built, installed or restarted.
+
 ## December 2 weekly audit
 
 - The [anonymous census](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-live-census) verified 96 pull records: 74 authors (3 open, 70 closed unmerged, 1 merged) and 22 references. Only prior reference #60452 changed disposition, closing unmerged. The author slots remain #63062/#63063/#63897. All three new nudge comments matched the daily queue, without an upstream write. Private evidence: `upstream-pr-census/run-20261202T/`.
