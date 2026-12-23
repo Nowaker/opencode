@@ -289,7 +289,7 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   const turnStart = active ? msgs.find((msg) => msg.info.role === "assistant" && msg.info.parentID === parent?.id)?.info : undefined
   const governing: Profile | undefined =
     steer ??
-    (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg, linked && chosen)
+    (firstMsg && isMachineInput(firstMsg) && !choseProfile(msgs, firstMsg)
       ? linked ? linked : active
         ? newestUser(msgs, (msg) => wroteRow(msg) && !!turnStart && compareMessageTime(msg.info, turnStart) < 0) ?? chosen
         : chosen ?? newestUser(msgs, wroteRow)
@@ -298,7 +298,7 @@ function projectTurnHistory(msgs: SessionV1.WithParts[], turnEnd: boolean, exact
   // Inputs that chose another profile wait for a turn of their own.
   const cutoff = !pinned && first?.role === "user" && profile
     ? oldestAfter(first, (user, msg) => linked
-        ? !isCompactionContinuation(msg) && (turnEnd || !isMachineInput(msg) || choseProfile(msgs, msg, chosen))
+        ? !isCompactionContinuation(msg) && (turnEnd || !isMachineInput(msg) || choseProfile(msgs, msg))
         : !sameProfile(user, profile) && (!isMachineInput(msg) || (!steer && choseProfile(msgs, msg))))
     : undefined
   const kept = pinned || cutoff
@@ -360,28 +360,38 @@ function isVibetermNotice(part: PromptInput["parts"][number]) {
   return part.type === "text" && typeof part.metadata?.source === "string" && typeof part.metadata.kind === "string"
 }
 
-// Input whose stamp the session row took when it was admitted: neither a derived notice nor a one-turn profile.
+// Input whose stamp the session row took when it was admitted: not a derived notice, a one-turn profile, or a linked
+// turn's input or continuation, which run on another route than the row's.
 function wroteRow(msg: SessionV1.WithParts) {
-  return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info)
+  return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info) &&
+    !(msg.info.role === "user" && msg.info.resubmittedFrom) && !isCompactionContinuation(msg)
 }
 
 /*
  * Machine input whose sender named its profile. A delivery always arrives stamped: the inbox fills a plain one from the
- * session row, so only a stamp that differs from the row it was admitted over, which is the newest input that wrote
- * that row, was an explicit agent, model or variant. With that input out of view the row decides. A one-turn profile
- * (MessageV2.isOneTurn) is always explicit and never wrote the row. Neither do a linked turn's input and
- * continuations, which run on another route than the row's: there `own`, the row's profile, decides as well.
+ * session row, so only a stamp that differs from the row it was admitted over was an explicit agent, model or variant.
+ * Admission records that as `profileChosen`. A row from before that mark is compared with the newest input that wrote
+ * the row, which a compaction may have taken out of view: then it counts as plain. A one-turn profile
+ * (MessageV2.isOneTurn) is always explicit and never wrote the row.
  */
-function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts, own?: Profile) {
+function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts) {
   if (msg.info.role !== "user" || isDerivedInput(msg.parts)) return false
-  if (MessageV2.isOneTurn(msg.info)) return true
+  if (MessageV2.isOneTurn(msg.info) || msg.info.profileChosen) return true
   const info = msg.info
-  if (own && sameProfile(info, own)) return false
   const previous = newestUser(msgs, (other) => wroteRow(other) && compareMessageTime(other.info, info) < 0)
   return !!previous && !sameProfile(previous, info)
 }
 
 type Profile = Pick<SessionV1.User, "agent" | "model">
+
+// Whether the prompt's own fields, resolved to `profile`, name something other than the session's stored choice.
+function namesOtherProfile(input: Pick<PromptInput, "agent" | "model" | "variant">, profile: Profile, session: Session.Info) {
+  const own = chosenProfile(session)
+  if (!own) return false
+  return (input.agent !== undefined && profile.agent !== own.agent) ||
+    (input.model !== undefined && !sameRoute(profile.model, own.model)) ||
+    (input.variant !== undefined && (profile.model.variant ?? "default") !== (own.model.variant ?? "default"))
+}
 
 function chosenProfile(session: Session.Info): Profile | undefined {
   if (!session.agent || !session.model) return undefined
@@ -1295,6 +1305,7 @@ const layer = Layer.effect(
         format: input.format,
         ...(once === undefined ? {} : { promptOptions: once }),
       }
+      const requested: Profile = { agent: info.agent, model: { ...info.model } }
 
       yield* Effect.addFinalizer(() => instruction.clear(info.id))
 
@@ -1637,8 +1648,9 @@ const layer = Layer.effect(
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
-      // Only the admission itself marks a note: a chat.message hook that sees this message cannot.
+      // Only the admission itself marks a note or a chosen profile: a chat.message hook that sees this message cannot.
       delete admittedInfo.noReply
+      delete admittedInfo.profileChosen
       if (input.noReply === true) admittedInfo.noReply = true
       const message = { info: admittedInfo, parts }
       const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
@@ -1748,6 +1760,13 @@ const layer = Layer.effect(
               model: chosen.model,
               time: info.time.created,
             })
+          }
+          if (!isDerivedInput(parts) && !MessageV2.isOneTurn(info)) {
+            // Sent again under its ID, the prompt meets a row that already took its profile: the first mark stands.
+            const before = yield* MessageV2.get({ sessionID: input.sessionID, messageID: info.id }).pipe(
+              Effect.provideService(Database.Service, database), Effect.option)
+            const marked = Option.isSome(before) && before.value.info.role === "user" && before.value.info.profileChosen
+            if (marked || namesOtherProfile(input, requested, current)) admittedInfo.profileChosen = true
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
@@ -1868,7 +1887,7 @@ const layer = Layer.effect(
         const request = msg.parts.find((part) => part.type === "compaction")
         if (!request) {
           if (msg.info.resubmittedFrom) return msg.info
-          if (isMachineInput(msg) && !choseProfile(msgs, msg, chosenProfile(session))) continue
+          if (isMachineInput(msg) && !choseProfile(msgs, msg)) continue
           if (msgs.some(({ info }) => info.role === "assistant" && info.parentID === msg.info.id)) return undefined
           continue
         }

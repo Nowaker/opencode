@@ -72,3 +72,34 @@ it.instance("marks only input admitted with noReply, in the row, the event and a
     expect(marks([copy("An ordinary prompt"), copy("A note"), copy("A held prompt")])).toEqual(["absent", true, "absent"])
   }).pipe(Effect.provideService(FixtureConfig, config))
 }))
+
+it.instance("marks only input whose own fields name another profile than the session's, and keeps it on a resend and a fork", () =>
+  Effect.gen(function* () {
+    const other = { ...model, modelID: ModelV2.ID.make("gpt-6.2-other") }
+    const limits = { tool_call: true, limit: { context: 100_000, output: 4096 } }
+    const config = { snapshot: false, enabled_providers: [model.providerID], provider: { [model.providerID]: { npm: "@ai-sdk/openai",
+      options: { apiKey: "fixture-only", baseURL: "http://127.0.0.1:1/v1" }, models: { [model.modelID]: limits, [other.modelID]: limits } } } } satisfies ConfigV1.Info
+    yield* Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const { db } = yield* Database.Service
+      const session = yield* sessions.create({ title: "Choices" })
+      const send = (text: string, options: Partial<SessionPrompt.PromptInput>, messageID = MessageID.ascending()) =>
+        prompts.prompt({ sessionID: session.id, messageID, noReply: true, parts: [{ type: "text", text }], ...options }).pipe(Effect.as(messageID))
+      const first = yield* send("The first prompt", { model, agent: "general" })
+      const plain = yield* send("Stamped with the session's own profile", { model, agent: "general" })
+      const unnamed = yield* send("Names nothing", {})
+      const chosen = yield* send("Names another model", { model: other, agent: "general" })
+      yield* send("Names another model", { model: other, agent: "general" }, chosen)
+      const after = yield* send("Stamped with the new choice", { model: other, agent: "general" })
+      const derived = yield* send("A copied stamp", { model, agent: "general",
+        parts: [{ type: "text", text: "<!-- OMO_INTERNAL_INITIATOR -->\nA copied stamp" }] })
+
+      const mark = (info: object | undefined) => info && "profileChosen" in info ? info.profileChosen : "absent"
+      const stored = yield* Effect.forEach([first, plain, unnamed, chosen, after, derived], (id) =>
+        db.select({ data: MessageTable.data }).from(MessageTable).where(eq(MessageTable.id, id)).get())
+      expect(stored.map((row) => mark(row?.data))).toEqual(["absent", "absent", "absent", true, "absent", "absent"])
+      const forked = yield* sessions.messages({ sessionID: (yield* sessions.fork({ sessionID: session.id })).id })
+      expect(forked.map(({ info }) => mark(info))).toEqual(["absent", "absent", "absent", true, "absent", "absent"])
+    }).pipe(Effect.provideService(FixtureConfig, config))
+  }))

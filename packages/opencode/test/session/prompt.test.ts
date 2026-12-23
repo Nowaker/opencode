@@ -4418,6 +4418,46 @@ noLLMServer.instance(
   },
 )
 
+noLLMServer.instance(
+  "marks a prompt as choosing its profile from its own fields, never from what a message hook redeems",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({})
+      const send = (modelID: string, text: string) =>
+        prompt.prompt({ sessionID: session.id, agent: "build", noReply: true, parts: [{ type: "text", text }],
+          model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make(modelID) } })
+      const marks = [
+        yield* send("test-model", "the first prompt"),
+        // A plain delivery stamped with the session's own model, whose ticket the hook redeems into another.
+        yield* send("test-model", "[ticket] plain"),
+        // A delivery that names another model than the session's and also carries a ticket.
+        yield* send("other-model", "[ticket] named"),
+      ].map(({ info }) => (info.role === "user" && "profileChosen" in info ? info.profileChosen : "absent"))
+      expect(marks).toEqual(["absent", "absent", true])
+      const stored = yield* sessions.messages({ sessionID: session.id })
+      expect(stored.map(({ info }) => info.role === "user" && info.model.modelID))
+        .toEqual(["test-model", "ticket-model", "ticket-model"].map((id) => ModelV2.ID.make(id)))
+    }),
+  {
+    config: {
+      ...cfg,
+      provider: {
+        test: {
+          ...cfg.provider.test,
+          models: {
+            "test-model": cfg.provider.test.models["test-model"],
+            "other-model": { ...cfg.provider.test.models["test-model"], id: "other-model", name: "Other Model" },
+            "ticket-model": { ...cfg.provider.test.models["test-model"], id: "ticket-model", name: "Ticket Model" },
+          },
+        },
+      },
+      plugin: [pathToFileURL(path.join(import.meta.dir, "..", "fixture", "ticket-profile-plugin.ts")).href],
+    },
+  },
+)
+
 // Agent / command resolution errors
 
 noLLMServer.instance(

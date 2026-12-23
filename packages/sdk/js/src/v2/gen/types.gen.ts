@@ -295,6 +295,7 @@ export type UserMessage = {
   promptOptions?: PromptOptions
   resubmittedFrom?: string
   noReply?: true
+  profileChosen?: true
   time: {
     created: number
   }

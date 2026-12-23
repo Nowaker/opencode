@@ -181,6 +181,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
     resubmittedFrom: d.resubmittedFrom,
     ...(d.noReply && { noReply: d.noReply }),
+    ...(d.profileChosen && { profileChosen: d.profileChosen }),
     time: d.time,
     format: d.format,
     summary: d.summary,
