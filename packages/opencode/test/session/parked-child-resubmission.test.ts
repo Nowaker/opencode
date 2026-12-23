@@ -787,6 +787,97 @@ for (const delivery of ["a plain delivery", "an explicit delivery", "an explicit
   )
 }
 
+// A linked turn goes before the queue's match rule: a person's prompt on the model it runs on is not read inside it,
+// though the default rule reads a prompt on the running turn's model, and it gets a turn of its own afterwards. The
+// handoff keeps every step on the linked input until a compaction closes it; after one the turn matches no prompt either.
+for (const compacted of [false, true] as const) for (const asked of ["the linked turn's model", "the session's model"] as const) {
+  it.instance(`a person's prompt on ${asked} during a linked turn waits for it${compacted ? ", across a compaction" : ""}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const arrived = yield* Latch.make()
+      yield* Effect.addFinalizer(() => arrived.open)
+      const model = asked === "the linked turn's model" ? target : source
+      const question = "What did the person ask?"
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } },
+        ...(compacted && { inputTokens: 99_000 }), wait: Effect.runPromise(arrived.await) },
+      ...(compacted ? ["Summary of the linked turn"] : []), "Linked answer")
+      fixture.enqueue(model === target ? "anthropic" : "openai", "Answer to the person")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `person-${asked}-${compacted}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+      const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const person = yield* prompts.prompt({ sessionID: child.id, model, variant: model.variant, agent: "general",
+        parts: [{ type: "text", text: question }] }, admitted).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(admitted), "the person's prompt was not admitted", "10 seconds")
+      yield* arrived.open
+      const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds")
+      expect(linked.info).toMatchObject({ role: "assistant", providerID: target.providerID, modelID: target.modelID })
+      // After a compaction the answer belongs to the continuation of the linked input.
+      if (!compacted) expect(linked.info).toMatchObject({ parentID: handoff.messageID })
+      expect(linked.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      const own = yield* awaitWithTimeout(Fiber.join(person), "the person's prompt was never answered", "10 seconds")
+      expect(own.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
+      const posts = fixture.captured.filter(({ method }) => method === "POST")
+      expect(posts.map(({ wire }) => wire)).toEqual(["openai", "anthropic", ...(compacted ? ["anthropic" as const] : []), "anthropic",
+        model === target ? "anthropic" : "openai"])
+      expect(posts.filter(isSummary)).toHaveLength(compacted ? 1 : 0)
+      // Only the person's own turn reads the prompt.
+      expect(posts.map(({ body }) => JSON.stringify(body).includes(question))).toEqual(posts.map((_, index) => index === posts.length - 1))
+      expect((yield* sessions.messages({ sessionID: child.id })).filter(({ parts }) =>
+        parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toHaveLength(1)
+    }), compacted ? autoCompact : undefined),
+  )
+}
+
+// The parent's pause lands while the linked step runs, which then fills the context: the child stops at the step boundary
+// with its caller still waiting, compacts on the linked route around the pause, and answers that caller once when unpaused.
+it.instance("a linked child that is paused, compacted and unpaused answers its waiter once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, inputTokens: 99_000,
+      wait: Effect.runPromise(arrived.await) }, "Summary of the linked turn", "Linked answer")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "paused-compacted-unpaused", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+    yield* prompts.pause({ sessionID: parent.id, source: { kind: "tui" } })
+    expect(yield* pauses.get(child.id)).toMatchObject({ root: parent.id })
+    yield* arrived.open
+    yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) => pause?.state === "paused" ? pause : undefined)),
+      "the child never stopped at the step boundary", "10 seconds")
+    expect(waiter.pollUnsafe()).toBeUndefined()
+    expect(yield* prompts.unpause({ sessionID: parent.id, source: { kind: "tui" } })).toMatchObject({ changed: true })
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the unpaused linked turn never answered its waiter", "20 seconds")
+    expect(result.info).toMatchObject({ role: "assistant", providerID: target.providerID, finish: "stop" })
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+    const posts = fixture.captured.filter(({ method }) => method === "POST")
+    expect(posts.map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic", "anthropic"])
+    expect(posts.filter(isSummary)).toHaveLength(1)
+    const messages = yield* sessions.messages({ sessionID: child.id })
+    expect(messages.filter(({ info }) => info.role === "assistant" && info.finish === "stop" && !info.summary)).toHaveLength(1)
+    expect(messages.filter(({ parts }) => parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toHaveLength(1)
+    expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
+      .toMatchObject({ state: "settled" })
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+  }), autoCompact),
+)
+
 it.instance("a compaction request continues its linked turn although a prompt was stored after it", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
