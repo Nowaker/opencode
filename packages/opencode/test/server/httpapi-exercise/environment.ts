@@ -1,5 +1,7 @@
+import "../../lib/temp-outside-repository"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { Effect } from "effect"
+import { mkdirSync } from "fs"
 import path from "path"
 
 const preserveExerciseGlobalRoot = !!process.env.OPENCODE_HTTPAPI_EXERCISE_GLOBAL
@@ -11,6 +13,15 @@ process.env.XDG_CONFIG_HOME = path.join(exerciseGlobalRoot, "config")
 process.env.XDG_STATE_HOME = path.join(exerciseGlobalRoot, "state")
 process.env.XDG_CACHE_HOME = path.join(exerciseGlobalRoot, "cache")
 process.env.OPENCODE_DISABLE_SHARE = "true"
+// It writes once more as the process exits, after cleanupExercisePaths has removed its directory, and that throws.
+process.env.OPENCODE_BUSY_STATE = "0"
+
+// A request that names no directory acts on the current one, and an auth probe names none: PATCH /config wrote a file into
+// this checkout, and POST /experimental/worktree added worktrees and branches to its repository.
+const unnamedDirectory = path.join(exerciseGlobalRoot, "unnamed")
+mkdirSync(unnamedDirectory, { recursive: true })
+process.chdir(unnamedDirectory)
+
 export const exerciseConfigDirectory = path.join(exerciseGlobalRoot, "config", "opencode")
 export const exerciseDataDirectory = path.join(exerciseGlobalRoot, "data", "opencode")
 

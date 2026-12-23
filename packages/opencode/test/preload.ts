@@ -3,9 +3,9 @@
 import os from "os"
 import path from "path"
 import fs from "fs/promises"
-import { existsSync } from "fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll, mock } from "bun:test"
+import "./lib/temp-outside-repository"
 
 // On a Vibeterm host, a whole suite on the user's own machine (an aiAccess hint with idleSeconds, such as a
 // laptop) waits while they are active, as Vibeterm's own test runs do; one or two named files go ahead. Exit 75
@@ -15,17 +15,6 @@ if (userMachineWait) {
   const waited = Bun.spawnSync([userMachineWait, "--for-test-run"], { stdio: ["ignore", "inherit", "inherit"] })
   if (waited.exitCode === 75) process.exit(75)
 }
-
-// A TMPDIR inside a repository (Vibeterm gives agent shells <project>/.vibeterm/tmp) puts every test instance
-// in that project, whose config and instructions then load into the tests.
-const insideRepository = (start: string) => {
-  for (let at = path.resolve(start); ; at = path.dirname(at)) {
-    if (existsSync(path.join(at, ".git"))) return true
-    if (path.dirname(at) === at) return false
-  }
-}
-if (process.platform !== "win32" && insideRepository(os.tmpdir()))
-  process.env["TMPDIR"] = existsSync("/var/tmp") ? "/var/tmp" : "/tmp"
 
 // Set XDG env vars FIRST, before any src/ imports
 const dir = path.join(os.tmpdir(), "opencode-test-data-" + process.pid)
