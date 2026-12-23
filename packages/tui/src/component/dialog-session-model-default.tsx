@@ -126,7 +126,8 @@ export function DialogSessionModelDefault(props: Props) {
         current={value.variant ?? DEFAULT}
         bindings={escapeBack(() => open({ draft: value, cursor: "variant" }))}
         options={[
-          { title: "Model's default", value: DEFAULT },
+          // Auto-switch moves a turn only from an explicit variant.
+          { title: "Model's default", value: DEFAULT, footer: "auto-switch stays off" },
           ...variants(value.model).map((variant) => ({ title: variant, value: variant })),
         ]}
         onSelect={(option) => open({ draft: { ...value, variant: option.value || null }, cursor: "variant" })}

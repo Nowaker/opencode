@@ -148,6 +148,9 @@ export type PromptProps = {
 }
 
 // Replace CRLF first, then any remaining CR.
+/** The model's default is an absent variant in the pickers and "default" in a session's row and messages. */
+const noDefault = (variant: string | undefined) => (variant === "default" ? undefined : variant)
+
 function normalizeLineEndings(text: string) {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
 }
@@ -891,8 +894,7 @@ export function Prompt(props: PromptProps) {
     const model = props.sessionID ? sync.session.get(props.sessionID)?.model : undefined
     if (!model) return
     const agent = sync.session.get(props.sessionID!)?.agent
-    const variant = model.variant === "default" ? undefined : model.variant
-    return { agent, model: { providerID: model.providerID, modelID: model.id, variant } }
+    return { agent, model: { providerID: model.providerID, modelID: model.id, variant: model.variant } }
   })
   // A prompt that named its agent, model or variant for its own turn only (promptOptions) is not the session's choice.
   const lastSelectionMessage = createMemo(() => {
@@ -922,7 +924,7 @@ export function Prompt(props: PromptProps) {
     if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
     const identity = (pick?: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }) =>
-      pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
+      pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, noDefault(pick.model?.variant)].join("\0")
     const switched = sessionID !== adopted.sessionID
     // What is not loaded, as after another screen was open, is no change.
     const known = switched ? undefined : adopted
@@ -943,6 +945,7 @@ export function Prompt(props: PromptProps) {
     Object.assign(adopted, { sessionID, ...keys, held: undefined })
     if (!next || (held !== undefined && held !== untrack(currentPick))) return
     untrack(() => {
+      if (next.agent && next.model?.variant === "default") local.model.variant.keepDefault(next.agent, next.model)
       // A submission from here names the pick it was made with; setting it again would rewrite model.json each turn.
       if (identity(next) === currentPick()) return
       // Only a primary agent, not a subagent, and never over a command line --agent.
@@ -2222,7 +2225,7 @@ export function Prompt(props: PromptProps) {
       return false
     }
 
-    const variant = local.model.variant.current()
+    const variant = local.model.variant.submitted()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {

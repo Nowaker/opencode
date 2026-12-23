@@ -194,6 +194,19 @@ test("a model bump on the session row moves the pick, and the next typed prompt 
   })
 })
 
+test("a session at the model's default sends it by name, for its own agent only", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    // The same model as the pick, which had no variant: the row alone says the default was chosen.
+    bump(rig, "model")
+    await rig.until("the row to sync", () => rig.api.state.session.get(sessionID)?.model?.variant === "default")
+    expect(await picked(rig, 1)).toEqual({ ...initial, variant: "default" })
+    // Another agent may be pinned to a variant on this model, which the engine applies to a prompt without one.
+    await byHand.agent(rig)
+    expect(await picked(rig, 2)).toEqual({ ...initial, agent: "plan" })
+  })
+})
+
 test("a user message after the bump moves the pick again", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
@@ -310,7 +323,7 @@ test("a model bump during a permission moves the pick once it is answered", asyn
     await ask(rig, "question")
     bump(rig, "model")
     await answer(rig, "question")
-    expect(await picked(rig, 2)).toEqual(initial)
+    expect(await picked(rig, 2)).toEqual({ ...initial, variant: "default" })
   })
 })
 
