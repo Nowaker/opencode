@@ -7,9 +7,9 @@
 - Agent/platform: `Sisyphus` on `anthropic/claude-opus-5-6` / darwin (mini; built and tested on m4max)
 - Repository: `webapps/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `esc-compaction`
+- Development branch(es): `esc-compaction`, `esc-ends-older-work`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `1b9a01046c`
+- Source result commit(s): `1b9a01046c`, `2dd2b0ff32`, `c3263191c2`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -23,6 +23,8 @@ From the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibe
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
 | `webapps/opencode` | `esc-compaction` | `87e4caa472` | `1b9a01046c` | one fix commit |
+| `webapps/opencode` | `esc-compaction` | `305553414e` | `2dd2b0ff32` | fix after a review rejected `305553414e` |
+| `webapps/opencode` | `esc-ends-older-work` | `2dd2b0ff32` | `c3263191c2` | the review's follow-up 3 |
 
 ## Features touched
 
@@ -42,6 +44,8 @@ From the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibe
 ## Commit provenance
 
 - `1b9a01046c` - work a person ended stays ended after a canceled compaction
+- `2dd2b0ff32` - it does not go on before its step says so
+- `c3263191c2` - ESC in a wake's step also ends older work that was waiting
 - Required trailer: `AI-Session-ID: ses_d63614081ffe82fwaUbRl4Y8KI`
 
 ## Unknowns and blocked verification

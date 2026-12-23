@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `canceled-work-followups` (on `cb94103d0c`), `esc-compaction` (on `87e4caa472`)
+- Development branch(es): `canceled-work-followups` (on `cb94103d0c`), `esc-compaction` and `esc-ends-older-work` (on `87e4caa472`)
 - First local commit: `b55280164c`
-- Current local commit(s): `b55280164c`, `86d9b45a15`, `4718fa03c9`, `ecb22fd9d4`, `70dfbfce59`, `1b9a01046c`
+- Current local commit(s): `b55280164c`, `86d9b45a15`, `4718fa03c9`, `ecb22fd9d4`, `70dfbfce59`, `1b9a01046c`, `2dd2b0ff32`, `c3263191c2`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -34,6 +34,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 - Input that cannot move behind a summary, an approved action's outcome, still gets a continuation: nothing else would have it answered.
 - Neither field is sent to the model, so no cached prefix changes.
 - A canceled compaction stores `compaction_canceled: "end"` when a person ended the turn, and a continuation that nothing had read gets `compaction_ended`. An ended debt also cancels the older ones, and only a newer one can bring work back. An older build reads "end" on an automatic compaction as before: it brings the work back.
+- ESC in a compaction is stored in two writes, first on the compaction and then on the step in front of it. A run can begin in between, and a crash can lose the second one, so the loop reads that step as ended when the compaction says "end" (`withEndedSteps`). "end" wins over any other mark on the same compaction.
 - An aborted step does not say whether a person ended the turn, so a compaction requested while it ran is marked at the end of the run too when `endsTurn` is set.
 
 ## Changes
@@ -46,6 +47,8 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 | `ecb22fd9d4` | 2026-12-23 | A prompt waiting for a killed automatic compaction, or held at the very end of a turn, is answered | `unreadAfter`, `unpause` in `prompt.ts` |
 | `70dfbfce59` | 2026-12-23 | OpenAPI snapshot | `packages/sdk/openapi.json` |
 | `1b9a01046c` | 2026-12-23 | A person's ESC around an automatic compaction ends its work too | `owedContinuation`, `canceledPart`, `waitForPrompt`, `pendingCompactions` in `compaction-continuation.ts`; `endsTurn` in `abort.ts` |
+| `2dd2b0ff32` | 2026-12-23 | Ended work does not go on before its step says so | `withEndedSteps`, `canceledStamp`, `pendingCompactions` in `compaction-continuation.ts` |
+| `c3263191c2` | 2026-12-23 | ESC in an ordinary step also ends older work that a plain cancel left waiting | the `onInterrupt` of `tracked` in `prompt.ts` |
 
 ## Verification
 
@@ -53,6 +56,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 - Seven rules of `b55280164c`, and seven changes of the two fixes after it, were taken out one at a time; each made a test for it fail. No test covers the `dispose` guard or that `opencode run` and ACP send `endsTurn`.
 - Older readers, run: the installed `1.19.6-vt-1066` opened a database with both fields, listed the messages, kept the session paused, held a prompt and answered it after the unpause. Vibeterm's `_lib/session-pause/record.ts` reads such a pause as paused.
 - Manual surface: not yet tried in a real tab.
+- On mini, nine test files around prompts, compaction, pause and the session HTTP API: `2dd2b0ff32` 633 pass, 2 skipped, 1 fail; `c3263191c2` 638 pass, 2 skipped. The failure is "model PATCH rejects an invalid model" (404 instead of 400), which passed in the later run; its cause is not known. Eight cases for `2dd2b0ff32` and two for `c3263191c2` fail with the source before them. The case with another mark behind "end" passes there too.
 - After `1b9a01046c`, on m4max: `prompt`, `compaction` and `pause` 496 pass, 2 skipped; `httpapi-session` 78 pass at the package's 30 s limit. Three of its cases need over 5 s, on `87e4caa472` too. The new cases failed before the fix, and each rule that was taken out alone made one fail.
 
 ## Timeline
