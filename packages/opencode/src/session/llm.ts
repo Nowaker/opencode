@@ -67,6 +67,8 @@ export type StreamInput = {
   readonly validateRequest?: (request: PreparedRequest) => Effect.Effect<boolean>
   readonly beforeDispatch?: () => Effect.Effect<boolean>
   readonly preferredReturn?: true
+  /** Leave thinking with a fixed budget out of this request. Adaptive thinking stays. */
+  readonly withoutManualThinking?: boolean
   readonly autoSwitch?: AutoSwitchContext
   /** Sent as `x-request-id` when the request goes to Meridian, so the caller can match Meridian's answer to it. */
   readonly requestID?: string

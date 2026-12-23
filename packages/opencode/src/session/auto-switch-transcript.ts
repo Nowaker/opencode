@@ -45,11 +45,18 @@ const toolName = /^[A-Za-z0-9_-]{1,64}$/
 /** What a session that has switched before sends on its own route: all it holds but what the other provider thought. */
 export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
   const destination = MeridianRouting.routeProvider(model.providerID)
+  if (!destination) return messages
   return messages.map((message) => {
     const origin = message.info.role === "assistant" && MeridianRouting.routeProvider(message.info.providerID)
     if (!origin || origin === destination) return message
     return { ...message, parts: message.parts.filter((part) => part.type !== "reasoning") }
   })
+}
+
+/** The turn goes on from a tool call made without reasoning, which a model with manual thinking refuses to follow up. */
+export function continuesWithoutReasoning(messages: SessionV1.WithParts[]) {
+  const last = messages.findLast((message) => message.info.role === "assistant")
+  return !!last && last.parts.some((part) => part.type === "tool") && !last.parts.some((part) => part.type === "reasoning")
 }
 
 // What a session sends while the other provider serves it. Keep this independent of destination identity.

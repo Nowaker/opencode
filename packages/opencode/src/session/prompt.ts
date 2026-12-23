@@ -3218,7 +3218,10 @@ const layer = Layer.effect(
           stepSpan = Busy.swap(stepSpan, "session.step", { parent: turnSpan, session: sessionID, detail: `${step + 1}` })
           Busy.focus(turnSpan, stepSpan)
           yield* input?.advance() ?? Effect.void
-          const chosen = chosenProfile(yield* sessions.requireExecutionHome(sessionID))
+          const stepSession = yield* sessions.requireExecutionHome(sessionID)
+          const chosen = chosenProfile(stepSession)
+          // Read from the session itself: what it sends must not depend on whether this engine may switch it.
+          const hasSwitched = !!AutoSwitch.stored(stepSession).episode
           yield* status.set(sessionID, { type: "busy" })
           yield* Effect.logInfo("loop", { "session.id": sessionID, step })
 
@@ -3385,6 +3388,8 @@ const layer = Layer.effect(
             agent: yield* effectivePrimaryAgent(lastUser),
             variant: lastUser.model.variant ?? null,
           }
+          const withoutForeignReasoning = (messages: SessionV1.WithParts[], model: Provider.Model) =>
+            hasSwitched ? AutoSwitchTranscript.withoutForeignReasoning(messages, model) : messages
           const inspectSwitch = () => AutoSwitch.inspect(sessions, sessionID, lastUser.promptOptions)
           let switchState = yield* inspectSwitch()
           let episode = switchState?.episode
@@ -3417,7 +3422,7 @@ const layer = Layer.effect(
           const acceptedAt = admitted ? AutoSwitchAdmission.acceptedAt(admitted) : undefined
           const newSubmission = previousIdle !== undefined && acceptedAt !== undefined && acceptedAt > previousIdle
           const returnRoute = sticky && !sticky.returnCooldown && switchState && !declinedReturn && step === 1 && newSubmission &&
-            lastAssistant?.parentID !== lastUser.id && tasks.length === 0 &&
+            lastAssistant?.parentID !== lastUser.id && tasks.every((task) => task.type === "compaction") &&
             AutoSwitch.returnEnabled(switchState) ? sticky : undefined
           const returnModel = returnRoute ? yield* provider.getModel(lastUser.model.providerID, lastUser.model.modelID).pipe(Effect.option) : undefined
           const preferredProvider = MeridianRouting.routeProvider(preferredRoute.providerID)
@@ -3436,6 +3441,27 @@ const layer = Layer.effect(
             { episode: returnRoute, revision: switchState.revision, policyRevision: switchState.policy?.policyRevision,
               preservationRevision: preferredRoute.providerID === "anthropic" ? returnPreservation.revision : undefined,
               validUntil: returnFreshUntil } : undefined
+          const latestInputIsCurrent = Effect.fnUntraced(function* () {
+            if (runs.get(sessionID) !== run || run?.resume || (yield* pauses.get(sessionID))) return false
+            if ((yield* permission.list()).some((request) => request.sessionID === sessionID)) return false
+            const newest = yield* sessions
+              .findMessage(sessionID, (message) => message.info.role === "user" && !MessageV2.isNotice(message))
+              .pipe(Effect.orDie)
+            return newest._tag === "Some" && newest.value.info.id === lastUser.id && !run?.resume
+          })
+          const recordReturn = Effect.fnUntraced(function* () {
+            if (!returning || !(yield* latestInputIsCurrent())) return false
+            const fresh = yield* inspectSwitch()
+            if (!fresh?.policy?.enabled || !AutoSwitch.returnEnabled(fresh) ||
+              fresh.revision !== returning.revision || fresh.policy.policyRevision !== returning.policyRevision ||
+              (returning.preservationRevision !== undefined &&
+                CybersecPreservation.stored(fresh.session).revision !== returning.preservationRevision) ||
+              !AutoSwitch.same(fresh.source, preferredRoute)) return false
+            return yield* AutoSwitch.save(sessions, fresh, {
+              episode: { ...returning.episode, state: "returned", returnPending: false, autoReturnedTurnID: lastUser.id },
+              valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= returning.validUntil)),
+            })
+          })
           const effectiveRoute = (returning ? preferredRoute : sticky?.target) ?? preferredRoute
           if (sticky && !returning && effectiveRoute.agent !== preferredRoute.agent && lastUser.system) {
             if (switchState) AutoSwitch.noteBlocked(sessionID, switchState.revision, "unsafe-step")
@@ -3494,6 +3520,12 @@ const layer = Layer.effect(
           }
 
           if (task?.type === "compaction") {
+            if (sticky && returning) {
+              // The history is compacted at home, so the session has to be back before that starts.
+              if (!(yield* recordReturn())) declinedReturn = true
+              step--
+              continue
+            }
             if (sticky) {
               yield* pause({
                 sessionID,
@@ -3558,7 +3590,7 @@ const layer = Layer.effect(
               if (isQueuedInput(msg) && compareMessageTime(msg.info, behind) > 0) profileDeferred.add(msg.info.id)
             }
             const result = yield* compaction.process({
-              messages: rule.turnEnd || visible ? history : msgs,
+              messages: withoutForeignReasoning(rule.turnEnd || visible ? history : msgs, model),
               settled: unwithdrawn.filter((msg) => !filtered.includes(msg)),
               profileDeferred,
               claimQueued: claimQueued(run),
@@ -3852,9 +3884,7 @@ const layer = Layer.effect(
               // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
               // preferred and alternate attempts get the same request.
               const recovered = RecoveryPointerProjection.project(attemptMessages)
-              const requestMessages = episode && !input.projectHistory
-                ? AutoSwitchTranscript.withoutForeignReasoning(recovered, model)
-                : recovered
+              const requestMessages = input.projectHistory ? recovered : withoutForeignReasoning(recovered, model)
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -3929,6 +3959,7 @@ const layer = Layer.effect(
                 beforeDispatch: input.beforeDispatch,
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
+                withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesWithoutReasoning(requestMessages),
                 retries: input.replacement || input.preferredReturn ? 0 : undefined,
                 validateRequest: input.projectHistory
                   ? (request) =>
@@ -4009,14 +4040,6 @@ const layer = Layer.effect(
             return { outcome, handle, sourceRequestChanged, projectionReason }
           })
 
-          const latestInputIsCurrent = Effect.fnUntraced(function* () {
-            if (runs.get(sessionID) !== run || run?.resume || (yield* pauses.get(sessionID))) return false
-            if ((yield* permission.list()).some((request) => request.sessionID === sessionID)) return false
-            const newest = yield* sessions
-              .findMessage(sessionID, (message) => message.info.role === "user" && !MessageV2.isNotice(message))
-              .pipe(Effect.orDie)
-            return newest._tag === "Some" && newest.value.info.id === lastUser.id && !run?.resume
-          })
           if (switchState) AutoSwitch.clearBlocked(sessionID)
           const stickyAtDispatch = sticky
           nextInput = undefined
@@ -4031,19 +4054,7 @@ const layer = Layer.effect(
             // Back on its own route, the session is an ordinary one again.
             projectHistory: !!sticky && !returning,
             preferredReturn: !!returning,
-            beforeDispatch: returning ? () => Effect.gen(function* () {
-              if (!(yield* latestInputIsCurrent())) return false
-              const fresh = yield* inspectSwitch()
-              if (!fresh?.policy?.enabled || !AutoSwitch.returnEnabled(fresh) ||
-                fresh.revision !== returning.revision || fresh.policy.policyRevision !== returning.policyRevision ||
-                (returning.preservationRevision !== undefined &&
-                  CybersecPreservation.stored(fresh.session).revision !== returning.preservationRevision) ||
-                !AutoSwitch.same(fresh.source, preferredRoute)) return false
-              return yield* AutoSwitch.save(sessions, fresh, {
-                episode: { ...returning.episode, state: "returned", returnPending: false, autoReturnedTurnID: lastUser.id },
-                valid: () => latestInputIsCurrent().pipe(Effect.map((valid) => valid && Date.now() <= returning.validUntil)),
-              })
-            }) : stickyAtDispatch
+            beforeDispatch: returning ? recordReturn : stickyAtDispatch
               ? () =>
                   Effect.gen(function* () {
                     if (!(yield* latestInputIsCurrent())) return false

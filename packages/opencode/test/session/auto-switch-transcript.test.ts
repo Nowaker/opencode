@@ -274,6 +274,15 @@ const cutReasoning = {
   ...base(assistant.id, "cut"), type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 },
 } as const
 
+test("only the two providers of a switch leave each other's reasoning out", () => {
+  const thought = { id: PartID.make("prt_thought"), sessionID: user.sessionID, messageID: assistant.id, type: "reasoning" as const, text: "why", time: { start: 2, end: 3 } }
+  const history: SessionV1.WithParts[] = [{ info: user, parts: [] }, { info: assistant, parts: [thought] }]
+  const sent = (providerID: string) =>
+    AutoSwitchTranscript.withoutForeignReasoning(history, { ...target, providerID: ProviderV2.ID.make(providerID) })
+  expect(sent(gpt.providerID)[1].parts).toEqual([])
+  for (const providerID of [claude.providerID, "anthropic-cybersec", "google"]) expect(sent(providerID)).toEqual(history)
+})
+
 test("reasoning an ordinary retry cut off does not block a later prompt", () => {
   const { end: _end, ...time } = cutReasoning.time
   const messages = [
