@@ -878,6 +878,42 @@ it.instance("a linked child that is paused, compacted and unpaused answers its w
   }), autoCompact),
 )
 
+// The next prompt brings back the work a cancelled compaction left, but a linked turn's work goes on on its own route.
+it.instance("a linked turn whose compaction was cancelled goes on on its route when a person's next prompt brings it back", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const held = yield* Latch.make()
+    yield* Effect.addFinalizer(() => held.open)
+    const question = "What did the person ask?"
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, inputTokens: 99_000 },
+      { text: "Never stored", wait: Effect.runPromise(held.await) }, "Summary of the linked turn", "Linked answer")
+    fixture.enqueue("openai", "Answer to the person")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "cancelled-compaction", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(isSummary)), "the linked turn never compacted", "10 seconds")
+    yield* prompts.cancel(child.id)
+    yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
+    const answer = yield* awaitWithTimeout(prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: question }] }), "the person's prompt was never answered", "20 seconds")
+    expect(answer.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
+    const posts = fixture.captured.filter(({ method }) => method === "POST")
+    const continuations = (yield* sessions.messages({ sessionID: child.id })).flatMap(({ info, parts }) =>
+      info.role === "user" && parts.some((part) => part.type === "text" && part.metadata?.compaction_continue) ? [info.model.providerID] : [])
+    expect(continuations.length).toBeGreaterThan(0)
+    expect(continuations.every((providerID) => providerID === target.providerID)).toBe(true)
+    expect(posts.map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+      .toEqual(["openai", "anthropic", "anthropic summary", "anthropic summary", "anthropic", "openai"])
+    expect(posts.map(({ body }) => JSON.stringify(body).includes(question))).toEqual(posts.map((_, index) => index === posts.length - 1))
+  }), autoCompact),
+)
+
 it.instance("a compaction request continues its linked turn although a prompt was stored after it", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

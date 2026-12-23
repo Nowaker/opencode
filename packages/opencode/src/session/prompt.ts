@@ -3431,8 +3431,9 @@ const layer = Layer.effect(
       // A caller that went away leaves its run going, which takes the entry itself.
       const dropUnlessLeft = (exit: Exit.Exit<unknown, unknown>) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)
-      // A linked turn this prompt unpaused goes first; the prompt's caller waits for its own answer.
-      if (cleared && (yield* storedLinkedTurn(input.sessionID)))
+      // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
+      // waits for its own answer.
+      if ((cleared || !runs.has(input.sessionID)) && (yield* storedLinkedTurn(input.sessionID)))
         yield* drive(input.sessionID).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
       return yield* drive(input.sessionID, message.info.id).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
