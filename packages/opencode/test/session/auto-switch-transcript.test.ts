@@ -6,6 +6,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { APICallError, generateText } from "ai"
 import { AutoSwitchTranscript } from "@/session/auto-switch-transcript"
+import { MessageV2 } from "@/session/message-v2"
 import { MessageID, PartID, SessionID } from "@/session/schema"
 
 const claude = {
@@ -234,6 +235,10 @@ for (const model of [target, claudeTarget]) {
   test.each([
     ["was interrupted", { ...aborted, metadata: { interrupted: true } }, "Tool execution aborted"],
     ["was interrupted after some output", { ...aborted, metadata: { interrupted: true, output: "half of it" } }, "half of it"],
+    [
+      "may have run", { ...failedState, error: MessageV2.INTERRUPTED_CALL, metadata: { interrupted: true, output: "half of it" } },
+      `half of it\n\n${MessageV2.INTERRUPTED_CALL}`,
+    ],
     ["lost its input with the stream", { ...aborted, input: {}, metadata: { interrupted: true } }, "Tool execution aborted"],
     ["failed", { ...failedState, error: "File not found" }, "File not found"],
   ] satisfies [string, SessionV1.ToolStateError, string][])(
@@ -253,11 +258,33 @@ for (const model of [target, claudeTarget]) {
       ])
       expect(result.messages[2]?.content).toMatchObject([
         { toolCallId: "call_portable_1", output: { type: "text", value: call.state.output } },
-        { toolCallId: "call_portable_2", output: { type: value === "half of it" ? "text" : "error-text", value } },
+        { toolCallId: "call_portable_2", output: { type: value.startsWith("half of it") ? "text" : "error-text", value } },
       ])
     },
   )
 }
+
+const failure = (name: string) => ({ name, data: { message: "boom", isRetryable: false } }) as SessionV1.Assistant["error"]
+const afterFailure = (error: SessionV1.Assistant["error"], parts: SessionV1.Part[]) =>
+  AutoSwitchTranscript.project({
+    messages: [question, { info: { ...assistant, error }, parts }, { info: nextUser, parts: [nextPrompt] }], model: target,
+  })
+const partial = { ...base(assistant.id, "partial"), type: "text", text: "Partial answer." } as const
+const cutReasoning = {
+  ...base(assistant.id, "cut"), type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 },
+} as const
+
+test("reasoning an ordinary retry cut off does not block a later prompt", () => {
+  const { end: _end, ...time } = cutReasoning.time
+  const messages = [
+    question, { info: { ...assistant, finish: "stop" }, parts: [{ ...cutReasoning, time }, partial] },
+    { info: nextUser, parts: [nextPrompt] },
+  ]
+  const result = AutoSwitchTranscript.project({ messages, model: target })
+  if (result.kind !== "projected") throw new Error(`blocked: ${result.reason}`)
+  expect(result.messages.map((message) => message.role)).toEqual(["user", "assistant", "user"])
+  expect(JSON.stringify(result.messages)).not.toContain("cut off")
+})
 
 test("a call that failed several steps back does not block a later prompt", () => {
   const failed = { ...call, state: { ...failedState, error: "File not found" } }
@@ -276,16 +303,6 @@ test("a call that failed several steps back does not block a later prompt", () =
   expect(result.messages.map((message) => message.role)).toEqual(["user", "assistant", "tool", "assistant", "tool", "assistant", "user"])
   expect(result.messages[2]?.content).toMatchObject([{ output: { type: "error-text", value: "File not found" } }])
 })
-
-const failure = (name: string) => ({ name, data: { message: "boom", isRetryable: false } }) as SessionV1.Assistant["error"]
-const afterFailure = (error: SessionV1.Assistant["error"], parts: SessionV1.Part[]) =>
-  AutoSwitchTranscript.project({
-    messages: [question, { info: { ...assistant, error }, parts }, { info: nextUser, parts: [nextPrompt] }], model: target,
-  })
-const partial = { ...base(assistant.id, "partial"), type: "text", text: "Partial answer." } as const
-const cutReasoning = {
-  ...base(assistant.id, "cut"), type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 },
-} as const
 
 test.each([
   ["with its tools, but not its last reasoning, after an error", "APIError", [partial, call, cutReasoning], ["user", "assistant", "tool", "user"]],

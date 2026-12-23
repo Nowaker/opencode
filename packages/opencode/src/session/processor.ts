@@ -40,8 +40,6 @@ import { LiveEvents } from "./live-events"
 const DOOM_LOOP_THRESHOLD = 3
 const SNAPSHOT_FAILURE_THRESHOLD = 3
 const MAX_SNAPSHOT_FAILURE_SESSIONS = 1024
-/** What the model reads of a call that was stopped after it had started. */
-export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
 export type Result = "compact" | "stop" | "continue"
 
 export type ToolEnginePhase =
@@ -1351,7 +1349,7 @@ const layer = Layer.effect(
                   state: {
                     ...part.state,
                     status: "error",
-                    error: started ? INTERRUPTED_CALL : "Tool execution aborted",
+                    error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },

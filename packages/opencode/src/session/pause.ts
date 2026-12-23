@@ -109,7 +109,7 @@ export function parkReason(message: string) {
 
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(cause: string) {
-  return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}.`
+  return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}. Send a new prompt to try again, or choose another model.`
 }
 
 /*

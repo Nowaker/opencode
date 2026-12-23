@@ -2767,7 +2767,7 @@ const layer = Layer.effect(
       yield* processor.settle(input.sessionID)
       // The model still has to know what a tool did.
       if (!input.toolCalled) yield* sessions.removeMessage({ sessionID: input.sessionID, messageID: input.messageID })
-      yield* Effect.logWarning("refused step dropped: a different route is available", {
+      yield* Effect.logWarning(`refused step ${input.toolCalled ? "kept" : "dropped"}: a different route is available`, {
         "session.id": input.sessionID,
         messageID: input.messageID,
         incident: input.refusal.incident_id,
@@ -2996,7 +2996,7 @@ const layer = Layer.effect(
                 ),
               catch: (error) => error,
             }).pipe(
-              Effect.onInterrupt(() => fail(part.callID, SessionProcessor.INTERRUPTED_CALL, { interrupted: true })),
+              Effect.onInterrupt(() => fail(part.callID, MessageV2.INTERRUPTED_CALL, { interrupted: true })),
               Effect.exit,
             )
           : Exit.fail(new Error(`Tool "${part.tool}" is not available in this session`))
@@ -3930,14 +3930,15 @@ const layer = Layer.effect(
                   : undefined,
               })
               if (handle.dispatchBlocked) return "blocked" as const
-              if (handle.refusal) return "park" as const
 
+              // The answer is complete, whatever became of the stream after it.
               if (structured !== undefined) {
                 handle.message.structured = structured
                 handle.message.finish = handle.message.finish ?? "stop"
                 yield* sessions.updateMessage(handle.message)
                 return "break" as const
               }
+              if (handle.refusal) return "park" as const
 
               const finished = handle.message.finish && !["tool-calls", "unknown"].includes(handle.message.finish)
               if (finished && !handle.message.error) {

@@ -538,6 +538,16 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+/** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
+export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
+
+/** What an interrupted call had put out so far, which alone would look like its whole result. */
+export function interruptedOutput(state: SessionV1.ToolStateError) {
+  const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
+  if (typeof output !== "string") return
+  return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
+}
+
 /** Whether the step ended before the model had finished it. */
 export function brokeOff({ info, parts }: WithParts) {
   return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }))
@@ -815,8 +825,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
-            const output = part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
-            if (typeof output === "string") {
+            const output = interruptedOutput(part.state)
+            if (output !== undefined) {
               assistantMessage.parts.push({
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",

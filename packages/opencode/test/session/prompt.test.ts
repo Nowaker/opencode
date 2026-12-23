@@ -5378,7 +5378,7 @@ function cancelDrainedBash(mixed: boolean) {
       if (mixed) {
         if (!ready.other) throw new Error("Unrelated read was not present before cancellation")
         expect(terminal).toEqual([
-          { callID: ready.other.callID, status: "error", error: SessionProcessor.INTERRUPTED_CALL },
+          { callID: ready.other.callID, status: "error", error: MessageV2.INTERRUPTED_CALL },
           { callID: ready.bash.callID, status: "completed" },
         ])
       }
@@ -5527,7 +5527,7 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "late 
       const messages = yield* sessions.messages({ sessionID: chat.id })
       const [abandoned] = late ? messages.splice(messages.findIndex((message) => toolPart(message.parts)), 1) : []
       if (abandoned) expect(errorTool(abandoned.parts)?.state).toMatchObject({
-        input: { command: "printf attempt-A" }, error: SessionProcessor.INTERRUPTED_CALL, metadata: { interrupted: true },
+        input: { command: "printf attempt-A" }, error: MessageV2.INTERRUPTED_CALL, metadata: { interrupted: true },
       })
       const steps = messages.flatMap((message) => toolPart(message.parts) ? [completedTool(message.parts)!] : [])
       const reused = scenario === "retry ID reuse" || scenario === "normal reused result"
@@ -7193,7 +7193,7 @@ const watchRetries = Effect.fn("test.watchRetries")(function* (hold = false) {
   return { attempts, errors, release, waiting: awaitWithTimeout(Deferred.await(waiting), "no retry was shown", "20 seconds") }
 })
 
-type BrokenStep = { readonly calls: Record<string, unknown>[]; readonly tool?: string; readonly after?: LLMEvent[]; readonly unfinished?: boolean }
+type BrokenStep = { readonly calls: Record<string, unknown>[]; readonly tool?: string; readonly after?: LLMEvent[]; readonly unfinished?: boolean; readonly refused?: boolean }
 
 /** Steps whose stream breaks once their calls returned. `undefined` stands for one the test server answers. */
 const breakSteps = Effect.fn("test.breakSteps")(function* (steps: (BrokenStep | undefined)[], retryAfter = 0) {
@@ -7219,7 +7219,7 @@ const breakSteps = Effect.fn("test.breakSteps")(function* (steps: (BrokenStep | 
         Stream.concat(returned),
         Stream.concat(Stream.fromIterable(step.after ?? [])),
         Stream.concat(Stream.fail(new APICallError({
-          message: "provider overloaded", url: "http://localhost/test", requestBodyValues: {}, statusCode: 503, isRetryable: true,
+          message: step.refused ? "No routable Claude account: 3 accounts spent" : "provider overloaded", url: "http://localhost/test", requestBodyValues: {}, statusCode: 503, isRetryable: true,
           responseHeaders: { "retry-after-ms": String(retryAfter) },
         }))),
         Stream.ensuring(Effect.sync(() => ctrl.abort())),
@@ -7519,11 +7519,11 @@ it.instance("a stream that breaks after a permission was rejected is not tried a
   30_000,
 )
 
-it.instance("a structured answer ends the turn though the stream broke after it", () =>
+for (const refused of [false, true]) it.instance(`a structured answer ends the turn though ${refused ? "Meridian refused" : "the stream broke"} after it`, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessionID } = yield* brokenTurn()
     const retries = yield* watchRetries()
-    yield* breakSteps([{ tool: "StructuredOutput", calls: [{ answer: 42 }] }])
+    yield* breakSteps([{ tool: "StructuredOutput", calls: [{ answer: 42 }], refused }])
     const answer = yield* prompt.prompt({
       ...typedInput(sessionID, "answer"),
       format: new SessionV1.OutputFormatJsonSchema({
@@ -7531,6 +7531,7 @@ it.instance("a structured answer ends the turn though the stream broke after it"
       }),
     })
     expect(answer.info).toMatchObject({ role: "assistant", structured: { answer: 42 } })
+    expect(yield* (yield* SessionPause.Service).get(sessionID)).toBeUndefined()
     expect(yield* llm.calls).toBe(0)
     expect(retries.attempts).toEqual([])
   }),

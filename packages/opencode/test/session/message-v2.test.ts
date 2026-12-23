@@ -1425,6 +1425,22 @@ describe("session.message-v2.toModelMessage", () => {
     }
   })
 
+  for (const [name, error, note] of [
+    ["stored now says that it may have run", MessageV2.INTERRUPTED_CALL, `\n\n${MessageV2.INTERRUPTED_CALL}`],
+    ["stored earlier reads as it always did", "Tool execution aborted", ""],
+  ]) {
+    test(`the output of an interrupted call ${name}`, async () => {
+      const id = "m-assistant"
+      const messages = await MessageV2.toModelMessages([{
+        info: { ...assistantInfo(id, "m-user"), finish: "tool-calls" },
+        parts: [{ ...basePart(id, "a1"), type: "tool", callID: "call-1", tool: "bash", state: {
+          status: "error", input: {}, error, metadata: { interrupted: true, output: "half of it" }, time: { start: 1, end: 400 },
+        } }] as SessionV1.Part[],
+      }], model)
+      expect(messages.at(-1)).toMatchObject({ content: [{ output: { type: "text", value: `half of it${note}` } }] })
+    })
+  }
+
   for (const retried of [true, false]) {
     test(`a step that ended without an error ${retried ? "loses" : "keeps"} its last reasoning when its stream ${retried ? "broke" : "ended"}`, async () => {
       const id = "m-assistant"

@@ -88,7 +88,7 @@ export function project(
           if (!assistant) userContent.push(text)
           continue
         case "reasoning":
-          if (!settled || part.time.end === undefined) return blocked("unsafe-history")
+          if (!settled) return blocked("unsafe-history")
           if (origin && origin === destination) nativeReasoning = true
           continue
         case "tool": {
@@ -246,8 +246,8 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
 // prompt could go on from this history. One that is pending or running has no outcome yet.
 function toolOutput(state: SessionV1.ToolPart["state"]) {
   if (state.status === "error") {
-    const partial: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
-    return typeof partial === "string"
+    const partial = MessageV2.interruptedOutput(state)
+    return partial !== undefined
       ? { type: "text" as const, value: partial }
       : { type: "error-text" as const, value: state.error }
   }
