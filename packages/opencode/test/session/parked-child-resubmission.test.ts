@@ -1046,6 +1046,44 @@ it.instance("a linked child paused directly after a step that finished unknown g
   })),
 )
 
+// A linked step that already answered in full is the turn's answer: a pause or /compact that came during it changes nothing.
+for (const during of ["a pause of the child", "a /compact"] as const) {
+  it.instance(`${during} while a linked step answers in full leaves that answer as the waiter's, once`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const compaction = yield* SessionCompaction.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const arrived = yield* Latch.make()
+      yield* Effect.addFinalizer(() => arrived.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { text: "Linked answer", wait: Effect.runPromise(arrived.await) }, "Summary of the linked turn", "Never asked for")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `answered-in-full-${during}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+      if (during === "a /compact") yield* compaction.create({ sessionID: child.id, agent: "general", model: target, auto: false })
+      else yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+      yield* arrived.open
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, finish: "stop" })
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      expect(yield* linkedReceipt(child.id, handoff.messageID)).toMatchObject({ state: "settled", recovery: undefined })
+      if (during === "a /compact") yield* prompts.loop({ sessionID: child.id })
+      else expect(yield* pauses.get(child.id)).toMatchObject({ state: "paused", recovery: undefined })
+      const posts = fixture.captured.filter(({ method }) => method === "POST")
+      expect(posts.map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(["openai", "anthropic", ...(during === "a /compact" ? ["anthropic summary"] : [])])
+      const answers = (yield* sessions.messages({ sessionID: child.id })).filter(({ info }) => info.role === "assistant" && !info.summary && info.finish === "stop")
+      expect(answers.map(({ info }) => info.parentID)).toEqual([handoff.messageID])
+    })),
+  )
+}
+
 // The next prompt brings back the work a cancelled compaction left, but a linked turn's work goes on on its own route.
 it.instance("a linked turn whose compaction was cancelled goes on on its route when a person's next prompt brings it back", () =>
   withFixture((fixture) => Effect.gen(function* () {
