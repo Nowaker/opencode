@@ -1273,10 +1273,14 @@ export function latest(msgs: WithParts[]) {
 
 /*
  * The stored tasks no step has answered yet, oldest first: a subtask command until a step of its own replies to it (one a
- * killed engine left running too, since it may have done its work), a compaction until a summary of it finished or failed
- * (one a killed engine left with neither runs again). Only those stored after the newest finished step that answers no
- * task count, so nothing from before the running turn starts; a summary or a subtask's step does not move that bound, or a
- * task stored beside it would be dropped. A cancelled compaction keeps its stamp, and the stamp keeps it out.
+ * killed engine left running too, since it may have done its work), a compaction until a summary of it finished. A summary
+ * that failed for good gets its finish when the turn goes on without it; one a shutdown, a cancel or a killed engine cut
+ * off has none, so its request is taken up again, as is one that failed at rest. Only tasks stored after the newest
+ * finished step that answers no task count, so nothing from before the running turn starts; a summary or a subtask's step
+ * does not move that bound, or a task stored beside it would be dropped.
+ * Compaction requests stored directly behind each other, with no command or step between them, are one: a single summary
+ * serves them all, so only one of them runs (the newest automatic one, which carries the turn's continuation or a refused
+ * prompt, else the newest), and once it has a summary, or a person canceled one of them, none waits any more.
  */
 function waitingTasks(msgs: WithParts[]) {
   const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
@@ -1285,13 +1289,30 @@ function waitingTasks(msgs: WithParts[]) {
   for (const { info } of msgs) {
     if (info.role !== "assistant") continue
     const ofSubtask = subtasks.has(info.parentID)
-    if (ofSubtask || (info.summary && (info.finish || info.error))) answered.add(info.parentID)
+    if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
-  return msgs
-    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && (!bound || isAfter(info, bound)) &&
-      !parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined))
-    .toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
+  const ordered = msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
+  const canceled = (parts: Part[]) => parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)
+  // The requests that do not run: the others of their group, and every one of a group that is answered or canceled.
+  const skipped = new Set<string>()
+  let group: WithParts[] = []
+  const close = () => {
+    const done = group.some(({ info, parts }) => answered.has(info.id) || canceled(parts))
+    const runs = done ? undefined : group.findLast(({ parts }) => parts.some((part) => part.type === "compaction" && part.auto)) ?? group.at(-1)
+    for (const { info } of group) if (info !== runs?.info) skipped.add(info.id)
+    group = []
+  }
+  for (const msg of ordered) {
+    const { info, parts } = msg
+    if (info.role === "user" && !subtasks.has(info.id) && parts.some((part) => part.type === "compaction")) group.push(msg)
+    // A prompt between two requests does not part them; a command or a step does, and so does a summary that finished.
+    else if (subtasks.has(info.id) || (info.role === "assistant" && (!info.summary || info.finish))) close()
+  }
+  close()
+  return ordered
+    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && !skipped.has(info.id) &&
+      (!bound || isAfter(info, bound)) && !canceled(parts))
     .flatMap((m) => {
       const owner = ownedCompactionPart(m.parts)
       return m.parts.filter((p): p is CompactionPart | SubtaskPart =>

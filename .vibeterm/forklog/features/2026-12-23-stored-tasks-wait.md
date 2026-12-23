@@ -1,0 +1,43 @@
+# A stored command or /compact waits until a step answers it
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `stored-tasks-wait` (on `87e4caa472`)
+- First local commit: `367590b02d`
+- Current local commit(s): `367590b02d`, `507c2e3285`, `6e5bb4de70` and the branch tip
+- Upstream base when introduced: upstream drops the same command (the loop's task picking is upstream's)
+
+## Original request
+
+Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test on `5b04f34737` showed that a slash command that runs as a subtask, stored during a step before a /compact, never runs. Its caller gets the turn's answer instead. The forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu` made it a P1 of its own, on a branch from its stack's tip `87e4caa472`.
+
+## Release note
+
+- A slash command typed while a step runs, next to a /compact, is no longer lost: commands and /compacts run in the order they were typed, each once.
+
+## Rule
+
+- A stored task waits until a step answers its own message. A subtask command is answered by any step stored under it; `handleSubtask` stores its step under the command (`task.messageID`), no longer under the newest user message. A compaction is answered by a summary of it with a `finish`. A summary that failed for good gets its `finish` when the turn goes on without it. One a shutdown, a cancel or a killed engine cut off has none, so its request is taken up again, as is one that failed at rest.
+- Only tasks stored after the newest finished step that answers no task count, so nothing from before the running turn starts. A summary or a subtask's step does not move that bound.
+- Waiting tasks run oldest first (`tasks.shift()`), so a command typed before a /compact runs before it, and a summary never hides a command that still waits.
+- Compaction requests stored directly behind each other, with no command or step between them, are one. Only one of them runs: the newest automatic one, which carries the turn's continuation or a refused prompt, else the newest. Once it has a summary, or a person canceled one of them, none waits any more. A person's /compact during a step that fills the context and that step's automatic one therefore give one summary, not a summary of a summary.
+- A cancelled compaction keeps its stamp, and the stamp keeps it out.
+- `latestWork` leaves out a step that answers a subtask command, as it leaves out a failed summary. The profile, format and system text after a summary, and the step a failed overflow compaction answers with its error, come from the turn's own newest step, not from the subtask's.
+
+## Restart, ESC, revert and fork
+
+- Restart: a subtask command whose step a killed engine left running may have done its work, so it never runs again. The next run settles its task call as interrupted (`MessageV2.INTERRUPTED_CALL`, "It may have run: check before repeating it.") and finishes its step with `tool-calls`. The model reads that in the turn that goes on, and that run's caller gets its answer.
+- ESC: a command that had not started yet does what a prompt queued beside it does. Neither runs, both callers get the stopped run's result, and the next run runs the command once and reads the prompt.
+- Revert removes a command together with its step.
+- Fork: a copy that kept a command but not its step has it waiting only if it is newer than the copy's newest finished step, as before, and only a prompt starts that run.
+
+## Known limits
+
+- A task stored after a step read its history but before that step was created is older than the step, so the bound drops it. Bounding by the message that step answered would let a task a killed run stored in that window start again, so it stays a limit.
+- Every caller of one run still gets that run's final answer, not its own command's step. That answer is newer than its own command's step.
+
+## Verification
+
+- `test/session/prompt.test.ts`: both orders of a command and a /compact, a failing summary, two commands, a command during a step that fills the context (order and profile after the summary), one refused as too large, a subtask a killed engine left running, ESC before a stored command started, a /compact whose summary a shutdown cut off, and a /compact during a step that fills the context, with and without a command. "a prompt sent after a manual compaction failed is answered when compacting fails again" covers a /compact that failed at rest.
