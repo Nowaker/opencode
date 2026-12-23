@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
 - [A prompt sent around a compaction takes the interrupted work over](./features/2026-12-22-compaction-prompt-takeover.md)
 - [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
 - [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
