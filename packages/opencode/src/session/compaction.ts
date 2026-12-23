@@ -156,19 +156,16 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
 /*
  * A /compact sent while a turn is running lands between two steps of that turn, and prompts the user typed
  * meanwhile sit around it - before the compaction message when they were sent first, after it otherwise.
- * Neither is history: each is the next thing the user wants answered. They are the user messages nobody has
- * replied to yet that arrived after the newest assistant message, and carry something the user wrote (a
- * synthetic-only message is a plugin's note, which no turn was ever meant to answer).
+ * Neither is history: each is the next thing the user wants answered. They are the user messages newer than the
+ * input the newest step answered, which carry something the user wrote (a synthetic-only message is a plugin's
+ * note, which no turn was ever meant to answer). One can be older than that step: it waited through it for a
+ * turn of its own.
  */
 function queuedPrompts(messages: SessionV1.WithParts[], parentID: MessageID) {
-  const replied = new Set(messages.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info.parentID] : [])))
-  const newestAssistant = MessageV2.latest(messages).assistant
+  const step = MessageV2.latest(MessageV2.withoutFailedCompactions(messages)).assistant
+  const answered = step && (messages.find((msg) => msg.info.id === step.parentID)?.info ?? step)
   return messages.filter(
-    (msg) =>
-      isQueuedInput(msg) &&
-      msg.info.id !== parentID &&
-      (!newestAssistant || compareMessageTime(msg.info, newestAssistant) > 0) &&
-      !replied.has(msg.info.id),
+    (msg) => isQueuedInput(msg) && msg.info.id !== parentID && (!answered || compareMessageTime(msg.info, answered) > 0),
   )
 }
 

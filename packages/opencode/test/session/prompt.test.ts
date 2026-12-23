@@ -6090,6 +6090,36 @@ for (const chosen of [true, false]) {
   )
 }
 
+for (const [name, usage] of [["/compact sent during", 100], ["an automatic compaction after", 95_000]] as const) {
+  it.instance(
+    `a prompt that waited through a step gets its own answer after ${name} the turn's last one`,
+    () =>
+      Effect.gen(function* () {
+        const compaction = yield* SessionCompaction.Service
+        const run = yield* sendDuringStep({
+          config: { compaction: { tail_turns: 0 } },
+          first: reply().tool("first", { value: "a" }),
+          send: (sessionID) => queueInputs([typedInput(sessionID, "for the other model", { agent: "plan", model: other })]),
+          second: {
+            reply: reply().text("first turn done").usage({ input: usage, output: 10 }).stop(),
+            send: (sessionID) => usage === 100
+              ? compaction.create({ sessionID, agent: "build", model: ref, auto: false }).pipe(Effect.as([]))
+              : Effect.succeed([]),
+          },
+          then: [reply().text("the summary").stop(), reply().text("other answer").stop()],
+        })
+
+        expect(run.inputs).toHaveLength(4)
+        expect(run.inputs[2]).not.toContain("for the other model")
+        expect(run.inputs[3]).toContain("the summary")
+        expect(occurrences(run.inputs[3], "for the other model")).toBe(1)
+        expect(stepProfiles(run.messages).at(-1)).toEqual(["plan", other.modelID, undefined])
+      }),
+    { git: true },
+    30_000,
+  )
+}
+
 it.instance("a turn a one-turn delivery opened keeps its model after it reads a plain delivery on the session's", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(twoModelCfg)
@@ -6408,7 +6438,7 @@ it.instance(
 )
 
 it.instance(
-  "with queued_prompts turn_end, a held prompt a mid-turn compaction summarizes can no longer be unqueued",
+  "with queued_prompts turn_end, a mid-turn compaction leaves a held prompt out of the summary, and it is answered after",
   () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), queued_prompts: "turn_end" as const }))
@@ -6438,8 +6468,9 @@ it.instance(
       const compact = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
       yield* Deferred.succeed(second, void 0)
       yield* llm.wait(3)
-      expect(yield* sentToModel("queued words")).toBe(1)
+      expect(yield* sentToModel("queued words")).toBe(0)
 
+      // The compaction moves it behind the summary, so it cannot be taken back from here on.
       const exit = yield* prompt.unqueue({ sessionID: chat.id, messageID: queuedID }).pipe(Effect.exit)
       expect(unqueueReason(exit)).toBe("started")
 
@@ -6447,7 +6478,11 @@ it.instance(
       yield* Fiber.await(turn)
       yield* Fiber.await(compact)
       yield* Fiber.await(queued)
-      expect((yield* sessions.messages({ sessionID: chat.id })).some((msg) => msg.info.id === queuedID)).toBe(true)
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      const moved = messages.filter((msg) => msg.parts.some((part) => part.type === "text" && part.text === "queued words"))
+      expect(moved).toHaveLength(1)
+      const answer = messages.at(-1)?.info
+      expect(answer?.role === "assistant" && answer.parentID).toBe(moved[0]!.info.id)
     }),
   { git: true },
   30_000,
