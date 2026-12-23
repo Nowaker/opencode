@@ -10,13 +10,16 @@ export type KeptReason =
   | "symlink"
   | "repository"
   | "ignored"
+  | "rules"
   | "folder"
   | "file"
   | "unreadable"
   | "failed"
+/** What a failed restore did to a file, which is then not as it was. */
+export type Damage = "lost" | "changed"
 export interface Kept {
   readonly file: string
-  readonly reason: KeptReason
+  readonly reason: KeptReason | Damage
 }
 export const keptReasons: Record<KeptReason, string> = {
   outside: "undo never touches paths outside the worktree",
@@ -24,6 +27,7 @@ export const keptReasons: Record<KeptReason, string> = {
   symlink: "a folder on the way is now a symlink",
   repository: "another repository or worktree is there",
   ignored: "git ignores such files",
+  rules: "the earlier .gitignore could not be restored, so git might have ignored such files",
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
@@ -62,8 +66,8 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
 }) {
   const kept: Kept[] = []
   const at = (rel: string) => path.join(input.worktree, rel)
-  const keep = Effect.fnUntraced(function* (file: string, reason: KeptReason, detail?: Record<string, unknown>) {
-    yield* Effect.logWarning("revert keeps a file", { file, reason, ...detail })
+  const keep = Effect.fnUntraced(function* (file: string, reason: Kept["reason"], detail?: Record<string, unknown>) {
+    yield* Effect.logWarning("revert did not undo a file", { file, reason, ...detail })
     kept.push({ file, reason })
   })
 
@@ -170,16 +174,26 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
       }
       if (!ready.length) continue
       yield* Effect.logInfo("reverting", { hash: ready[0]!.hash, files: ready.length })
+      const before = new Map<Op, string>()
+      for (const op of ready) before.set(op, yield* fingerprint(at(op.rel)))
       const all = yield* checkout(ready)
       for (const op of ready) {
         const result = all.code === 0 || ready.length === 1 ? all : yield* checkout([op])
-        if (result.code !== 0) yield* keep(at(op.rel), "failed", { hash: op.hash, stderr: result.stderr })
-        if (result.code === 0) restored.add(op.rel)
+        if (result.code === 0) {
+          restored.add(op.rel)
+          continue
+        }
+        // git removes the current file before it writes the earlier one, so a failure can leave neither.
+        const after = yield* fingerprint(at(op.rel))
+        const reason = after === before.get(op) ? "failed" : after === "missing" ? "lost" : "changed"
+        yield* keep(at(op.rel), reason, { hash: op.hash, stderr: result.stderr })
       }
     }
   })
 
   const createdPaths = new Set(created.map((op) => op.rel))
+  // Folders whose earlier ignore rules are unknown.
+  const unruled: string[] = []
   const remove = Effect.fnUntraced(function* (list: Op[]) {
     const removable: Op[] = []
     for (const op of list) {
@@ -188,6 +202,10 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
       if (state === "missing" || state === "folder") continue
       if (state === "unreadable") {
         yield* keep(at(op.rel), state, { hash: op.hash })
+        continue
+      }
+      if (unruled.some((folder) => folder === "." || fold(op.rel).startsWith(`${fold(folder)}/`))) {
+        yield* keep(at(op.rel), "rules", { hash: op.hash })
         continue
       }
       const blocked = yield* removeBlocked(input.worktree, op.rel)
@@ -211,13 +229,23 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
 
   // The earlier .gitignore files come first. A file they ignore was there unseen before the session listed it, so the
   // session need not have made it.
-  const isRule = (op: Op) => path.posix.basename(op.rel) === ".gitignore"
+  const isRule = (op: { readonly rel: string }) => path.posix.basename(fold(op.rel)) === ".gitignore"
   yield* remove(created.filter(isRule))
   const rules: Op[] = []
   for (const op of restorable.filter(isRule)) {
     if (!(yield* restoreBlocked(input.worktree, op.rel, restored))) rules.push(op)
   }
   yield* restore(rules)
+  unruled.push(
+    ...[
+      ...kept
+        .filter((item) => item.reason !== "outside")
+        .map((item) => ({ rel: path.relative(input.worktree, item.file).split(path.sep).join("/") })),
+      ...restorable.filter((op) => !rules.includes(op)),
+    ]
+      .filter(isRule)
+      .map((item) => path.posix.dirname(item.rel)),
+  )
   yield* remove(created.filter((op) => !isRule(op)))
   yield* restore(restorable.filter((op) => !rules.includes(op)))
   return kept
@@ -279,6 +307,13 @@ const kind = Effect.fnUntraced(function* (file: string) {
   if (stat instanceof Error) return gone(stat) ? "missing" : "unreadable"
   if (stat.isSymbolicLink()) return "symlink"
   return stat.isDirectory() ? "folder" : "file"
+})
+
+/** Differs when a file was replaced or written, and is "missing" when there is none. */
+const fingerprint = Effect.fnUntraced(function* (file: string) {
+  const stat = yield* attempt(() => fs.lstat(file, { bigint: true }))
+  if (stat instanceof Error) return gone(stat) ? "missing" : "unreadable"
+  return [stat.ino, stat.mode, stat.size, stat.mtimeNs].join(":")
 })
 
 const parents = (rel: string) =>

@@ -147,6 +147,16 @@ const layer = Layer.effect(
       }
 
       rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
+      // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
+      if (rev.snapshot === "" && patches.length) {
+        const message =
+          "No undo snapshot could be taken of the current files, so no file was changed. Use Revert messages to keep file changes."
+        yield* events.publish(Session.Event.Error, {
+          sessionID: input.sessionID,
+          error: new NamedError.Unknown({ message }).toObject(),
+        })
+        return yield* new NoUndoSnapshot({ message })
+      }
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       const kept = yield* snap.revert(patches)
       if (kept.length) yield* reportKept(input.sessionID, kept)
@@ -178,10 +188,12 @@ const layer = Layer.effect(
       const message = [...Map.groupBy(kept, (item) => item.reason)]
         .map(([reason, items]) => {
           const names = items.map((item) =>
-            reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll("\\", "/"),
+            reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll(path.sep, "/"),
           )
           const listed = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "")
           const count = names.length === 1 ? "1 file" : `${names.length} files`
+          if (reason === "lost") return `Revert failed on ${count}, now missing: ${listed}`
+          if (reason === "changed") return `Revert failed on ${count} and changed the content: ${listed}`
           return `Revert kept ${count} as is because ${keptReasons[reason]}: ${listed}`
         })
         .join("\n")

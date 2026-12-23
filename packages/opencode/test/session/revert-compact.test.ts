@@ -959,6 +959,35 @@ describe("revert + compact workflow", () => {
   )
 
   it.live(
+    "a revert changes no file when the current files cannot be snapshotted",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const snapshot = yield* Snapshot.Service
+          const file = path.join(dir, "a.txt")
+          yield* write(file, "a0")
+          const sid = (yield* session.create({})).id
+          const u = yield* user(sid)
+          yield* text(sid, u.id, "edit a.txt")
+          const a = yield* assistant(sid, u.id, dir)
+          yield* fileStep(a, file, { next: "a1" })
+          // git cannot expand this path, so the snapshot fails before it reads any file.
+          yield* Effect.promise(() => $`git config core.excludesFile ${"~no-such-user-here/ignore"}`.cwd(dir).quiet())
+          expect(yield* snapshot.track()).toBe("")
+
+          const error = yield* Effect.flip(revert.revert({ sessionID: sid, messageID: u.id }))
+
+          expect(error).toBeInstanceOf(SessionRevert.NoUndoSnapshot)
+          expect(yield* read(file)).toBe("a1")
+          expect((yield* session.get(sid)).revert).toBeUndefined()
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
     "exact reverts from a step inside a turn, keeping the steps before it with their tool results",
     provideTmpdirInstance(
       (dir) =>

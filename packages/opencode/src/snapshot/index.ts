@@ -778,7 +778,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   hash,
                   files: files
                     .filter((item) => !ignored.has(item))
-                    .map((x) => path.join(state.worktree, x).replaceAll("\\", "/")),
+                    // Elsewhere than on Windows a backslash is part of the name.
+                    .map((x) => path.join(state.worktree, x).replaceAll(path.sep, "/")),
                 },
                 receipt: { added, ok: true },
               }
