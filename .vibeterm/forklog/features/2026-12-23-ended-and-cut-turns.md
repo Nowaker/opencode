@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `canceled-work-followups` (on `cb94103d0c`)
+- Development branch(es): `canceled-work-followups` (on `cb94103d0c`), `esc-compaction` (on `87e4caa472`)
 - First local commit: `b55280164c`
-- Current local commit(s): `b55280164c`, `86d9b45a15`, `4718fa03c9`, `ecb22fd9d4`, `70dfbfce59`
+- Current local commit(s): `b55280164c`, `86d9b45a15`, `4718fa03c9`, `ecb22fd9d4`, `70dfbfce59`, `1b9a01046c`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -18,6 +18,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 
 - After you reject a permission, a prompt for another model goes there at once. Before, the old model first got a request to go on with the rejected work, without your prompt.
 - Work you rejected or interrupted no longer comes back by itself through a compaction that a later message needs.
+- After ESC during an automatic compaction, your next message is answered without a request to go on with the stopped work.
 - A turn that `/compact` and a pause cut together goes on after the unpause.
 - A prompt waiting for an automatic compaction is still answered when opencode is killed during the summary.
 - API: `POST /session/{id}/abort?endsTurn=true` says that a person wants the turn to end.
@@ -32,6 +33,8 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 - `cutTurn` on the pause: `stoppedAt` is also set by a run that only found the pause, as `/compact` on a paused idle session does.
 - Input that cannot move behind a summary, an approved action's outcome, still gets a continuation: nothing else would have it answered.
 - Neither field is sent to the model, so no cached prefix changes.
+- A canceled compaction stores `compaction_canceled: "end"` when a person ended the turn, and a continuation that nothing had read gets `compaction_ended`. An ended debt also cancels the older ones, and only a newer one can bring work back. An older build reads "end" on an automatic compaction as before: it brings the work back.
+- An aborted step does not say whether a person ended the turn, so a compaction requested while it ran is marked at the end of the run too when `endsTurn` is set.
 
 ## Changes
 
@@ -42,6 +45,7 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 | `4718fa03c9` | 2026-12-23 | A cancel marks only its own turn, before the snapshot wait; rejected work stays away after a canceled compaction | `tracked` in `prompt.ts`; `owedContinuation` in `compaction-continuation.ts` |
 | `ecb22fd9d4` | 2026-12-23 | A prompt waiting for a killed automatic compaction, or held at the very end of a turn, is answered | `unreadAfter`, `unpause` in `prompt.ts` |
 | `70dfbfce59` | 2026-12-23 | OpenAPI snapshot | `packages/sdk/openapi.json` |
+| `1b9a01046c` | 2026-12-23 | A person's ESC around an automatic compaction ends its work too | `owedContinuation`, `canceledPart`, `waitForPrompt`, `pendingCompactions` in `compaction-continuation.ts`; `endsTurn` in `abort.ts` |
 
 ## Verification
 
@@ -49,12 +53,15 @@ TBD - no request of the user names this. It came out of the reviews of [the matc
 - Seven rules of `b55280164c`, and seven changes of the two fixes after it, were taken out one at a time; each made a test for it fail. No test covers the `dispose` guard or that `opencode run` and ACP send `endsTurn`.
 - Older readers, run: the installed `1.19.6-vt-1066` opened a database with both fields, listed the messages, kept the session paused, held a prompt and answered it after the unpause. Vibeterm's `_lib/session-pause/record.ts` reads such a pause as paused.
 - Manual surface: not yet tried in a real tab.
+- After `1b9a01046c`, on m4max: `prompt`, `compaction` and `pause` 496 pass, 2 skipped; `httpapi-session` 78 pass at the package's 30 s limit. Three of its cases need over 5 s, on `87e4caa472` too. The new cases failed before the fix, and each rule that was taken out alone made one fail.
 
 ## Timeline
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - built, one review.
+- 2026-12-23 [`ses_d63614081ffe82fwaUbRl4Y8KI`](../sessions/2026-12-23-ended-compactions.md) - ESC around an automatic compaction.
 
 ## Current maintenance notes
 
-- Portal's stop button and `vibeterm_abort_turn` should send `endsTurn=true` when a person asked. Until then their aborts between two steps stay unmarked.
+- Portal's stop button and `vibeterm_abort_turn` should send `endsTurn=true` when a person asked. Until then their aborts stay unmarked, and an automatic compaction they cancel brings the work back. opencode-tools has it on `feat/abort-ends-turn` (`0b491a649`), not landed on 2026-12-23.
+- After a cancel without `endsTurn`, a summary that keeps the first continuation behind its cut is followed by a second one, so the model reads the request to go on twice. It was so before `1b9a01046c` too.
 - Known gaps: a process killed between a finished summary and its continuation still hides queued prompts. An approved action's outcome that arrives after a rejection still brings "Continue if you have next steps", as nothing else would have it answered. Rejecting one tool while a pause deferred another in the same step leaves the deferred one to run with the next prompt.
