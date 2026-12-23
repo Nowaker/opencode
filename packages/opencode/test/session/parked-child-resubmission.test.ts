@@ -1167,6 +1167,58 @@ it.instance("a held prompt a takeover strands is answered once, however many che
   })),
 )
 
+// The plans of the reply lookups `work` runs: a lookup by parent ID reads the json of every row it does not skip by index.
+const replyLookupPlans = <A, E, R>(work: Effect.Effect<A, E, R>) => Effect.gen(function* () {
+  const { db } = yield* Database.Service
+  const client = db.$client
+  const execute = client.unsafe
+  const lookups: { sql: string; params?: readonly unknown[] }[] = []
+  yield* Effect.acquireUseRelease(
+    Effect.sync(() => spyOn(client, "unsafe").mockImplementation(<Row extends object>(sql: string, params?: readonly unknown[]) => {
+      if (sql.includes("$.parentID")) lookups.push({ sql, params })
+      return execute<Row>(sql, params)
+    })),
+    () => work,
+    (probe) => Effect.sync(() => probe.mockRestore()),
+  )
+  const plans: string[] = []
+  for (const { sql, params } of lookups) {
+    const rows = yield* execute<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, params).withoutTransform
+    plans.push(rows.map(({ detail }) => detail).join("; "))
+  }
+  return plans
+})
+
+for (const lookup of ["an unpause that reopens a refused input", "a first step refused without proof"] as const) {
+  it.instance(`${lookup} looks for replies only among the rows stored since the linked input`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      let plans: string[]
+      if (lookup === "an unpause that reopens a refused input") {
+        const { child } = yield* crashedUnderPause(fixture, "reply-lookup-unpause", "user")
+        fixture.enqueue("anthropic", "Answer to the linked input")
+        plans = yield* replyLookupPlans(prompts.unpause({ sessionID: child.id, source: { kind: "tui" } }))
+      } else {
+        const parent = yield* sessions.create({ title: "Parent" })
+        const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+        const originalID = MessageID.ascending()
+        fixture.enqueue("openai", { refusal: "quota_exhausted" })
+        fixture.enqueue("anthropic", { refusal: "quota_exhausted", claudeFailure: "missing-proof" })
+        const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+          agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+        const handoff = yield* request(child.id, originalID, { model: target, operationID: "reply-lookup-refusal", waiter })
+        plans = yield* replyLookupPlans(Effect.gen(function* () {
+          expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted" })
+          yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+        }))
+      }
+      expect(plans.length).toBeGreaterThan(0)
+      for (const plan of plans) expect(plan).toMatch(/SEARCH message USING INDEX message_session_time_created_id_idx \(session_id=\? AND time_created>\?\)/)
+    })),
+  )
+}
+
 // A child whose engine crashed while a person's or its parent's pause held an input whose first step was refused unsent.
 const crashedUnderPause = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string,
   held: "user" | "inherited") {

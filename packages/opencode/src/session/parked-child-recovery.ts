@@ -127,10 +127,19 @@ export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
+/**
+ * The rows of a session stored since `messageID`, through the session/time index. Every reply to it is among them, so a
+ * lookup of one under the write lock reads the linked turn's rows, not the json of every row of a long child.
+ */
+export function storedSince(sessionID: SessionID, messageID: MessageID) {
+  return and(eq(MessageTable.session_id, sessionID),
+    sql`${MessageTable.time_created} >= (SELECT linked.time_created FROM ${MessageTable} AS linked WHERE linked.id = ${messageID})`)
+}
+
 /** Whether a step of the refused input is stored although the pause says it is gone: a synced copy can bring one back. */
 const attempted = (db: Database.Interface["db"], sessionID: SessionID, pause: SessionPause.Info, receipt: ParkedChildResubmission.Receipt) =>
   db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-    eq(MessageTable.session_id, sessionID),
+    storedSince(sessionID, receipt.messageID),
     or(eq(MessageTable.id, pause.error?.resubmissionEvidence?.refusedAssistantID ?? receipt.messageID),
       sql`json_extract(${MessageTable.data}, '$.parentID') = ${receipt.messageID}`),
   )).get().pipe(Effect.orDie, Effect.map((row) => row !== undefined))

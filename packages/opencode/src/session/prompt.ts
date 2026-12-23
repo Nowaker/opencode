@@ -2787,7 +2787,7 @@ const layer = Layer.effect(
           const journal = ParkedChildResubmission.receipts(session)
           const settles = (entry: ParkedChildResubmission.Receipt) => entry.messageID === linked.messageID && entry.state === "claimed"
           const earlier = yield* db.select({ id: MessageTable.id }).from(MessageTable).where(and(
-            eq(MessageTable.session_id, sessionID), ne(MessageTable.id, input.messageID),
+            ParkedChildRecovery.storedSince(sessionID, linked.messageID), ne(MessageTable.id, input.messageID),
             sql`json_extract(${MessageTable.data}, '$.parentID') = ${linked.messageID}`,
           )).get().pipe(Effect.orDie)
           if (journal?.some(settles)) {
