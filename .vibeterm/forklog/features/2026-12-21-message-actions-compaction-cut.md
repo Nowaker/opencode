@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `message-actions`
 - First local commit: `6ea4988d9f`
-- Current local commit(s): `6ea4988d9f`, `c306e3c3e0`, `48b0b7851a`, `47f3b93719`, `27d50081b8`, `45eb0febc0`, `4dbee8f51b`, `dcffe75f84`
+- Current local commit(s): `6ea4988d9f`, `c306e3c3e0`, `48b0b7851a`, `47f3b93719`, `27d50081b8`, `45eb0febc0`, `4dbee8f51b`, `dcffe75f84`, `271e962b7a`, `15271dce7c`, `69bd604ce3`
 - Upstream base when introduced: `e945b6adff` (dev-nowaker tip)
 - Last checked against upstream: `e945b6adff`
 - Upstream: none. v1 engine only; the v2 engine (`packages/core`) has neither `cut` nor `exact`, and a v2 port is pending.
@@ -59,6 +59,8 @@ Damian, relayed by the implementing session [`ses_d63b75b4fffe55RYk6tGVpL6ds`](h
 | `45eb0febc0` | 2026-12-21 | `compacted_at_local` in the cut note | `cutNote` in `compaction.ts` |
 | `4dbee8f51b` | 2026-12-21 | TUI asks `/global/health` `messageCut` before a cut or step revert | `requireMessageCut`, health response `messageCut` |
 | `dcffe75f84` | 2026-12-21 | Test: redo after an exact revert with files | `revert-compact.test.ts` |
+| `271e962b7a` | 2026-12-21 | A cut is allowed when the pending revert's message no longer exists, because applying that revert removes nothing | `cutStart` in `packages/opencode/src/session/compaction.ts`; `compaction.test.ts` |
+| `15271dce7c`, `69bd604ce3` | 2026-12-21 | The TUI's check whether the server supports a cut gives up after 10 s and says nothing was changed. The second commit races a timer against the answer, because a TUI that reaches its server through a worker never passes the abort on | `requireMessageCut` in `packages/tui/src/routes/session/compact-cut.ts`; `packages/tui/test/routes/session/compact-cut.test.ts` |
 
 ## Verification
 
@@ -74,4 +76,4 @@ Damian, relayed by the implementing session [`ses_d63b75b4fffe55RYk6tGVpL6ds`](h
 
 - v2 port pending: hide or refuse the cut and exact actions on a v2 engine until `packages/core` has them (the `messageCut` capability already refuses).
 - opencode-tools registers `call: compaction_cut` in `_lib/content-class/deliveries.ts`.
-- Open follow-ups from review: the refusal wording when a revert's target message no longer exists; `requireMessageCut` has no timeout.
+- Both follow-ups from review are closed: a revert whose message no longer exists no longer blocks a cut (`271e962b7a`), and `requireMessageCut` gives up after 10 s (`15271dce7c`, `69bd604ce3`).

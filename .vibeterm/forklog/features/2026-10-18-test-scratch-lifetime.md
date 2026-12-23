@@ -47,6 +47,9 @@
 ## Timeline
 
 - 2026-10-18 [`ses_eae7b2716ffeejeajH2nwHZP45`](../sessions/2026-10-18-test-scratch-lifetime.md) - Attribute both families, deliver the supervised test runner, verify real processes on both hosts, and hand Bun's confirmed cache-exchange defect to its accepted owner.
+- 2026-12-08 [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp) - `87df7a9af5`: the `packages/opencode` test preload drops `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT` and `OPENCODE_TUI_CONFIG`. A run started from an opencode shell under Vibeterm had loaded that session's plugin into every test, and two `pause.test.ts` cases timed out on it.
+- 2026-12-08 [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp) - `c4ac83b8fc`: the same preload moves `TMPDIR` to `/var/tmp`, or `/tmp`, when it lies inside a git repository (`insideRepository` in `packages/opencode/test/preload.ts`), because that project's config was loading into the tests. Reported by the commit under such a `TMPDIR`: `config.test.ts` and `test-runner.test.ts` 120 pass, 0 fail.
+- 2026-12-22 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - `1d025db64e`: the test model server (`packages/opencode/test/lib/llm-server.ts`) listens on 127.0.0.1 only. Listening on every address, macOS could give it a port a running opencode tab held on 127.0.0.1, and that tab answered the test's requests with 404.
 
 ## Maintenance
 

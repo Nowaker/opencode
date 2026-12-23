@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `park-no-routable`
 - First local commit: `54423dac1b`
-- Current local commit(s): `54423dac1b`, `02caa6450b`, `81ae649817`, `e1590604d9`, `e498e21af2`, `011a1a68f7`
+- Current local commit(s): `54423dac1b`, `02caa6450b`, `81ae649817`, `e1590604d9`, `e498e21af2`, `011a1a68f7`, `d564a7224a`, `c1d71c07b7`, `c2f908bddf`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 
@@ -64,7 +64,7 @@ When the stop reaches `target-request-fence`, `fencePredicate` identifies the fi
 
 - GPT-origin refusals can now continue on a policy-approved Claude route when trusted pre-inference refusal evidence and fresh exact allowance agree. The same step continues once without rerunning completed tools or changing the saved preference. When enabled, return waits for a fresh submission after clean idle and restores the exact preferred route. See the [Phase 2 session record](../sessions/2026-11-25-cross-provider-switch-phase-two.md) for stable seams, tests and deployment evidence.
 
-- For ordinary unpinned Claude work, Meridian can attest that managed policy blocked the entire request pool before inference, even if it cannot attest pool-wide quota exhaustion. OpenCode accepts `managed_pool_blocked` only with Meridian's response marker on the exact refusal. An old Meridian's unmarked quota proof still works; a refusal without proof still parks. A refusal after a request with an uncertain outcome does not authorize replay on GPT. The isolated engine cases live in `packages/opencode/test/session/auto-switch-v1-matrix.test.ts`.
+- For ordinary unpinned Claude work, Meridian can attest that managed policy blocked the entire request pool before inference, even if it cannot attest pool-wide quota exhaustion. OpenCode accepts `managed_pool_blocked` only with Meridian's response marker on the exact refusal. An old Meridian's unmarked quota proof still works; a refusal without proof still parks. A refusal after a request with an uncertain outcome does not authorize replay on GPT. The isolated engine cases live in `packages/opencode/test/session/auto-switch-v1-matrix.test.ts`. Landed 2026-12-20 as `d564a7224a` (`ses_d6c8c0018ffelAwHmo3PaeMyrv`).
 
 - A session on `anthropic-restricted` switches to GPT like any other Claude session (`81ae649817`). Vibeterm generates this provider, and Meridian serves it only from accounts without Cyber Verification access. Before, `routeProvider` did not know the provider, so auto-switch built no candidate for it and a session whose restricted accounts were spent never moved to GPT.
 - `anthropic-cybersec` does not switch. GPT refuses security work, so a switch would trade a wait for a refusal. Nothing recorded the earlier omission as deliberate; `81ae649817` made it a decision, with a code comment and a test.
@@ -82,6 +82,7 @@ When the stop reaches `target-request-fence`, `fencePredicate` identifies the fi
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `c1d71c07b7`, `c2f908bddf` | 2026-12-21 | How long a route may take to say it is available is part of the routing trust. The default stays 1.5 s; the auto-switch tests allow 60 s, because a late answer on a busy machine changed which provider they used | `TrustConfig.availabilityTimeoutMs` in `packages/opencode/src/provider/meridian-routing.ts` |
 | `e498e21af2` | 2026-12-10 | The park's pause reason is a sentence saying opencode paused the session and why, with Meridian's message kept at the end; the automatic switch's parks share one sentence that carries the block cause | `parkReason`, `switchParkReason` in `pause.ts`; the `pause()` calls in `park` and `runLoop` in `prompt.ts`; `parkAndUnpause` in `pause.test.ts` |
 | `e1590604d9` | 2026-12-09 | The park keeps the provider error's name and HTTP status instead of the whole error (response body, headers, message), and each profile's id, reason and resets_at; about 4.8 KB per park on m4max, read by nothing but re-parsed on every change of the row. Older pauses still decode | `errorSummary`, `profileSummary` in `SessionPause.refusal` (`pause.ts`); `Refusal.api_error` description in `session-pause-event.ts`; `pause-refusal.test.ts` |
 | `81ae649817` | 2026-11-25 | `anthropic-restricted` counts as a Claude route for auto-switch; `anthropic-cybersec` stays out on purpose | `routeProvider`, in `provider/meridian-routing.ts` when written and in `provider/meridian-endpoints.ts` since `70670dfde3`; `test/provider/meridian-routing.test.ts` |

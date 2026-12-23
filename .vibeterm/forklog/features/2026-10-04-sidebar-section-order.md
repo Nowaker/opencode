@@ -118,7 +118,7 @@ quoting the user:
 
 - 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](../sessions/2026-12-17-tui-copy-fidelity.md) -
   [copy fidelity and drag from any cell](./2026-12-17-tui-copy-fidelity.md): section names and arrows are selectable again so a selection dragged across them copies them (`headingText` refuses to start a selection there); the `wrap` box calls `preventDefault` on a header press, which keeps the reorder drag now that the renderer starts selections from blank cells.
-  Evidence: `d5fc6a33ff`, `0fdb726376`; `sidebar-sections.test.tsx`.
+  Evidence: `178e17c706`, `45f50a011c`; `sidebar-sections.test.tsx`.
 
 ## Current maintenance notes
 

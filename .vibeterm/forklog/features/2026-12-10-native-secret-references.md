@@ -5,6 +5,7 @@
 - Status: active
 - Integration branch: `dev-nowaker`; independent port on `v2-nowaker`
 - Development branches: `native-secret-refs` (from `dev-nowaker` 46d13677a4), `native-secret-v2` (from `v2-nowaker` b7a7c12a30)
+- Landed commits: `dev-nowaker` `6495f05683` (resolver), `e0233b4d8f` (v1 config), `f9598360fe` (auth.json keys), `17e647caac` (core runner); `v2-nowaker` `0c5425e0dd` (resolver), `b8f976d7d2` (native config), `168e030634` (legacy auth keys)
 - Source sessions: [`ses_da26abefbffehfeYaTeRjWeigq`](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_da26abefbffehfeYaTeRjWeigq) (owner), workers `ses_da24fb5fdffe0NIJ1H0Ehr9lBA`, `ses_da13649d9ffevTu7aix4vWwvUY`, `ses_da1361c25ffe6u5HWiCNUfBLBq`, `ses_da135f53dffenhLAOaWOeUBwIu`
 - Upstream PR: none; fork-only (depends on Vibeterm's resolver)
 

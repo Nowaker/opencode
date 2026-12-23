@@ -3,6 +3,7 @@
 ## Identity and request
 
 - Integration: [OpenCode and OMO fork worker](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d9c42428affeUTFs9PY7ACBJPE), on `owner-idle-proof` for `dev-nowaker`.
+- Source commits: `ed78653913` (idle proof under the owner seal), `2b17605488` (bound to the loaded plugin scope), `fb7b6e0906` (Bash counted until its exit is published), `efd067f3c0` (test isolation for the Bash cases, after this record)
 - The collector must not replace a memory-heavy tab unless its exact native owner is idle and no OMO-owned task, wake, monitor, Bash command or reserved detached work can start behind the seal. Do not install on m4max from this session.
 
 ## Native contract
