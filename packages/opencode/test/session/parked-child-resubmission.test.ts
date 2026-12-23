@@ -763,6 +763,44 @@ for (const scenario of compactionScenarios) {
   )
 }
 
+// A linked step the provider refused as too large cannot go on without a summary, so a person's prompt that comes in while
+// the first summary request runs does not put the compaction off when that request is refused for its size too: it goes on
+// in smaller requests, and both callers get their own answer.
+it.instance("a person's prompt during the compaction a linked step refused as too large needs does not put it off", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const arrived = yield* Latch.make()
+    yield* Effect.addFinalizer(() => arrived.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    // How many smaller requests the summary takes is not the point, so every reply after the refused ones is the same.
+    fixture.enqueue("anthropic", { tool: glob }, { claudeFailure: "too-large" }, { claudeFailure: "too-large", wait: Effect.runPromise(arrived.await) },
+      ...Array.from({ length: 8 }, () => "Linked text"))
+    fixture.enqueue("openai", "Answer to the person")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: Array.from({ length: 1_000 }, (_, line) => `Line ${line} of the exact child request.`).join("\n") }] })
+      .pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "prompt-during-needed-compaction", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const summaries = () => fixture.captured.filter((post) => post.method === "POST" && isSummary(post))
+    yield* pollWithTimeout(Effect.sync(() => summaries().length === 1 ? true : undefined), "the refused step never asked for a summary", "10 seconds")
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    const asked = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "What did the person ask?" }] }, admitted).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(admitted), "the person's prompt was not admitted", "10 seconds")
+    yield* arrived.open
+    const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "20 seconds")
+    expect(linked.info.role === "assistant" && [linked.info.providerID, linked.info.error]).toEqual([target.providerID, undefined])
+    expect(linked.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked text" }))
+    expect(summaries().length).toBeGreaterThan(1)
+    const own = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt was never answered", "10 seconds")
+    expect(own.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
+  }), autoCompact),
+)
+
 // Until its first compaction a linked turn reads only its own input, so a delivery waits for a turn of its own.
 for (const delivery of ["a plain delivery", "an explicit delivery", "an explicit delivery stored before the mark existed"] as const) {
   it.instance(`${delivery} arriving in a linked turn's first step is answered after it on ${delivery === "a plain delivery" ? "the session's" : "its own"} model`, () =>
