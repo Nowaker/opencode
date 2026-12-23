@@ -11,7 +11,7 @@ import { transactionClient } from "./fixture/transaction-client"
 const it = testEffect(Database.layerFromPath(":memory:"))
 const busy = () => new SqlError({ reason: new LockTimeoutError({ cause: { code: "SQLITE_BUSY", errno: 5 } }) })
 
-it.effect("caps retry delays and returns the last original error at the elapsed deadline", () =>
+it.effect("retries every few milliseconds with jitter and returns the last original error at the deadline", () =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
     const errors: SqlError[] = []
@@ -39,8 +39,11 @@ it.effect("caps retry delays and returns the last original error at the elapsed 
     yield* TestClock.adjust(60_000)
     const exit = yield* Fiber.await(fiber)
     expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toBe(errors.at(-1))
-    expect(waits.slice(0, 7)).toEqual([10, 20, 40, 80, 100, 100, 100])
-    expect(Math.max(...waits)).toBe(100)
+    // A connection that writes back to back leaves the writer free for a millisecond or two at a time; the last wait
+    // is cut to the time left.
+    expect(Math.max(...waits)).toBeLessThanOrEqual(8)
+    expect(Math.min(...waits.slice(0, -1))).toBeGreaterThanOrEqual(2)
+    expect(new Set(waits.slice(0, -1)).size).toBeGreaterThan(3)
     expect(waits.reduce((sum, wait) => sum + wait, 0)).toBe(60_000)
     expect(started.every((time) => time < 60_000)).toBe(true)
     expect(started).toHaveLength(waits.length)
@@ -88,8 +91,9 @@ it.effect("clamps the final sleep to the time left after acquisition", () =>
     yield* TestClock.adjust(5)
     const exit = yield* Fiber.await(fiber)
     expect(Exit.isFailure(exit) ? Cause.squash(exit.cause) : undefined).toBe(error)
-    expect(waits).toEqual([5])
-    expect(attempts).toBe(1)
+    // The jitter may split the 5 ms that are left, but never sleeps past them.
+    expect(waits.reduce((sum, wait) => sum + wait, 0)).toBe(5)
+    expect(attempts).toBe(waits.length)
   }),
 )
 
@@ -135,5 +139,28 @@ it.effect("allocates entry and deadline state per execution of the same effect",
     yield* TestClock.adjust(50)
     expect(yield* Fiber.join(result)).toEqual([1, 2])
     expect(begins).toBe(3)
+  }),
+)
+
+it.effect("a writer that comes free late in the wait runs the body once", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    yield* db.run("create table late (x integer)")
+    let held = true
+    const wrapped = yield* transactionClient(db, (statement) =>
+      held && statement === "begin immediate" ? Effect.fail(busy()) : Effect.void,
+    )
+    let bodies = 0
+    const fiber = yield* DatabaseTransaction.immediate(wrapped, () =>
+      Effect.sync(() => bodies++).pipe(Effect.andThen(wrapped.run("insert into late (x) values (1)"))),
+    ).pipe(Effect.forkScoped)
+    yield* TestClock.adjust(59_000)
+    expect(fiber.pollUnsafe()).toBeUndefined()
+    expect(bodies).toBe(0)
+    held = false
+    yield* TestClock.adjust(10)
+    yield* Fiber.join(fiber)
+    expect(bodies).toBe(1)
+    expect(yield* db.all("select x from late")).toEqual([{ x: 1 }])
   }),
 )
