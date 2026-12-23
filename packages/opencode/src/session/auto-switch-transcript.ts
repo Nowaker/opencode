@@ -53,10 +53,20 @@ export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: 
   })
 }
 
-/** The turn goes on from a tool call made without reasoning, which a model with manual thinking refuses to follow up. */
-export function continuesWithoutReasoning(messages: SessionV1.WithParts[]) {
-  const last = messages.findLast((message) => message.info.role === "assistant")
-  return !!last && last.parts.some((part) => part.type === "tool") && !last.parts.some((part) => part.type === "reasoning")
+/**
+ * Whether the turn goes on from tool calls that the other provider began and that no reasoning has followed since. A
+ * model with manual thinking refuses to think on from there.
+ */
+export function continuesForeignCalls(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
+  const destination = MeridianRouting.routeProvider(model.providerID)
+  for (const { info, parts } of messages.toReversed()) {
+    if (info.role !== "assistant") continue
+    if (!parts.some((part) => part.type === "tool")) return false
+    const origin = MeridianRouting.routeProvider(info.providerID)
+    if (origin && origin !== destination) return true
+    if (parts.some((part) => part.type === "reasoning")) return false
+  }
+  return false
 }
 
 // What a session sends while the other provider serves it. Keep this independent of destination identity.

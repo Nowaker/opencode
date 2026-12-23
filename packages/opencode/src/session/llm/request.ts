@@ -122,8 +122,11 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     },
   )
 
-  if (input.withoutManualThinking && params.options.thinking?.type === "enabled")
-    params.options = { ...params.options, thinking: { type: "disabled" } }
+  // Left out, not disabled: models that always think refuse "disabled".
+  if (input.withoutManualThinking && params.options.thinking?.type === "enabled") {
+    const { thinking: _, ...options } = params.options
+    params.options = options
+  }
 
   const { headers } = yield* input.plugin.trigger(
     "chat.headers",

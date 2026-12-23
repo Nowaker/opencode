@@ -3959,7 +3959,7 @@ const layer = Layer.effect(
                 beforeDispatch: input.beforeDispatch,
                 autoSwitch: routeContext,
                 preferredReturn: input.preferredReturn ? true : undefined,
-                withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesWithoutReasoning(requestMessages),
+                withoutManualThinking: hasSwitched && AutoSwitchTranscript.continuesForeignCalls(requestMessages, model),
                 retries: input.replacement || input.preferredReturn ? 0 : undefined,
                 validateRequest: input.projectHistory
                   ? (request) =>
