@@ -3,8 +3,16 @@ import path from "node:path"
 import { tmpdir } from "../../fixture/fixture"
 
 test("committed worker shutdown disposes instances without reopening work", async () => {
+  expect(await runWorker("owner-retirement-worker.ts")).toBe("retired")
+}, 20_000)
+
+test("worker shutdown waits for its file watchers when disposal is refused", async () => {
+  expect(await runWorker("rejected-shutdown-worker.ts")).toBe("waited")
+}, 20_000)
+
+async function runWorker(fixture: string) {
   await using tmp = await tmpdir({ git: true, config: { plugin: [] } })
-  const worker = new Worker(new URL("../../fixture/owner-retirement-worker.ts", import.meta.url), {
+  const worker = new Worker(new URL(`../../fixture/${fixture}`, import.meta.url), {
     env: {
       ...process.env,
       HOME: tmp.path,
@@ -21,15 +29,15 @@ test("committed worker shutdown disposes instances without reopening work", asyn
     },
   })
   try {
-    const retired = new Promise<string>((resolve, reject) => {
+    const finished = new Promise<string>((resolve, reject) => {
       worker.onmessage = (event) => {
-        if (event.data === "retired") resolve(event.data)
+        if (typeof event.data === "string" && !event.data.startsWith("{")) resolve(event.data)
       }
       worker.onerror = (event) => reject(new Error(event.message))
     })
     worker.postMessage(tmp.path)
-    expect(await retired).toBe("retired")
+    return await finished
   } finally {
     worker.terminate()
   }
-}, 20_000)
+}
