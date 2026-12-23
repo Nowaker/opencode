@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
-import { mkdir, readdir, readFile, realpath } from "node:fs/promises"
+import { mkdir, readdir, readFile, realpath, rm } from "node:fs/promises"
 import path from "node:path"
 import { stripVTControlCharacters } from "node:util"
 import { cliIt, testModelID } from "../../lib/cli-process"
@@ -103,9 +103,12 @@ if (process.platform !== "win32" && tmux) {
           run("set-option", "-g", "remain-on-exit", "on")
           run("pipe-pane", "-o", "-t", "tui", `cat >> ${shellQuote(raw)}`)
           run("respawn-pane", "-k", "-t", "tui", `sh ${shellQuote(script)}`)
+          return run("display-message", "-p", "#{socket_path}").trim()
         }),
-        () => Effect.sync(() => {
+        // A server that died first never removes its socket file.
+        (socketPath) => Effect.promise(async () => {
           Bun.spawnSync([tmux!, "-L", socket, "kill-server"], { stdout: "ignore", stderr: "ignore" })
+          await rm(socketPath, { force: true })
         }),
       )
       const screen = () => run("capture-pane", "-p", "-t", "tui")
