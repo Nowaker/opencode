@@ -2400,10 +2400,13 @@ const layer = Layer.effect(
       selection: ResumeSelection,
       updateSession: boolean,
     ) {
+      // A linked input keeps the route its resubmission chose, which its receipt names; the choice still becomes the
+      // session's for what follows.
       if (
-        user.agent !== selection.agent ||
-        !sameRoute(user.model, selection.model) ||
-        user.model.variant !== selection.model.variant
+        !user.resubmittedFrom && (
+          user.agent !== selection.agent ||
+          !sameRoute(user.model, selection.model) ||
+          user.model.variant !== selection.model.variant)
       )
         yield* sessions.updateMessage({ ...user, ...selection, promptOrigin: MessageV2.storedPromptOrigin(user) })
       if (!updateSession || MessageV2.isOneTurn(user)) return
