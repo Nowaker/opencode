@@ -1,0 +1,75 @@
+# A parked child's input is resubmitted on another route, in the same session
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `linked-resubmission`
+- First local commit: `f592c83d07`
+- Current local commit(s): `f592c83d07` through the branch tip; the stable seams are in Changes below
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: `f5019b302d`
+
+## Original request
+
+As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl9G`:
+
+> allow to resubmit existing session using a different provider/model choice. resubmit doesn't cause a fork.
+
+## Goals
+
+- A child parked on a refused route can have its exact input sent again on another agent, model or variant, in the same session, to the same waiting parent call. No fork, no second child.
+- The resubmitted message is linked to its original (`resubmittedFrom`), and the linked turn keeps its chosen route through compactions and through the machine input it reads once its handoff is closed.
+- The input is sent at most once. When the engine cannot prove a step never ran, the child stops in a recovery pause and the parent is told to relaunch instead of being sent the input again.
+- Prompts that arrive during a linked turn are neither lost nor answered twice. While its handoff is open the turn reads only its own input, and everything else waits for it to end. Once a compaction, or a later step that was parked and unpaused, has closed the handoff, it also reads plain deliveries, while a person's prompt or a delivery that chose another profile still gets its own turn afterwards.
+
+## Non-goals
+
+- New automatic routing policy: the parent or person chooses the route.
+- A resubmission of a session that is not a waiting child.
+
+## Rationale and constraints
+
+- The claim of a resubmission and its dispatch are separate durable steps (a receipt in `session.metadata`), fenced by the session's exact owner, so a crash, a takeover or a lost wake can be recovered without a duplicate send.
+- The receipt binds a digest of the source text at park time. An edited source makes the input unsendable as admitted; the child then ends for a relaunch.
+- OMO matches some error texts exactly to tell a user's stop from a failure (its `prompt-message-state.ts`); the places are marked in the source.
+- Optional message fields are left out when unset, never written as `undefined`: the store refuses that and the turn dies.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `f592c83d07`, `d67aaf0da5`, `c38a29a66f` | 2026-12-21 | A resubmitted user message links to its original, kept through forks | `resubmittedFrom` in `packages/schema/src/v1/session.ts` |
+| `e9ca9a5708`, `3f82379865` | 2026-12-21 | The parked child is resubmitted through its waiter; owner-only exact-resubmit route | `resubmitParkedChild` in `packages/opencode/src/session/prompt.ts` |
+| `eba522e805` to `fd8fa4d957` | 2026-12-21 to 22 | Receipts, recovery pauses and their reconciliation after crashes, takeovers and refusals | `packages/opencode/src/session/parked-child-recovery.ts` |
+| `603c34fcee` to `faf09f7a29` | 2026-12-22 | A linked turn keeps its route through compactions and the machine input it reads | `projectTurnHistory`, `choseProfile` in `prompt.ts` |
+| `fea590b2b1` | 2026-12-22 | A final recovery pause answers every prompt it would strand | `answerStranded` in `prompt.ts` |
+| `5502c974b0` | 2026-12-22 | A user message admitted with `noReply` is marked | `noReply` on `SessionV1.User` |
+| `466a092921` | 2026-12-21 | The TUI shows a resubmission as a footer at its own place | `packages/tui` session route |
+| `109c814b5c` | 2026-12-22 | A message whose sender chose another profile is marked at admission | `profileChosen` on `SessionV1.User`; `namesOtherProfile` in `prompt.ts` |
+| `a50405fa9f` | 2026-12-23 | A linked input's replies and stranded prompts are found when its history is dated ahead of the clock | `admittedAt` on the receipt; `storedFrom`, `storedSince` in `parked-child-recovery.ts` |
+| `885e4cb50f` | 2026-12-23 | A recovery answers stranded prompts from the history it already read | `AnswerStranded` in `parked-child-recovery.ts` |
+| `1275f4946f` | 2026-12-23 | An approved action's result under a final recovery pause is kept and answered at once | `settleApprovedAction` in `prompt.ts` |
+| `ee18567b01` | 2026-12-23 | An edited input that meets a busy refusal reconcile stops the child for a relaunch | `finalPause`, `NOT_RESENDABLE` in `parked-child-recovery.ts` |
+
+## Verification
+
+- At `ee18567b01` on mini (heavy-run `hrd_mxzobzmz279c60ce12`): typechecks of opencode, schema and sdk/js clean; `parked-child-resubmission` 107, `pause` 86, `prompt` 151, `compaction` 72, `approved-action` 10, `noreply-mark` 2, all passing. The new tests of each fix failed on the source before it.
+- The three "cancelled" recovery cases passed in 25 of 25 repeated runs at `4f4a519752`.
+- After the merge with the landing stack `55a4fbb9b1`: see that merge commit's report. Typechecks of the opencode and TUI packages on the pushed tip, on hania-arch: pending.
+- Manual surface: not yet tried in a real tab.
+
+## Timeline
+
+- 2026-12-21 `ses_d696b412cffeV0bHMa497ubl9G` - coordinator; initial build and most review rounds. Evidence: the commits above.
+- 2026-12-22 `ses_d695bbd88ffeBBmTT52yFUvglR` - engine worker for the later review rounds.
+- 2026-12-22 `ses_d63b75b4fffe55RYk6tGVpL6ds` - one test typecheck fix, cherry-picked.
+
+## Current maintenance notes
+
+- Known limit: a profile applied only through the `chat.message` hook (a ticketed Vibeterm override) gets no `profileChosen` mark, so after a compaction its prompt can still be read as plain.
+- Known limit: a delivery that names the model the session already has is read like a plain one. Vibeterm's control channel fills a plain delivery's agent and model from the session, so admission cannot tell the two apart.
+- Rows stored before `profileChosen` existed use the older comparison with the newest input that wrote the session row.
+- Known limit: a final recovery pause looks for prompts without a reply from an hour before the linked input's admission. If the clock jumped by more than an hour between an old prompt and its reply, the prompt can fall inside that window and its reply outside it, and the prompt then gets a wrong error reply.
+- Known limit: when a final recovery pause replaces a pause the child inherited, the child's own subagents that inherited the same pause stay paused. Each can still be unpaused directly.
+- Follow-up, not part of this feature: with a history dated ahead of this machine's clock, `MessageV2.latest`, the turn projection and every model request sort new messages before that history, on ordinary turns too. Found by reading, not reproduced yet; planned on its own branch from `dev-nowaker`.
