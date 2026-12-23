@@ -42,7 +42,7 @@ import { promptOffsetWidth } from "../../prompt/display"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { usePromptHistory, type PromptInfo } from "../../prompt/history"
 import { computePromptTraits } from "../../prompt/traits"
-import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
+import { expandPastedTextPlaceholders, expandTrackedPastedText, freePlaceholder } from "../../prompt/part"
 import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
@@ -65,6 +65,7 @@ import type {
   UserMessage,
 } from "@opencode-ai/sdk/v2"
 import { Locale } from "../../util/locale"
+import { AgentDisplay } from "../../util/agent-display"
 import { errorMessage } from "../../util/error"
 import { formatDuration } from "../../util/format"
 import { formatStage } from "../../prompt/stage"
@@ -87,7 +88,7 @@ import { archiveDetails, archiveError, archiveRecord } from "../../prompt/archiv
 import { divergenceNotice, executionHomeDivergence, type ExecutionHomeDivergence } from "../../prompt/execution-home"
 import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
-import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, useOpencodeKeymap } from "../../keymap"
+import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -258,6 +259,9 @@ function formatEditorContext(selection: EditorSelection) {
   return `<system-reminder>${ranges.join("\n")} This may or may not be relevant to the current task.</system-reminder>\n`
 }
 
+// How long an Enter on slash text waits for the server's commands before the prompt says they did not load.
+const STARTUP_COMMANDS_MS = 15_000
+
 let stashed: { prompt: PromptInfo; cursor: number } | undefined
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
@@ -311,6 +315,7 @@ export function Prompt(props: PromptProps) {
   const keymap = useOpencodeKeymap()
   const agentShortcut = useCommandShortcut("agent.cycle")
   const paletteShortcut = useCommandShortcut("command.palette.show")
+  const slashes = useCommandSlashes()
   const renderer = useRenderer()
   const exit = useExit()
   const composerSeal = useComposerSeal()
@@ -395,7 +400,11 @@ export function Prompt(props: PromptProps) {
   let promptPartTypeId = 0
   const event = useEvent()
 
-  const autoSwitch = createAutoSwitch({ sessionID: () => props.sessionID, request: autoSwitchTransport(sdk) })
+  const autoSwitch = createAutoSwitch({
+    sessionID: () => props.sessionID,
+    request: autoSwitchTransport(sdk),
+    agentTitle: (agent) => local.agent.label(agent, "notices"),
+  })
   event.on("session.updated", (evt) => {
     if (evt.properties.info.id === props.sessionID) autoSwitch.refresh()
   })
@@ -470,7 +479,7 @@ export function Prompt(props: PromptProps) {
   })
   const changedOptions = createMemo(() => [
     ...changedPromptOptions(promptOptions(), defaultPriority()),
-    ...changedNextTurn(nextTurnState(), Locale.titlecase),
+    ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
   const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
@@ -1539,7 +1548,7 @@ export function Prompt(props: PromptProps) {
       return "restored"
     }
     syncExtmarksWithPromptParts()
-    const merged = mergeFailedPrompt(draft, structuredClone(unwrap({ ...store.prompt, input: input.plainText })))
+    const merged = mergeFailedPrompt(draft, { ...store.prompt, input: input.plainText })
     if (!merged) return "present"
     const caret = readCaret()
     typing.replace(undefined, "merged_rejected_draft")
@@ -1983,7 +1992,7 @@ export function Prompt(props: PromptProps) {
     const { expected, unarchive = false, initialSessionTitle, retry, startupGuard } = options
     if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
-    if (startupNotice()?.type === "changed") setStartupNotice(undefined)
+    if (startupNotice() && startupNotice()?.type !== "queued") setStartupNotice(undefined)
 
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
@@ -2001,10 +2010,10 @@ export function Prompt(props: PromptProps) {
     // `/cybersec` is answered here: it changes the session's quota routing and is never sent as a prompt.
     const cybersecCommand = store.mode === "normal" ? parseCybersecCommand(store.prompt.input) : undefined
     const trimmed = store.prompt.input.trim()
-    const startupOptions = startupDraft()?.promptOptions
-    if (startupGuard && startupOptions && Object.values(startupOptions).some((value) => value !== undefined) &&
+    if (startupGuard &&
       (cybersecCommand || trimmed === "exit" || trimmed === "quit" || trimmed === ":q" ||
-        (trimmed.startsWith("/") && sync.data.command.some((command) => command.name === trimmed.slice(1).split(/\s/, 1)[0])))) return false
+        (trimmed.startsWith("/") && sync.data.command.some((command) => command.name === trimmed.slice(1).split(/\s/, 1)[0]))) &&
+      refuseStartupCommand()) return false
     if (cybersecCommand) return runCybersecCommand(cybersecCommand)
     const agent = local.agent.current()
     if (!agent) return false
@@ -2360,13 +2369,7 @@ export function Prompt(props: PromptProps) {
   async function pasteAttachment(file: { filename?: string; filepath?: string; content: string; mime: string }) {
     const currentOffset = input.cursorOffset
     const extmarkStart = currentOffset
-    const pdf = file.mime === "application/pdf"
-    const count = store.prompt.parts.filter((x) => {
-      if (x.type !== "file") return false
-      if (pdf) return x.mime === "application/pdf"
-      return x.mime.startsWith("image/")
-    }).length
-    const virtualText = pdf ? `[PDF ${count + 1}]` : `[Image ${count + 1}]`
+    const virtualText = freePlaceholder(input.plainText, file.mime)
     const extmarkEnd = extmarkStart + virtualText.length
     const textToInsert = virtualText + " "
 
@@ -2571,11 +2574,13 @@ export function Prompt(props: PromptProps) {
   // resolved the agent, model and variant, and only if they are the ones the
   // instant prompt showed; otherwise the user is asked to press Enter again.
   const [startupNotice, setStartupNotice] = createSignal<
-    ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued) | { type: "changed" }
+    ({ type: "queued"; mountedEnter?: true } & InstantSession.Queued) | { type: "changed" | "options" | "commands" | "unknown" }
   >()
   const [startupDraft, setStartupDraft] = createSignal<StartupDraft>()
   const [edits, setEdits] = createSignal(0)
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
+  // What the instant screen handed over with the text typed there.
+  let startupTaken: InstantPrompt.Handoff | undefined
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
@@ -2627,6 +2632,9 @@ export function Prompt(props: PromptProps) {
       setEdits(instant.revision)
     } else if (instant?.text && !offered) {
       input.setText(instant.text)
+      // Taken over, not edited: an edit would cancel the Enter queued with it.
+      lastText = input.plainText
+      startupTaken = instant
       setStore("prompt", { input: instant.text, parts: [] })
       InstantCaret.place(input, instant.caret, instant.selection)
     } else if (!store.prompt.input && saved?.prompt.input) {
@@ -2688,16 +2696,25 @@ export function Prompt(props: PromptProps) {
     })
   })
 
+  // Whether the person changed the text, as opposed to this prompt taking over text typed before it mounted.
   function startupTextChanged(value: string) {
-    if (lastText === value) return
+    if (lastText === value) return false
     lastText = value
-    if (importingStartup) return
+    if (importingStartup) return false
     setEdits((revision) => revision + 1)
     if (startupNotice()) setStartupNotice(undefined)
+    return true
   }
 
   function queueStartupEnter() {
     const request = startupDraft()
+    // Slash text the instant screen handed over with an Enter never opened the popup. Until it is edited, every Enter
+    // on it is queued like the first: submitting it from here would send a command of the TUI to the model.
+    if (!request && startupTaken?.queued && edits() === 0 && store.mode === "normal" && input.plainText.startsWith("/")) {
+      if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
+        setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() ?? startupTaken.queued.selection })
+      return true
+    }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
       return false
     if (startupSubmission() === edits()) return true
@@ -2709,12 +2726,49 @@ export function Prompt(props: PromptProps) {
     return queueStartupEnter() || submit({ typed: true })
   }
 
+  // As on the instant screen, Escape takes back an Enter that is still waiting.
+  useBindings(() => ({
+    mode: OPENCODE_BASE_MODE,
+    enabled: startupNotice()?.type === "queued",
+    priority: 2,
+    bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
+  }))
+
+  // Options chosen for a handed-over draft go with a prompt; a command would drop them, so it is not run.
+  function refuseStartupCommand() {
+    if (!changedPromptOptions(promptOptions(), defaultPriority()).length &&
+      !Object.values(startupTurnOptions() ?? {}).some((value) => value !== undefined)) return false
+    setStartupNotice({ type: "options" })
+    return true
+  }
+
+  // The server's commands arrive after the prompt mounts; until then `/init` would go to the model as text. A command
+  // of the TUI is known at once, but only by its own name: the server's names come before the TUI's aliases.
+  const startupCommand = () => {
+    const name = store.mode === "normal" ? store.prompt.input.trim() : ""
+    const own = slashes().find((item) => item.display === name)
+    if (own || sync.data.command.some((item) => `/${item.name}` === name)) return own
+    return slashes().find((item) => item.aliases?.includes(name))
+  }
+  const startupCommandsPending = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
+    store.prompt.input.startsWith("/") && !sync.data.command.length && sync.status !== "complete" &&
+    !slashes().some((item) => item.display === store.prompt.input.trim()))
+  createEffect(() => {
+    if (!startupCommandsPending()) return
+    const timer = setTimeout(() => setStartupNotice({ type: "commands" }), STARTUP_COMMANDS_MS)
+    onCleanup(() => clearTimeout(timer))
+  })
+
   const startupNoticeView = () => (
-    <Show
-      when={startupNotice()?.type === "queued"}
-      fallback={<text fg={theme.error}>{TuiLayout.StartupNotice.changed}</text>}
-    >
-      <Spinner color={theme.text}>{TuiLayout.StartupNotice.queued}</Spinner>
+    <Show when={startupNotice()}>
+      {(notice) => (
+        <Show
+          when={notice().type === "queued"}
+          fallback={<text fg={theme.error}>{TuiLayout.StartupNotice[notice().type]}</text>}
+        >
+          <Spinner color={theme.text}>{TuiLayout.StartupNotice.queued}</Spinner>
+        </Show>
+      )}
     </Show>
   )
   const startupSelection = createMemo(() => {
@@ -2759,6 +2813,7 @@ export function Prompt(props: PromptProps) {
     if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
     const profileReady = !request || resolveStartupProfile(request)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
+    if (startupCommandsPending()) return
     const current = startupSelection()
     if (!current) return
     const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
@@ -2791,6 +2846,20 @@ export function Prompt(props: PromptProps) {
       try {
         await Bun.sleep(0)
         await Bun.sleep(0)
+        if (!startupGuard()) return
+        // Enter on a lone `/name` belongs to the popup, which never opened for this one. A command of the TUI runs as if
+        // picked there. Submitting runs a command of the server at once, where the popup would only fill in its name.
+        const command = startupCommand()
+        if (command) {
+          if (refuseStartupCommand()) return
+          input.clear()
+          setStore("prompt", "input", "")
+          return command.onSelect()
+        }
+        // A name nothing has does not go to the model. It gets a message, not the popup: that also lists loose matches,
+        // and the next impatient Enter would pick one. With a space after the name it is sent, as when typed here.
+        if (mode === "normal" && /^\/\S+$/.test(expected.input) &&
+          !sync.data.command.some((item) => `/${item.name}` === expected.input)) return setStartupNotice({ type: "unknown" })
         await submit({ typed: true, expected, startupGuard })
       } finally {
         setStartupSubmission(undefined)
@@ -2817,6 +2886,8 @@ export function Prompt(props: PromptProps) {
       agent: {
         name: agent.name,
         label: Locale.titlecase(agent.name),
+        // The startup screen picks between these by tui.json agent_display.prompt.
+        short: Locale.titlecase(AgentDisplay.shortenAgentName(agent.name, local.agent.names())),
         color: InstantRecord.hex(local.agent.color(agent.name)),
       },
       model: {
@@ -2861,6 +2932,13 @@ export function Prompt(props: PromptProps) {
   })
 
   const agentMetaAlpha = createFadeIn(() => !!local.agent.current(), animationsEnabled)
+  // The agent in the row under the prompt as tui.json agent_display.prompt draws it: its square, its name, both or
+  // nothing. Whatever is drawn opens the agent list on a click.
+  const agentMeta = (name: string) => {
+    if (store.mode === "shell") return "Shell"
+    const square = local.agent.display("prompt").square ? AgentDisplay.SQUARE : undefined
+    return [square, local.agent.label(name, "prompt")].filter(Boolean).join(" ")
+  }
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
     () => !!local.agent.current() && store.mode === "normal" && showVariant(),
@@ -2928,10 +3006,11 @@ export function Prompt(props: PromptProps) {
             onSizeChange={measureChrome}
             onContentChange={() => {
               const value = input.plainText
-              startupTextChanged(value)
+              const edited = startupTextChanged(value)
               setStore("prompt", "input", value)
-              if (startupNotice()?.type === "changed") setStartupNotice(undefined)
-              auto()?.onInput(value)
+              // A popup would hold back the Enter queued with the text this prompt took over, or the one Vibeterm may
+              // still send after its draft.
+              if (edited || !(startupDraft() || startupTaken?.queued)) auto()?.onInput(value)
               syncExtmarksWithPromptParts()
               setCursorVersion((value) => value + 1)
               observeUndo()
@@ -3069,18 +3148,24 @@ export function Prompt(props: PromptProps) {
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
-                    <text
-                      fg={fadeColor(highlight(), agentMetaAlpha())}
-                      {...onClick(() => keymap.dispatchCommand("agent.list"))}
-                    >
-                      {store.mode === "shell" ? "Shell" : Locale.titlecase(agent().name)}
-                    </text>
+                    <Show when={agentMeta(agent().name)}>
+                      {(text) => (
+                        <text
+                          fg={fadeColor(highlight(), agentMetaAlpha())}
+                          {...onClick(() => keymap.dispatchCommand("agent.list"))}
+                        >
+                          {text()}
+                        </text>
+                      )}
+                    </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
                       <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1}>
-                        <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                        <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
+                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                        </Show>
                         <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
                             flexShrink={0}

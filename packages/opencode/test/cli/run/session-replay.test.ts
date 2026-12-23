@@ -284,7 +284,7 @@ describe("run session replay", () => {
         source: "system",
         messageID: "msg-1",
         summary: {
-          agent: "Build",
+          agent: "build",
           model: "gpt-5",
           duration: "2.8s",
         },
@@ -316,7 +316,7 @@ describe("run session replay", () => {
         kind: "system",
         text: "▣ Build · Little Frank · 2.8s",
         summary: {
-          agent: "Build",
+          agent: "build",
           model: "Little Frank",
           duration: "2.8s",
         },

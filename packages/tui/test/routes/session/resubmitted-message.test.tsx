@@ -38,7 +38,7 @@ test("partless resubmissions show their own footers in order without repeating t
     await rig.ready("second answer")
     const rows = rig.frame().split("\n")
     expect(rows.filter((row) => row.includes("second question"))).toHaveLength(1)
-    expect(rows.filter((row) => row.includes(originalID)).map((row) => row.replace("┃", "").trim())).toEqual([originalID])
+    expect(rows.filter((row) => row.includes(originalID)).map((row) => row.replace("┃", "").replace("[ actions ]", "").trim())).toEqual([originalID])
     const afterAnswer = rows.slice(rows.findIndex((row) => row.includes("second answer")) + 1)
     expect(afterAnswer.filter((row) => row.includes("resubmitted")).map((row) => row.trim())).toEqual([
       "Hidden-Fixture-Agent · second-provider/different-model · high · 12:34 · 2023-11-16 · msg_linked001 · resubmitted",

@@ -1,6 +1,6 @@
 import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createMemo, createSignal, For, on, onMount, Show, untrack, type JSX } from "solid-js"
+import { createComputed, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack, type JSX } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { useSync } from "../../context/sync"
 import { useTuiConfig } from "../../config"
@@ -60,6 +60,7 @@ export function DialogTranscriptFilter(props: {
   const { theme } = useTheme()
   const tuiConfig = useTuiConfig()
   const sync = useSync()
+  createComputed(on(() => props.sessionID, (id) => onCleanup(sync.session.hold(id))))
   const dimensions = useTerminalDimensions()
   const scrollAcceleration = createMemo(() => getScrollAcceleration(tuiConfig))
   const counts = untrack(() =>

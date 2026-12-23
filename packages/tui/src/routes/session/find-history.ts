@@ -4,6 +4,7 @@ import { SessionV1 } from "@opencode-ai/schema/v1/session"
 import { Schema } from "effect"
 
 const pageSize = 25
+const readTimeoutMs = 5_000
 const validRecords = Schema.is(Schema.Array(SessionV1.WithParts))
 const validBoundary = Schema.is(Schema.Struct({ id: Schema.String, time: Schema.Finite }))
 
@@ -30,6 +31,25 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
   const anchor = typeof options.before === "string" ? decodeCursor(options.before) : options.before
   if (!anchor || !isBoundary(anchor)) return { type: "failed", reason: "invalid-page" }
 
+  const read = await beforeDeadline(options, (signal) => options.session.messages(
+    { sessionID: options.sessionID, before: typeof options.before === "string" ? options.before : anchor.id, limit: pageSize },
+    { signal },
+  ))
+  if (read.type !== "answer") return read
+  if (!read.response.response?.ok) return { type: "failed", reason: "request" }
+  return parsePage(read.response.data, read.response.response.headers, options.sessionID, anchor)
+}
+
+/** Ends a read at its deadline or when cancelled, though its transport may ignore the signal, as the TUI's worker does. */
+async function beforeDeadline<T>(
+  options: { readonly signal: AbortSignal; readonly timeoutMs?: number },
+  request: (signal: AbortSignal) => Promise<T>,
+): Promise<
+  | { readonly type: "answer"; readonly response: T }
+  | { readonly type: "cancelled" }
+  | { readonly type: "failed"; readonly reason: "request" | "timeout" }
+> {
+  if (options.signal.aborted) return { type: "cancelled" }
   const controller = new AbortController()
   const stopped = Promise.withResolvers<undefined>()
   const stop = () => {
@@ -37,19 +57,12 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
     controller.abort()
   }
   options.signal.addEventListener("abort", stop, { once: true })
-  const timer = setTimeout(stop, options.timeoutMs ?? 5_000)
+  const timer = setTimeout(stop, options.timeoutMs ?? readTimeoutMs)
   try {
-    const response = await Promise.race([
-      stopped.promise,
-      options.session.messages(
-        { sessionID: options.sessionID, before: typeof options.before === "string" ? options.before : anchor.id, limit: pageSize },
-        { signal: controller.signal },
-      ),
-    ])
+    const response = await Promise.race([stopped.promise, request(controller.signal)])
     if (options.signal.aborted) return { type: "cancelled" }
     if (controller.signal.aborted) return { type: "failed", reason: "timeout" }
-    if (!response?.response?.ok) return { type: "failed", reason: "request" }
-    return parsePage(response.data, response.response.headers, options.sessionID, anchor)
+    return response === undefined ? { type: "failed", reason: "request" } : { type: "answer", response }
   } catch {
     if (options.signal.aborted) return { type: "cancelled" }
     return { type: "failed", reason: controller.signal.aborted ? "timeout" : "request" }
@@ -59,15 +72,41 @@ export async function readFindHistoryPage(options: Options): Promise<FindHistory
   }
 }
 
+/** One message by its ID, wherever in the history it is; nothing when the session has none or the read was cancelled. */
+export async function readFindMessage(options: {
+  readonly session: Pick<OpencodeClient["session"], "message">
+  readonly sessionID: string
+  readonly messageID: string
+  readonly signal: AbortSignal
+  readonly timeoutMs?: number
+}): Promise<Record | "request" | "timeout" | undefined> {
+  const { sessionID, messageID } = options
+  const read = await beforeDeadline(options, (signal) => options.session.message({ sessionID, messageID }, { signal }))
+  if (read.type === "cancelled") return
+  if (read.type === "failed") return read.reason
+  const response = read.response
+  if (response.response?.status === 404) return
+  if (!response.data?.info || !Array.isArray(response.data.parts)) return "request"
+  const record = readRecord(response.data)
+  return validRecords([record]) && belongs(record, sessionID) && record.info.id === messageID ? record : "request"
+}
+
+function readRecord({ info, parts }: Record): Record {
+  return { info: omitWireNulls(info), parts: parts.map(omitWireNulls) }
+}
+
+function belongs({ info, parts }: Record, sessionID: string) {
+  return info.sessionID === sessionID && parts.every((part) => part.sessionID === sessionID && part.messageID === info.id)
+}
+
 function parsePage(wire: Response["data"], headers: Headers, sessionID: string, anchor: FindHistoryBoundary): FindHistoryPage {
   const invalid = { type: "failed", reason: "invalid-page" } as const
   if (!Array.isArray(wire) || wire.length > pageSize || wire.some((row) => !row?.info || !Array.isArray(row.parts))) return invalid
-  const records = wire.map(({ info, parts }) => ({ info: omitWireNulls(info), parts: parts.map(omitWireNulls) }))
+  const records = wire.map(readRecord)
   if (!validRecords(records)) return invalid
   const boundaries = records.map(({ info }) => ({ id: info.id, time: info.time.created }))
   if (new Set(boundaries.map((item) => item.id)).size !== records.length) return invalid
-  if (records.some(({ info, parts }) => info.sessionID !== sessionID || info.id === anchor.id ||
-    parts.some((part) => part.sessionID !== sessionID || part.messageID !== info.id))) return invalid
+  if (records.some((record) => record.info.id === anchor.id || !belongs(record, sessionID))) return invalid
   if (boundaries.some((item, index) => !isBoundary(item) || !older(item, boundaries[index + 1] ?? anchor))) return invalid
 
   const count = headers.get("x-total-count")

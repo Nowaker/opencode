@@ -247,3 +247,146 @@ test.each([
     )
   })
 })
+
+const namedID = "msg_29d1b9880001xLN1sjyVhsLXAy"
+const namedMessage = (created: number) => ({
+  info: { id: namedID, sessionID, role: "user" as const, agent: "build", model: { providerID: "test", modelID: "model" }, time: { created } },
+  parts: [{ id: "prt_named", sessionID, messageID: namedID, type: "text" as const, text: "the message the ID names" }],
+})
+
+test("a message ID finds the message itself and a tool call that names it in a value its one line leaves out", async () => {
+  await withApp({ width: 120, config: { syntax: { tool_input: false } } }, async (rig) => {
+    await rig.ready("second answer")
+    const { info, parts } = namedMessage(1_700_000_000_003)
+    rig.emit({ id: "evt_named", type: "message.updated", properties: { sessionID, info } })
+    rig.emit({ id: "evt_named_part", type: "message.part.updated", properties: { sessionID, time: 1, part: parts[0] } })
+    const call = completedTool("msg_0004", "vibeterm_async_question", {})
+    const input = { reason: "one-line-value", questions: [{ header: "Answers", question: `See ${namedID} for the paste.` }] }
+    rig.emit({ id: "evt_ask", type: "message.part.updated", properties: { sessionID, time: 1, part: { ...call, state: { ...call.state, input } } } })
+    await rig.until("the call on one line", () => rig.frame().includes("one-line-value") && rig.frame().includes("the message the ID names"))
+    expect(rig.frame()).not.toContain("for the paste")
+
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the message and the mention", () => findStatus(rig).includes("2 matches"))
+    const mentioned = () => rig.frame().includes(`See ${namedID} for the paste.`) && rig.hasBackground(namedID, "for the paste", rig.theme().primary)
+    await rig.press(ENTER)
+    await rig.until("a first match", () => /\b[12] of 2\b/.test(findStatus(rig)))
+    if (findStatus(rig).includes("1 of 2")) await rig.press(ENTER)
+    await rig.until("the mention, opened and highlighted", () => findStatus(rig).includes("2 of 2") && mentioned())
+    await rig.press(ENTER)
+    await rig.until("the message, the call closed again", () =>
+      findStatus(rig).includes("1 of 2") && rig.frame().includes("the message the ID names") && !rig.frame().includes("for the paste"))
+  })
+})
+
+test("a message ID opens a message far above the loaded chat without paging back to it", async () => {
+  const pagedBefore: string[] = []
+  await withApp({
+    width: 120,
+    config: { transcript: { max_messages: 2 } },
+    unread: [namedMessage(1_700_000_000_002)],
+    history: (url, messages) => {
+      const before = url.searchParams.get("before")
+      if (before !== null) pagedBefore.push(before)
+      return json(url.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-2), { headers: { "x-total-count": "900" } })
+    },
+  }, async (rig) => {
+    await rig.until("the recent chat", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the message to count", () => findStatus(rig).includes("1 match so far"))
+    await rig.press(ENTER)
+    await rig.until("the message in the older preview", () => rig.frame().includes("Older chat · Esc") && rig.frame().includes("the message the ID names"))
+    expect(pagedBefore).toEqual([])
+  })
+})
+
+test("a message the server could not read by its ID is reported, not taken for a miss", async () => {
+  await withApp({
+    width: 120,
+    config: { transcript: { max_messages: 2 } },
+    unreadable: namedID,
+    history: (url, messages) =>
+      json(url.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-2), { headers: { "x-total-count": "900" } }),
+  }, async (rig) => {
+    await rig.until("the recent chat", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the failed read", () => findStatus(rig).includes("could not read the older page"))
+  })
+})
+
+test("a message that draws nothing is found where it stands, after the one drawn before it", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const info = { id: namedID, sessionID, role: "assistant" as const, parentID: "msg_0003", agent: "build", mode: "build",
+      providerID: "test", modelID: "model", path: { cwd: directory, root: directory }, cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1_700_000_000_005 } }
+    rig.emit({ id: "evt_step", type: "message.updated", properties: { sessionID, info } })
+    rig.emit({ id: "evt_step_part", type: "message.part.updated", properties: { sessionID, time: 1, part: {
+      id: "prt_step", sessionID, messageID: namedID, type: "step-start" } } })
+    const lines = Array.from({ length: 80 }, (_, index) => `line ${index}`).join("\n\n")
+    const last = { ...namedMessage(1_700_000_000_006), info: { ...namedMessage(1_700_000_000_006).info, id: "msg_0009" } }
+    rig.emit({ id: "evt_last", type: "message.updated", properties: { sessionID, info: last.info } })
+    rig.emit({ id: "evt_last_part", type: "message.part.updated", properties: { sessionID, time: 1, part: {
+      id: "prt_last", sessionID, messageID: "msg_0009", type: "text", text: lines } } })
+    await rig.until("the chat at its end", () => rig.frame().includes("line 79") && !rig.frame().includes("second answer"))
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the message to count", () => findStatus(rig).includes("1 match"))
+    await rig.press(ENTER)
+    await rig.until("the answer drawn before it", () => findStatus(rig).includes("1 of 1") && rig.frame().includes("second answer"))
+  })
+})
+
+test("a message that draws nothing is found after what is drawn before it, not after a queued prompt stored there", async () => {
+  await withApp({ width: 120 }, async (rig) => {
+    await rig.ready("second answer")
+    const answer = (id: string, created: number, finish?: "tool-calls") => {
+      const info = { id, sessionID, role: "assistant" as const, parentID: "msg_0003", agent: "build", mode: "build",
+        providerID: "test", modelID: "model", path: { cwd: directory, root: directory }, cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created, ...(finish ? { completed: created } : {}) }, ...(finish ? { finish } : {}) }
+      rig.emit({ id: `evt_${id}`, type: "message.updated", properties: { sessionID, info } })
+    }
+    const write = (messageID: string, text: string) => rig.emit({ id: `evt_text_${messageID}`, type: "message.part.updated", properties: {
+      sessionID, time: 1, part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text } } })
+    rig.emit({ id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    answer("msg_0010", 1_700_000_000_010, "tool-calls")
+    write("msg_0010", "the step before")
+    const queued = namedMessage(1_700_000_000_011)
+    rig.emit({ id: "evt_queued", type: "message.updated", properties: { sessionID, info: { ...queued.info, id: "msg_0011" } } })
+    write("msg_0011", "the queued prompt")
+    answer(namedID, 1_700_000_000_012, "tool-calls")
+    answer("msg_0013", 1_700_000_000_013, "tool-calls")
+    write("msg_0013", Array.from({ length: 80 }, (_, index) => `line ${index}`).join("\n\n"))
+    await rig.until("the queued prompt at the end", () => rig.frame().includes("the queued prompt") && !rig.frame().includes("the step before"))
+    await openFind(rig)
+    await rig.press(namedID)
+    await rig.until("the message to count", () => findStatus(rig).includes("1 match"))
+    await rig.press(ENTER)
+    await rig.until("the step drawn before it", () => findStatus(rig).includes("1 of 1") && rig.frame().includes("the step before"))
+  })
+})
+
+test("Enter goes to a match above the screen while part of the chat is not loaded", async () => {
+  await withApp({
+    width: 120,
+    config: { transcript: { max_messages: 2 } },
+    history: (url, messages) =>
+      json(url.searchParams.get("order") === "asc" ? messages.slice(0, 1) : messages.slice(-2), { headers: { "x-total-count": "900" } }),
+  }, async (rig) => {
+    await rig.until("the recent chat", () => rig.api.prompt.snapshot().focused && rig.frame().includes("second answer"))
+    const text = `second answer\n\n${Array.from({ length: 80 }, (_, index) => `line ${index}`).join("\n\n")}`
+    rig.emit({ id: "evt_long", type: "message.part.updated", properties: { sessionID, time: 1, part: {
+      id: "prt_long", sessionID, messageID: "msg_0004", type: "text", text } } })
+    await rig.until("the end of the long answer", () => rig.frame().includes("line 79") && !rig.frame().includes("second question"))
+    await openFind(rig)
+    await rig.press("second question")
+    await rig.until("the match above the screen", () => findStatus(rig).includes("1 match so far"))
+    await rig.press(ENTER)
+    await rig.until("the match on screen", () =>
+      findStatus(rig).includes("1 of 1") && rig.hasBackground("second question", "second question", rig.theme().primary))
+  })
+})

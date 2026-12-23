@@ -3,12 +3,12 @@ import { useRenderer } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
 import type { PromptRef } from "../../component/prompt"
 import { selectedForeground, useTheme } from "../../context/theme"
-import { createFindCorpus, type FindLeaf } from "./find-corpus"
+import { createFindCorpus, messageIDLeaf, type FindLeaf } from "./find-corpus"
 import { findContrast } from "./find-contrast"
 import { findBodyAnchor } from "./find-body-index"
 import { useFindFocus } from "./find-focus"
 import { findMatchScrollTop, findViewportMatch, type FindRenderable } from "./find-jump"
-import type { FindMatch } from "./find-matcher"
+import { namedMessageID, type FindMatch } from "./find-matcher"
 import { createFindOlder } from "./find-older"
 import { bindFindPreview, displayOffset, type FindDisplay } from "./find-preview-render"
 import { bindFindLeaf } from "./find-render"
@@ -27,6 +27,8 @@ export function useSessionFind(input: {
   readonly order: () => (left: Position, right: Position) => number
   readonly partial: () => boolean
   readonly older?: Older
+  /** Where a loaded message starts in the transcript, by its ID. */
+  readonly messageAnchor?: (messageID: string) => string | undefined
   readonly locate?: (id: string) => Position | undefined
   readonly onJump?: () => void
 }) {
@@ -60,6 +62,9 @@ export function useSessionFind(input: {
       const match = findViewportMatch({ ...request, limited: request.limited || partial() }, view)
       const pinned = input.older?.gap()?.pinned
       if (!match || !pinned || older?.coverage()?.exhausted) return match
+      // What the gap may hide does not matter to a query that names this very message.
+      const named = namedMessageID(find.query())
+      if (named && match.id === messageIDLeaf(named).id) return match
       const at = position(match.id)
       if (!at) return
       const anchor = { messageID: pinned.id, anchorID: pinned.id, ordinal: Number.MAX_SAFE_INTEGER, messageTime: pinned.time }
@@ -81,6 +86,11 @@ export function useSessionFind(input: {
       query: find.query,
     })
   }
+  createEffect(() => {
+    const messageID = find.isOpen() ? namedMessageID(find.query()) : undefined
+    const anchorID = messageID && input.messageAnchor?.(messageID)
+    if (messageID && anchorID) onCleanup(loaded.registerProjected({ ...messageIDLeaf(messageID), anchorID }))
+  })
   const olderView = older?.window ?? (() => undefined)
   const olderByID = createMemo(() => new Map(older?.matches().map(({ match }) => [match.id, match])))
   const partial = () => input.partial() || older?.coverage()?.partial === true || !!input.older?.gap() && !older?.coverage()?.exhausted

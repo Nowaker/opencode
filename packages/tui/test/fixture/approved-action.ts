@@ -73,7 +73,7 @@ export function status(rig: Rig, type: "busy" | "idle", id: string) {
 }
 
 /** A user prompt typed by a person, synced the way the server publishes it. */
-export function userPrompt(rig: Rig, id: string, at: number, text: string) {
+export function userPrompt(rig: Rig, id: string, at: number, text: string, file = false) {
   rig.emit({
     id: `evt_${id}`,
     type: "message.updated",
@@ -82,7 +82,10 @@ export function userPrompt(rig: Rig, id: string, at: number, text: string) {
   rig.emit({
     id: `evt_part_${id}`,
     type: "message.part.updated",
-    properties: { sessionID, part: { id: `prt_${id}`, sessionID, messageID: id, type: "text", text }, time: created + at },
+    properties: { sessionID, part: {
+      id: `prt_${id}`, sessionID, messageID: id,
+      ...(file ? { type: "file", mime: "text/plain", filename: text, url: `file:///${text}` } : { type: "text", text }),
+    }, time: created + at },
   })
 }
 

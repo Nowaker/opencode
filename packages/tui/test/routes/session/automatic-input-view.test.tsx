@@ -1,7 +1,8 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { Part } from "@opencode-ai/sdk/v2"
+import { tmpdir } from "../../fixture/fixture"
 import { directory, json } from "../../fixture/tui-sdk"
-import { ENTER, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, forkID, forkPath, revertPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 setDefaultTimeout(60_000)
 
@@ -203,6 +204,15 @@ test("behind a running turn, a prompt of only a file is queued and an automatic 
     await rig.until("the menu to close", () => !rig.frame().includes("Message Actions"))
     await rig.actions("only-a-file.ts")
     expect(rig.frame()).toContain("Unqueue")
+
+    const unqueued = rig.gate(`/session/${sessionID}/message/msg_0101/unqueue`)
+    await rig.click("Unqueue")
+    unqueued.resolve(json({ parts: [] }))
+    await rig.until("the file back in the prompt box", () => rig.draft().input === "[File 1] " && rig.api.prompt.snapshot().focused)
+    // The composer drops an attachment without a placeholder on the next key.
+    await rig.press("look")
+    await rig.until("the typed text after it", () => rig.draft().input === "[File 1] look")
+    expect(rig.api.prompt.read().parts.map((part) => part.type === "file" && part.url)).toEqual(["file:///only-a-file.ts"])
   })
 })
 
@@ -234,5 +244,52 @@ test("the light theme draws automatic input in its own color too", async () => {
     await rig.until("the automatic messages", () => rig.frame().includes("The following tool was executed by the user"))
     expect(bar(rig, row(rig, "The following tool was executed by the user"))).toEqual(LIGHT.automatic)
     expect(bar(rig, row(rig, "msg_0104"))).toEqual(LIGHT.build)
+  })
+})
+
+test("/fork offers a prompt of only a file and leaves with the file in the prompt box", async () => {
+  await withApp({ width: 120, height: 60, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    user(rig, "msg_0101", [{ type: "file", mime: "image/png", filename: "shot.png", url: "data:image/png;base64,AA==" }])
+    await rig.until("the file prompt", () => rig.frame().includes("shot.png"))
+    await rig.palette("Fork session", true)
+    await rig.press(ENTER)
+    await rig.until("the timeline", () => rig.frame().includes("Full session") && rig.frame().includes("[Image 1]"))
+    const forked = rig.gate(forkPath)
+    await rig.click("[Image 1]")
+    await rig.until("the fork request", () => rig.bodies(forkPath).length === 1)
+    expect(rig.bodies(forkPath)).toEqual([{ messageID: "msg_0101" }])
+    forked.resolve(json({ ...session, id: forkID }))
+    await rig.until("the prompt in the new session", () => rig.draft().input === "[Image 1] " && rig.api.prompt.snapshot().focused)
+    await rig.press("look")
+    await rig.until("the typed text after it", () => rig.draft().input === "[Image 1] look")
+    expect(rig.api.prompt.read().parts.map((part) => part.type === "file" && part.url)).toEqual(["data:image/png;base64,AA=="])
+    // An unsent draft outlives its app within one process, so the next test would start with it.
+    rig.setDraft("")
+  })
+})
+
+test("Unqueue brings a prompt back above an image pasted since", async () => {
+  await using tmp = await tmpdir()
+  const shot = `${tmp.path}/shot.png`
+  await Bun.write(shot, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"))
+  await withApp({ width: 120, height: 60, mode: "dark" }, async (rig) => {
+    await rig.ready("second answer")
+    running(rig)
+    const sent = [
+      { type: "text", text: "compare with this" },
+      { type: "file", mime: "image/png", filename: "sent.png", url: "data:image/png;base64,AA==" },
+    ] as const
+    user(rig, "msg_0101", [...sent])
+    await rig.until("the prompt to wait", () => rig.frame().includes("QUEUED") && rig.api.prompt.snapshot().focused)
+    rig.paste(shot)
+    await rig.until("the pasted image", () => rig.draft().input === "[Image 1] ")
+    await rig.actions("compare with this")
+    const unqueued = rig.gate(`/session/${sessionID}/message/msg_0101/unqueue`)
+    await rig.click("Unqueue")
+    unqueued.resolve(json({ parts: [] }))
+    await rig.until("both prompts", () => rig.draft().input === "compare with this [Image 1]\n\n--\n\n[Image 2] ")
+    const files = rig.api.prompt.read().parts.flatMap((part) => part.type === "file" ? [[part.source?.text.value, part.filename]] : [])
+    expect(files).toEqual([["[Image 1]", "sent.png"], ["[Image 2]", "shot.png"]])
   })
 })

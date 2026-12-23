@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `failed-compaction-turn`
+- Development branch(es): `failed-compaction-turn`, `compaction-killed-summary`
 - First local commit: `599ab6280a`
-- Current local commit(s): `599ab6280a`, `26e1d0bf51`, `238e0bc7f0`
+- Current local commit(s): `599ab6280a`, `26e1d0bf51`, `238e0bc7f0`, `aea4939763`, `eaeee8f91b`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none.
@@ -47,12 +47,14 @@ This entry covers one part of that request: what happens to the turn, and to the
 | `599ab6280a` | 2026-12-21 | the turn goes on after a failed compaction; a step the provider refused for its size gets an error on its prompt, and the prompts behind it run | `compactAgainAt` (`packages/opencode/src/session/overflow.ts`); `endWithError` and the compaction branch of `runLoop` (`prompt.ts`) |
 | `26e1d0bf51` | 2026-12-22 | no repeat at or past the limit; a prompt behind a failed manual compaction is answered; a pending overflow compaction that fails says so; the threshold belongs to its model; the error is published as `Session.Event.Error` | `promptWaits`, `latestWork` (`prompt.ts`) |
 | `238e0bc7f0` | 2026-12-22 | failed attempts are left out by stored history, so pause, park and unpause keep the prompt | `MessageV2.withoutSettledCompactions`, `MessageV2.isAfter` (`message-v2.ts`); its uses in `runLoop` and both unpause-with-selection checks |
+| `aea4939763`, `eaeee8f91b` | 2026-12-22 | a process killed while writing a summary no longer ends the interrupted turn: a summary that failed or never finished does not count as the newest step, and a request is over when its newest attempt failed and none succeeded | `latestWork` (`prompt.ts`); `MessageV2.withoutSettledCompactions` |
 
 ## Verification
 
 - Landing, on the cherry-picked tree: `bun test test/session/prompt.test.ts -t compaction` - 19 pass, 0 fail. The three patch-ids equal the reviewed commits, and nothing outside `packages/tui`, `packages/web` and the forklog differs from the reviewed tip `ab992aaf62`.
 - Reported by `ses_d63b75b4fffe55RYk6tGVpL6ds` on `ab992aaf62`: prompt 149 pass and 1 fail ("a plugin tool that never finishes is ended at its declared limit", which also fails on `22ba1e664d`); compaction 71, pause 86, pause-refusal 8 and message-v2 54 pass; typecheck clean.
 - Reviewed by oracle: [`ses_d6259e122ffeBgC84Soiysnr0T`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6259e122ffeBgC84Soiysnr0T), then twice more by [`ses_d62350075ffe6I2g3awaUp0u4p`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d62350075ffe6I2g3awaUp0u4p), which accepted it.
+- `aea4939763`, `eaeee8f91b`: `bun test test/session/prompt.test.ts -t compact` - 28 pass, 0 fail on the cherry-picked tree; accepted by oracle [`ses_d62350075ffe6I2g3awaUp0u4p`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d62350075ffe6I2g3awaUp0u4p), which compared the filter with its earlier versions over 2,801 sequences of attempts and steps.
 - Manual surface: not tried in a real tab before landing.
 
 ## Timeline
@@ -64,5 +66,4 @@ This entry covers one part of that request: what happens to the turn, and to the
 
 - `withoutSettledCompactions` must keep its `!info.error` guard: a summary without an error may still be running.
 - Anything that needs to see a canceled compaction must account for this filter, which drops the canceled request once a newer step has finished.
-- Known gap: a process killed mid-summary leaves a summary with no error and no finish, and `latestWork` takes it for the newest step. If the retry fails too and no new prompt waits, the run ends without finishing the old turn. It predates this feature; the fix is to exclude every summary in `latestWork`.
 - Known gap: no test covers how the note of a chosen-cut compaction counts the attempts that were left out.

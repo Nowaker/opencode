@@ -3,7 +3,8 @@ import type { useSync } from "../../context/sync"
 import type { useSDK } from "../../context/sdk"
 import type { useToast } from "../../ui/toast"
 import type { PromptInfo } from "../../component/prompt/history"
-import { stripPromptPartIDs } from "../../prompt/part"
+import { promptOffsetWidth } from "../../prompt/display"
+import { freePlaceholder, stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
 import { AutomaticInput } from "./automatic-input"
@@ -33,13 +34,29 @@ export function revertChoices(filesByDefault: boolean) {
 
 /**
  * A message as a prompt the composer can take back: what the user wrote and the files. Automatic input stays out, as
- * the next submit would send it as if the user had typed it.
+ * the next submit would send it as if the user had typed it. A file sent without a placeholder in the text, as Portal
+ * and API clients send one, gets one after it: the composer keeps an attachment only while its placeholder is there.
  */
 export function messagePrompt(parts: readonly Part[]) {
-  return {
-    input: AutomaticInput.typedText(parts),
-    parts: parts.flatMap((part) => (part.type === "file" ? [stripPromptPartIDs(part)] : [])) as PromptInfo["parts"],
-  }
+  let input = AutomaticInput.typedText(parts)
+  const files = parts.flatMap((part) => {
+    if (part.type !== "file") return []
+    const file = stripPromptPartIDs(part)
+    const own = file.source?.text.value
+    if (own && input.includes(own)) return [file]
+    const value = freePlaceholder(input, file.mime)
+    if (input && !/\s$/.test(input)) input += " "
+    const start = promptOffsetWidth(input)
+    input += `${value} `
+    const text = { start, end: start + promptOffsetWidth(value), value }
+    return [{ ...file, source: file.source ? { ...file.source, text } : { type: "file" as const, path: file.filename ?? "", text } }]
+  })
+  return { input, parts: files as PromptInfo["parts"] }
+}
+
+/** Whether a user message asks for something: a text its author typed, or a file. */
+export function holdsPrompt(parts: readonly Part[]) {
+  return parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && !part.ignored))
 }
 
 /**

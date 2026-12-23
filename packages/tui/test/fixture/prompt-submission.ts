@@ -115,6 +115,12 @@ export async function whileRunning(
     hydrate?: boolean
     height?: number
     sse?: boolean
+    /** Plugins that take a while to start, as real ones do: agents and models are loaded before the prompt mounts. */
+    slowPlugins?: boolean
+    /** Answers `GET /command`, the server's own commands; none without it. */
+    commands?: () => Response | Promise<Response>
+    /** Receives the body of each server command the TUI runs. */
+    onCommand?: (body: string) => void
   },
   body: (rig: Rig) => Promise<void>,
 ) {
@@ -151,6 +157,11 @@ export async function whileRunning(
         { headers: { "content-type": "text/event-stream" } },
       )
     }
+    if (url.pathname === `/session/${sessionID}/command` && options.onCommand) {
+      options.onCommand(await request.clone().text())
+      return json({ info: storedInfo({ messageID: "msg_command", parts: [] }), parts: [] })
+    }
+    if (url.pathname === "/command" && options.commands) return options.commands()
     if (url.pathname === "/session") return json(request.method === "POST" ? session : [session])
     if (url.pathname === "/session/status") return json({ [sessionID]: { type: "busy" } })
     if (url.pathname === `/session/${sessionID}`) return json(session)
@@ -237,6 +248,7 @@ export async function whileRunning(
         args: options.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
+            for (let turns = options.slowPlugins ? 100 : 0; turns > 0; turns--) await turn()
             input.runtime.setupSlots(input.api)
             started.resolve(input.api)
           },

@@ -1,4 +1,4 @@
-import { createMemo } from "solid-js"
+import { createComputed, createMemo, on, onCleanup } from "solid-js"
 import { useSync } from "../../context/sync"
 import { DialogSelect } from "../../ui/dialog-select"
 import { useSDK } from "../../context/sdk"
@@ -33,6 +33,7 @@ export function DialogMessage(props: {
   restorePrompt?: (prompt: PromptInfo) => void
 }) {
   const sync = useSync()
+  createComputed(on(() => props.sessionID, (id) => onCleanup(sync.session.hold(id))))
   const sdk = useSDK()
   const message = createMemo(() => sync.data.message[props.sessionID]?.find((x) => x.id === props.messageID))
   const route = useRoute()
@@ -126,10 +127,10 @@ export function DialogMessage(props: {
     value: "session.unqueue",
     description: "take it back before the running turn reads it",
     onSelect: async (dialog: DialogContext) => {
-      dialog.clear()
       const msg = message()
-      if (!msg) return
-      const draft = messagePrompt(sync.data.part[msg.id] ?? [])
+      const draft = msg && messagePrompt(sync.data.part[msg.id] ?? [])
+      dialog.clear()
+      if (!msg || !draft) return
       const result = await sdk.client.session
         .unqueue({ sessionID: props.sessionID, messageID: msg.id })
         .catch((error: unknown) => ({ error, data: undefined }))
@@ -264,11 +265,13 @@ export function DialogMessage(props: {
           value: "session.fork",
           description: "create a new session",
           onSelect: async (dialog) => {
-            const result = await sdk.client.session.fork({
-              sessionID: props.sessionID,
-              messageID: props.messageID,
-            })
-            const prompt = message()?.role === "user" ? messagePrompt(parts()) : undefined
+            const { sessionID, messageID } = props
+            const release = sync.session.hold(sessionID)
+            const { result, prompt } = await sdk.client.session.fork({ sessionID, messageID }).then((result) => {
+              const msg = sync.data.message[sessionID]?.find((item) => item.id === messageID)
+              const prompt = msg?.role === "user" ? messagePrompt(sync.data.part[msg.id] ?? []) : undefined
+              return { result, prompt }
+            }).finally(release)
             route.navigate({
               sessionID: result.data!.id,
               type: "session",

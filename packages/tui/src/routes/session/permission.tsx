@@ -8,6 +8,7 @@ import type { PermissionRequest } from "@opencode-ai/sdk/v2"
 import { useSDK } from "../../context/sdk"
 import { SplitBorder } from "../../ui/border"
 import { useSync } from "../../context/sync"
+import { useLocal } from "../../context/local"
 import { useProject } from "../../context/project"
 import { detectFiletype, filetype } from "../../util/filetype"
 import { Locale } from "../../util/locale"
@@ -115,6 +116,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   const sdk = useSDK()
   const project = useProject()
   const sync = useSync()
+  const local = useLocal()
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
@@ -291,7 +293,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               const desc = typeof data.description === "string" ? data.description : ""
               return {
                 icon: "#",
-                title: `${Locale.titlecase(type)} Task`,
+                title: `${local.agent.label(type, "notices") ?? "Subagent"} Task`,
                 body: (
                   <Show when={desc}>
                     <box paddingLeft={1}>

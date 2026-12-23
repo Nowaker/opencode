@@ -55,6 +55,13 @@ describe("mergeFailedPrompt", () => {
     ).toBeUndefined()
   })
 
+  test("puts back an attachment whose placeholder the new text has for another file", () => {
+    const failed = { input: "[Image 1] ", parts: [image("[Image 1] ", "[Image 1]")] }
+    const other = { ...image("[Image 1] ", "[Image 1]"), url: "data:image/png;base64,BB==" } as PromptInfo["parts"][number]
+    expect(mergeFailedPrompt(failed, { input: "[Image 1] ", parts: [other] })?.prompt.parts).toHaveLength(2)
+    expect(mergeFailedPrompt(failed, structuredClone(failed))).toBeUndefined()
+  })
+
   test("keeps every pasted, attached and agent part of both prompts on its placeholder", () => {
     const failedText = "see [Pasted ~3 lines] and [Image 1] "
     const failed = {
@@ -74,16 +81,48 @@ describe("mergeFailedPrompt", () => {
 
     const merged = mergeFailedPrompt(failed, current)
 
-    expect(merged?.prompt.input).toBe(`${failedText.trimEnd()}\n\n--\n\n${currentText}`)
+    expect(merged?.prompt.input).toBe(`${failedText.trimEnd()}\n\n--\n\n${currentText.replace("[Image 1]", "[Image 2]")}`)
     expect(merged?.prompt.mode).toBe("normal")
     expect(placeholders(merged!.prompt)).toEqual([
       "[Pasted ~3 lines]",
       "[Image 1]",
       "@explore",
-      "[Image 1]",
+      "[Image 2]",
       "[Pasted ~5 lines]",
     ])
     expect(current.parts[0]).toEqual(agent(currentText, "@explore"))
+  })
+
+  test("renumbers a file whose placeholder both prompts use, and moves what follows it", () => {
+    const text = "中 [Image 1] and [Image 2] @explore"
+    const current = { input: text, parts: [image(text, "[Image 1]"), image(text, "[Image 2]"), agent(text, "@explore")] }
+    const failedText = Array.from({ length: 9 }, (_, index) => `[Image ${index + 1}]`).join(" ")
+    const merged = mergeFailedPrompt({ input: failedText, parts: [] }, current)
+    expect(merged?.prompt.input).toBe(`${failedText}\n\n--\n\n中 [Image 10] and [Image 11] @explore`)
+    expect(placeholders(merged!.prompt)).toEqual(["[Image 10]", "[Image 11]", "@explore"])
+    expect(merged!.prompt.parts.map((part) => part.type === "file" && part.source?.text?.value)).toEqual(["[Image 10]", "[Image 11]", false])
+    expect(current.input).toBe(text)
+  })
+
+  test("leaves a file mention as it was typed, also below a prompt that names the same file", () => {
+    const text = "now fix @src/a.ts please"
+    for (const above of ["read @src/a.ts", "read @src/a.tsx"]) {
+      const merged = mergeFailedPrompt({ input: above, parts: [] }, { input: text, parts: [image(text, "@src/a.ts")] })
+      expect(merged?.prompt.input).toBe(`${above}\n\n--\n\n${text}`)
+      expect(placeholders(merged!.prompt)).toEqual(["@src/a.ts"])
+    }
+  })
+
+  test("keeps the text around a file whose stored position is off", () => {
+    const text = "const beta = 2 [Image 1] tail"
+    for (const off of [-10, -1, 1]) {
+      const part = image(text, "[Image 1]")
+      if (part.type !== "file" || !part.source?.text) throw new Error("expected a file with a placeholder")
+      part.source.text.start += off
+      part.source.text.end += off
+      expect(mergeFailedPrompt({ input: "see [Image 1]", parts: [] }, { input: text, parts: [part] })?.prompt.input)
+        .toBe(`see [Image 1]\n\n--\n\n${text}`)
+    }
   })
 
   test("measures the shift in display cells for wide characters", () => {

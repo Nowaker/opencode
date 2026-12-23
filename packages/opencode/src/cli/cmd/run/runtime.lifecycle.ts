@@ -16,7 +16,6 @@ import { openEditor } from "@opencode-ai/tui/editor"
 import { registerOpencodeKeymap } from "@opencode-ai/tui/keymap"
 import { InstantPrompt } from "@opencode-ai/tui/instant"
 import { Session as SessionApi } from "@/session/session"
-import * as Locale from "@/util/locale"
 import { resolveInteractiveStdin } from "./runtime.stdin"
 import { entrySplash, exitSplash, splashMeta } from "./splash"
 import { resolveRunTheme } from "./theme"
@@ -48,7 +47,7 @@ type CycleResult = {
 }
 
 type FooterLabels = {
-  agentLabel: string
+  agent: string
   modelLabel: string
 }
 
@@ -123,17 +122,17 @@ function splashInfo(title: string | undefined, history: RunPrompt[]) {
 }
 
 function footerLabels(input: Pick<RunInput, "agent" | "model" | "variant">): FooterLabels {
-  const agentLabel = Locale.titlecase(input.agent ?? "build")
+  const agent = input.agent ?? "build"
 
   if (!input.model) {
     return {
-      agentLabel,
+      agent,
       modelLabel: "Model default",
     }
   }
 
   return {
-    agentLabel,
+    agent,
     modelLabel: formatModelLabel(input.model, input.variant),
   }
 }

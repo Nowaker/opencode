@@ -2,6 +2,7 @@ import {
   batch,
   children,
   createContext,
+  createComputed,
   createEffect,
   createMemo,
   createSignal,
@@ -127,7 +128,7 @@ import { toolInputColors } from "../../theme/tool-code"
 import type { Theme } from "../../theme"
 import {
   fitsInline,
-  formatToolInput,
+  formatToolInput, nestedToolInput,
   inlineToolInput,
   toolOutputReach,
   type ToolInputKind,
@@ -190,7 +191,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { deliveryBadge, inboxWake, promptDeliveries, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
+import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -630,11 +631,18 @@ export function Session(props: {
   const toast = useToast()
   // Disclosure may remount a Task renderer, but it must not retry child history in the same view.
   const requestedTaskHistory = new Set<string>()
+  const boundHistory = tuiConfig.transcript.bound_offscreen_history
+  const routeTaskHistory = createMemo(on(() => route.sessionID, () => new Set<string>()))
   const hydrateTaskHistory = (sessionID: string) => {
-    if (sync.data.message[sessionID] !== undefined || requestedTaskHistory.has(sessionID)) return
-    requestedTaskHistory.add(sessionID)
+    const requested = boundHistory ? routeTaskHistory() : requestedTaskHistory
+    if (boundHistory ? sync.session.resident(sessionID) : sync.data.message[sessionID] !== undefined) return
+    if (requested.has(sessionID)) return
+    requested.add(sessionID)
     void sync.session
       .sync(sessionID)
+      .then(() => {
+        if (boundHistory) requested.delete(sessionID)
+      })
       .catch((error: unknown) =>
         toast.show({ message: `Subagent ${sessionID} not loaded: ${errorMessage(error)}`, variant: "error" }),
       )
@@ -642,11 +650,16 @@ export function Session(props: {
   const sdk = useSDK()
   const editor = useEditorContext()
 
+  createComputed(on(() => route.sessionID, (id) => onCleanup(sync.session.hold(id))))
   createEffect(() => {
     const sessionID = route.sessionID
+    let disposed = false
+    onCleanup(() => { disposed = true })
+    const stale = () => boundHistory && (disposed || route.sessionID !== sessionID)
     void (async () => {
       const previousWorkspace = untrack(() => project.workspace.current())
       const result = await sdk.client.session.get({ sessionID }, { throwOnError: true })
+      if (stale()) return
       if (!result.data) {
         if (route.sessionID === sessionID) props.onStartupFailure?.(sessionID)
         toast.show({
@@ -668,12 +681,13 @@ export function Session(props: {
         try {
           await sync.bootstrap({ fatal: false })
         } catch {}
+        if (stale()) return
       }
       editor.reconnect(result.data.directory)
       await sync.session.sync(sessionID)
-      if (route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
+      if (!stale() && route.sessionID === sessionID && scroll) scroll.scrollBy(100_000)
     })().catch((error) => {
-      if (route.sessionID !== sessionID) return
+      if (stale() || route.sessionID !== sessionID) return
       props.onStartupFailure?.(sessionID)
       toast.show({
         message: errorMessage(error),
@@ -996,11 +1010,12 @@ export function Session(props: {
         name: "timeline",
       },
       run: () => {
+        const sessionID = route.sessionID
         dialog.replace(() => (
           <DialogTimeline
             onMove={moveToMessage}
             onOriginal={jumpToOriginal}
-            sessionID={route.sessionID}
+            sessionID={boundHistory ? sessionID : route.sessionID}
             setPrompt={(promptInfo) => prompt?.set(promptInfo)}
           />
         ))
@@ -1014,6 +1029,7 @@ export function Session(props: {
         name: "fork",
       },
       run: () => {
+        const sessionID = route.sessionID
         dialog.replace(() => (
           <DialogForkFromTimeline
             onMove={(messageID) => {
@@ -1023,7 +1039,7 @@ export function Session(props: {
               })
               if (child) scroll.scrollBy(child.y - scroll.y - 1)
             }}
-            sessionID={route.sessionID}
+            sessionID={boundHistory ? sessionID : route.sessionID}
           />
         ))
       },
@@ -1611,9 +1627,11 @@ export function Session(props: {
         name: "export",
       },
       run: async () => {
+        let release: (() => void) | undefined
         try {
           const sessionData = session()
           if (!sessionData) return
+          release = sync.session.hold(sessionData.id)
           const sessionMessages = messages()
 
           const defaultFilename = `session-${sessionData.id.slice(0, 8)}.md`
@@ -1639,6 +1657,8 @@ export function Session(props: {
               providers: sync.data.provider,
             },
           )
+          release()
+          release = undefined
 
           if (options.openWithoutSaving) {
             // Just open in editor without saving
@@ -1674,6 +1694,8 @@ export function Session(props: {
           }
         } catch {
           toast.show({ message: "Failed to export session", variant: "error" })
+        } finally {
+          release?.()
         }
         dialog.clear()
       },
@@ -1824,7 +1846,7 @@ export function Session(props: {
         filter().prompts.shown &&
         TranscriptFilter.userKind(parts) === "prompts" &&
         !parts.some(isReceipt) &&
-        parts.some((part) => part.type === "text" && !part.synthetic && part.text.trim())
+        parts.some((part) => part.type === "file" || (part.type === "text" && !part.synthetic && part.text.trim()))
       )
     })
   })
@@ -1970,6 +1992,20 @@ export function Session(props: {
       project: (record, budget) => findReceipt(record.info, record.parts) ? { complete: true, leaves: [] }
         : projectOlderFindBody(record, { localizeUser: findUserTimes, preparation: findPreparation(), tool: findTool, hasUnindexedToolText }, budget),
     },
+    messageAnchor: (messageID) => {
+      const loaded = new Map(bodyMessages().map((record) => [record.info.id, record]))
+      const records = transcript().flatMap(({ id }) => loaded.get(id) ?? [])
+      const drawnAt = ({ info, parts }: (typeof records)[number]) => {
+        if (info.role === "user") return info.id
+        const shown = parts.find((part) =>
+          part.type === "tool" || ((part.type === "text" || part.type === "reasoning") && part.text.trim()))
+        return shown?.id ?? (info.error && info.error.name !== "MessageAbortedError" ? `${info.id}:error` : undefined)
+      }
+      // A message can draw nothing, such as a step that only started. It stands after the one drawn before it.
+      const until = records.slice(0, records.findIndex(({ info }) => info.id === messageID) + 1)
+      const drawn = until.findLast((record) => drawnAt(record))
+      return drawn && drawnAt(drawn)
+    },
     onJump: () => { scrollReturn = undefined },
   })
   indexLoadedFindBodies({
@@ -2014,7 +2050,7 @@ export function Session(props: {
       <DialogMessage
         messageID={messageID}
         partID={partID}
-        sessionID={route.sessionID}
+        sessionID={boundHistory ? message.sessionID : route.sessionID}
         queued={
           // A prompt held by a pause while a turn still runs can be unqueued like a queued one.
           (deliveries().get(messageID)?.state === "queued" ||
@@ -2554,8 +2590,26 @@ function UserMessage(props: {
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
-  const color = createMemo(() => local.agent.color(props.message.agent))
+  const read = createMemo(() => (prompt() && props.delivery && "step" in props.delivery ? props.delivery : undefined))
+  // The continuation after an automatic compaction shows with it; everything else by who sent it.
+  const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
+  const color = createMemo(() => local.agent.color(read()?.step.agent ?? props.message.agent))
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
+  // A machine's stamp is seldom a choice, so only what a person sent says that it ran on something else.
+  const overruled = createMemo(() => {
+    const step = read()?.step
+    const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
+    if (!profiles) return
+    const name = (profile: typeof profiles.asked) =>
+      [
+        Locale.titlecase(profile.agent),
+        Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
+        profile.variant,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    return { asked: name(profiles.asked), ran: name(profiles.ran) }
+  })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
   const machine = createMemo(() =>
@@ -2564,23 +2618,22 @@ function UserMessage(props: {
   // When it arrived, then when a step read it. Without times, only a read inside a running turn is worth a word.
   const details = createMemo(() => {
     const { created } = props.message.time
-    const read = prompt() && props.delivery && "readAt" in props.delivery ? props.delivery : undefined
-    const label = read && (read.state === "mid-turn" ? "read mid-turn" : "turn started")
+    const taken = read()
+    const label = taken && (taken.state === "mid-turn" ? "read mid-turn" : "turn started")
     return [
       time() && Locale.todayTimeOrDateFirst(created, ctx.tui.datetime_format),
-      read && time() && `${label} ${Locale.timeAfter(read.readAt, created, ctx.tui.datetime_format)}`,
-      read?.state === "mid-turn" && !time() && label,
+      taken && time() && `${label} ${Locale.timeAfter(taken.step.time.created, created, ctx.tui.datetime_format)}`,
+      taken?.state === "mid-turn" && !time() && label,
       machine() && `@${machine()}`,
       messageID() && props.message.id,
     ].flatMap((detail) => (detail ? [detail] : []))
   })
-  const metadataVisible = createMemo(() => badge() || details().length > 0)
+  const footerText = createMemo(() => details().length > 0 || overruled() !== undefined)
+  const metadataVisible = createMemo(() => badge() || footerText())
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
-  // The continuation after an automatic compaction shows with it; everything else by who sent it.
-  const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
   const compact = () => !ctx.filter()[filterKind()].shown || (kind() === "notices" && !ctx.filter().notices.shown)
   const filterLabel = {
     prompts: "Prompt",
@@ -2622,12 +2675,12 @@ function UserMessage(props: {
       ...segment.sources,
       ...(kind() === "compaction"
         ? [
-            Locale.titlecase(props.message.agent),
+            local.agent.label(props.message.agent, "notices"),
             Model.label(ctx.providers(), props.message.model.providerID, props.message.model.modelID, ctx.tui.model_label),
             ...(props.message.model.variant ? [props.message.model.variant] : []),
           ]
         : []),
-    ].join(" · ")
+    ].filter(Boolean).join(" · ")
   const leave = (key: string) => setHover((current) => (current === key ? undefined : current))
 
   return (
@@ -2725,7 +2778,7 @@ function UserMessage(props: {
                           userFooterGap(
                             last()?.text ?? "",
                             0,
-                            actions() || details().length > 0,
+                            actions() || footerText(),
                           ))
                           ? 1
                           : 0
@@ -2734,6 +2787,16 @@ function UserMessage(props: {
                       <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
                         <Show when={badge()}>
                           <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                        </Show>
+                        <Show when={overruled()}>
+                          {(profiles) => (
+                            <>
+                              <span style={{ fg: theme.textMuted, strikethrough: true }}>{profiles().asked}</span>
+                              {" → "}
+                              <span style={{ fg: theme.text }}>{profiles().ran}</span>
+                              {details().length ? " · " : ""}
+                            </>
+                          )}
                         </Show>
                         <span style={{ fg: theme.textMuted }}>
                           {badge() && details().length ? " " : ""}
@@ -2832,9 +2895,10 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
   )
   const details = createMemo(() => {
     const aborted = props.message.error?.name === "MessageAbortedError"
+    const agent = shows("agent") ? local.agent.label(props.message.mode, "footer") : undefined
     const end = props.message.time.completed
     return [
-      shows("agent") && { text: Locale.titlecase(props.message.mode), fg: theme.text },
+      agent && { text: agent, fg: theme.text },
       shows("model") && { text: model(), fg: theme.textMuted },
       shows("variant") && props.message.variant && { text: props.message.variant, fg: theme.textMuted },
       shows("machine") && machine() && { text: `@${machine()}`, fg: theme.textMuted },
@@ -2858,7 +2922,7 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
     const target = event.target
     if (!shows("model") || !target) return
     const row = cellText(renderer.currentRenderBuffer, event.y, target.x, target.x + target.width)
-    const start = row.indexOf(model(), 1)
+    const start = row.indexOf(model())
     const column = event.x - target.x
     if (start < 0 || column < start || column >= start + model().length) return
     dialog.replace(() => (
@@ -2972,16 +3036,18 @@ function AssistantMessage(props: { message: AssistantMessage; parts: Part[]; las
             <box ref={(el: BoxRenderable) => alwaysSeparate.add(el)} paddingLeft={3}>
               <box flexDirection="row" gap={2} marginTop={1}>
                 <text ref={markOwnIds} flexGrow={1} flexShrink={1} {...onClick(openModel)}>
-                  <span
-                    style={{
-                      fg:
-                        props.message.error?.name === "MessageAbortedError"
-                          ? theme.textMuted
-                          : local.agent.color(props.message.agent),
-                    }}
-                  >
-                    ▣{" "}
-                  </span>{" "}
+                  <Show when={local.agent.display("footer").square}>
+                    <span
+                      style={{
+                        fg:
+                          props.message.error?.name === "MessageAbortedError"
+                            ? theme.textMuted
+                            : local.agent.color(props.message.agent),
+                      }}
+                    >
+                      ▣{" "}
+                    </span>{" "}
+                  </Show>
                   <For each={details()}>
                     {(detail, index) => (
                       <>
@@ -3472,6 +3538,13 @@ function GenericTool(props: ToolProps) {
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
   }, () => input(props.input), () => `${props.tool} `)
+  const nestedKey = `${props.part.id}:input.nested`
+  const nestedRef = findTextRef(props.part.messageID, props.part.id, nestedKey, findBodyOrdinal(call?.findOrdinal() ?? 0, 0, 1))
+  const nestedInput = createMemo(() => {
+    if (ctx.find.find.active()?.id !== findBodyKey(props.part.messageID, { key: nestedKey }, "root")) return
+    const nested = nestedToolInput(props.input)
+    return nested && formatToolInput(nested).rows
+  })
   const toggleOutput = () => setOutputExpanded((value) => !value)
   const outputCompact = () => !ctx.filter().tool_outputs.shown && Boolean(TranscriptFilter.toolOutput(props.part))
   const limit = createMemo(() => TuiConfig.toolOutputLimit(ctx.tui.tool_output, props.tool, "generic"))
@@ -3592,7 +3665,18 @@ function GenericTool(props: ToolProps) {
               part={props.part}
               footerBelow={input(props.input).includes("\n")}
               onClick={expandableOutput() ? toggleCall : undefined}
-              details={<RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />}
+              details={
+                <>
+                  <Show when={nestedInput()}>
+                    {(rows) => (
+                      <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
+                        <ToolInput rows={rows()} colors={colors()} findRef={nestedRef} />
+                      </box>
+                    )}
+                  </Show>
+                  <RunningToolProgress state={props.part.state} indent={INLINE_TOOL_ICON_WIDTH} />
+                </>
+              }
               findRef={inlineInputRef}
             >
               {props.tool} <span>{input(props.input)}</span>
@@ -4652,16 +4736,23 @@ function taskRunning(sync: ReturnType<typeof useSync>, part: ToolPart) {
 function Task(props: ToolProps) {
   const ctx = use()
   const call = useContext(toolCallScope)
+  const local = useLocal()
+  // tui.json agent_display.notices names the subagent; with 'none' the card says 'Subagent Task'.
+  const kind = () => local.agent.label(stringValue(props.input.subagent_type) ?? "general", "notices") ?? "Subagent"
   const descriptionRef = findAffixedRef({
     messageID: props.part.messageID, anchorID: props.part.id, key: `${props.part.id}:input`,
     ordinal: findBodyOrdinal(call?.findOrdinal() ?? 0),
-  }, () => stringValue(props.input.description) ?? "", () => `${Locale.titlecase(stringValue(props.input.subagent_type) ?? "General")} Task${props.metadata.background === true ? " (background)" : ""} — `)
+  }, () => stringValue(props.input.description) ?? "", () => `${kind()} Task${props.metadata.background === true ? " (background)" : ""} — `)
   const { theme } = useTheme()
-  const { navigate } = useRoute()
+  const { navigate, data: route } = useRoute()
+  const boundHistory = useTuiConfig().transcript.bound_offscreen_history
   const sync = useSync()
   const dialog = useDialog()
   const sessionID = createMemo(() => stringValue(props.metadata.sessionId))
-  createEffect(on(sessionID, (id) => {
+  createComputed(on(sessionID, (id) => {
+    if (id) onCleanup(sync.session.hold(id))
+  }))
+  createEffect(on([sessionID, () => boundHistory && route.type === "session" ? route.sessionID : undefined], ([id]) => {
     if (id) ctx.hydrateTaskHistory(id)
   }))
   const messages = createMemo(() => sync.data.message[sessionID() ?? ""] ?? [])
@@ -4698,7 +4789,7 @@ function Task(props: ToolProps) {
     if (!description) return ""
     let content = [
       formatSubagentTitle(
-        Locale.titlecase(stringValue(props.input.subagent_type) ?? "General"),
+        kind(),
         description,
         props.metadata.background === true,
       ),

@@ -76,7 +76,7 @@ The two Compact actions show only for messages the model still sees in full, and
 
 The two Revert actions are listed with [`revert.files`](#options)'s choice first. The conversation shows the revert at once; if the server refuses it, for example because a turn is running, it comes back and a notice says why.
 
-A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. While it waits it stays at the bottom of the conversation, below the steps that run without it. Once read, it sits just before the step that read it, and stays there after a restart. Reverting still follows the order messages were sent: reverting from such a prompt also removes the steps drawn above it that ran while it waited. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**, with the time it was read when prompt times are [shown](#footer). A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Open a queued prompt's actions and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
+A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. While it waits it stays at the bottom of the conversation, below the steps that run without it. Once read, it sits just before the step that read it, and stays there after a restart. Reverting still follows the order messages were sent: reverting from such a prompt also removes the steps drawn above it that ran while it waited. By default a prompt on the turn's model can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**, with the time it was read when prompt times are [shown](#footer). A prompt on another model waits for its own turn, unless you send one on the turn's model after it: then the turn reads both on its own model, and the first one's footer crosses out the agent and model it asked for and names the ones it ran on. [`queued_prompts_match`](/docs/config#queued-prompts) can require the same agent and variant too. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Open a queued prompt's actions and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
 
 A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Open its actions and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
 
@@ -88,7 +88,7 @@ If the first history read for an open session fails, the transcript shows **Hist
 
 OpenCode, plugins and tools add text of their own to user messages, and the model reads it as part of the prompt: the result of a background task, the contents of a file you attached, the request to go on after an automatic compaction. The transcript shows it in its own color under an **automatic** label, with its source when known, apart from what you typed.
 
-A text over six lines or 600 characters shows its first lines and a **▸ N more lines** line. Click that line to open the text. **Expand automatic input** in the message's [actions](#message-actions) opens every long one in the message, and [`/automatic`](#automatic) every one in the session.
+A text over six lines or 600 characters shows its first lines and a **▸ N more lines** line, or **▸ N characters in full** when its first lines alone are too long. Click that line to open the text. **Expand automatic input** in the message's [actions](#message-actions) opens every long one in the message, and [`/automatic`](#automatic) every one in every session this OpenCode shows.
 
 A message of automatic input alone is not a prompt: it is never marked **QUEUED**, has no **Unqueue** or **Send now**, and `/undo`, Revert and Fork do not put its text in the prompt box. Find in chat does not search automatic input.
 
@@ -189,7 +189,7 @@ Here are all available slash commands:
 
 ### automatic
 
-Open or close every long [automatic input](#automatic-input) in the session. One opened or closed on its own since is set to match. The choice lasts until OpenCode exits.
+Open or close every long [automatic input](#automatic-input), in this session and any other you open in the same OpenCode. One opened or closed on its own since is set to match. The choice lasts until OpenCode exits.
 
 ```bash frame="none"
 /automatic
@@ -680,6 +680,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `vibeterm_color` - The left bar of the [Vibeterm section](#delivery-provenance) a delivered prompt starts with: `"#rrggbb"`, or an ANSI color number from 0 to 255, which your terminal's own palette draws. Defaults to `13`, bright magenta, the color of `VIBETERM` in Vibeterm's top bar. Vibeterm sets it from its brand color.
 - `busy_indicator` - The animation left of `esc interrupt` while a turn runs, in the TUI and in `opencode run`. `"scanner"` (default) slides a bar left and right; `"spinner"` turns a single cell, like the other busy notices such as **Submitting prompt**. The scanner holds still for most of its cycle, so on a lagging host many of its frames look the same. Every spinner frame draws a different glyph, so you can still tell the turn is alive.
 - `footer` - Chooses which details message footers and other transcript entries show: agent, model, variant, time, duration, total and message ID. See [Footer](#footer).
+- `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
@@ -711,6 +712,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `sidebar.pin_title` - Keep the session title at the top of the sidebar while the rest of the sidebar scrolls (default: `false`). The `/pin-title` command toggles it. See [Settings with a toggle](#settings-with-a-toggle).
 - `sidebar.session_id` - Show the session ID on the line below the session title in the sidebar, in the muted text color (default: shown only in development builds). The `/session-id` command toggles it. See [Settings with a toggle](#settings-with-a-toggle).
 - `transcript.max_messages` - How many of a session's most recent messages the TUI keeps loaded (default: `100`). Older messages are hidden behind a divider: a rule with the hidden count and `load all`, `load 50 above` and `load 100 above` above it, and `load 50 below` and `load 100 below` under it. "Above" fills the gap from its older edge, "below" from its newer edge; a page as big as the gap is left out, since `load all` does the same. Loading every message costs about 10 ms and 0.5 MB of memory per message, so `load all` reads `load all (slow)` from 300 hidden messages and `load all (slow / memory heavy)` from 500. The same actions are in the command palette, `/load-hidden` loads all of them, and the `messages_hidden_*` keybinds are unbound by default.
+- `transcript.bound_offscreen_history` - Release a session's history from memory once nothing on screen shows it, every message in it has finished, and the server reports the session idle. Nothing is deleted: opening the session again reads its most recent messages from the server, and messages loaded with `load all` are hidden again. A session you are viewing, one with a turn running, a pending permission or question, or a failed history read stays in memory. Default: `false`. When unset, the environment variable `VIBETERM_BOUND_OFFSCREEN_HISTORY=1` turns it on; Vibeterm sets it for the TUIs it launches. An explicit `true` or `false` here overrides the variable.
 - `transcript.keep_first_prompt` - Keep the session's first prompt at the top, above the divider, when older messages are hidden (default: `true`).
 - `transcript.show` - Legacy display defaults for the [Chat visibility](#transcript-filter) categories it supports. Chat visibility reads these defaults but does not write them.
 - `attention` - Configures TUI desktop notifications and sounds. Disabled by default.
@@ -840,7 +842,7 @@ Each message ID appears once. A tool call belongs to its assistant message, so t
 
 While a tool call runs, its footer shows when it started and a stopwatch that ticks every second in whole seconds: `16:25:29 · 37s`, `16:25:29 · 2m 5s`. Once it finishes, the footer shows when it finished and how long it ran, with tenths of a second up to 11 minutes: `4.8s`, `2m 5.3s`, then `11m 0s`. One clock drives every running call, and it stops when none is running.
 
-A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. The second time leaves out the date when it is the same day.
+A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
 
 A prompt's footer sits one blank line below the prompt's text, unless the text already ends with a blank line or file chips sit between them.
 
@@ -856,6 +858,34 @@ A prompt's footer sits one blank line below the prompt's text, unless the text a
 ```
 
 The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt times, turn times and turn durations, as described in [Settings with a toggle](#settings-with-a-toggle).
+
+### Agent names
+
+`agent_display` chooses how the agent is named in three places. Each place has a `name`: `"full"` (default) shows the agent's whole name, `"shortened"` the part before the first ` - `, so `Sisyphus - ultraworker` shows as `Sisyphus` while `build` stays `build`, and `"none"` shows no name. When two agents would shorten to the same text, ignoring case, both keep their full names.
+
+| Key       | Where                                                                                                                                                  | `name` default | `square`                                                         |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
+| `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
+| `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+
+```json title="tui.json"
+{
+  "agent_display": {
+    "prompt": { "name": "shortened", "square": true },
+    "footer": { "name": "none", "square": true },
+    "notices": { "name": "shortened" }
+  }
+}
+```
+
+The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
+
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`.
+
+A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
+
+This only changes what is drawn. The agent picker, `@agent` mentions, the advanced options dialog, the subagent list in `opencode --mini`, `/export`, the output of plain `opencode run` and the agent a prompt runs on keep exact agent names, and so do plugins: `api.prompt.profile()` names the exact agent, and `api.prompt.agentDisplay` reports the resolved `agent_display` (present only on builds that support the setting).
 
 ### Date and time format
 
@@ -1321,7 +1351,9 @@ OpenCode paints its home screen, with a working prompt, as soon as you run `open
 
 Opening an existing session with `--session` or `--continue` shows the session screen the same way: the prompt at the bottom, a loading line in the transcript, and the sidebar (when the terminal is wide enough) with the session's last known title, or its ID until it has one. With `--continue` the session is not known until OpenCode loads, so the title appears then.
 
-The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it.
+The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it. Escape takes back an Enter that is still waiting.
+
+A slash command typed before OpenCode has loaded runs once it has, without opening the command list. If the project's commands do not arrive, the line reads "Not submitted: commands did not load", and Enter tries again. A name that is no command there is not sent either: the line reads "Not run: no such command here" until you edit it. A draft that carries its own prompt options, such as a priority, does not run a command: the line reads "Not run: commands can't take prompt options" and the draft stays as it was.
 
 Clicking the agent, model, variant, `tab agents` or `ctrl+p commands` below the prompt, or the session title in the sidebar, before OpenCode has loaded shows the clicked text highlighted, and runs its [action](#clickable-elements) once loading finishes. Only the latest click is kept; Escape cancels it.
 

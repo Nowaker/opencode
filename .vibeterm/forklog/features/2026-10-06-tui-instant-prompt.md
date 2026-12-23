@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `provisional-prompt` (also the upstream PR head: `8b7f258af6` stage 1, `f829a6a3f7` stage 2, each including its part of the startup fix); landing branch `provisional-prompt-land`
 - First local commit: `b12845f999` (cherry-pick of `0dae58048c`, the first version of stage 1)
-- Current local commit(s): `b12845f999` (home), `5621b2c706` (session, cherry-pick of `620cd1e333`), `12a11e65f1` (startup fix: the diff from `620cd1e333` to `f829a6a3f7`), `8f0ab48c4b` (drag-to-copy anywhere, fork-only)
+- Current local commit(s): `b12845f999` (home), `5621b2c706` (session, cherry-pick of `620cd1e333`), `12a11e65f1` (startup fix: the diff from `620cd1e333` to `f829a6a3f7`), `8f0ab48c4b` (drag-to-copy anywhere, fork-only), `51bdd23f73` (a queued Enter is sent again, fork-only), `4f69319ce3` (a queued Enter on slash text and handed-over drafts, fork-only)
 - Upstream base when introduced: `ecc4916b5a` (upstream `dev`, `provisional-prompt`); `dev-nowaker` stays on `907b3bc518`
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: issue [#53696](https://github.com/anomalyco/opencode/issues/53696), PR [#53698](https://github.com/anomalyco/opencode/pull/53698)
@@ -87,6 +87,8 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `4f69319ce3` | 2026-12-22 | A queued Enter on slash text, a mention or a handed-over draft ends in a sent prompt, a run command or a message. Taken-over text does not open the popup until it is edited; a lone `/name` runs its command, or says there is none; slash text waits up to 15 s for the server's commands; a command does not run on a draft with prompt options; Escape takes the Enter back | `queueStartupEnter()`, `refuseStartupCommand()`, `startupCommand()`, `startupCommandsPending` and the `onContentChange` condition in `component/prompt/index.tsx`; `StartupNotice.options`, `.commands` and `.unknown` in `layout.ts`; `test/component/prompt-startup-draft.test.ts` |
+| `51bdd23f73` | 2026-12-22 | An Enter queued on the instant screen is sent again. Since `1fb843478b` the text the real prompt took over counted as an edit, which cancels a queued Enter | `lastText` in `mountStartup()` in `component/prompt/index.tsx`; the last test in `test/component/prompt-startup-draft.test.ts` |
 | `8f0ab48c4b` | 2026-10-14 | A drag anywhere on the instant screens marks the drawn cells and copies them on release; a prompt drag copies its selection; a key clears the mark | `pointer()` and the `host.copy` parameter of `create()` in `packages/tui/src/instant/session.ts`; `Mark`, `markedText` and the inverse overlay in `render()` in `instant/frame.ts`; the copy hosts in `instant/worker.ts` (OSC 52 through the locked `write()`) and `instant/index.ts` (`Clipboard.write`); `osc52`/`copyNative` in `packages/tui/src/clipboard.ts`; the drag tests in `test/instant/session.test.ts` |
 | `12a11e65f1` | 2026-10-06 | A damaged startup cache or a small pane no longer breaks startup: `read()` keeps only fields of the expected type, `boot.ts` starts without the instant prompt if starting it throws, and a spinner off the pane's grid is not animated | `read()` and its field readers in `packages/tui/src/instant/cache.ts` (`THEME_KEYS`, `Data.theme: Partial<Theme>`); the `InstantPrompt.start()` guard in `packages/opencode/src/boot.ts`; canvas `spin()` in `instant/frame.ts`; `test/instant/cache.test.ts` and the pane-size sweep in `test/instant/session.test.ts` |
 | `5621b2c706` | 2026-10-06 | Session screen for `-s`/`-c`; per-session cache entries; sidebar rule and session/sidebar padding in `layout.ts` | `classify()` `session` mode and `readKv()` in `packages/tui/src/instant/index.ts`; `sessionLayout`/`paintSession` in `instant/frame.ts`; `TuiLayout.Session`, `Sidebar`, `sessionSidebarVisible`, `sessionContentWidth`, `sidebarShowsSessionId` in `layout.ts`, read by `routes/session/index.tsx`, `routes/session/sidebar.tsx` and `feature-plugins/sidebar/footer.tsx`; `sessions` in `instant/cache.ts`; session branch of the startup-notice effect in `component/prompt/index.tsx`; `test/instant/classify.test.ts` |
@@ -198,8 +200,17 @@ white "still loading" / red "changed" notices for Enter during loading.
   prompt (fork-only; not part of PR #53698). Evidence: drag tests in
   `test/instant/session.test.ts` red/green, PTY drags in the worker phase and
   the renderer gap; build and install on desktop and m4max.
+- 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-22-home-enter-unsent.md) -
+  `51bdd23f73`: send a queued Enter again after `1fb843478b`. `4f69319ce3`:
+  slash text, mentions and Vibeterm's two-step drafts.
 
 ## Current maintenance notes
+
+- Any code that puts text into the prompt while it mounts must set `lastText`
+  with it. Otherwise `startupTextChanged()` counts it as an edit and silently
+  cancels a queued Enter.
+- An open autocomplete popup blocks a queued Enter. Anything new that opens it
+  must leave taken-over text alone until the person edits it.
 
 - Drop the fork commit once PR #53698 (or an equivalent) is in upstream `dev`.
 - An upstream bump must check the following:

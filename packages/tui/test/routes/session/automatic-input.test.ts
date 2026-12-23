@@ -60,8 +60,8 @@ test("only typed text and files go back to the composer; a copy takes the automa
   const file = { id: "prt_f", sessionID: "ses", messageID: "msg", type: "file", mime: "text/plain", url: "file:///a" } as Part
   const report = "<task_result>\nBackground task completed\n</task_result>"
   const cases = [
-    { parts: [text("Check this"), auto("<file>"), file], only: false, draft: "Check this", copy: "Check this" },
-    { parts: [auto("<file>"), file], only: false, draft: "", copy: "" },
+    { parts: [text("Check this"), auto("<file>"), file], only: false, draft: "Check this [File 1] ", copy: "Check this" },
+    { parts: [auto("<file>"), file], only: false, draft: "[File 1] ", copy: "" },
     { parts: [auto(report), auto("tail")], only: true, draft: "", copy: `${report}\n\ntail` },
     { parts: [auto("never sent", { ignored: true })], only: false, draft: "", copy: "" },
   ]

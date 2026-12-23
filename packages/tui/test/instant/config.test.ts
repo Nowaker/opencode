@@ -50,3 +50,16 @@ test.each([
   const settings = await read({ startup: { progress, instant_prompt: false, early_input: false } }, env)
   expect(settings.startupProgress).toBe(enabled)
 })
+
+test("the instant screen reads agent_display.prompt and keeps the default look for anything else", async () => {
+  expect((await read({ agent_display: { prompt: { name: "shortened", square: true } } })).agentPrompt).toEqual({
+    name: "shortened",
+    square: true,
+  })
+  expect((await read({ agent_display: { prompt: { name: "short", square: "yes" } } })).agentPrompt).toEqual({
+    name: "full",
+    square: false,
+  })
+  // An explicit empty value, because `read` also merges the global tui.json of whoever runs the test.
+  expect((await read({ agent_display: { prompt: {} } })).agentPrompt).toEqual({ name: "full", square: false })
+})

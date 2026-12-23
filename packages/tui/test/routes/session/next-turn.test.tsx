@@ -172,3 +172,23 @@ test("Clear drops the override through the owner and the waiting item goes", asy
     await rig.until("the waiting item to go", () => !rig.frame().includes("waiting for the next turn"))
   })
 })
+
+test.each([
+  ["shortened", "next turn Hephaestus · test/other max", "Hephaestus · test/other max"],
+  ["none", "next turn agent changed · test/other max", "Agent changed · test/other max"],
+] as const)("agent_display.notices %s names the override's agent alike in the summary and the notice", async (name, summary, notice) => {
+  const fake = owner({ agent: "Hephaestus - Deep Agent", model: { providerID: "test", modelID: "other" }, variant: "max" })
+  const config = { agent_display: { notices: { name } } }
+  await withApp({ width: 120, choices: true, nextTurn: fake.source, config }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the summary", () => rig.frame().includes(summary))
+    await rig.until("the waiting item", () => rig.frame().includes(notice))
+    expect(rig.frame()).not.toContain("Deep Agent")
+    // The row in the dialog is where the agent is picked, so it keeps the full name.
+    await rig.press(CTRL_O)
+    await rig.until("the Next turn row", () => rig.frame().includes("Hephaestus - Deep Agent"))
+    await rig.press(ESC)
+    fake.use(rig, "msg_0101")
+    await rig.until("the used event", () => rig.frame().includes("Next turn override used") && rig.frame().includes(notice))
+  })
+})

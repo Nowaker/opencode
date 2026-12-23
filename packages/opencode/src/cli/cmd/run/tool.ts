@@ -12,6 +12,7 @@
 //                scrollback entries
 //
 // Tools not in TOOL_RULES get fallback formatting.
+import type { AgentLabel } from "./agent-label"
 import os from "os"
 import path from "path"
 import stripAnsi from "strip-ansi"
@@ -55,6 +56,7 @@ export type ToolFrame = {
   state: ToolDict
   status: string
   error: string
+  agentLabel: AgentLabel
 }
 
 export type ToolInline = {
@@ -83,12 +85,14 @@ type ToolPermissionProps<T = Tool.Info> = {
   input: Partial<Tool.InferParameters<T>>
   metadata: Partial<Tool.InferMetadata<T>>
   patterns: string[]
+  agentLabel: AgentLabel
 }
 
 type ToolPermissionCtx = {
   input: ToolDict
   meta: ToolDict
   patterns: string[]
+  agentLabel: AgentLabel
 }
 
 type ToolDefs = {
@@ -149,6 +153,7 @@ function permission<T = Tool.Info>(ctx: ToolPermissionCtx): ToolPermissionProps<
     input: Object.assign(Object.create(null), ctx.input),
     metadata: Object.assign(Object.create(null), ctx.meta),
     patterns: ctx.patterns,
+    agentLabel: ctx.agentLabel,
   }
 }
 
@@ -363,6 +368,7 @@ function runWebSearch(p: ToolProps<typeof WebSearchTool>): ToolInline {
   }
 }
 
+// Only plain `opencode run` prints this; it reads no tui.json and names agents in full.
 function runTask(p: ToolProps<typeof TaskTool>): ToolInline {
   const kind = Locale.titlecase(p.input.subagent_type || "unknown")
   const desc = p.input.description
@@ -569,7 +575,7 @@ function snapPatch(p: ToolProps<typeof ApplyPatchTool>): ToolSnapshot | undefine
 }
 
 function snapTask(p: ToolProps<typeof TaskTool>): ToolSnapshot {
-  const kind = Locale.titlecase(p.input.subagent_type || "general")
+  const kind = p.frame.agentLabel(p.input.subagent_type || "general") ?? "Subagent"
   const desc = p.input.description
   const title = text(p.frame.state.title)
   const rows = [desc || title].filter((item): item is string => Boolean(item))
@@ -779,7 +785,7 @@ function scrollTaskFinal(p: ToolProps<typeof TaskTool>): string {
     return fail(p.frame)
   }
 
-  const kind = Locale.titlecase(p.input.subagent_type || "general")
+  const kind = p.frame.agentLabel(p.input.subagent_type || "general") ?? "Subagent"
   const row = p.input.description || text(p.frame.state.title)
   if (!row) {
     return `# ${kind} Task`
@@ -979,7 +985,7 @@ function permTask(p: ToolPermissionProps<typeof TaskTool>): ToolPermissionInfo {
   const desc = p.input.description
   return {
     icon: "#",
-    title: `${Locale.titlecase(type)} Task`,
+    title: `${p.agentLabel(type) ?? "Subagent"} Task`,
     lines: desc ? [`◉ ${desc}`] : [],
   }
 }
@@ -1253,10 +1259,15 @@ function frame(part: ToolPart): ToolFrame {
     state,
     status: text(state.status),
     error: text(state.error),
+    agentLabel: Locale.titlecase,
   }
 }
 
-export function toolFrame(commit: StreamCommit, raw: string): ToolFrame {
+export function toolFrame(
+  commit: StreamCommit,
+  raw: string,
+  agentLabel: AgentLabel = Locale.titlecase,
+): ToolFrame {
   const state = dict(commit.part?.state)
   return {
     raw,
@@ -1266,6 +1277,7 @@ export function toolFrame(commit: StreamCommit, raw: string): ToolFrame {
     state,
     status: commit.toolState ?? text(state.status),
     error: (commit.toolError ?? "").trim(),
+    agentLabel,
   }
 }
 
@@ -1343,6 +1355,7 @@ export function toolPermissionInfo(
   input: ToolDict,
   meta: ToolDict,
   patterns: string[],
+  agentLabel: AgentLabel = Locale.titlecase,
 ): ToolPermissionInfo | undefined {
   const draw = rule(name)?.permission
   if (!draw) {
@@ -1350,14 +1363,14 @@ export function toolPermissionInfo(
   }
 
   try {
-    return draw(permission({ input, meta, patterns }))
+    return draw(permission({ input, meta, patterns, agentLabel }))
   } catch {
     return undefined
   }
 }
 
-export function toolSnapshot(commit: StreamCommit, raw: string): ToolSnapshot | undefined {
-  const ctx = toolFrame(commit, raw)
+export function toolSnapshot(commit: StreamCommit, raw: string, agentLabel?: AgentLabel): ToolSnapshot | undefined {
+  const ctx = toolFrame(commit, raw, agentLabel)
   const draw = rule(ctx.name)?.snap
   if (!draw) {
     return undefined
@@ -1392,8 +1405,8 @@ function markdownBody(content: string): RunEntryBody | undefined {
   }
 }
 
-function structuredBody(commit: StreamCommit, raw: string): RunEntryBody | undefined {
-  const snap = toolSnapshot(commit, raw)
+function structuredBody(commit: StreamCommit, raw: string, agentLabel?: AgentLabel): RunEntryBody | undefined {
+  const snap = toolSnapshot(commit, raw, agentLabel)
   if (!snap) {
     return undefined
   }
@@ -1417,7 +1430,7 @@ function shellOutput(command: string, raw: string): string | undefined {
   return `\n${body}`
 }
 
-export function toolEntryBody(commit: StreamCommit, raw: string): RunEntryBody | undefined {
+export function toolEntryBody(commit: StreamCommit, raw: string, agentLabel?: AgentLabel): RunEntryBody | undefined {
   if (commit.shell) {
     if (commit.phase === "start") {
       return textBody(`$ ${commit.shell.command}`)
@@ -1430,7 +1443,7 @@ export function toolEntryBody(commit: StreamCommit, raw: string): RunEntryBody |
     return undefined
   }
 
-  const ctx = toolFrame(commit, raw)
+  const ctx = toolFrame(commit, raw, agentLabel)
   const view = toolView(ctx.name)
 
   if (ctx.name === "task") {
@@ -1464,7 +1477,7 @@ export function toolEntryBody(commit: StreamCommit, raw: string): RunEntryBody |
     }
 
     if (toolStructuredFinal(commit)) {
-      return structuredBody(commit, raw) ?? textBody(toolScroll("final", ctx))
+      return structuredBody(commit, raw, agentLabel) ?? textBody(toolScroll("final", ctx))
     }
   }
 

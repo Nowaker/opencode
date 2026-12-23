@@ -636,6 +636,9 @@ export const TranscriptShow = Schema.Struct({
 export const TranscriptMaxMessagesDefault = 100
 export const Transcript = Schema.Struct({
   show: Schema.optional(TranscriptShow),
+  bound_offscreen_history: Schema.optional(Schema.Boolean).annotate({
+    description: "Bound resident offscreen transcript history (default: false outside Vibeterm)",
+  }),
   max_messages: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
     description:
       "Most recent messages kept loaded per session; older ones are hidden behind a divider that loads them back (default: 100)",
@@ -824,6 +827,54 @@ export const Startup = Schema.Struct({
   }),
 }).annotate({ description: "Startup settings" })
 
+const AgentDisplayName = (where: string, fallback: string) =>
+  Schema.optional(Schema.Literals(["full", "shortened", "none"])).annotate({
+    description: [
+      `How ${where} names the agent: 'full' its whole name, 'shortened' the part before the first ' - '`,
+      "('Sisyphus - ultraworker' shows as 'Sisyphus'; a name without ' - ' is unchanged; when another agent",
+      `would shorten to the same text, both keep their full names), 'none' no name (default: ${fallback})`,
+    ].join(" "),
+  })
+export const AgentDisplay = Schema.Struct({
+  prompt: Schema.optional(
+    Schema.Struct({
+      name: AgentDisplayName("the prompt's agent, model and variant row", "'full'"),
+      square: Schema.optional(Schema.Boolean).annotate({
+        description: "Draw a square in the agent's colour before its name (default: false)",
+      }),
+    }),
+  ).annotate({
+    description: [
+      "The agent in the prompt's row under the text, on the instant startup screen too. A click on its name or",
+      "square opens the agent list; with neither shown, the agent_list key and tab/shift+tab still reach it",
+    ].join(" "),
+  }),
+  footer: Schema.optional(
+    Schema.Struct({
+      name: AgentDisplayName("an assistant message footer", "'full'"),
+      square: Schema.optional(Schema.Boolean).annotate({
+        description: "Start the footer with its '▣' in the agent's colour (default: true)",
+      }),
+    }),
+  ).annotate({ description: "The agent in assistant message footers; footer.agent still decides which footers name it" }),
+  notices: Schema.optional(
+    Schema.Struct({
+      name: AgentDisplayName(
+        "a notice or tool card ('Explore Task — ...', the subagent footer, the next-turn override, the auto-switch route, the after-compaction label)",
+        "'full'",
+      ),
+    }),
+  ).annotate({
+    description:
+      "The agent named inside notices and subagent task cards. With 'none' they say 'Subagent Task', 'Subagent' or 'Agent changed' instead",
+  }),
+}).annotate({
+  description: [
+    "How agent names show where the TUI draws them. Presentation only: the agent pickers, @agent mentions,",
+    "profiles and the agent a prompt runs on keep exact names. Unset parts keep the default look",
+  ].join(" "),
+})
+
 export const Info = Schema.Struct({
   $schema: Schema.optional(Schema.String),
   theme: Schema.optional(Schema.String),
@@ -853,6 +904,7 @@ export const Info = Schema.Struct({
       "Legacy alias of footer.variant: true shows the variant a turn ran with, such as its reasoning effort ('high'), after the model in assistant message footers (default: false). footer.variant wins when set",
   }),
   footer: Schema.optional(Footer),
+  agent_display: Schema.optional(AgentDisplay),
   datetime_format: Schema.optional(DateTimeFormat),
   tool_output: Schema.optional(ToolOutput),
   tool_input: Schema.optional(ToolInput),
@@ -867,7 +919,8 @@ export const Info = Schema.Struct({
 })
 export type Info = Schema.Schema.Type<typeof Info>
 
-export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor"> & {
+export type Resolved = Omit<Info, "attention" | "keybinds" | "leader_timeout" | "mouse" | "cursor" | "transcript"> & {
+  transcript: Schema.Schema.Type<typeof Transcript> & { bound_offscreen_history: boolean }
   attention: {
     enabled: boolean
     notifications: boolean
@@ -904,6 +957,11 @@ export function resolve(input: Info, options: ResolveOptions): Resolved {
 
   return {
     ...input,
+    transcript: {
+      ...input.transcript,
+      bound_offscreen_history:
+        input.transcript?.bound_offscreen_history ?? (process.env.VIBETERM_BOUND_OFFSCREEN_HISTORY === "1"),
+    },
     attention: {
       enabled: input.attention?.enabled ?? false,
       notifications: input.attention?.notifications ?? true,

@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `question-list`
 - First local commit: `b5722aae1b`
-- Current local commit(s): `b5722aae1b`, `e62ce538fc`, `7720058ab8`
+- Current local commit(s): `b5722aae1b`, `e62ce538fc`, `7720058ab8`, `4170bd8ca0`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. The block is written by Vibeterm.
@@ -54,6 +54,7 @@ And on `qst_29d4b3b2b001G4UCytwGnb5bMQ`:
 | `b5722aae1b` | 2026-12-22 | the list, its copy, export and Find text, the health field and the SDK types | `packages/tui/src/util/open-questions.ts`; `TextPart` in `routes/session/index.tsx`; `assistantBodySources` (`find-projection.ts`); `openQuestionList` in `/global/health` |
 | `e62ce538fc` | 2026-12-22 | parse from the last block with the Tools line rules; titles localize times | `splitOpenQuestions` |
 | `7720058ab8` | 2026-12-22 | test that Message Actions copies the list | `text()` in `dialog-message.tsx` |
+| `4170bd8ca0` | 2026-12-22 | a title ending with the begin marker does not hide the list; the opening marker is the last one that starts its line, as in the Tools parser | `splitOpenQuestions` |
 
 ## Verification
 

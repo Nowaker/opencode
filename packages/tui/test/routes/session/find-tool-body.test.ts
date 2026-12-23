@@ -34,8 +34,9 @@ test("generic input and configured JSON output use displayed formatting", () => 
   })
   expect(toolBodySources(call, { kind: "generic", input: "yaml", output: true, syntax: { "*": "json-as-yaml" } })
     .map((leaf) => leaf.text)).toEqual(["query: q\nnested:\n  flag: true", "answer:\n- one\n- two"])
-  expect(toolBodySources(call, { kind: "generic", input: "inline", output: false }).map((leaf) => leaf.text))
-    .toEqual(["[query=q]"])
+  // The one-line form has no room for `nested`, so it is a text of its own.
+  expect(toolBodySources(call, { kind: "generic", input: "inline", output: false }).map((leaf) => [leaf.key, leaf.text]))
+    .toEqual([[`${call.id}:input`, "[query=q]"], [`${call.id}:input.nested`, "nested:\n  flag: true"]])
 })
 
 test("read output requires authorization and a non-compacted result", () => {

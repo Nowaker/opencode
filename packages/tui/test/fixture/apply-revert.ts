@@ -1,7 +1,7 @@
 import { expect, mock } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { GlobalEvent, Session } from "@opencode-ai/sdk/v2"
-import { InputRenderable } from "@opentui/core"
+import { InputRenderable, TextAttributes } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -52,6 +52,8 @@ const transcript = [
   message("msg_0003", 4, "second question"),
   message("msg_0004", 5, "second answer", "msg_0003"),
 ]
+export const forkID = "ses_fork"
+export const forkPath = `/session/${sessionID}/fork`
 export const revertPath = `/session/${sessionID}/revert`
 export const summarizePath = `/session/${sessionID}/summarize`
 export const applyPath = `/session/${sessionID}/revert/apply`
@@ -98,12 +100,16 @@ export async function withApp(
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
+    /** Messages the server holds that no page of `history` returned yet. */
+    unread?: readonly { readonly info: { readonly id: string } }[]
+    /** A message the server fails to read by its ID. */
+    unreadable?: string
   },
   body: (rig: Rig) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, JSON.stringify(options.mode ? { theme_mode_lock: options.mode } : {}))
-  const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false })
+  const setup = await createTestRenderer({ width: options.width, height: options.height ?? 40, useThread: false, autoFocus: false })
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({
     ...core,
@@ -125,7 +131,15 @@ export async function withApp(
   const calls = createFetch((url) => {
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
+    // The empty session a fork leaves for.
+    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID })
+    if (url.pathname === `/session/${forkID}/message` || url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
+    if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
+      if (options.unreadable && url.pathname.endsWith(`/${options.unreadable}`)) return json({}, { status: 500 })
+      const found = [...server.messages, ...(options.unread ?? [])].find((item) => url.pathname.endsWith(`/${item.info.id}`))
+      return found ? json(found) : json({ name: "NotFoundError", data: { message: "no such message" } }, { status: 404 })
+    }
     if (url.pathname === `/session/${sessionID}/todo` || url.pathname === `/session/${sessionID}/diff`) return json([])
     if (url.pathname === "/global/health")
       return json({
@@ -338,6 +352,8 @@ function createRig(input: {
     frame,
     until,
     press,
+    /** A bracketed paste, which raises no keypress to wait for: wait for what it leaves in the prompt. */
+    paste: (text: string) => void renderer.stdin.emit("data", Buffer.from(`\x1b[200~${text}\x1b[201~`)),
     filterFocused: () => renderer.currentFocusedRenderable instanceof InputRenderable,
     emit,
     updated,
@@ -435,6 +451,13 @@ function createRig(input: {
       const span = line?.spans.find((item) => item.text.includes(text))
       return span && rgb(span.fg)
     },
+    /** The text of every crossed-out span on screen. */
+    struck: () =>
+      input.setup
+        .captureSpans()
+        .lines.flatMap((line) => line.spans)
+        .filter((span) => (span.attributes & TextAttributes.STRIKETHROUGH) !== 0)
+        .map((span) => span.text),
     theme: () => input.api.theme.current,
     async evidence(name: string) {
       if (!evidenceDir) return

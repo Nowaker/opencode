@@ -245,6 +245,7 @@ describe("run subagent data", () => {
     expect(snapshot.tabs).toEqual([
       expect.objectContaining({
         sessionID: "child-1",
+        agent: "explore",
         label: "Explore",
         description: "Scan reducer paths",
         title: "Reducer touchpoints",

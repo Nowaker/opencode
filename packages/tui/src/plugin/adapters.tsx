@@ -18,6 +18,7 @@ import * as Keymap from "../keymap"
 import { createCommandShim } from "./command-shim"
 import { createPromptControl, type PromptSend } from "./prompt-control"
 import { createPromptProfile } from "./prompt-profile"
+import { AgentDisplay } from "../util/agent-display"
 import type { useLocal } from "../context/local"
 import type { usePromptRef } from "../context/prompt"
 import type { ComposerSeal } from "../context/composer-seal"
@@ -206,6 +207,7 @@ export function createTuiApiAdapters(input: Input): Omit<TuiPluginApi, "lifecycl
     prompt: {
       ...prompt,
       ...profile,
+      agentDisplay: AgentDisplay.resolve(input.tuiConfig.agent_display),
       ...(promptRef
         ? {
             observeTyping: promptRef.typing.observe,

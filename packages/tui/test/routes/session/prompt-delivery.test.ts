@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import type { Message, Part } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Message, Part, UserMessage } from "@opencode-ai/sdk/v2"
 import {
   DeliveryLabel,
   LATER_WAKE_DELAY_MS,
   deliveryBadge,
   inboxWake,
+  overruledProfile,
   promptDeliveries,
   queuedPromptBody,
   transcriptOrder,
@@ -152,10 +153,12 @@ describe("promptDeliveries", () => {
       user("r", 40),
       assistant("a4", "r", "stop", 45),
     ]
-    expect([...deliveries(messages, false)]).toEqual([
-      ["p", { state: "started", readAt: 12 }],
-      ["q", { state: "mid-turn", readAt: 30 }],
-      ["r", { state: "started", readAt: 45 }],
+    expect(
+      [...deliveries(messages, false)].map(([id, item]) => [id, item.state, "step" in item && item.step.time.created]),
+    ).toEqual([
+      ["p", "started", 12],
+      ["q", "mid-turn", 30],
+      ["r", "started", 45],
     ])
   })
 
@@ -307,12 +310,33 @@ describe("inboxWake", () => {
 
 describe("deliveryBadge", () => {
   const time = (at: number) => `t${at}`
+  const step = assistant("a1", "p") as AssistantMessage
   test("each state reads its label, and a wake=later note names its wake", () => {
     expect(deliveryBadge({ state: "queued" }, time)).toBe(DeliveryLabel.queued)
     expect(deliveryBadge({ state: "paused" }, time)).toBe(DeliveryLabel.paused)
     expect(deliveryBadge({ state: "inbox" }, time)).toBe(DeliveryLabel.inbox)
     expect(deliveryBadge({ state: "inbox", wakesAt: 42 }, time)).toBe(`${DeliveryLabel.inbox} - wakes t42`)
-    expect(deliveryBadge({ state: "mid-turn", readAt: 1 }, time)).toBeUndefined()
-    expect(deliveryBadge({ state: "started", readAt: 1 }, time)).toBeUndefined()
+    expect(deliveryBadge({ state: "mid-turn", step }, time)).toBeUndefined()
+    expect(deliveryBadge({ state: "started", step }, time)).toBeUndefined()
+  })
+})
+
+describe("overruledProfile", () => {
+  const prompt = user("q") as UserMessage
+  const step = assistant("a1", "q") as AssistantMessage
+
+  test("a step on the profile the prompt asked for overruled nothing", () => {
+    expect(overruledProfile(prompt, step)).toBeUndefined()
+    expect(overruledProfile(prompt, { ...step, variant: "default" })).toBeUndefined()
+  })
+
+  test("a step on another agent, model or variant names both", () => {
+    expect(overruledProfile(prompt, { ...step, agent: "plan" })?.ran.agent).toBe("plan")
+    expect(overruledProfile(prompt, { ...step, variant: "high" })).toEqual({
+      asked: { agent: "build", providerID: "test", modelID: "test", variant: undefined },
+      ran: { agent: "build", providerID: "test", modelID: "test", variant: "high" },
+    })
+    const asked = { ...prompt, model: { ...prompt.model, modelID: "other" } }
+    expect(overruledProfile(asked, step)?.asked.modelID).toBe("other")
   })
 })

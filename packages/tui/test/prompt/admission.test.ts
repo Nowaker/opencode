@@ -319,6 +319,35 @@ describe("prompt admission", () => {
     }
   })
 
+  test("confirmed admission holds history after readback exhaustion until acknowledgement", async () => {
+    jest.useFakeTimers()
+    const held = new Set<string>()
+    const { admission, dispose } = createRoot((dispose) => ({
+      dispose,
+      admission: createPromptAdmission<Body>({
+        pollMs: 100,
+        pollLimit: 1,
+        hold(sessionID) {
+          held.add(sessionID)
+          return () => { held.delete(sessionID) }
+        },
+        send: async () => ({ type: "ok" }),
+        lookup: async () => ({ type: "stored" }),
+      }),
+    }))
+    try {
+      admission.submit({ messageID: "msg_1", sessionID: "ses_1", textPartID: "prt_1", prompt: { input: "pending", parts: [] }, body: { messageID: "msg_1", textPartID: "prt_1", text: "pending" } })
+      for (let n = 0; n < 20 && admission.entries()[0]?.state !== "readback-exhausted"; n++) await Promise.resolve()
+      expect(admission.entries()[0]?.state).toBe("readback-exhausted")
+      expect(held.has("ses_1")).toBe(true)
+      admission.acknowledge("msg_1", "prt_1")
+      expect(held.has("ses_1")).toBe(false)
+    } finally {
+      dispose()
+      jest.useRealTimers()
+    }
+  })
+
   test("submitting an ID it already tracks sends nothing more", async () => {
     const t = setup()
     const gate = t.server.hold()

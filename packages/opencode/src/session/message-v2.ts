@@ -1110,27 +1110,39 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
 }
 
 /**
- * Drops every compaction the conversation went on without: its attempt failed and is over, having ended with a finish
- * or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt as
- * its answer. One whose attempt can still be repeated stays, as does one that succeeded later.
+ * Drops every compaction the conversation went on without: its newest attempt failed and is over, having ended with a
+ * finish or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt
+ * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded, and
+ * one a person canceled: that one still owes the work it interrupted.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
-  const finished = msgs.reduce<Info | undefined>(
-    (newest, { info }) =>
-      info.role === "assistant" && info.finish && !info.summary && isAfter(info, newest) ? info : newest,
-    undefined,
-  )
+  let finished: Info | undefined
+  const newest = new Map<MessageID, Assistant>()
+  const succeeded = new Set<MessageID>()
+  for (const { info } of msgs) {
+    if (info.role !== "assistant") continue
+    if (!info.summary) {
+      if (info.finish && isAfter(info, finished)) finished = info
+      continue
+    }
+    if (info.finish && !info.error) succeeded.add(info.parentID)
+    if (isAfter(info, newest.get(info.parentID))) newest.set(info.parentID, info)
+  }
   const settled = new Set(
-    msgs.flatMap(({ info }) =>
-      info.role === "assistant" && info.summary && info.error && (info.finish || (finished && isAfter(finished, info)))
-        ? [info.parentID]
+    [...newest].flatMap(([request, attempt]) =>
+      !succeeded.has(request) && attempt.error && !isCanceled(attempt) &&
+      (attempt.finish || (finished && isAfter(finished, attempt)))
+        ? [request]
         : [],
     ),
   )
-  for (const { info } of msgs)
-    if (info.role === "assistant" && info.summary && !info.error) settled.delete(info.parentID)
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
+}
+
+/** Whether a person stopped this step, rather than an engine that shut down or a request that broke off. */
+export function isCanceled(info: Assistant) {
+  return AbortedError.isInstance(info.error) && info.error.data.cause === "cancel"
 }
 
 export function filterCompacted(msgs: Iterable<WithParts>) {

@@ -4,6 +4,8 @@ import { useKeyboard } from "@opentui/solid"
 import { registerOpencodeSpinner } from "@opencode-ai/tui/component/register-spinner"
 import { Show, createMemo, indexArray } from "solid-js"
 import { SPINNER_FRAMES } from "@opencode-ai/tui/component/spinner"
+import type { AgentLabel } from "./agent-label"
+import { entryBody } from "./entry.body"
 import { RunEntryContent, separatorRows } from "./scrollback.writer"
 import type { FooterSubagentDetail, FooterSubagentTab, RunDiffStyle } from "./types"
 import type { RunFooterTheme, RunTheme } from "./theme"
@@ -53,6 +55,7 @@ export function RunFooterSubagentBody(props: {
   detail: () => FooterSubagentDetail | undefined
   width: () => number
   diffStyle?: RunDiffStyle
+  agentLabel?: AgentLabel
   onCycle: (dir: -1 | 1) => void
   onClose: () => void
 }) {
@@ -67,26 +70,34 @@ export function RunFooterSubagentBody(props: {
       foregroundColor: footer().line,
     },
   }))
+  const label = (current: FooterSubagentTab) =>
+    current.agent && props.agentLabel ? (props.agentLabel(current.agent) ?? "Subagent") : current.label
   const title = createMemo(() => {
     const current = tab()
     if (!current) {
       return ""
     }
 
-    return current.description || current.title || current.label
+    return current.description || current.title || label(current)
   })
   const subtitle = createMemo(() => {
     const current = tab()
-    if (!current || title() === current.label) {
+    if (!current || title() === label(current)) {
       return ""
     }
 
-    return current.label
+    return label(current)
   })
   const rows = indexArray(commits, (commit, index) => (
     <box flexDirection="column" gap={0} flexShrink={0}>
       {index > 0 && separatorRows(commits()[index - 1], commit()) > 0 ? <box height={1} flexShrink={0} /> : null}
-      <RunEntryContent commit={commit()} theme={theme()} opts={opts()} width={props.width()} />
+      <RunEntryContent
+        commit={commit()}
+        body={entryBody(commit(), props.agentLabel)}
+        theme={theme()}
+        opts={opts()}
+        width={props.width()}
+      />
     </box>
   ))
   let scroll: ScrollBoxRenderable | undefined

@@ -13,6 +13,12 @@ export function inlineToolInput(input: Record<string, unknown>, omit?: string[])
   return `[${primitives.map(([key, value]) => `${key}=${value}`).join(", ")}]`
 }
 
+// The objects and arrays the one-line form leaves out, or nothing when it left out none that holds anything.
+export function nestedToolInput(input: Record<string, unknown>) {
+  const nested = Object.entries(input).filter(([, value]) => typeof value === "object" && value !== null && Object.keys(value).length > 0)
+  return nested.length ? Object.fromEntries(nested) : undefined
+}
+
 // Whether the one-line form shows the whole input readably: nothing but short single-line
 // primitives.
 export function fitsInline(input: Record<string, unknown>, width = 80) {

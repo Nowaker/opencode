@@ -107,6 +107,10 @@ describe("run permission shared", () => {
       title: "General Task",
       lines: ["◉ investigate stream"],
     })
+    // Where agent_display.notices hides the agent, the title is still whole.
+    expect(
+      permissionInfo(req({ permission: "task", metadata: { subagent_type: "general" } }), () => undefined).title,
+    ).toBe("Subagent Task")
 
     expect(
       permissionInfo(

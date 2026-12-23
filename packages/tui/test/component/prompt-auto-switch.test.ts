@@ -217,6 +217,17 @@ describe("describeAutoSwitch", () => {
       returning: false,
       canReturn: true,
     })
+    // With the agent's name hidden, a route that changes only the agent still says what changed.
+    const hidden = (effective: typeof opus) =>
+      describeAutoSwitch(
+        { phase: "ready", status: status({ reason: "alternate-active", effective }) },
+        () => undefined,
+      ).active
+    expect(hidden({ ...sol, agent: "oracle" })).toMatchObject({ using: "sol xhigh", preferred: "claude-opus-5-5 high" })
+    expect(hidden({ ...opus, agent: "oracle" })).toMatchObject({
+      using: "claude-opus-5-5 high with another agent",
+      preferred: "claude-opus-5-5 high",
+    })
     const returning = describeAutoSwitch({
       phase: "ready",
       status: status({ enabled: false, reason: "return-pending", returnPending: true, effective: sol }),

@@ -115,12 +115,20 @@ export function usePromptMove(input: { projectID: () => string | undefined; sess
   }
 
   async function moveExistingSession(sessionID: string, selection: MoveSessionSelection) {
-    const session = sync.session.get(sessionID)
-    const status = await sdk.client.vcs.status({ directory: session?.directory }).catch(() => undefined)
-    const choice = status?.data?.length ? await DialogWorkspaceFileChanges.show(dialog, status.data) : "no"
-    if (!choice) return
-    dialog.clear()
-    const directory = selection.type === "new" ? await create(sessionContext(sessionID)) : selection.directory
+    const release = selection.type === "new" ? sync.session.hold(sessionID) : undefined
+    let choice
+    let context: string | undefined
+    try {
+      const session = sync.session.get(sessionID)
+      const status = await sdk.client.vcs.status({ directory: session?.directory }).catch(() => undefined)
+      choice = status?.data?.length ? await DialogWorkspaceFileChanges.show(dialog, status.data) : "no"
+      if (!choice) return
+      dialog.clear()
+      if (selection.type === "new") context = sessionContext(sessionID)
+    } finally {
+      release?.()
+    }
+    const directory = selection.type === "new" ? await create(context) : selection.directory
     if (!directory) {
       setProgress(undefined)
       dialog.clear()

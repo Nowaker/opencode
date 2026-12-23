@@ -98,6 +98,7 @@ export type FooterPatch = Partial<FooterState>
 export type RunDiffStyle = "auto" | "stacked"
 
 export type TurnSummary = {
+  // The exact agent name; the scrollback formats it.
   agent: string
   model: string
   duration: string
@@ -189,6 +190,8 @@ export type FooterSubagentTab = {
   sessionID: string
   partID: string
   callID: string
+  // The exact agent name; missing on a tab opened by a request before its task call is known.
+  agent?: string
   label: string
   description: string
   status: "running" | "completed" | "cancelled" | "error"
@@ -288,7 +291,7 @@ export type QuestionReject = Parameters<OpencodeClient["question"]["reject"]>[0]
 
 export type RunTuiConfig = Pick<
   TuiConfig.Resolved,
-  "keybinds" | "leader_timeout" | "diff_style" | "input" | "busy_indicator"
+  "keybinds" | "leader_timeout" | "diff_style" | "input" | "busy_indicator" | "agent_display"
 >
 
 // Lifecycle phase of a scrollback entry. "start" opens the entry, "progress"

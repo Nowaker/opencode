@@ -78,8 +78,26 @@ describe("messagePrompt", () => {
       { id: "prt_4", sessionID, messageID: "msg_1", type: "file", mime: "text/plain", url: "file:///a.txt" },
     ] as Part[]
     const prompt = messagePrompt(parts)
-    expect(prompt.input).toBe("hello world")
-    expect(prompt.parts).toEqual([{ type: "file", mime: "text/plain", url: "file:///a.txt" }])
+    expect(prompt.input).toBe("hello world [File 1] ")
+    expect(prompt.parts).toMatchObject([{ type: "file", mime: "text/plain", url: "file:///a.txt" }])
+  })
+
+  test("gives a file sent without a placeholder one, as the composer drops a file that has none", () => {
+    const part = (id: string, value: object) => ({ id, sessionID, messageID: "msg_1", type: "file", ...value }) as Part
+    const image = { mime: "image/png", url: "data:image/png;base64,AA==" }
+    const own = { type: "file", path: "a.png", text: { start: 0, end: 9, value: "[Image 1]" } }
+    const typed = { id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: "[Image 1] 看" } as Part
+    const pdf = part("prt_4", { mime: "application/pdf", url: "data:application/pdf;base64,AA==", filename: "b.pdf" })
+
+    const prompt = messagePrompt([typed, part("prt_2", { ...image, source: own }), part("prt_3", image), pdf])
+    expect(prompt.input).toBe("[Image 1] 看 [Image 2] [PDF 1] ")
+    expect(prompt.parts.map((item) => (item.type === "file" ? item.source : undefined))).toEqual([
+      own,
+      // Offsets are display cells, and the wide character takes two.
+      { type: "file", path: "", text: { start: 13, end: 22, value: "[Image 2]" } },
+      { type: "file", path: "b.pdf", text: { start: 23, end: 30, value: "[PDF 1]" } },
+    ] as never)
+    expect(messagePrompt([part("prt_5", image)]).input).toBe("[Image 1] ")
   })
 })
 

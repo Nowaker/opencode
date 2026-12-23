@@ -74,6 +74,7 @@ export type AdmissionLookup =
   | { type: "error"; message: string }
 
 export type AdmissionIO<Body> = {
+  hold?(sessionID: string): () => void
   send(body: Body): Promise<AdmissionSend>
   lookup(sessionID: string, messageID: string, entry: Admission<Body>): Promise<AdmissionLookup>
   pollMs?: number
@@ -87,15 +88,24 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   // Each send or ambiguous outcome starts a fresh lookup chain and retires the previous one.
   const chains = new Map<string, number>()
   const reads = new Map<Admission<Body>, Promise<AdmissionLookup>>()
+  const holds = new Map<string, () => void>()
   let generation = 0
   let disposed = false
 
-  const find = (messageID: string) => store.entries.find((entry) => entry.messageID === messageID)
-  const update = (messageID: string, patch: Partial<Admission<Body>>) =>
+  const find = (messageID: string) => disposed ? undefined : store.entries.find((entry) => entry.messageID === messageID)
+  const releaseHold = (messageID: string) => {
+    const release = holds.get(messageID)
+    holds.delete(messageID)
+    release?.()
+  }
+  const update = (messageID: string, patch: Partial<Admission<Body>>) => {
     setStore("entries", (entry) => entry.messageID === messageID, patch)
+    if (patch.state === "rejected") releaseHold(messageID)
+  }
   const remove = (messageID: string) => {
     chains.delete(messageID)
     setStore("entries", (entries) => entries.filter((entry) => entry.messageID !== messageID))
+    releaseHold(messageID)
   }
   const later = (ms: number, fn: () => void) => {
     if (disposed) return
@@ -199,6 +209,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     disposed = true
     chains.clear()
     timers.forEach((timer) => clearTimeout(timer))
+    for (const messageID of holds.keys()) releaseHold(messageID)
   })
 
   return {
@@ -207,7 +218,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
     submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">) {
-      if (find(entry.messageID)) return
+      if (disposed || find(entry.messageID)) return
+      const release = io.hold?.(entry.sessionID)
+      if (release) holds.set(entry.messageID, release)
       setStore(
         produce((draft) => {
           draft.entries.push({ ...entry, time: { created: Date.now() }, state: "sending", slow: false })
@@ -220,8 +233,10 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (find(messageID)?.textPartID === partID) remove(messageID)
     },
     retireSession(sessionID: string) {
-      for (const entry of store.entries) if (entry.sessionID === sessionID) chains.delete(entry.messageID)
+      const retired = store.entries.filter((entry) => entry.sessionID === sessionID)
+      for (const entry of retired) chains.delete(entry.messageID)
       setStore("entries", (entries) => entries.filter((entry) => entry.sessionID !== sessionID))
+      for (const entry of retired) releaseHold(entry.messageID)
     },
     /** Look the submission up by ID, and send it again with the same IDs only if it is not there. */
     async resend(messageID: string) {
@@ -259,6 +274,7 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
     })
 
     const admission = createPromptAdmission<Body>({
+      hold: (sessionID) => sync.session.hold(sessionID),
       async send(body) {
         const result = await sdk.client.session.prompt(body).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }

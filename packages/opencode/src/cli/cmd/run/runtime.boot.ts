@@ -84,6 +84,7 @@ function runTuiConfig(config: Config | undefined): RunTuiConfig {
     diff_style: config.diff_style ?? "auto",
     input: config.input,
     busy_indicator: config.busy_indicator,
+    agent_display: config.agent_display,
   }
 }
 

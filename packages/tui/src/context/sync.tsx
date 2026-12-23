@@ -28,12 +28,13 @@ import { useTuiStartup } from "./runtime"
 import { createSimpleContext } from "./helper"
 import { useExit } from "./exit"
 import { useArgs } from "./args"
-import { batch, createSignal, onMount } from "solid-js"
+import { batch, createSignal, onCleanup, onMount } from "solid-js"
 import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
 import { TuiConfig, useTuiConfig } from "../config"
 import { errorMessage } from "../util/error"
+import { createHistoryResidency, settledHistory, settledPart } from "./history-residency"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -189,10 +190,46 @@ export const {
 
     const fullSyncedSessions = new Set<string>()
     const hydrationRevision = startup.progress ? createSignal(0) : undefined
-    const syncingSessions = new Map<string, Promise<void>>()
+    const syncingSessions = new Map<string, { task: Promise<void>; current: () => boolean }>()
     const hydratingSessions = new Map<string, { messages: Set<string>; parts: Set<string> }>()
     const pagingTextChanges = new Map<string, Set<string>>()
     const promptReads = new Set<{ sessionID: string; messageID: string; removed: boolean; parts: Set<string>; removedParts: Set<string> }>()
+    const residency = config.transcript?.bound_offscreen_history === true
+      ? createHistoryResidency({
+          // Releasable only while the store shows a settled window: every part's message is loaded,
+          // nothing is pending, and nothing is reading or writing it (those hold the session).
+          releasable: (id, buckets, seen) => {
+            const match = search(store.session, id, (session) => session.id)
+            const session = match.found ? store.session[match.index] : undefined
+            const route = session ? { directory: session.directory, workspace: session.workspaceID } : seen
+            const status = store.session_status[id]
+            if (!route || session?.time.compacting || status?.paused || (status && status.type !== "idle") ||
+              store.permission[id]?.length || store.question[id]?.length || store.history_error[id] !== undefined) return
+            const messages = store.message[id] ?? []
+            if (!messages.length && !buckets.size) return
+            const loaded = new Set(messages.map((message) => message.id))
+            // Finished parts of a message the gap hides are updates to hidden history, not a turn still
+            // arriving: they do not keep the session; releasing it drops them with the rest.
+            for (const messageID of buckets)
+              if (!loaded.has(messageID) && !(store.hidden[id]?.count && (store.part[messageID] ?? []).every(settledPart))) return
+            if (!settledHistory(messages.map((info) => ({ info, parts: store.part[info.id] ?? [] })))) return
+            return route
+          },
+          confirm: (route) => sdk.client.session.status(route, { signal: AbortSignal.timeout(5000) }).then((x) => x.data),
+          drop: (id, buckets) => {
+            fullSyncedSessions.delete(id)
+            hydrationRevision?.[1]((value) => value + 1)
+            setStore(
+              produce((draft) => {
+                delete draft.message[id]
+                delete draft.hidden[id]
+                for (const messageID of buckets) delete draft.part[messageID]
+              }),
+            )
+          },
+        })
+      : undefined
+    if (residency) onCleanup(residency.dispose)
     const touchMessage = (sessionID: string, messageID: string) => {
       hydratingSessions.get(sessionID)?.messages.add(messageID)
     }
@@ -264,6 +301,7 @@ export const {
             "part",
             produce((draft) => {
               delete draft[oldest.id]
+              residency?.entry(sessionID).buckets.delete(oldest.id)
             }),
           )
           setStore("hidden", sessionID, { head, count: hidden.count + 1, limit: hidden.limit })
@@ -274,6 +312,7 @@ export const {
     }
 
     function upsertPart(part: Part) {
+      residency?.entry(part.sessionID).buckets.add(part.messageID)
       const parts = store.part[part.messageID]
       if (!parts) {
         setStore("part", part.messageID, [part])
@@ -309,12 +348,68 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
+    // An invalidation forgets which sessions are hydrated; whatever is on screen reads its history again.
+    // Invalidations arrive in bursts (one per disposed instance): one reread per held session answers
+    // a whole flush, and a burst during a session's reread gets exactly one more for that session.
+    // Each session waits only for its own reread, so one that hangs never stalls the others.
+    const resyncing = new Map<string, { again: boolean }>()
+    let resyncQueued = false
+    const resyncOne = (sessionID: string) => {
+      const running = resyncing.get(sessionID)
+      if (running) {
+        running.again = true
+        return
+      }
+      const state = { again: false }
+      resyncing.set(sessionID, state)
+      void result.session.sync(sessionID).catch((error: unknown) =>
+        console.error("tui history reread failed", { sessionID, error: errorMessage(error) }),
+      ).then(() => {
+        resyncing.delete(sessionID)
+        if (state.again && residency?.held().includes(sessionID)) resyncOne(sessionID)
+      })
+    }
+    const resyncHeld = () => {
+      if (resyncQueued) return
+      resyncQueued = true
+      queueMicrotask(() => {
+        resyncQueued = false
+        for (const sessionID of residency?.held() ?? []) resyncOne(sessionID)
+      })
+    }
+    // Writes a reread must not undo: an event, or an optimistic revert, that lands while the read runs.
+    const todoWrites = new Map<string, number>()
+    const diffWrites = new Map<string, number>()
+    const bump = (writes: Map<string, number>, sessionID: string) => writes.set(sessionID, (writes.get(sessionID) ?? 0) + 1)
+    const sessionSnapshot = (sessionID: string) => {
+      const match = search(store.session, sessionID, (session) => session.id)
+      return match.found ? JSON.stringify(store.session[match.index]) : undefined
+    }
+    let connected = false
+    let statusRevision = 0
+    let bootstrapStatusRequest = 0
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
+        case "server.connected":
+          if (residency) {
+            if (connected) {
+              residency.invalidate()
+              fullSyncedSessions.clear()
+              resyncHeld()
+            }
+            connected = true
+          }
+          break
         case "server.instance.disposed":
+          if (residency) {
+            residency.invalidate()
+            fullSyncedSessions.clear()
+            resyncHeld()
+          }
           void bootstrap()
           break
         case "permission.replied": {
+          residency?.sweep(event.properties.sessionID)
           const requests = store.permission[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -331,6 +426,7 @@ export const {
 
         case "permission.asked": {
           const request = event.properties
+          residency?.status(request.sessionID)
           if (permission.mode === "auto") {
             void sdk.client.permission.reply({
               requestID: request.id,
@@ -362,6 +458,7 @@ export const {
 
         case "question.replied":
         case "question.rejected": {
+          residency?.sweep(event.properties.sessionID)
           const requests = store.question[event.properties.sessionID]
           if (!requests) break
           const match = search(requests, event.properties.requestID, (r) => r.id)
@@ -378,6 +475,7 @@ export const {
 
         case "question.asked": {
           const request = event.properties
+          residency?.status(request.sessionID)
           const requests = store.question[request.sessionID]
           if (!requests) {
             setStore("question", request.sessionID, [request])
@@ -399,16 +497,21 @@ export const {
         }
 
         case "todo.updated":
+          bump(todoWrites, event.properties.sessionID)
           setStore("todo", event.properties.sessionID, event.properties.todos)
           break
 
         case "session.diff":
+          bump(diffWrites, event.properties.sessionID)
           setStore("session_diff", event.properties.sessionID, event.properties.diff)
           break
 
         case "session.deleted": {
           for (const read of promptReads)
             if (read.sessionID === event.properties.info.id) read.removed = true
+          residency?.delete(event.properties.info.id)
+          todoWrites.delete(event.properties.info.id)
+          diffWrites.delete(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
             setStore(
@@ -421,8 +524,15 @@ export const {
           break
         }
         case "session.updated": {
+          residency?.sweep(event.properties.info.id)
           const result = search(store.session, event.properties.info.id, (s) => s.id)
           if (result.found) {
+            const previous = store.session[result.index]
+            if (residency && (previous.directory !== event.properties.info.directory ||
+              previous.workspaceID !== event.properties.info.workspaceID)) {
+              residency.move(previous.id)
+              fullSyncedSessions.delete(previous.id)
+            }
             setStore("session", result.index, reconcile(event.properties.info))
             break
           }
@@ -436,6 +546,8 @@ export const {
         }
 
         case "session.next.moved": {
+          residency?.move(event.properties.sessionID)
+          if (residency) fullSyncedSessions.delete(event.properties.sessionID)
           const result = search(store.session, event.properties.sessionID, (s) => s.id)
           if (!result.found) break
           setStore(
@@ -452,20 +564,33 @@ export const {
         }
 
         case "session.status": {
+          if (residency) statusRevision++
+          residency?.status(event.properties.sessionID)
           // reconcile: a plain set merges objects, so a status without `paused` would keep the previous pause.
           setStore("session_status", event.properties.sessionID, reconcile(event.properties.status))
+          if (event.properties.status.type === "idle" && !event.properties.status.paused)
+            residency?.sweep(event.properties.sessionID)
           break
         }
 
         case "message.updated": {
+          residency?.changed(event.properties.info.sessionID, { directory, workspace })
           upsertMessage(event.properties.info)
+          // The engine can report idle before the final message update; that update sweeps instead.
+          if (event.properties.info.role === "assistant" && event.properties.info.time.completed !== undefined)
+            residency?.sweep(event.properties.info.sessionID)
           break
         }
         case "message.removed": {
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchMessage(event.properties.sessionID, event.properties.messageID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
               read.removed = true
+          if (residency) {
+            residency.entry(event.properties.sessionID).buckets.delete(event.properties.messageID)
+            setStore("part", produce((draft) => { delete draft[event.properties.messageID] }))
+          }
           const messages = store.message[event.properties.sessionID]
           const index = messages?.findIndex((message) => message.id === event.properties.messageID) ?? -1
           const hidden = store.hidden[event.properties.sessionID]
@@ -490,6 +615,7 @@ export const {
         }
         case "message.part.updated": {
           const part = event.properties.part
+          residency?.changed(part.sessionID, { directory, workspace })
           touchPart(part.sessionID, part.messageID, part.id)
           if (part.type === "text" || part.type === "reasoning") pagingTextChanges.get(part.sessionID)?.add(part.id)
           upsertPart(part)
@@ -497,6 +623,7 @@ export const {
         }
 
         case "message.part.delta": {
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchPromptRead(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           const parts = store.part[event.properties.messageID]
           if (!parts) break
@@ -520,6 +647,7 @@ export const {
         }
 
         case "message.part.removed": {
+          residency?.changed(event.properties.sessionID, { directory, workspace })
           touchPart(event.properties.sessionID, event.properties.messageID, event.properties.partID)
           for (const read of promptReads)
             if (read.sessionID === event.properties.sessionID && read.messageID === event.properties.messageID)
@@ -561,6 +689,7 @@ export const {
       const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
       const workspace = project.workspace.current()
+      const statusRequest = residency ? ++bootstrapStatusRequest : 0
       const projectPromise = project.sync()
       const sessionListPromise = projectPromise.then(() => listSessions())
 
@@ -621,6 +750,8 @@ export const {
         .then(() => {
           if (store.status !== "complete") setStore("status", "partial")
           finish?.()
+          const revision = statusRevision
+          const epoch = residency?.epoch
           // non-blocking
           void Promise.all([
             // Every known provider and model (megabytes); only the connect dialog reads it.
@@ -637,6 +768,10 @@ export const {
               .then((x) => setStore("mcp_resource", reconcile(x.data ?? {}))),
             sdk.client.formatter.status({ workspace }).then((x) => setStore("formatter", reconcile(x.data ?? []))),
             sdk.client.session.status({ workspace }).then((x) => {
+              if (residency && (
+                statusRequest !== bootstrapStatusRequest || revision !== statusRevision || epoch !== residency.epoch ||
+                workspace !== project.workspace.current() || !x.data
+              )) return
               setStore("session_status", reconcile(x.data ?? {}))
             }),
             sdk.client.provider.auth({ workspace }).then((x) => setStore("provider_auth", reconcile(x.data ?? {}))),
@@ -684,6 +819,13 @@ export const {
           hydrationRevision?.[0]()
           return fullSyncedSessions.has(sessionID) && store.history_error[sessionID] === undefined
         },
+        hold(sessionID: string) {
+          return residency?.hold(sessionID) ?? (() => {})
+        },
+        resident(sessionID: string) {
+          return store.hidden[sessionID] !== undefined &&
+            (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID) === true)
+        },
         get(sessionID: string) {
           const match = search(store.session, sessionID, (s) => s.id)
           if (match.found) return store.session[match.index]
@@ -706,13 +848,26 @@ export const {
           if (last.role === "user") return "working"
           return last.time.completed ? "idle" : "working"
         },
-        async sync(sessionID: string) {
-          if (fullSyncedSessions.has(sessionID)) return
+        async sync(sessionID: string): Promise<void> {
+          if (fullSyncedSessions.has(sessionID) || residency?.widened(sessionID)) return
           const syncing = syncingSessions.get(sessionID)
-          if (syncing) return syncing
+          if (syncing?.current()) return syncing.task
+          const entry = residency?.entry(sessionID)
+          const release = residency?.hold(sessionID)
+          const residencyEpoch = residency?.epoch
+          const moved = entry?.moved
+          const current = () => !entry || (residency?.current(sessionID, entry) === true &&
+            residencyEpoch === residency.epoch && moved === entry.moved)
+          // A reconnect, disposal or move during the read makes its result stale; while the session's
+          // history is still tracked, read it again instead of resolving with nothing applied.
+          const retry = (): Promise<void> | undefined =>
+            entry && residency?.current(sessionID, entry) ? result.session.sync(sessionID) : undefined
           const tracker = { messages: new Set<string>(), parts: new Set<string>() }
+          const sessionBefore = sessionSnapshot(sessionID)
+          const todoBefore = todoWrites.get(sessionID)
+          const diffBefore = diffWrites.get(sessionID)
           hydratingSessions.set(sessionID, tracker)
-          const task = (async () => {
+          const task = (async (): Promise<void> => {
             const limit = maxMessages()
             const progress = startup.progress?.running() ? startup.progress : undefined
             const readSession = () => sdk.client.session.get({ sessionID }, { throwOnError: true })
@@ -725,6 +880,7 @@ export const {
               progress ? progress.track("Load todos", readTodo, (result) => result.data !== undefined) : readTodo(),
               progress ? progress.track("Load diff", readDiff, (result) => result.data !== undefined) : readDiff(),
             ])
+            if (!current()) return retry()
             const history = messages.data
             const total = Number(messages.response?.headers.get("x-total-count") ?? Number.NaN)
             const cropped = history !== undefined && total > history.length
@@ -738,93 +894,140 @@ export const {
                 ? oldest
                 : undefined
             const loaded = [...(pinned ? [pinned] : []), ...(history ?? [])]
+            if (entry?.widened) return
+            if (!current()) return retry()
             const committed = progress?.start("Apply session history")
-            setStore(
-              produce((draft) => {
-                const match = search(draft.session, sessionID, (s) => s.id)
-                if (match.found) draft.session[match.index] = session.data!
-                if (!match.found) draft.session.splice(match.index, 0, session.data!)
-                draft.todo[sessionID] = todo.data ?? []
-                draft.session_diff[sessionID] = diff.data ?? []
-                // A failed read leaves the transcript as the live events drew it: drawing it as
-                // empty would show a session with history as one without.
-                if (!history) {
-                  draft.history_error[sessionID] = errorMessage(messages.error)
-                  return
-                }
-                delete draft.history_error[sessionID]
-                const currentMessages = draft.message[sessionID] ?? []
-                const infos = loaded.flatMap((message) => {
-                  if (!tracker.messages.has(message.info.id)) return [message.info]
-                  const current = currentMessages.find((item) => item.id === message.info.id)
-                  return current ? [current] : []
-                })
-                infos.push(
-                  ...currentMessages.filter(
-                    (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
-                  ),
-                )
-                infos.sort(compareMessage)
-                const head = pinned && infos[0]?.id === pinned.info.id ? 1 : 0
-                const tail = infos.slice(head)
-                const removed = tail.slice(0, -limit)
-                const visible = [...infos.slice(0, head), ...tail.slice(-limit)]
-                const visibleIDs = new Set(visible.map((message) => message.id))
-                const servedIDs = new Set(loaded.map((message) => message.info.id))
-                const count = Number.isFinite(total)
-                  ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
-                  : 0
-                draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit }
-                for (const message of loaded) {
-                  if (!visibleIDs.has(message.info.id)) {
-                    delete draft.part[message.info.id]
-                    continue
+            if (entry && cropped && keepFirstPrompt() && !oldest) {
+              setStore("history_error", sessionID, errorMessage(first?.error))
+              committed?.("error")
+              return
+            }
+            if (history && entry && session.data) fullSyncedSessions.add(sessionID)
+            // Messages and parts are reconciled by ID, so a reread keeps every unchanged object and the
+            // transcript keeps its rows (and their expanded output) instead of remounting them.
+            const next: { messages?: Message[] } = {}
+            const sessionKept = sessionSnapshot(sessionID) !== sessionBefore
+            const nextParts: [string, Part[]][] = []
+            batch(() => {
+              setStore(
+                produce((draft) => {
+                  const match = search(draft.session, sessionID, (s) => s.id)
+                  if (match.found && !sessionKept) draft.session[match.index] = session.data!
+                  if (!match.found) draft.session.splice(match.index, 0, session.data!)
+                  if (todoWrites.get(sessionID) === todoBefore) draft.todo[sessionID] = todo.data ?? []
+                  // The engine answers an empty list without a message ID, so it never replaces files
+                  // the session already lists; only events change those.
+                  const diffs = diff.data ?? []
+                  if (draft.session_diff[sessionID] === undefined ||
+                    (diffs.length > 0 && diffWrites.get(sessionID) === diffBefore)) draft.session_diff[sessionID] = diffs
+                  // A failed read leaves the transcript as the live events drew it: drawing it as
+                  // empty would show a session with history as one without.
+                  if (!history) {
+                    draft.history_error[sessionID] = errorMessage(messages.error)
+                    return
                   }
-                  const currentParts = draft.part[message.info.id] ?? []
-                  const parts = message.parts.flatMap((part) => {
-                    const current = currentParts.find((item) => item.id === part.id)
-                    if (tracker.parts.has(part.id)) return current ? [current] : []
-                    if (
-                      current &&
-                      (part.type === "text" || part.type === "reasoning") &&
-                      (current.type === "text" || current.type === "reasoning") &&
-                      part.text.length === 0 &&
-                      current.text.length > 0
-                    ) {
-                      return [current]
-                    }
-                    return [part]
+                  delete draft.history_error[sessionID]
+                  const currentMessages = draft.message[sessionID] ?? []
+                  const infos = loaded.flatMap((message) => {
+                    if (!tracker.messages.has(message.info.id)) return [message.info]
+                    const current = currentMessages.find((item) => item.id === message.info.id)
+                    return current ? [current] : []
                   })
-                  parts.push(
-                    ...currentParts.filter(
-                      (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
+                  infos.push(
+                    ...currentMessages.filter(
+                      (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
                     ),
                   )
-                  draft.part[message.info.id] = parts
-                }
-                for (const message of removed) delete draft.part[message.id]
-                draft.message[sessionID] = visible
-              }),
-            )
+                  infos.sort(compareMessage)
+                  const head = pinned && infos[0]?.id === pinned.info.id ? 1 : 0
+                  const tail = infos.slice(head)
+                  const removed = tail.slice(0, -limit)
+                  const visible = [...infos.slice(0, head), ...tail.slice(-limit)]
+                  const visibleIDs = new Set(visible.map((message) => message.id))
+                  const servedIDs = new Set(loaded.map((message) => message.info.id))
+                  const count = Number.isFinite(total)
+                    ? Math.max(0, total - visible.filter((message) => servedIDs.has(message.id)).length)
+                    : 0
+                  draft.hidden[sessionID] = { head: count > 0 ? head : 0, count, limit }
+                  for (const message of loaded) {
+                    if (!visibleIDs.has(message.info.id)) {
+                      delete draft.part[message.info.id]
+                      entry?.buckets.delete(message.info.id)
+                      continue
+                    }
+                    const currentParts = draft.part[message.info.id] ?? []
+                    const parts = message.parts.flatMap((part) => {
+                      const current = currentParts.find((item) => item.id === part.id)
+                      if (tracker.parts.has(part.id)) return current ? [current] : []
+                      if (
+                        current &&
+                        (part.type === "text" || part.type === "reasoning") &&
+                        (current.type === "text" || current.type === "reasoning") &&
+                        part.text.length === 0 &&
+                        current.text.length > 0
+                      ) {
+                        return [current]
+                      }
+                      return [part]
+                    })
+                    parts.push(
+                      ...currentParts.filter(
+                        (part) => tracker.parts.has(part.id) && !parts.some((item) => item.id === part.id),
+                      ),
+                    )
+                    nextParts.push([message.info.id, parts])
+                    entry?.buckets.add(message.info.id)
+                  }
+                  for (const message of removed) {
+                    delete draft.part[message.id]
+                    entry?.buckets.delete(message.id)
+                  }
+                  // A message the store showed but the server no longer serves was removed while we missed it.
+                  if (entry)
+                    for (const message of currentMessages)
+                      if (!visibleIDs.has(message.id) && !servedIDs.has(message.id)) {
+                        delete draft.part[message.id]
+                        entry.buckets.delete(message.id)
+                      }
+                  next.messages = visible
+                }),
+              )
+              if (next.messages) setStore("message", sessionID, reconcile(next.messages))
+              for (const [messageID, parts] of nextParts) setStore("part", messageID, reconcile(parts))
+            })
             if (history) {
-              fullSyncedSessions.add(sessionID)
+              if (!entry) fullSyncedSessions.add(sessionID)
               hydrationRevision?.[1]((value) => value + 1)
             }
             committed?.(history ? "ok" : "error")
-          })().finally(() => {
-            syncingSessions.delete(sessionID)
-            hydratingSessions.delete(sessionID)
+          })()
+          const guarded: Promise<void> = entry ? task.catch((error: unknown) => {
+            if (current()) throw error
+            return retry()
+          }) : task
+          const pending = guarded.finally(() => {
+            if (hydratingSessions.get(sessionID) === tracker) {
+              syncingSessions.delete(sessionID)
+              hydratingSessions.delete(sessionID)
+            }
+            release?.()
           })
-          syncingSessions.set(sessionID, task)
-          return task
+          syncingSessions.set(sessionID, { task: pending, current })
+          return pending
         },
         async readPrompt(input: { sessionID: string; messageID: string; textPartID: string }, pending: () => boolean) {
           const { sessionID, messageID, textPartID } = input
           const read = { sessionID, messageID, removed: false, parts: new Set<string>(), removedParts: new Set<string>() }
+          const entry = residency?.entry(sessionID)
+          const epoch = residency?.epoch
+          const moved = entry?.moved
+          const release = residency?.hold(sessionID)
           promptReads.add(read)
           try {
             const result = await sdk.client.session.message({ sessionID, messageID }, { signal: AbortSignal.timeout(5000) })
             if (read.removed || read.removedParts.has(textPartID) || !pending()) return { type: "superseded" } as const
+            if (entry && (epoch !== residency?.epoch || moved !== entry.moved))
+              return { type: "error", message: "Session route changed during prompt readback" } as const
             if (result.response?.status === 404) return { type: "missing" } as const
             const message = result.data
             if (!message) return { type: "error", message: errorMessage(result.error) } as const
@@ -837,6 +1040,7 @@ export const {
               if (read.parts.has(textPartID) && !known.some((part) => isPromptText(part, textPartID)))
                 return { type: "error", message: "Prompt changed during readback" } as const
               return batch(() => {
+                residency?.changed(sessionID)
                 const placement = store.message[sessionID]?.some((item) => item.id === messageID)
                   ? "visible" : upsertMessage(message.info)
                 if (placement === "paged-out") return { type: "paged-out" } as const
@@ -858,6 +1062,7 @@ export const {
             return { type: "error", message: errorMessage(error) } as const
           } finally {
             promptReads.delete(read)
+            release?.()
           }
         },
         hidden(sessionID: string) {
@@ -868,66 +1073,80 @@ export const {
         async load(sessionID: string, edge: HiddenEdge, size: number = HIDDEN_PAGE_SIZES[0], signal?: AbortSignal) {
           const hidden = store.hidden[sessionID]
           if (!hidden || hidden.count === 0 || hidden.loading) return
-          const messages = store.message[sessionID] ?? []
-          const before = messages[hidden.head]?.id
-          const after = hidden.head > 0 ? messages[hidden.head - 1]?.id : undefined
-          const changed = new Set<string>()
-          pagingTextChanges.set(sessionID, changed)
-          setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
-          const query =
-            edge === "all"
-              ? { sessionID }
-              : edge === "below"
-                ? { sessionID, limit: size, before }
-                : after
-                  ? { sessionID, limit: size, after }
-                  : { sessionID, limit: size, order: "asc" as const }
-          const result = await sdk.client.session.messages(query, { signal, throwOnError: signal !== undefined }).finally(() => {
-            if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
-            setStore("hidden", sessionID, "loading", undefined)
-          })
-          if (!result.data) return
-          const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
-          setStore(
-            produce((draft) => {
-              const list = draft.message[sessionID] ?? []
-              const known = new Set(list.map((message) => message.id))
-              const fresh = result.data.filter((message) => !known.has(message.info.id))
-              for (const message of fresh) {
-                list.splice(findPosition(list, (item) => compareMessage(item, message.info)).index, 0, message.info)
-                const live = draft.part[message.info.id]
-                draft.part[message.info.id] =
-                  live && changed.size > 0
-                    ? message.parts.map((part) => {
-                        if (!changed.has(part.id) || (part.type !== "text" && part.type !== "reasoning")) return part
-                        if (part.text !== "" || part.time?.start === undefined || part.time.end !== undefined) return part
-                        const current = live.find((item) => item.id === part.id && item.type === part.type)
-                        if (!current || (current.type !== "text" && current.type !== "reasoning")) return part
-                        if (current.text === "" || current.time?.start !== part.time.start || current.time.end !== undefined)
-                          return part
-                        return { ...part, text: current.text }
-                      })
-                    : message.parts
-              }
-              draft.message[sessionID] = list
-              const current = draft.hidden[sessionID] ?? hidden
-              const head = edge === "above" ? current.head + fresh.length : current.head
-              const count =
-                edge === "all"
-                  ? 0
-                  : Number.isFinite(total)
-                    ? Math.max(0, total - list.length)
-                    : Math.max(0, current.count - fresh.length)
-              draft.hidden[sessionID] = {
-                head: count > 0 ? head : 0,
-                count,
-                limit:
+          const entry = residency?.entry(sessionID)
+          const epoch = residency?.epoch
+          const moved = entry?.moved
+          const release = residency?.hold(sessionID)
+          try {
+            const messages = store.message[sessionID] ?? []
+            const before = messages[hidden.head]?.id
+            const after = hidden.head > 0 ? messages[hidden.head - 1]?.id : undefined
+            const changed = new Set<string>()
+            pagingTextChanges.set(sessionID, changed)
+            setStore("hidden", sessionID, "loading", edge === "all" ? { edge } : { edge, size })
+            const query =
+              edge === "all"
+                ? { sessionID }
+                : edge === "below"
+                  ? { sessionID, limit: size, before }
+                  : after
+                    ? { sessionID, limit: size, after }
+                    : { sessionID, limit: size, order: "asc" as const }
+            const result = await sdk.client.session.messages(query, { signal, throwOnError: signal !== undefined }).finally(() => {
+              if (pagingTextChanges.get(sessionID) === changed) pagingTextChanges.delete(sessionID)
+              if (entry && residency && !residency.current(sessionID, entry)) return
+              setStore("hidden", sessionID, "loading", undefined)
+            })
+            if (entry && residency && (
+              !residency.current(sessionID, entry) || epoch !== residency.epoch || moved !== entry.moved
+            )) return
+            if (!result.data) return
+            if (entry) entry.widened = true
+            const total = Number(result.response?.headers.get("x-total-count") ?? Number.NaN)
+            setStore(
+              produce((draft) => {
+                const list = draft.message[sessionID] ?? []
+                const known = new Set(list.map((message) => message.id))
+                const fresh = result.data.filter((message) => !known.has(message.info.id))
+                for (const message of fresh) {
+                  list.splice(findPosition(list, (item) => compareMessage(item, message.info)).index, 0, message.info)
+                  const live = draft.part[message.info.id]
+                  draft.part[message.info.id] =
+                    live && changed.size > 0
+                      ? message.parts.map((part) => {
+                          if (!changed.has(part.id) || (part.type !== "text" && part.type !== "reasoning")) return part
+                          if (part.text !== "" || part.time?.start === undefined || part.time.end !== undefined) return part
+                          const current = live.find((item) => item.id === part.id && item.type === part.type)
+                          if (!current || (current.type !== "text" && current.type !== "reasoning")) return part
+                          if (current.text === "" || current.time?.start !== part.time.start || current.time.end !== undefined)
+                            return part
+                          return { ...part, text: current.text }
+                        })
+                      : message.parts
+                  entry?.buckets.add(message.info.id)
+                }
+                draft.message[sessionID] = list
+                const current = draft.hidden[sessionID] ?? hidden
+                const head = edge === "above" ? current.head + fresh.length : current.head
+                const count =
                   edge === "all"
-                    ? Number.POSITIVE_INFINITY
-                    : Math.max(current.limit, list.length - (count > 0 ? head : 0)),
-              }
-            }),
-          )
+                    ? 0
+                    : Number.isFinite(total)
+                      ? Math.max(0, total - list.length)
+                      : Math.max(0, current.count - fresh.length)
+                draft.hidden[sessionID] = {
+                  head: count > 0 ? head : 0,
+                  count,
+                  limit:
+                    edge === "all"
+                      ? Number.POSITIVE_INFINITY
+                      : Math.max(current.limit, list.length - (count > 0 ? head : 0)),
+                }
+              }),
+            )
+          } finally {
+            release?.()
+          }
         },
       },
       bootstrap,

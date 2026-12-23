@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { expandTrackedPastedText, stripPromptPartIDs } from "../../src/prompt/part"
+import { expandTrackedPastedText, freePlaceholder, stripPromptPartIDs } from "../../src/prompt/part"
 
 describe("prompt part", () => {
   test("strips persisted IDs from reused parts", () => {
@@ -19,6 +19,13 @@ describe("prompt part", () => {
       filename: "tiny.png",
       url: "data:image/png;base64,abc",
     })
+  })
+
+  test("numbers a new attachment past the placeholders the text already has", () => {
+    expect(freePlaceholder("", "image/png")).toBe("[Image 1]")
+    expect(freePlaceholder("look at [Image 2] ", "image/png")).toBe("[Image 1]")
+    expect(freePlaceholder("[Image 1] and [Image 2] ", "image/png")).toBe("[Image 3]")
+    expect(freePlaceholder("[Image 1] ", "application/pdf")).toBe("[PDF 1]")
   })
 
   test("preserves wide characters around pasted text", () => {

@@ -362,4 +362,17 @@ export type TuiComposerApi = {
   setProfile?(request: TuiComposerProfileRequest): TuiComposerProfileResult
   /** `true` when `profile()` and `setProfile()` are available. */
   readonly setsProfile?: true
+  /**
+   * How this TUI draws agent names (tui.json `agent_display`, unset fields resolved to their defaults). Present only
+   * on hosts that implement the setting. Presentation only: `profile()` and `setProfile()` keep exact agent names, so
+   * a shortened, square-only or hidden label on screen is never a reliable read of the agent.
+   */
+  readonly agentDisplay?: TuiComposerAgentDisplay
+}
+
+export type TuiAgentDisplayName = "full" | "shortened" | "none"
+export type TuiComposerAgentDisplay = {
+  readonly prompt: { readonly name: TuiAgentDisplayName; readonly square: boolean }
+  readonly footer: { readonly name: TuiAgentDisplayName; readonly square: boolean }
+  readonly notices: { readonly name: TuiAgentDisplayName }
 }

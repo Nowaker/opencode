@@ -34,6 +34,11 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
+- [A prompt sent around a compaction takes the interrupted work over](./features/2026-12-22-compaction-prompt-takeover.md)
+- [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
+- [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
+- [Find goes to a message by its ID](./features/2026-12-22-find-message-id.md)
 - [A TUI plugin can observe the person's own typing and scrolling](./features/2026-12-21-native-activity-observer.md)
 - [A waiting prompt stays at the bottom, and its footer says when it was read](./features/2026-12-22-queued-prompt-order.md)
 - [Open questions at the end of an answer are drawn as a list](./features/2026-12-22-open-question-list.md)
