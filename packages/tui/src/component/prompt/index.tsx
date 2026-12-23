@@ -2784,7 +2784,7 @@ export function Prompt(props: PromptProps) {
   // As on the instant screen, Escape takes back an Enter that is still waiting.
   useBindings(() => ({
     mode: OPENCODE_BASE_MODE,
-    enabled: startupNotice()?.type === "queued",
+    enabled: startupNotice()?.type === "queued" && !disabled(),
     priority: 2,
     bindings: [{ key: "escape", desc: "Cancel the waiting Enter", group: "Prompt", cmd: () => setStartupNotice(undefined) }],
   }))
