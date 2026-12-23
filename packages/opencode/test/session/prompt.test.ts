@@ -38,6 +38,7 @@ import { LLM } from "../../src/session/llm"
 import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
+import { SessionPause } from "../../src/session/pause"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
@@ -198,6 +199,7 @@ const promptRoot = LayerNode.group([
   MCP.node,
   FSUtil.node,
   BackgroundJob.node,
+  SessionPause.node,
   SessionStatus.node,
   SessionRunState.node,
   Database.node,
@@ -2977,6 +2979,48 @@ for (const auto of [true, false]) {
       expect(yield* llm.calls).toBe(3)
       expect(occurrences(last, goOn)).toBe(1)
       expect(last.indexOf(goOn)).toBeLessThan(last.indexOf("the person's prompt"))
+    }),
+    30_000,
+  )
+}
+
+for (const [name, override, killed] of [
+  ["the same profile that needs a compaction of its own keeps its place when a pause", {}, false],
+  ["another profile that needs a compaction of its own keeps its place when a pause", otherProfile, false],
+  ["the same profile that needs a compaction of its own keeps its place when a restart", {}, true],
+  ["another profile that needs a compaction of its own keeps its place when a restart", otherProfile, true],
+] as const) {
+  it.instance(`a prompt on ${name} comes before the summary`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID, ask, requests } = yield* canceledCompaction({ usage: 95_000 })
+      const events = yield* EventV2Bridge.Service
+      const pauses = yield* SessionPause.Service
+      const pausing = yield* Deferred.make<void>()
+      // The takeover's own compaction request is stored, and its summary has not begun.
+      const off = yield* events.listen((event) => {
+        if (event.type !== SessionV1.Event.PartUpdated.type) return Effect.void
+        const { part } = event.data as typeof SessionV1.Event.PartUpdated.data.Type
+        if (part.type !== "compaction") return Effect.void
+        return prompt.pause({ sessionID }).pipe(Effect.ignore, Effect.andThen(Deferred.succeed(pausing, undefined)))
+      })
+      yield* Effect.addFinalizer(() => off)
+      yield* llm.text("the summary")
+      yield* llm.text("the answer")
+      yield* llm.text("unexpected extra response")
+      yield* ask("do this instead", override)
+      yield* awaitWithTimeout(Deferred.await(pausing), "no compaction was requested", "20 seconds")
+      yield* off
+      expect(yield* llm.calls).toBe(2)
+      // What a killed engine leaves is the same history without a pause to clear.
+      if (killed) yield* pauses.mutate({ sessionID }, () => pauses.write(sessionID, undefined))
+      else yield* prompt.unpause({ sessionID })
+      yield* prompt.loop({ sessionID })
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(2)
+      expect(sent[0]).not.toContain("do this instead")
+      expect(occurrences(sent[1]!, goOn)).toBe(1)
+      expect(sent[1]!.indexOf(goOn)).toBeLessThan(sent[1]!.indexOf("do this instead"))
     }),
     30_000,
   )

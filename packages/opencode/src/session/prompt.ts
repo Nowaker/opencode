@@ -3395,6 +3395,10 @@ const layer = Layer.effect(
               if (isExplicitInput(msg) && compareMessageTime(msg.info, request) > 0) profileDeferred.add(msg.info.id)
             }
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
+            if (continuation) for (const msg of history) {
+              if (isQueuedInput(msg) && compareMessageTime(msg.info, continuation) > 0) profileDeferred.add(msg.info.id)
+            }
             const result = yield* compaction.process({
               messages: rule.turnEnd || visible ? history : msgs,
               settled: unwithdrawn.filter((msg) => !filtered.includes(msg)),
