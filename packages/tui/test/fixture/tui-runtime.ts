@@ -8,5 +8,9 @@ type ResolvedInput = Omit<Info, "attention" | "keybinds" | "leader_timeout"> & {
 }
 
 export function createTuiResolvedConfig(input: ResolvedInput = {}) {
-  return resolve(input, { terminalSuspend: process.platform !== "win32" })
+  return resolve(
+    // Set here, because the default comes from the environment and Vibeterm turns it on in its own shells.
+    { ...input, transcript: { bound_offscreen_history: false, ...input.transcript } },
+    { terminalSuspend: process.platform !== "win32" },
+  )
 }
