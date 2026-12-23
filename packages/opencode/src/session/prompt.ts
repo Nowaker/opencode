@@ -2066,10 +2066,10 @@ const layer = Layer.effect(
           yield* MessageV2.get({ sessionID: session.id, messageID: continued }).pipe(Effect.provideService(Database.Service, database), Effect.option))
         if (target?.info.role !== "user" || MessageV2.isNotice(target) || !!continuationPart(target)) continue
         if (!target.info.resubmittedFrom) return undefined
-        // The request leads back to the linked input only while the input's step before it left the turn open. A step a
-        // cancel ended leaves its work to the request; one that ended the turn otherwise has nothing to go on with.
+        // The request leads back to the linked input only while the input's step before it left the turn open: a step that
+        // ended the turn (a rejection, a person's ESC, a structured answer) has nothing to go on with.
         const before = msgs.slice(0, index).findLast(({ info }) => info.role === "assistant" && !info.summary)
-        if (before?.info.role === "assistant" && compareMessageTime(before.info, target.info) > 0 && before.info.ended !== "cancel" &&
+        if (before?.info.role === "assistant" && compareMessageTime(before.info, target.info) > 0 &&
           (before.info.error || !hasOutstandingTurn(before))) return undefined
         return target.info
       }
@@ -3803,9 +3803,7 @@ const layer = Layer.effect(
             handoffResult = { info, parts: [] }
             break
           }
-          // Work a cancel left to resume still leads to its linked input through the cancelled request, also once the
-          // cancel marked the linked step as ended. Work a person rejected does not.
-          const linked = journal.length > 0 ? yield* linkedTurn(stepSession, owed?.resume ? filtered : history) : undefined
+          const linked = journal.length > 0 ? yield* linkedTurn(stepSession, history) : undefined
           if (linked) carriesLinked = true
           else if (carriesLinked && !handoff) break
           let meanwhile: SessionV1.WithParts[] | undefined

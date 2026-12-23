@@ -1277,6 +1277,9 @@ for (const pausedBy of ["the parent", "the child itself"] as const) {
         parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "20 seconds")
       expect(next.info).toMatchObject({ role: "assistant", providerID: source.providerID })
       expect(next.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the next question" }))
+      // The compaction the rejected step asked for is no longer the linked turn's: it runs on the person's route.
+      expect(fixture.captured.filter((post) => post.method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(["openai", "anthropic", "openai summary", "openai"])
       const steps = fixture.captured.filter((post) => post.method === "POST" && !isSummary(post))
       expect(steps.map(({ wire }) => wire)).toEqual(["openai", "anthropic", "openai"])
       expect(JSON.stringify(steps.at(-1)?.body)).toContain("Next question")
@@ -1507,9 +1510,11 @@ for (const during of ["a pause of the child", "a /compact"] as const) {
 }
 
 // The next prompt brings back the work a cancelled compaction left, but a linked turn's work goes on on its own route. A
-// person's ESC (endsTurn) marks the linked step ended, and the owed work still leads back to its linked input.
+// person's ESC (endsTurn) ends the linked turn as it ends any other (b55280164c): the next prompt is answered on its own,
+// after a summary on its own route, and the linked work does not come back.
 for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
-  it.instance(`a linked turn whose compaction was cancelled${"endsTurn" in cancel ? " by a person" : ""} goes on on its route when a person's next prompt brings it back`, () =>
+  const byPerson = "endsTurn" in cancel
+  it.instance(`a linked turn whose compaction was cancelled${byPerson ? " by a person is over, and a person's next prompt is answered on its own" : " goes on on its route when a person's next prompt brings it back"}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
@@ -1522,7 +1527,7 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
       fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } }, inputTokens: 99_000 },
         { text: "Never stored", wait: Effect.runPromise(held.await) }, "Summary of the linked turn", "Linked answer")
-      fixture.enqueue("openai", "Answer to the person")
+      fixture.enqueue("openai", ...(byPerson ? ["Summary for the person"] : []), "Answer to the person")
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: "cancelled-compaction", waiter })
@@ -1534,6 +1539,13 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
         parts: [{ type: "text", text: question }] }), "the person's prompt was never answered", "20 seconds")
       expect(answer.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
       const posts = fixture.captured.filter(({ method }) => method === "POST")
+      if (byPerson) {
+        expect(posts.map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+          .toEqual(["openai", "anthropic", "anthropic summary", "openai summary", "openai"])
+        expect((yield* sessions.messages({ sessionID: child.id })).some(({ parts }) =>
+          parts.some((part) => part.type === "text" && part.text === "Linked answer"))).toBe(false)
+        return
+      }
       const continuations = (yield* sessions.messages({ sessionID: child.id })).flatMap(({ info, parts }) =>
         info.role === "user" && parts.some((part) => part.type === "text" && part.metadata?.compaction_continue) ? [info.model.providerID] : [])
       expect(continuations.length).toBeGreaterThan(0)
@@ -1545,7 +1557,9 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
   )
 }
 
-// With a person's ESC (endsTurn) the second cancel may leave only `ended: "cancel"` on the step it stopped, no error.
+// The first ESC is a plain one, which leaves the linked turn for the person's prompt to bring back; a person's first ESC would
+// end it. The second stops both, also as a person's ESC (endsTurn), which may leave only `ended: "cancel"` on the step it
+// stopped and no error.
 for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
   it.instance(`an ESC while a person's prompt brings a linked turn back stops both, and neither goes on${"endsTurn" in cancel ? " (a person's ESC)" : ""}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -1567,7 +1581,7 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       const summaries = () => fixture.captured.filter(isSummary)
       yield* pollWithTimeout(Effect.sync(() => summaries().length === 1 ? true : undefined), "the linked turn never compacted", "10 seconds")
-      yield* prompts.cancel(child.id, cancel)
+      yield* prompts.cancel(child.id)
       yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
       const asked = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "What did the person ask?" }] }).pipe(Effect.forkChild)
