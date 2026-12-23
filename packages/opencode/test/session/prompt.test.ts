@@ -2616,6 +2616,8 @@ const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input
   wakeBefore?: string
   /** The compaction failed once before the attempt the user cancels. */
   failedOnce?: boolean
+  /** Prompts answered before the canceled work, each with its answer. */
+  history?: readonly (readonly [string, string])[]
 }) {
   const { llm } = yield* useServerConfig((url) => takeoverConfig(url, input.queued_prompts ?? "next_step"))
   const sessions = yield* Session.Service
@@ -2625,6 +2627,16 @@ const canceledCompaction = Effect.fn("test.canceledCompaction")(function* (input
   const ask = (text: string, override: Partial<SessionPrompt.PromptInput> = {}) =>
     prompt.prompt({ sessionID, agent: "build", model: ref, parts: [{ type: "text", text }], ...override })
   const wake = (text: string) => ask(`${text} <!-- OMO_INTERNAL_INITIATOR -->`)
+  for (const [question, answer] of input.history ?? []) {
+    const { info } = yield* ask(question, { noReply: true })
+    const { id: messageID } = yield* sessions.createMessage({
+      id: MessageID.ascending(), sessionID, role: "assistant", parentID: info.id, finish: "stop",
+      mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now(), completed: Date.now() },
+    })
+    yield* sessions.updatePart({ id: PartID.ascending(), messageID, sessionID, type: "text", text: answer })
+  }
   // Cancels the compaction that follows the step `turn` is in.
   const cancelCompaction = Effect.fnUntraced(function* (turn: Fiber.Fiber<unknown, unknown>, gate: Deferred.Deferred<void>) {
     const calls = yield* llm.calls
@@ -3006,6 +3018,82 @@ for (const wakes of [["the first wake"], ["the first wake", "the second wake"]])
     30_000,
   )
 }
+
+it.instance("a wake compacted twice leaves prompts answered before it in their place, and the canceled work waiting", () =>
+  Effect.gen(function* () {
+    // The old turn is larger than what a summary keeps word for word, so what follows it stays: the small prompt, the
+    // canceled one and the wake's first step, which still names the message the summary moved.
+    const large = Array.from({ length: 20_000 }, (_, index) => index).join(" ")
+    const { llm, sessions, compaction, sessionID, wake, step, requests } = yield* canceledCompaction({
+      history: [["large old question", large], ["small old question", "small old answer"]],
+    })
+    const small = (yield* sessions.messages({ sessionID })).find((msg) =>
+      msg.parts.some((part) => part.type === "text" && part.text === "small old question"))
+    const gates = yield* Effect.forEach([0, 1], () => Deferred.make<void>())
+    yield* llm.push(step(gates[0]!))
+    yield* llm.text("first summary")
+    yield* llm.push(step(gates[1]!))
+    yield* llm.text("second summary")
+    yield* llm.text("wake answered")
+    yield* llm.text("unexpected extra response")
+    const turn = yield* wake("machine wake").pipe(Effect.forkChild)
+    for (const [index, gate] of gates.entries()) {
+      yield* llm.wait(3 + index * 2)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+      yield* Deferred.succeed(gate, undefined)
+    }
+    yield* Fiber.join(turn)
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(5)
+    expect(sent[4]).toContain("machine wake")
+    expect(sent[4]).not.toContain(goOn)
+    const stored = (yield* sessions.messages({ sessionID })).filter((msg) =>
+      msg.parts.some((part) => part.type === "text" && ["small old question", "canceled work"].includes(part.text)))
+    expect(stored).toHaveLength(2)
+    expect(stored[0]?.info.id).toBe(small!.info.id)
+  }),
+  30_000,
+)
+
+it.instance("a wake whose first step failed is answered when its next one is compacted", () =>
+  Effect.gen(function* () {
+    const { llm, sessions, prompt, compaction, sessionID, ask, step, requests } = yield* canceledCompaction({})
+    const { info } = yield* ask("machine wake <!-- OMO_INTERNAL_INITIATOR -->", { noReply: true })
+    const row = {
+      sessionID, role: "assistant" as const, parentID: info.id,
+      mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+      path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    }
+    yield* sessions.createMessage({
+      ...row, id: MessageID.ascending(), time: { created: Date.now(), completed: Date.now() },
+      error: new SessionV1.ContextOverflowError({ message: "refused" }).toObject(),
+    })
+    const { id: messageID } = yield* sessions.createMessage({
+      ...row, id: MessageID.ascending(), finish: "tool-calls", time: { created: Date.now(), completed: Date.now() },
+    })
+    yield* sessions.updatePart({
+      id: PartID.ascending(), messageID, sessionID, type: "tool", tool: "first", callID: "call-1",
+      state: { status: "completed", input: { value: "a" }, output: "a", title: "first", metadata: {}, time: { start: 1, end: 2 } },
+    })
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(step(gate))
+    yield* llm.text("summary of everything")
+    yield* llm.text("wake answered")
+    const turn = yield* prompt.loop({ sessionID }).pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(turn)
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toContain("summary of everything")
+    expect(sent[2]).toContain("machine wake")
+    expect(sent[2]).not.toContain(goOn)
+  }),
+  30_000,
+)
 
 it.instance("a wake older than the canceled compaction is answered when its own turn is compacted", () =>
   Effect.gen(function* () {
