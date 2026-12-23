@@ -732,6 +732,7 @@ const layer = Layer.effect(
         })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
+          if (ctx.blocked) ctx.assistantMessage.ended = "reject"
         }
         yield* settleToolCall(toolCallID)
         return true

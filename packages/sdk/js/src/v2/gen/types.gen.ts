@@ -431,6 +431,10 @@ export type AssistantMessage = {
   variant?: string
   finish?: string
   /**
+   * A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.
+   */
+  ended?: "cancel" | "reject"
+  /**
    * The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model.
    */
   meridianRequestIDs?: Array<string>
@@ -774,6 +778,7 @@ export type SessionPause = {
   source: SessionPauseSource
   reason?: string
   stoppedAt?: number
+  cutTurn?: boolean
   root?: string
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
@@ -11492,6 +11497,7 @@ export type SessionAbortData = {
     directory?: string
     workspace?: string
     requester?: "tui" | "tui-revert" | "api"
+    endsTurn?: "true" | "false"
   }
   url: "/session/{sessionID}/abort"
 }

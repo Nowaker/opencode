@@ -26,7 +26,7 @@ export function isQueuedInput(msg: SessionV1.WithParts): msg is UserMessage {
 
 // An approved action's receipt names the message it is stored as, so a copy under another ID would not be found and the
 // outcome would be delivered twice. It stays where it is: one that came in before the summary is part of it.
-function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
+export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
   return msg.info.role === "user" && !MessageV2.isNotice(msg) && !continuationPart(msg) && !msg.parts.some((part) =>
     part.type === "compaction" || part.type === "subtask" || ApprovedActionReceiptPart.ownsPart(part),
   )

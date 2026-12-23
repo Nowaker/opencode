@@ -239,6 +239,8 @@ type ProcessInput = {
   readonly deferQueued?: boolean
   /** What that turn ran on. */
   readonly turn?: Profile
+  /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
+  readonly ended?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
@@ -660,7 +662,7 @@ const layer = Layer.effect(
         })
       }
 
-      const resume = auto || input.resume === true
+      const resume = !input.ended && (auto || input.resume === true)
       const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? { part: compactionPart, id: selected.tail_start_id } : undefined
       let committed = false

@@ -31,6 +31,7 @@ import {
   continuationPart,
   isExplicitInput,
   isQueuedInput,
+  isRequeueable,
   owedContinuation,
   pendingCompactions,
   recoveredHistory,
@@ -201,7 +202,7 @@ function modelNotFound(err: Provider.ModelNotFoundError) {
 
 function hasOutstandingTurn(msg: SessionV1.WithParts) {
   return (
-    msg.info.role === "assistant" &&
+    msg.info.role === "assistant" && !msg.info.ended &&
     (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
       (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
     ))
@@ -518,7 +519,14 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
   const { assistant } = latestWork(msgs)
-  return (!!assistant && !assistant.error && assistant.finish === "tool-calls") || promptWaits(msgs)
+  return (!!assistant && !assistant.error && !assistant.ended && assistant.finish === "tool-calls") || promptWaits(msgs)
+}
+
+/** The input that came in after what `step` answered. */
+function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
+  const answered = msgs.find((msg) => msg.info.id === step.parentID)?.info ?? step
+  return msgs.filter((msg) => msg.info.role === "user" && !MessageV2.isNotice(msg) && !isLoopTask(msg) &&
+    compareMessageTime(msg.info, answered) > 0)
 }
 
 function promptWaits(msgs: SessionV1.WithParts[]) {
@@ -560,8 +568,7 @@ function turnAt(msgs: SessionV1.WithParts[]) {
     ) ?? false
   const finished =
     !!latest.assistant?.finish &&
-    !["tool-calls", "unknown"].includes(latest.assistant.finish) &&
-    !hasToolCalls &&
+    (!!latest.assistant.ended || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls)) &&
     latest.assistant.parentID === latest.user?.id
   return { latest, assistantMessage, hasToolCalls, finished }
 }
@@ -1897,6 +1904,10 @@ const layer = Layer.effect(
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
             const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+            // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
+            const last = latestWork(history).assistant
+            if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
+              yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
             // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
             // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
             const resume = leftUnfinished(history)
@@ -2590,13 +2601,13 @@ const layer = Layer.effect(
     const markPaused = Effect.fnUntraced(function* (
       sessionID: SessionID,
       pause: SessionPause.Info,
-      stoppedAt?: number,
+      stopped?: Pick<SessionPause.Info, "stoppedAt" | "cutTurn">,
     ) {
       return yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
           current
             ? pauses
-                .write(sessionID, { ...current, state: "paused", ...(stoppedAt !== undefined && { stoppedAt }) })
+                .write(sessionID, { ...current, state: "paused", ...stopped })
                 .pipe(Effect.as(true))
             : Effect.succeed(false),
         )
@@ -2617,6 +2628,7 @@ const layer = Layer.effect(
       route: Route
       preserveAttempt?: boolean
       blockedReason?: AutoSwitchTranscript.BlockReason
+      cutTurn: boolean
     }) {
       const sessionID = input.session.id
       yield* processor.settle(sessionID)
@@ -2639,7 +2651,7 @@ const layer = Layer.effect(
         },
         input.preserveAttempt,
       )
-      if (input.session.parentID) yield* waitForUnpause(sessionID, result.pause)
+      if (input.session.parentID) yield* waitForUnpause(sessionID, result.pause, input.cutTurn)
     })
 
     /*
@@ -2692,20 +2704,20 @@ const layer = Layer.effect(
       )
 
     // The loop reached a step boundary while paused: the turn stops there instead of calling the model again.
-    const stopForPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+    const stopForPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, cutTurn: boolean) {
       if (pause.state === "paused" && pause.stoppedAt !== undefined) return true
       yield* settleForPause(sessionID)
-      return yield* markPaused(sessionID, pause, Date.now())
+      return yield* markPaused(sessionID, pause, { stoppedAt: Date.now(), ...(cutTurn && { cutTurn }) })
     })
 
     /*
      * A subagent paused through its parent waits here instead of ending its turn: the parent's task tool is still
      * running it, and an ended child turn would hand the parent a half-done answer as the task's result.
      */
-    const waitForUnpause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+    const waitForUnpause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, cutTurn: boolean) {
       const input = yield* Runner.CurrentInput
       yield* input?.advance(true) ?? Effect.void
-      if (!(yield* stopForPause(sessionID, pause))) return
+      if (!(yield* stopForPause(sessionID, pause, cutTurn))) return
       const signal = yield* Deferred.make<void>()
       waiting.set(sessionID, signal)
       yield* claimWaiter(sessionID, pause)
@@ -2893,6 +2905,7 @@ const layer = Layer.effect(
         if (!denied || !stopOnDeny) continue
         for (const rest of input.parts.slice(index + 1))
           yield* fail(rest.callID, "not run: an earlier deferred tool call was rejected")
+        yield* sessions.updateMessage({ ...assistant, ended: "reject" })
         return "stop" as const
       }
       return "continue" as const
@@ -3057,7 +3070,8 @@ const layer = Layer.effect(
 
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
-        const takesUp = takingUp.delete(sessionID)
+        const takesUp = takingUp.get(sessionID)
+        takingUp.delete(sessionID)
         const ctx = yield* InstanceState.context
         const input = yield* Runner.CurrentInput
         let structured: unknown
@@ -3141,6 +3155,10 @@ const layer = Layer.effect(
           // the summary already holds.
           if (tasks.at(-1)?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
+          // Whether a pause here cuts a turn. A run that only finds one cuts nothing, unless it took up a turn that an
+          // earlier pause had cut.
+          const cutTurn = (step > 0 || takesUp?.cutTurn === true) && lastAssistantMsg?.info.role === "assistant" &&
+            !lastAssistantMsg.info.error && hasOutstandingTurn(lastAssistantMsg)
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
 
@@ -3163,11 +3181,11 @@ const layer = Layer.effect(
 
           if (paused) {
             if (!paused.root || !session.parentID) {
-              if (!(yield* stopForPause(sessionID, paused))) continue
+              if (!(yield* stopForPause(sessionID, paused, cutTurn))) continue
               yield* Effect.logInfo("loop paused at step boundary", { "session.id": sessionID })
               break
             }
-            yield* waitForUnpause(sessionID, paused)
+            yield* waitForUnpause(sessionID, paused, cutTurn)
             continue
           }
 
@@ -3359,11 +3377,16 @@ const layer = Layer.effect(
               break
             }
             // Past the first step this loop was already running a turn, which the compaction cut into between
-            // two of its steps; that turn resumes afterwards unless its last step had ended it.
+            // two of its steps; that turn resumes afterwards unless its last step had ended it. So does one a pause cut
+            // together with the compaction, and work whose continuation from an earlier summary nothing has read.
             const inflight = step > 1
+            const cut = takesUp?.cutTurn === true && !!lastAssistantMsg && hasOutstandingTurn(lastAssistantMsg) &&
+              !lastAssistant?.error
+            // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
+            const behind = pendingContinuation(history, latestWork(history).assistant)
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
-              : task.cut !== undefined && leftUnfinished(msgs)
+              : cut || !!behind || (task.cut !== undefined && leftUnfinished(msgs))
             yield* compactionDebug({
               event: "compaction_task_start",
               sessionID,
@@ -3383,11 +3406,14 @@ const layer = Layer.effect(
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             const held = visible ? history.filter((msg) => !visible.has(msg.info.id)) : []
             const interrupted = lastAssistant && profileOf(lastAssistant)
-            // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
-            const behind = pendingContinuation(history, latestWork(history).assistant)
             const override = rule.turnEnd && interrupted ? held.filter(isExplicitInput)
               .sort((left, right) => compareMessageTime(left.info, right.info))
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
+            // What came in since a person ended the turn is answered behind the summary, without a continuation that would
+            // take the ended work up again. Input that cannot move behind the summary still needs one to be answered.
+            const last = latestWork(history).assistant
+            const unread = last?.ended ? unreadAfter(history, last) : []
+            const ended = !!last?.ended && !owed && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -3397,6 +3423,7 @@ const layer = Layer.effect(
               if (isExplicitInput(msg) && compareMessageTime(msg.info, request) > 0) profileDeferred.add(msg.info.id)
             }
             for (const msg of meanwhile ?? []) if (isQueuedInput(msg)) profileDeferred.add(msg.info.id)
+            if (ended && (inflight || task.auto)) for (const msg of unread) profileDeferred.add(msg.info.id)
             // Nor is a prompt behind a continuation nothing has read history yet, also when a killed engine left both.
             if (behind) for (const msg of history) {
               if (isQueuedInput(msg) && compareMessageTime(msg.info, behind) > 0) profileDeferred.add(msg.info.id)
@@ -3409,11 +3436,12 @@ const layer = Layer.effect(
               onContinuation: (part) => { run.continuation = part },
               part: task,
               sessionID,
-              deferQueued: inflight || takesUp,
+              deferQueued: inflight || takesUp !== undefined,
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
               resume: resume || meanwhile !== undefined,
+              ended,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
               // goes on at once, and the canceled work with it, as nothing else would have it answered.
               owes: meanwhile?.every(isQueuedInput) ? owed?.owner : undefined,
@@ -3431,7 +3459,7 @@ const layer = Layer.effect(
               // A failed compaction changes nothing, so the turn it cut into goes on without it: ending the turn here
               // left 11 prompts of ses_d6467fdc0ffeY32nimoecUgT9m unanswered on 2026-12-21. At rest, a manual one is over
               // unless a prompt waits behind it, and an automatic one unless its turn was unfinished.
-              if (!inflight && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
+              if (!inflight && !cut && !task.overflow && !(task.auto ? leftUnfinished(msgs) : promptWaits(msgs))) break
               // Stored, so a run that an unpause or a restart starts goes on without it too.
               const attempt = yield* sessions
                 .findMessage(sessionID, ({ info }) =>
@@ -4105,6 +4133,7 @@ const layer = Layer.effect(
                         refusal: attempt.handle.refusal,
                         route: { providerID: target.value.providerID, modelID: target.value.id },
                         preserveAttempt: attempt.handle.hasEffects,
+                        cutTurn,
                       })
                       if (session.parentID) nextInput = lastUser.id
                     }
@@ -4144,6 +4173,7 @@ const layer = Layer.effect(
               route: { providerID: model.providerID, modelID: model.id },
               preserveAttempt: !!switchState?.policy?.enabled && handle.hasEffects,
               blockedReason: alternateProjectionReason,
+              cutTurn,
             })
             if (session.parentID) nextInput = lastUser.id
           }
