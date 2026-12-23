@@ -36,6 +36,7 @@ carries every feature forward unchanged. That commit includes the full
 
 - [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
 - [A returned prompt keeps its files, their labels and the caret in place](./features/2026-12-23-returned-prompt-files.md)
+- [A retry after a tool ran goes on in a new step](./features/2026-12-23-retry-after-tool-ran.md)
 - [The model keeps the tool calls of a step that ended with an error](./features/2026-12-23-errored-step-tool-history.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)

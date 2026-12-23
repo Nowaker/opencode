@@ -1425,6 +1425,25 @@ describe("session.message-v2.toModelMessage", () => {
     }
   })
 
+  for (const retried of [true, false]) {
+    test(`a step that ended without an error ${retried ? "loses" : "keeps"} its last reasoning when its stream ${retried ? "broke" : "ended"}`, async () => {
+      const id = "m-assistant"
+      const parts = [
+        { type: "tool", callID: "call-1", tool: "bash", state: {
+          status: "completed", input: {}, output: "sent", title: "", metadata: {}, time: { start: 1, end: 2 },
+        } },
+        { type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 } },
+        ...(retried ? [{ type: "retry", attempt: 1, error: new SessionV1.APIError({ message: "boom", isRetryable: true }).toObject(), time: { created: 3 } }] : []),
+      ]
+      const messages = await MessageV2.toModelMessages([{
+        info: { ...assistantInfo(id, "m-user"), finish: "tool-calls" },
+        parts: parts.map((part, index) => ({ ...basePart(id, `a${index}`), ...part })) as SessionV1.Part[],
+      }], model)
+      expect(JSON.stringify(messages).includes("cut off")).toBe(!retried)
+      expect(JSON.stringify(messages)).toContain("sent")
+    })
+  }
+
   test("a step a killed engine left loses reasoning nothing came after and keeps the rest", async () => {
     const step = (id: string, parts: object[]): SessionV1.WithParts => ({
       info: assistantInfo(id, "m-user"),

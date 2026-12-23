@@ -73,6 +73,7 @@ import { SessionSummary } from "./summary"
 import { SessionTitle } from "./title"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { SessionProcessor } from "./processor"
+import { SessionRetry } from "./retry"
 import { Tool } from "@/tool/tool"
 import { Permission } from "@/permission"
 import { SessionStatus } from "./status"
@@ -557,6 +558,11 @@ function hasCompactionCohort(msgs: SessionV1.WithParts[], answered: SessionV1.In
   const end = part && continuationPart(part)?.metadata?.compaction_queue_end
   const tail = end && msgs.find((msg) => msg.info.id === end)
   return !!tail && compareMessageTime(tail.info, answered) > 0
+}
+
+/** The last finished step that says how full the conversation is. The count comes last, so a stream that broke has none. */
+function lastCountedStep(msgs: SessionV1.WithParts[]) {
+  return MessageV2.latest(msgs.filter(({ info }) => info.role === "assistant" && (info.summary || tokenCount(info.tokens) > 0))).finished
 }
 
 function turnAt(msgs: SessionV1.WithParts[]) {
@@ -3162,6 +3168,13 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
+    // The step is over and stored by now, so an interrupt, a pause or a killed engine finds the turn between two steps.
+    const waitForRetry = (sessionID: SessionID, { attempt, message, action, wait }: SessionRetry.Retry) =>
+      status.set(sessionID, { type: "retry", attempt, message, action, next: Date.now() + wait }).pipe(
+        Effect.andThen(Effect.sleep(wait)),
+        Busy.track("retry.wait", { session: sessionID, detail: `attempt ${attempt}` }),
+      )
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
@@ -3170,6 +3183,10 @@ const layer = Layer.effect(
         const input = yield* Runner.CurrentInput
         let structured: unknown
         let step = 0
+        // Steps whose stream broke after a tool was called: how many in a row, which the retries are limited by, and
+        // how many in all, which do not use up the agent's steps.
+        let failures = 0
+        let brokenSteps = 0
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
@@ -3244,6 +3261,7 @@ const layer = Layer.effect(
 
           const turn = turnAt(msgs)
           const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
+          const lastCounted = lastCountedStep(msgs)
           // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
           // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
           // the summary already holds.
@@ -3565,9 +3583,9 @@ const layer = Layer.effect(
               if (Option.isNone(attempt) || attempt.value.info.role !== "assistant" || !attempt.value.info.error) break
               if (!attempt.value.info.finish) yield* sessions.updateMessage({ ...attempt.value.info, finish: "error" })
               if (!task.overflow) {
-                if (lastFinished && !lastFinished.summary)
+                if (lastCounted && !lastCounted.summary)
                   compactAgain = {
-                    at: compactAgainAt(lastFinished.tokens, model),
+                    at: compactAgainAt(lastCounted.tokens, model),
                     model: { providerID: model.providerID, modelID: model.id },
                   }
                 continue
@@ -3588,7 +3606,7 @@ const layer = Layer.effect(
 
           const promptOrigin = MessageV2.storedPromptOrigin(lastUser)
           let overflowDecision = false
-          if (lastFinished && lastFinished.summary !== true) {
+          if (lastCounted && lastCounted.summary !== true) {
             const cfg = yield* config.get()
             const usableBudget = usable({
               cfg,
@@ -3596,16 +3614,16 @@ const layer = Layer.effect(
               outputTokenMax: flags.outputTokenMax,
             })
             overflowDecision =
-              (yield* compaction.isOverflow({ tokens: lastFinished.tokens, model })) &&
-              mayCompact(lastFinished.tokens, { providerID: model.providerID, modelID: model.id })
+              (yield* compaction.isOverflow({ tokens: lastCounted.tokens, model })) &&
+              mayCompact(lastCounted.tokens, { providerID: model.providerID, modelID: model.id })
             yield* compactionDebug({
               event: "overflow_check",
               sessionID,
               step,
               payload: {
-                lastFinishedID: lastFinished.id,
+                lastFinishedID: lastCounted.id,
                 lastFinishedSummary: false,
-                lastFinishedHasError: !!lastFinished.error,
+                lastFinishedHasError: !!lastCounted.error,
                 modelID: model.id,
                 providerID: model.providerID,
                 modelContextLimit: model.limit.context,
@@ -3615,18 +3633,18 @@ const layer = Layer.effect(
                 compactionReserved: cfg.compaction?.reserved ?? null,
                 compactionAuto: cfg.compaction?.auto ?? null,
                 usableBudget,
-                tokenCount: tokenCount(lastFinished.tokens),
-                tokenInput: lastFinished.tokens.input,
-                tokenOutput: lastFinished.tokens.output,
-                tokenReasoning: lastFinished.tokens.reasoning,
-                tokenCacheRead: lastFinished.tokens.cache.read,
-                tokenCacheWrite: lastFinished.tokens.cache.write,
+                tokenCount: tokenCount(lastCounted.tokens),
+                tokenInput: lastCounted.tokens.input,
+                tokenOutput: lastCounted.tokens.output,
+                tokenReasoning: lastCounted.tokens.reasoning,
+                tokenCacheRead: lastCounted.tokens.cache.read,
+                tokenCacheWrite: lastCounted.tokens.cache.write,
                 overflowDecision,
               },
             })
           }
 
-          if (lastFinished && lastFinished.summary !== true && overflowDecision) {
+          if (lastCounted && lastCounted.summary !== true && overflowDecision) {
             yield* compactionDebug({
               event: "compaction_create_auto",
               sessionID,
@@ -3683,7 +3701,7 @@ const layer = Layer.effect(
             const model = input.model
             const sourceAgent = originalAgent ?? selectedAgent
             const agent = input.agent
-            const isLastStep = step >= Math.min(agent.steps ?? Infinity, sourceAgent.steps ?? Infinity)
+            const isLastStep = step - brokenSteps >= Math.min(agent.steps ?? Infinity, sourceAgent.steps ?? Infinity)
             const msgs = yield* SessionReminders.apply({
               messages:
                 input.projectHistory || plannedAlternate ? structuredClone(stepMessages) : stepMessages,
@@ -3745,6 +3763,7 @@ const layer = Layer.effect(
                 assistantMessage: msg,
                 sessionID,
                 model,
+                failures,
               })
               .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -3822,13 +3841,14 @@ const layer = Layer.effect(
               // reject as an unsupported prefill (HTTP 400). Drop that tail so
               // the request ends on the preceding user/tool content. What ends
               // on the results of its tools stays: the model must know what is
-              // already done.
-              const lastMsg = requestMessages[requestMessages.length - 1]
-              const cutOff = lastMsg?.info.role === "assistant" && (!lastMsg.info.finish || !!lastMsg.info.error)
+              // already done. Several such steps can follow each other, and so
+              // can notices, which are never sent.
+              const settled = requestMessages.findLastIndex((message) =>
+                message.info.role === "user" ? !MessageV2.isNotice(message) : !MessageV2.brokeOff(message)) + 1
               const convert = Effect.gen(function* () {
                 const converted = yield* MessageV2.toModelMessagesEffect(requestMessages, model)
-                if (!cutOff || converted.at(-1)?.role !== "assistant") return converted
-                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, -1), model)
+                if (settled === requestMessages.length || converted.at(-1)?.role !== "assistant") return converted
+                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, settled), model)
                 const end = converted.findLastIndex((message) => message.role !== "assistant") + 1
                 return converted.slice(0, Math.max(before.length, end))
               })
@@ -4059,6 +4079,12 @@ const layer = Layer.effect(
             break
           }
           if (outcome === "break") break
+          failures = handle.retry?.attempt ?? 0
+          if (handle.retry) {
+            brokenSteps++
+            yield* waitForRetry(sessionID, handle.retry)
+            continue
+          }
           if (outcome === "park" && handle.refusal) {
             const newer = yield* promptOnAnotherRoute(sessionID, lastUser)
             if (newer) {

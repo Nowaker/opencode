@@ -5159,7 +5159,7 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
         const execute = tools.bash?.execute
         if (!execute) throw new Error("Built-in Bash was not resolved")
         const attempt = ++attempts
-        if (attempt === 3 && normalRetry) {
+        if (attempt === 3 && scenario === "normal reused result") {
           return Stream.make(
             LLMEvent.textStart({ id: "final" }),
             LLMEvent.textDelta({ id: "final", text: "Tool result received" }),
@@ -5172,7 +5172,6 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
         const args = { command: `printf attempt-${attempt === 1 ? "A" : "B"}` }
         const invoke = () => Promise.resolve(execute(args, { toolCallId: callID, messages: [], abortSignal: ctrl.signal }))
         const finish = Effect.gen(function* () {
-          yield* Deferred.succeed(releaseHook, undefined)
           const stale = yield* Effect.promise(() => first.promise)
           yield* stale
           return LLMEvent.stepFinish({ index: 0, reason: "stop" })
@@ -5192,7 +5191,6 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
           }
           yield* Effect.promise(invoke)
           if (scenario === "retry ID reuse") {
-            yield* Deferred.succeed(releaseHook, undefined)
             const stale = yield* Effect.promise(() => first.promise)
             yield* stale
           }
@@ -5227,6 +5225,8 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
             : Stream.concat(Stream.make(...(normalRetry ? [input, call] : [input])), Stream.fromEffect(run))
         return stream.pipe(Stream.ensuring(Effect.sync(() => ctrl.abort()).pipe(
           Effect.andThen(Deferred.succeed(aborting, undefined)),
+          // The broken step waits for the result of its own call before the next one starts.
+          Effect.andThen(retry ? Deferred.succeed(releaseHook, undefined) : Effect.void),
         )))
       })
       yield* Effect.addFinalizer(() => Deferred.succeed(releaseHook, undefined).pipe(Effect.andThen(Effect.sync(() => {
@@ -5247,16 +5247,19 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "retry
       }
       yield* Fiber.join(run)
       const messages = yield* sessions.messages({ sessionID: chat.id })
-      const part = completedTool(messages.flatMap((message) => message.parts))
-      if (!part) throw new Error("Bash result was not preserved")
-      const expected = scenario === "retry ID reuse" || scenario === "normal reused result" ? "B" : "A"
-      expect(part.state.output).toContain(`attempt-${expected}post-hook`)
-      expect(part.tool).toBe("bash")
-      expect(part.callID).toBe(callID)
-      expect(part.state.input).toMatchObject({ command: `printf attempt-${expected}` })
-      expect(part.state.metadata.engine).toMatchObject({ phase: "running" })
-      if (normalRetry) expect(part.metadata).toEqual({ fixture: { attempt: expected === "A" ? 1 : 2 } })
-      expect(attempts).toBe(normalRetry ? 3 : retry ? 2 : 1)
+      const steps = messages.flatMap((message) => toolPart(message.parts) ? [completedTool(message.parts)!] : [])
+      const reused = scenario === "retry ID reuse" || scenario === "normal reused result"
+      expect(steps).toHaveLength(reused ? 2 : 1)
+      for (const [index, part] of steps.entries()) {
+        const expected = ["A", "B"][index]
+        expect(part.state.output).toContain(`attempt-${expected}post-hook`)
+        expect(part.tool).toBe("bash")
+        expect(part.callID).toBe(callID)
+        expect(part.state.input).toMatchObject({ command: `printf attempt-${expected}` })
+        expect(part.state.metadata.engine).toMatchObject({ phase: "running" })
+        if (normalRetry) expect(part.metadata).toEqual({ fixture: { attempt: index + 1 } })
+      }
+      expect(attempts).toBe(scenario === "normal reused result" ? 3 : retry ? 2 : 1)
     }), 30_000)
 }
 
@@ -6885,6 +6888,400 @@ for (const [name, killed] of [["failed for good", false], ["was cut off by a kil
       expect(messages.slice(-3).map((msg) => msg.role)).toEqual(["user", "assistant", "tool"])
       expect(JSON.stringify(messages.at(-1))).toContain("sent once")
       expect(JSON.stringify(messages)).not.toContain("half an answer")
+    }),
+  )
+}
+
+/** Every retry the person was shown, and a hold on the first one while it waits. */
+const watchRetries = Effect.fn("test.watchRetries")(function* (hold = false) {
+  const events = yield* EventV2Bridge.Service
+  const waiting = yield* Deferred.make<void>()
+  const release = yield* Deferred.make<void>()
+  const attempts: number[] = []
+  const errors: unknown[] = []
+  const off = yield* events.listen((event) => {
+    if (event.type === Session.Event.Error.type) errors.push(event.data)
+    if (event.type !== SessionStatus.Event.Status.type) return Effect.void
+    const { status } = event.data as { status: SessionStatus.Info }
+    if (status.type !== "retry") return Effect.void
+    attempts.push(status.attempt)
+    return Deferred.succeed(waiting, undefined).pipe(Effect.andThen(hold ? Deferred.await(release) : Effect.void))
+  })
+  yield* Effect.addFinalizer(() => off)
+  return { attempts, errors, release, waiting: awaitWithTimeout(Deferred.await(waiting), "no retry was shown", "20 seconds") }
+})
+
+type BrokenStep = { readonly calls: Record<string, unknown>[]; readonly tool?: string; readonly after?: LLMEvent[]; readonly unfinished?: boolean }
+
+/** Steps whose stream breaks once their calls returned. `undefined` stands for one the test server answers. */
+const breakSteps = Effect.fn("test.breakSteps")(function* (steps: (BrokenStep | undefined)[], retryAfter = 0) {
+  const model = yield* LLM.Service
+  const original = model.stream
+  let index = 0
+  yield* Effect.acquireRelease(
+    Effect.sync(() => spyOn(model, "stream").mockImplementation((request) => {
+      const step = steps[index++]
+      if (!step) return original(request)
+      const name = step.tool ?? "bash"
+      const ctrl = new AbortController()
+      const calls = step.calls.map((input, call) => ({ id: `call_${index}_${call}`, name, input }))
+      const run = (call: (typeof calls)[number]) =>
+        Promise.resolve(request.tools[name]!.execute!(call.input, { toolCallId: call.id, messages: [], abortSignal: ctrl.signal }))
+      const started = calls.flatMap((call) => [LLMEvent.toolInputStart(call), LLMEvent.toolCall(call)])
+      const returned = Stream.fromIterable(calls).pipe(Stream.mapEffect((call, position) => {
+        const last = step.unfinished && position === calls.length - 1
+        return Effect.promise(() => last ? (void run(call).catch(() => {}), Bun.sleep(0)) : run(call)).pipe(
+          Effect.map((value) => last ? [] : [LLMEvent.toolResult({ id: call.id, name, result: { type: "json", value } })]))
+      }), Stream.flatMap(Stream.fromIterable))
+      return Stream.fromIterable<LLMEvent>(started).pipe(
+        Stream.concat(returned),
+        Stream.concat(Stream.fromIterable(step.after ?? [])),
+        Stream.concat(Stream.fail(new APICallError({
+          message: "provider overloaded", url: "http://localhost/test", requestBodyValues: {}, statusCode: 503, isRetryable: true,
+          responseHeaders: { "retry-after-ms": String(retryAfter) },
+        }))),
+        Stream.ensuring(Effect.sync(() => ctrl.abort())),
+      )
+    })),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  )
+  return { requests: () => index }
+})
+
+const send = (command: string): BrokenStep => ({ calls: [{ command: `echo ${command} >> marker`, description: "send" }] })
+
+const brokenTurn = Effect.fn("test.brokenTurn")(function* (config: Partial<ConfigV1.Info> = {}) {
+  const { dir, llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), ...config }))
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  const steps = sessions.messages({ sessionID }).pipe(
+    Effect.map((messages) => messages.flatMap(({ info, parts }) => info.role === "assistant" ? [{ info, parts }] : [])))
+  const sent = Effect.promise(() => Bun.file(path.join(dir, "marker")).text())
+  return { llm, prompt, sessions, sessionID, steps, sent }
+})
+
+it.instance("a stream that breaks after a tool ran goes on in a new step, and the tool runs once", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, steps, sent } = yield* brokenTurn()
+    const retries = yield* watchRetries()
+    const ran = yield* Deferred.make<void>()
+    const step = reply().tool("bash", { command: "echo sent >> marker; printf 'sent %s' once", description: "send" }).item()
+    if (step.type !== "sse") throw new Error("expected a streamed step")
+    yield* llm.push({
+      ...step, head: [...step.head, ...step.tail.slice(0, 2)], wait: deferredAsPromise(ran),
+      tail: [{ error: { message: "server had an error", type: "server_error", code: "server_error" } }],
+    })
+    yield* llm.text("the answer")
+    const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((msgs) =>
+        msgs.flatMap((msg) => msg.parts).some((part) => part.type === "tool" && part.state.status === "completed") || undefined)),
+      "the tool never completed",
+    )
+    yield* Deferred.succeed(ran, undefined)
+    const answer = yield* Fiber.join(turn)
+
+    expect(yield* sent).toBe("sent\n")
+    expect(answer.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs).toHaveLength(2)
+    expect(occurrences(inputs[1]!, "sent once")).toBe(1)
+    const [broken, next] = yield* steps
+    expect([broken!.info.finish, broken!.info.error, next!.info.finish]).toEqual(["tool-calls", undefined, "stop"])
+    expect(broken!.parts.filter((part) => part.type === "retry")).toMatchObject([
+      { attempt: 1, error: { name: "APIError", data: { message: expect.stringContaining("server had an error"), isRetryable: true } } },
+    ])
+    expect(retries.attempts).toEqual([1])
+    expect(retries.errors).toEqual([])
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("steps that keep breaking after their tools ran end the turn at the retry limit", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, steps, sent } = yield* brokenTurn()
+    const retries = yield* watchRetries()
+    const model = yield* breakSteps(["a", "b", "c", "d", "e", "f", "g", "h"].map(send))
+    yield* prompt.prompt(typedInput(sessionID, "send them"))
+
+    expect(yield* sent).toBe("a\nb\nc\nd\ne\nf\n")
+    expect(model.requests()).toBe(6)
+    expect(retries.attempts).toEqual([1, 2, 3, 4, 5])
+    expect((yield* steps).map(({ info }) => info.error?.name)).toEqual([...Array(5).fill(undefined), "APIError"])
+    expect(retries.errors).toHaveLength(1)
+    expect(yield* llm.calls).toBe(0)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a step that did not break starts the retries anew", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, sent } = yield* brokenTurn()
+    const retries = yield* watchRetries()
+    yield* breakSteps([send("a"), send("b"), undefined, send("c")])
+    yield* llm.push(reply().tool("bash", { command: "echo clean >> marker", description: "send" }))
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "send them"))
+
+    expect(yield* sent).toBe("a\nb\nclean\nc\n")
+    expect(retries.attempts).toEqual([1, 2, 1])
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a call still running when the stream breaks is shown to the next step as interrupted", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, steps } = yield* brokenTurn()
+    yield* breakSteps([{
+      calls: [{ command: "printf 'sent %s' once", description: "send" }, { command: "sleep 20", description: "wait" }], unfinished: true,
+    }])
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "send it"))
+
+    const tools = (yield* steps)[0]!.parts.filter((part) => part.type === "tool")
+    expect(tools.map((part) => part.state.status === "running" || part.state.status === "pending")).toEqual([false, false])
+    const messages = requestMessages(JSON.stringify((yield* llm.inputs)[0])).slice(-2) as { role: string; content: string }[]
+    expect(messages.map((msg) => msg.role)).toEqual(["tool", "tool"])
+    expect(messages[0]!.content).toContain("sent once")
+    expect(messages[1]!.content).toMatch(/abort/i)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("text a broken step wrote after its tool does not end the next request", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* brokenTurn()
+    yield* breakSteps([{
+      ...send("a"),
+      after: [LLMEvent.stepStart({ index: 1 }), LLMEvent.textStart({ id: "t" }), LLMEvent.textDelta({ id: "t", text: "half an answer" })],
+    }])
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "send it"))
+    expect(requestMessages(JSON.stringify((yield* llm.inputs)[0])).at(-1)).toMatchObject({ role: "tool" })
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a person's interrupt while a broken step waits for its retry ends the turn", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, steps, sent } = yield* brokenTurn()
+    const retries = yield* watchRetries()
+    yield* breakSteps([send("a")], 600_000)
+    const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* retries.waiting
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(turn)
+
+    expect((yield* steps).map(({ info }) => [info.finish, info.error, info.ended])).toEqual([["tool-calls", undefined, "cancel"]])
+    expect(yield* sent).toBe("a\n")
+    expect(yield* llm.calls).toBe(0)
+    expect(yield* (yield* SessionStatus.Service).get(sessionID)).toMatchObject({ type: "idle" })
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a pause while a broken step waits for its retry stops the turn there, and unpause goes on", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, sent } = yield* brokenTurn()
+    const retries = yield* watchRetries(true)
+    yield* breakSteps([send("a")])
+    const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* retries.waiting
+    yield* prompt.pause({ sessionID, reason: "fixture pause" })
+    yield* Deferred.succeed(retries.release, undefined)
+    yield* Fiber.await(turn)
+    expect(yield* llm.calls).toBe(0)
+
+    yield* llm.text("the answer")
+    yield* prompt.unpause({ sessionID })
+    yield* llm.wait(1)
+    expect(occurrences(JSON.stringify((yield* llm.inputs)[0]), "echo a >> marker")).toBe(1)
+    expect(yield* sent).toBe("a\n")
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a prompt sent while a broken step waits for its retry is read by the step that follows", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* brokenTurn()
+    const retries = yield* watchRetries(true)
+    yield* breakSteps([send("a")])
+    yield* llm.text("the answer")
+    const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    yield* retries.waiting
+    const queued = yield* queuePrompt(sessionID, "and this")
+    yield* Deferred.succeed(retries.release, undefined)
+    yield* Fiber.join(turn)
+    yield* Fiber.join(queued)
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs).toHaveLength(1)
+    expect(inputs[0]).toContain("and this")
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("the step that replaces a broken one does not count against the agent's steps", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* brokenTurn({ agent: { build: { steps: 2 } } })
+    yield* breakSteps([send("a")])
+    yield* llm.push(reply().tool("bash", { command: "echo b >> marker", description: "send" }))
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "send them"))
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs.map((body) => body.includes("MAXIMUM STEPS REACHED"))).toEqual([false, true])
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a compaction that fails after a broken step waits for growth from the last known size", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID, steps } = yield* brokenTurn()
+    const compaction = yield* SessionCompaction.Service
+    const retries = yield* watchRetries(true)
+    yield* breakSteps([undefined, send("a")])
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 88_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 91_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 91_500, output: 10 } })
+    const turn = yield* prompt.prompt(typedInput(sessionID, "do the work")).pipe(Effect.forkChild)
+    yield* retries.waiting
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* Deferred.succeed(retries.release, undefined)
+    const answer = yield* Fiber.join(turn)
+
+    expect(answer.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* steps).filter(({ info }) => info.summary)).toHaveLength(1)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a prompt on a smaller model after a broken step compacts by the last known size", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => {
+      const config = twoModelCfg(url)
+      const models = config.provider.test.models
+      return { ...config, provider: { test: { ...config.provider.test, models: {
+        ...models, "other-model": { ...models["other-model"], limit: { context: 70_000, output: 10_000 } },
+      } } } }
+    })
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const retries = yield* watchRetries()
+    yield* breakSteps([undefined, send("a")], 600_000)
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 80_000, output: 10 }))
+    const turn = yield* prompt.prompt(typedInput(sessionID, "do the work")).pipe(Effect.forkChild)
+    yield* retries.waiting
+    yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* Fiber.await(turn)
+    yield* llm.text("the summary")
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "on the smaller model", { model: other }))
+
+    const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => info.role === "assistant" ? [!!info.summary] : [])
+    expect(steps).toEqual([false, false, true, false])
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a stream that breaks after a permission was rejected is not tried again", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(twoModelCfg)
+    const permission = yield* Permission.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({
+      title: "Pinned", permission: [...allowAll, { permission: "bash", pattern: "*", action: "ask" }],
+    })
+    const retries = yield* watchRetries()
+    const rejected = yield* Deferred.make<void>()
+    const step = reply().tool("bash", { command: "echo sent", description: "send" }).item()
+    if (step.type !== "sse") throw new Error("expected a streamed step")
+    yield* llm.push({
+      ...step, head: [...step.head, ...step.tail.slice(0, 2)], wait: deferredAsPromise(rejected),
+      tail: [{ error: { message: "server had an error", type: "server_error", code: "server_error" } }],
+    })
+    const turn = yield* prompt.prompt(typedInput(sessionID, "send it")).pipe(Effect.forkChild)
+    const request = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))), "permission was never asked")
+    yield* permission.reply({ requestID: request.id, reply: "reject" })
+    yield* pollWithTimeout(
+      sessions.messages({ sessionID }).pipe(Effect.map((msgs) =>
+        msgs.flatMap((msg) => msg.parts).some((part) => part.type === "tool" && part.state.status === "error") || undefined)),
+      "the call never failed",
+    )
+    yield* Deferred.succeed(rejected, undefined)
+    yield* Fiber.await(turn)
+    const { info: last, parts } = (yield* sessions.messages({ sessionID })).at(-1)!
+    expect(last).toMatchObject({ role: "assistant", finish: "tool-calls", ended: "reject" })
+    expect(parts.filter((part) => part.type === "retry")).toEqual([])
+    expect(last.role === "assistant" && last.error).toBeUndefined()
+    expect(yield* llm.calls).toBe(1)
+    expect(retries.attempts).toEqual([])
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a structured answer ends the turn though the stream broke after it", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessionID } = yield* brokenTurn()
+    const retries = yield* watchRetries()
+    yield* breakSteps([{ tool: "StructuredOutput", calls: [{ answer: 42 }] }])
+    const answer = yield* prompt.prompt({
+      ...typedInput(sessionID, "answer"),
+      format: new SessionV1.OutputFormatJsonSchema({
+        type: "json_schema", schema: { type: "object", properties: { answer: { type: "number" } } }, retryCount: 0,
+      }),
+    })
+    expect(answer.info).toMatchObject({ role: "assistant", structured: { answer: 42 } })
+    expect(yield* llm.calls).toBe(0)
+    expect(retries.attempts).toEqual([])
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const [name, behind] of [["a second cut-off step", "step"], ["a notice", "notice"]] as const) {
+  it.instance(`a request does not end on the text of a cut-off step though ${name} follows it`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const { user: asked, assistant } = yield* seed(sessionID)
+      const part = { messageID: assistant.id, sessionID }
+      yield* sessions.updatePart({
+        ...part, id: PartID.ascending(), type: "tool", callID: "call_done", tool: "bash",
+        state: { status: "completed", input: { command: "send" }, output: "sent once", title: "", metadata: {}, time: { start: 1, end: 2 } },
+      })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "step-start" })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "text", text: "half an answer" })
+      const later = { id: MessageID.ascending(), sessionID, time: { created: Date.now() + 1 } }
+      yield* sessions.updateMessage(behind === "step"
+        ? { ...assistant, ...later }
+        : { ...asked, ...later })
+      yield* sessions.updatePart(behind === "step"
+        ? { id: PartID.ascending(), messageID: later.id, sessionID, type: "step-start" }
+        : { id: PartID.ascending(), messageID: later.id, sessionID, type: "text", text: "a notice", ignored: true })
+
+      yield* llm.text("the answer")
+      yield* prompt.loop({ sessionID })
+      const messages = requestMessages(JSON.stringify((yield* llm.inputs)[0]))
+      expect(messages.at(-1)).toMatchObject({ role: "tool" })
+      expect(JSON.stringify(messages)).toContain("sent once")
     }),
   )
 }
