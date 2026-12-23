@@ -3239,6 +3239,7 @@ export type SessionUnpauseResult = {
   sessionID: string
   changed: boolean
   deferred: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+  skipped?: number
 }
 
 export type PauseChangedError = {

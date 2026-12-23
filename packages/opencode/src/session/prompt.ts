@@ -89,7 +89,7 @@ import { Image } from "@/image/image"
 import { decodeDataUrl } from "@/util/data-url"
 import { isTextAttachment } from "@/util/media"
 import { Process } from "@/util/process"
-import { Cause, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
@@ -102,6 +102,7 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { LiveEvents } from "./live-events"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { NonNegativeInt } from "@opencode-ai/core/schema"
 import { and, count, desc, eq, inArray, max, ne, or } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
@@ -664,6 +665,8 @@ class SupersededPauseNotice extends AdmissionRejected {}
 // The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
 class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 3
+// One wait for the write lock takes up to a minute. The subagents of one unpause share this much between them.
+const RELEASE_LIMIT_MS = 60_000
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
 
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
@@ -2312,7 +2315,8 @@ const layer = Layer.effect(
       guarded: boolean,
     ) {
       const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
-      for (const id of yield* pauses.inherited(sessionID, lifted)) {
+      // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
+      const attempt = Effect.fnUntraced(function* (id: SessionID) {
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
             if (current?.root !== sessionID) return undefined
@@ -2339,22 +2343,35 @@ const layer = Layer.effect(
             return current
           }),
         ).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-        // One that cannot get the write lock must not keep the rest paused.
-        const pause = yield* (guarded ? live.guard(id, release) : release).pipe(
+        return yield* (guarded ? live.guard(id, release) : release).pipe(
+          Effect.map((pause) => {
+            if (pause) released.push({ sessionID: id, pause })
+            return true
+          }),
           Effect.catchCause((cause) =>
-            Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) })),
+            Effect.logWarning("subagent not released", { "session.id": id, root: sessionID, cause: Cause.pretty(cause) }).pipe(
+              Effect.as(false),
+            )),
         )
-        if (pause) released.push({ sessionID: id, pause })
-      }
-      return released
+      })
+      // Each waits its turn for the write lock, and the caller for all of them: past the limit no other one is started.
+      const started = yield* Clock.currentTimeMillis
+      const pass = (ids: readonly SessionID[]) =>
+        Effect.filter(ids, (id) =>
+          Effect.gen(function* () {
+            if ((yield* Clock.currentTimeMillis) - started >= RELEASE_LIMIT_MS) return true
+            return !(yield* attempt(id))
+          }))
+      const skipped = yield* pass(yield* pass(yield* pauses.inherited(sessionID, lifted)))
+      if (skipped.length)
+        yield* Effect.logWarning("subagents left paused", { "session.id": sessionID, skipped: skipped.join(", ") })
+      return { released, skipped: skipped.length }
     })
 
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
-      const cleared = [
-        ...(root ? [{ sessionID: input.sessionID, pause: root }] : []),
-        ...(yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))),
-      ]
+      const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
+      const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
@@ -2364,17 +2381,19 @@ const layer = Layer.effect(
         // Another process runs it, or nothing does. The session itself is the caller's to run.
         else if (sessionID !== input.sessionID) yield* dropTakingUp(sessionID, pause)
       }
-      if (cleared.length === 0) return
       if (root) {
         const at = Date.now()
         const source = sourceOf(input.source)
-        yield* notice(input.sessionID, input.notice ?? SessionPause.noticeText({ action: "unpause", source, at }), {
+        const text = input.notice === undefined
+          ? SessionPause.noticeText({ action: "unpause", source, at, skipped })
+          : input.notice + (skipped ? `\n${SessionPause.skippedText(skipped)}` : "")
+        yield* notice(input.sessionID, text, {
           action: "unpause",
           source,
           at,
         })
       }
-      return orphans
+      return { orphans, changed: cleared.length > 0, ...(skipped && { skipped }) }
     })
 
     const release = Effect.fnUntraced(function* (input: UnpauseInput) {
@@ -2548,11 +2567,12 @@ const layer = Layer.effect(
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
-      const orphans = yield* finishRelease(input, current).pipe(Effect.onError(() => dropTakingUp(input.sessionID, current)))
-      if (!orphans) return { sessionID: input.sessionID, changed: false, deferred: 0 }
+      const { orphans, ...result } = yield* finishRelease(input, current).pipe(
+        Effect.onError(() => dropTakingUp(input.sessionID, current)),
+      )
       if (!current) {
         yield* resumeOrphans(orphans)
-        return { sessionID: input.sessionID, changed: true, deferred: 0 }
+        return { sessionID: input.sessionID, deferred: 0, ...result }
       }
       const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID).pipe(
         Effect.onError(() => dropTakingUp(input.sessionID, current)),
@@ -2580,7 +2600,7 @@ const layer = Layer.effect(
         )
       else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
-      return { sessionID: input.sessionID, changed: true, deferred }
+      return { sessionID: input.sessionID, deferred, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
     }, Effect.uninterruptible)
 
@@ -2645,7 +2665,7 @@ const layer = Layer.effect(
     const markPaused = Effect.fnUntraced(function* (
       sessionID: SessionID,
       pause: SessionPause.Info,
-      stopped?: Pick<SessionPause.Info, "stoppedAt" | "cutTurn">,
+      stopped?: Pick<SessionPause.Info, "stoppedAt" | "cutTurn" | "waiter">,
     ) {
       return yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
@@ -2748,10 +2768,19 @@ const layer = Layer.effect(
       )
 
     // The loop reached a step boundary while paused: the turn stops there instead of calling the model again.
-    const stopForPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, cutTurn: boolean) {
-      if (pause.state === "paused" && pause.stoppedAt !== undefined) return true
+    const stopForPause = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      pause: SessionPause.Info,
+      cutTurn: boolean,
+      waiter?: SessionPause.Info["waiter"],
+    ) {
+      if (pause.state === "paused" && pause.stoppedAt !== undefined) return waiter ? yield* claimWaiter(sessionID, pause, waiter) : true
       yield* settleForPause(sessionID)
-      return yield* markPaused(sessionID, pause, { stoppedAt: Date.now(), ...(cutTurn && { cutTurn }) })
+      return yield* markPaused(sessionID, pause, {
+        stoppedAt: Date.now(),
+        ...(cutTurn && { cutTurn }),
+        ...(waiter && { waiter }),
+      })
     })
 
     /*
@@ -2761,14 +2790,11 @@ const layer = Layer.effect(
     const waitForUnpause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, cutTurn: boolean) {
       const input = yield* Runner.CurrentInput
       yield* input?.advance(true) ?? Effect.void
-      if (!(yield* stopForPause(sessionID, pause, cutTurn))) return
+      // Another engine that lifts the pause must find this one named in it, or it resumes the same turn.
+      const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+      if (!(yield* stopForPause(sessionID, pause, cutTurn, waiter))) return
       const signal = yield* Deferred.make<void>()
       waiting.set(sessionID, signal)
-      // Handed over to a newer pause since the stop, it has to be claimed there: the loop reads it again.
-      if (!(yield* claimWaiter(sessionID, pause))) {
-        waiting.delete(sessionID)
-        return
-      }
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
       const cleared = Effect.gen(function* () {
@@ -2785,9 +2811,12 @@ const layer = Layer.effect(
       )
     })
 
-    // Names this engine in the pause as the one whose loop waits in it. Answers whether that pause still held.
-    const claimWaiter = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
-      const waiter = { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: os.hostname() }
+    // Names this engine in a pause an engine now gone had stopped for. Answers whether that pause still held.
+    const claimWaiter = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      pause: SessionPause.Info,
+      waiter: NonNullable<SessionPause.Info["waiter"]>,
+    ) {
       return yield* pauses
         .mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) =>
           (current && current.waiter?.owner !== waiter.owner
@@ -3081,7 +3110,7 @@ const layer = Layer.effect(
       yield* Deferred.succeed(admission, undefined)
       if (cleared) {
         yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
-          Effect.flatMap((orphans) => resumeOrphans(orphans?.filter((id) => id !== input.sessionID) ?? [])),
+          Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== input.sessionID))),
           Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
           Effect.uninterruptible,
         )
@@ -4752,6 +4781,10 @@ export const UnpauseResult = Schema.Struct({
   sessionID: SessionID,
   changed: Schema.Boolean,
   deferred: Schema.Number,
+  skipped: Schema.optional(NonNegativeInt).annotate({
+    description:
+      "How many subagents could not be released and stay paused, for example because the database stayed locked. Another unpause of this session releases them. Absent when there are none.",
+  }),
 }).annotate({ identifier: "SessionUnpauseResult" })
 export type UnpauseResult = Schema.Schema.Type<typeof UnpauseResult>
 

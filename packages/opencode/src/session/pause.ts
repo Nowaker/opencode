@@ -193,6 +193,8 @@ export function noticeText(input: {
   count?: number
   parked?: boolean
   preserved?: boolean
+  /** Subagents an unpause could not release. */
+  skipped?: number
 }) {
   const call = { pause: "/pause", unpause: "/unpause", discard: "/discard" }[input.action]
   const lines = [
@@ -218,7 +220,11 @@ export function noticeText(input: {
     unpause: `Unpaused by ${who}.`,
     discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded by ${who}.`,
   }[input.action]
-  return `${lines.join("\n")}\n\n${text}`
+  return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
+}
+
+export function skippedText(count: number) {
+  return `${count} subagent${count === 1 ? "" : "s"} could not be released and stay${count === 1 ? "s" : ""} paused: unpause this session once more.`
 }
 
 function describe(source: Source) {

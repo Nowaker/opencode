@@ -28612,6 +28612,10 @@
                 "enum": ["Infinity", "-Infinity", "NaN"]
               }
             ]
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": ["sessionID", "changed", "deferred"],
