@@ -559,6 +559,41 @@ for (const failure of ["retryable", "invalid-request"] as const) {
   )
 }
 
+for (const failure of ["on its first step", "on a later step"] as const) {
+  it.instance(`a delivery queued behind a linked turn that ends with an error still gets its own turn: ${failure}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const boundary = yield* Latch.make()
+      yield* Effect.addFinalizer(() => boundary.open)
+      const failing = { wait: Effect.runPromise(boundary.await), claudeFailure: "invalid-request" as const }
+      const steps = failure === "on a later step" ? [{ tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } }, failing] : [failing]
+      fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to the delivery")
+      fixture.enqueue("anthropic", ...steps)
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `error-${failure}` })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic").length === steps.length
+        ? true : undefined), "the failing step never started", "10 seconds")
+      const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+      const delivery = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "A session finished", metadata: { vibeterm: { provenance: { version: 1 } } } }] }, admitted).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(admitted), "the delivery was not admitted", "10 seconds")
+      yield* boundary.open
+      const failed = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never ended", "10 seconds")
+      expect(failed.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, error: expect.anything() })
+      const own = yield* awaitWithTimeout(Fiber.join(delivery), "the delivery was never answered", "10 seconds")
+      expect(own.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the delivery" }))
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire))
+        .toEqual(["openai", ...steps.map(() => "anthropic"), "openai"])
+    })),
+  )
+}
+
 const autoCompact = (config: ConfigV1.Info): ConfigV1.Info => ({ ...config, compaction: { auto: true } })
 
 for (const ending of ["finished over the limit", "rejected as too large"] as const) {
