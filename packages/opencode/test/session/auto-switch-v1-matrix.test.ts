@@ -413,6 +413,21 @@ it.instance("switches the same GPT tool continuation to Claude without repeating
   }),
 )
 
+it.instance("switches a GPT turn to Claude after one of its calls failed", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const read = { name: "read", input: { filePath: "/nonexistent/matrix.txt" }, id: "call_matrix_failed" }
+    ctx.fixture.enqueue("openai", { tool: read }, refusal)
+    ctx.fixture.enqueue("anthropic", { text: "Claude went on" })
+    const input = submission(ctx.sessionID, gpt, "Read the missing file.")
+    expectAnswer(yield* ctx.submit(input), claude, input.messageID, "Claude went on")
+    const [, , alternate] = expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses", "/v1/messages"])
+    const wire = anthropicMessages(alternate?.body.messages)
+    expect(wire[1].content.find((block) => block.type === "tool_use")).toMatchObject({ name: read.name, input: read.input })
+    expect(JSON.stringify(wire[2].content.find((block) => block.type === "tool_result"))).toMatch(/not found/i)
+  }),
+)
+
 it.instance("returns to Claude on the next idle prompt with the completed Claude tool exchange and no private reasoning", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

@@ -54,5 +54,4 @@ Found while fixing [the history of errored steps](./2026-12-23-errored-step-tool
 ## Current maintenance notes
 
 - Vibeterm calls a session stuck when three minutes pass between a finished tool step and the next one. The wait stays under that: without a `Retry-After` header it is at most 30 seconds, and a stream that breaks midway carries none.
-- While an automatic switch to another provider is active, a history with an interrupted call cannot be converted, as with any failed call. A broken step that leaves one then pauses the session.
 - A tool is no longer called in two attempts of one step, so the bookkeeping for a reused call ID across attempts (`streamAttempt`, `foregroundAttempt` in `updateToolCall`) looks unnecessary. It is left in place.

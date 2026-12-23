@@ -4,6 +4,7 @@ import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MessageV2 } from "./message-v2"
 
 export type BlockReason =
   | "context-budget"
@@ -61,7 +62,7 @@ export function project(
     const info = message.info
     const assistant = info.role === "assistant" ? info : undefined
     const origin = assistant && MeridianRouting.routeProvider(assistant.providerID)
-    const settled = assistant && !assistant.error && assistant.time.completed !== undefined
+    const settled = assistant?.time.completed !== undefined
     if (info.role === "user" && info.format?.type === "json_schema") return blocked("unsupported-output")
     if (assistant?.structured !== undefined) return blocked("unsupported-output")
     if (assistant?.summary) return blocked("unsafe-history")
@@ -74,7 +75,7 @@ export function project(
       if (content.length) messages.push({ role: "assistant", content: content.splice(0) })
       if (results.length) messages.push({ role: "tool", content: results.splice(0) })
     }
-    for (const part of message.parts) {
+    for (const part of MessageV2.replayable(message)) {
       switch (part.type) {
         case "text":
           if ((!assistant && part.ignored) || part.text === "") continue
@@ -105,17 +106,12 @@ export function project(
           }
           if (typeof part.callID !== "string" || !part.callID || seen.has(part.callID))
             return blocked("incomplete-tool")
-          if (
-            part.state.status !== "completed" ||
-            part.state.time.compacted !== undefined ||
-            part.state.metadata?.truncated
-          ) {
-            return blocked("incomplete-tool")
-          }
-          if (part.state.attachments?.length) return blocked("unsupported-media")
+          const output = toolOutput(part.state)
+          if (!output) return blocked("incomplete-tool")
+          if (part.state.status === "completed" && part.state.attachments?.length) return blocked("unsupported-media")
           if (
             !settled ||
-            typeof part.state.output !== "string" ||
+            typeof output.value !== "string" ||
             !isRecord(part.state.input) ||
             !isPortableJson(part.state.input)
           ) {
@@ -129,7 +125,7 @@ export function project(
             type: "tool-result",
             toolName: part.tool,
             toolCallId,
-            output: { type: "text", value: part.state.output },
+            output,
           })
           continue
         }
@@ -244,6 +240,19 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
     if (error instanceof Error) return blocked("context-budget")
     throw error
   }
+}
+
+// A call that failed or was interrupted is over and stays so, as it does on its own provider: with it blocked, no later
+// prompt could go on from this history. One that is pending or running has no outcome yet.
+function toolOutput(state: SessionV1.ToolPart["state"]) {
+  if (state.status === "error") {
+    const partial: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
+    return typeof partial === "string"
+      ? { type: "text" as const, value: partial }
+      : { type: "error-text" as const, value: state.error }
+  }
+  if (state.status !== "completed" || state.time.compacted !== undefined || state.metadata?.truncated) return
+  return { type: "text" as const, value: state.output }
 }
 
 function unknownPart(_part: never): Blocked {

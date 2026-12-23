@@ -558,7 +558,7 @@ export function isRetried({ parts }: WithParts) {
  * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
  * OpenAI refuses it without the item that followed.
  */
-function replayable({ info, parts }: WithParts) {
+export function replayable({ info, parts }: WithParts) {
   if (info.role !== "assistant" || !brokeOff({ info, parts })) return parts
   const refused = info.error && !AbortedError.isInstance(info.error)
   if (refused && !parts.some(mayHaveRun)) return []
