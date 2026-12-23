@@ -6783,15 +6783,18 @@ it.instance("a tool a pause held back never runs when another one of its step is
       held.pipe(Effect.map((part) => (part && SessionPause.isDeferred(part as SessionV1.ToolPart) ? true : undefined))),
       "the pause never held the second tool back",
     )
+    const pending = (yield* held)!
+    const notRun = { state: { status: "error", error: "not run: another tool call of its step was rejected" } }
     yield* permission.reply({ requestID: request.id, reply: "reject" })
     yield* Fiber.await(turn)
-    expect(yield* held).toMatchObject({
-      state: { status: "error", error: "not run: another tool call of its step was rejected" },
-    })
+    expect(yield* held).toMatchObject(notRun)
 
     expect((yield* prompt.unpause({ sessionID })).deferred).toBe(0)
+    // What an engine leaves that died between the rejection and that record.
+    yield* sessions.updatePart(pending)
     yield* llm.text("the answer")
     yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+    expect(yield* held).toMatchObject(notRun)
     expect(yield* llm.calls).toBe(2)
     expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
   }),

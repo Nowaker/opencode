@@ -665,6 +665,7 @@ class SupersededPauseNotice extends AdmissionRejected {}
 // The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
 class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 3
+const REJECTED_STEP = "another tool call of its step was rejected"
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
 const RELEASE_STALL_MS = 60_000
@@ -3321,6 +3322,11 @@ const layer = Layer.effect(
           activeRelease = released
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
+            // An engine that died right after the rejection left them pending.
+            if (lastAssistant?.ended === "reject") {
+              yield* neverRun(deferred, REJECTED_STEP, Date.now())
+              continue
+            }
             if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
             if (outcome === "stop") break
@@ -3936,7 +3942,7 @@ const layer = Layer.effect(
                     Effect.provideService(Database.Service, database),
                     Effect.orDie,
                   )
-                  yield* neverRun(parts.filter(isDeferredToolPart), "another tool call of its step was rejected", Date.now())
+                  yield* neverRun(parts.filter(isDeferredToolPart), REJECTED_STEP, Date.now())
                 }
                 return "break" as const
               }
