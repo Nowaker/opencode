@@ -1,0 +1,55 @@
+# A turn's stored diff holds the lines around each change
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `bounded-stored-diffs`
+- First local commit: `011457a5b2`
+- Current local commit(s): `011457a5b2`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: TBD
+
+## Original request
+
+From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu):
+
+> What I'm asking for: store less from now on, for example normal context lines once a file is over some size. The size and approach are yours. [...] Not asking for: removing stored diffs.
+
+## Goals
+
+- The diff stored on a user message, and copied into its `message.updated` event, grows with the change and not with the file.
+- One message's patches take at most 1 MiB.
+
+## Non-goals
+
+- No stored row is removed or rewritten.
+- `message.updated` still copies the diffs into the event table.
+
+## Rationale and constraints
+
+- `Snapshot.diffFull` also feeds the revert path (`session_diff` storage and the `session.diff` event), so that is bounded too.
+- Above the bound a file keeps its name, status and counts with an empty patch. Later, smaller patches that still fit are kept.
+- The web app's `completePatchContents` takes a single leading hunk for the whole file when the header has a tab after the file name. `diffFull` writes that tab only for added and deleted files.
+- Expanding hidden lines in the web app's turn view needs whole files, so it no longer works for modified files. The git and branch views read `/vcs/diff` and are unchanged.
+- Known limit: when a message stored in the old form is over the bound, a file whose new patch is left out counts as unchanged if its counts are the same.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `011457a5b2` | 2026-12-23 | 3 context lines, 1 MiB per result, old rows left alone, web readers | `maxPatchBytes` and `patch` in `diffFull`, `packages/opencode/src/snapshot/index.ts`; `sameChanges` in `packages/opencode/src/session/summary.ts`; `selectionText` and `omitted` in `packages/session-ui/src/components/session-diff.ts` |
+
+## Verification
+
+- One-line change in a 2.8 MB file on a scratch database: message row 2,856,345 bytes before, 1,055 after; `message.updated` events 2,857,204 before, 1,914 after.
+- `snapshot.test.ts`, `summary-events.test.ts` and `session-diff.test.ts` have new cases that failed before the change.
+- Not checked in a browser: the web app's turn view with the new patches.
+
+## Timeline
+
+- 2026-12-23 [`ses_d63614081ffe82fwaUbRl4Y8KI`](../sessions/2026-12-23-bounded-turn-diffs.md) - introduced.
+
+## Current maintenance notes
+
+- On an upstream bump, check that `diffFull` still has the bound and that no new reader rebuilds a file from the patch.
