@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `agent-display`
+- Development branch(es): `agent-display`, `agent-display-followups`
 - First local commit: `ddbb8a4924`
-- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`
+- Current local commit(s): `ddbb8a4924`, `35a08b1968`, `07df639a15`, `3fb211c10e`, `9223dfc107`, `d9702fb0c7`, `c825c486e0`, `51d6d30b25`, `cf860936ce`
 - Upstream base when introduced: `f5019b302d` (upstream `v1`)
 - Last checked against upstream: `f5019b302d`
 - Upstream: none. v1 TUI only.
@@ -46,6 +46,9 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 | `3fb211c10e` | 2026-12-21 | Docs: where the subagent footer gets its agent name | `subagent-footer.tsx`, `tui.mdx` "Agent names" |
 | `9223dfc107` | 2026-12-22 | The footer's model stays clickable when neither square nor name is drawn | `openModel` in `routes/session/index.tsx`, `agent-display-footer.test.tsx` |
 | `d9702fb0c7` | 2026-12-22 | Test and docs: the after-compaction label follows `notices` | `label` in `UserMessage` (`routes/session/index.tsx`), `compaction-continue.test.tsx` |
+| `c825c486e0` | 2026-12-22 | Test: the instant-screen config test no longer depends on the user's own tui.json | `test/instant/config.test.ts` |
+| `51d6d30b25` | 2026-12-22 | The `Advanced: next turn` summary and the auto-switch route line follow `notices` | `changedNextTurn` call in `component/prompt/index.tsx`; `routeLabel`, `departure` in `auto-switch.ts` |
+| `cf860936ce` | 2026-12-22 | Agents are matched by exact name; `--mini` task cards, permission titles and the open subagent's header follow `notices` | `shortenAgentName`; `createAgentLabel` in `cli/cmd/run/agent-label.ts`, `ToolFrame.agentLabel` |
 
 ## Verification
 
@@ -56,17 +59,20 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 - `bun test test/cli/run/scrollback.surface.test.ts` (`packages/opencode`) - 18 pass, 0 fail.
 - Full `packages/tui` suite, run only before the last rebase (at `77074c2a67`, now `9223dfc107`) - 1525 pass, 1 skip, 7 fail on a host at load 100. Rerun alone, `instant/editor` and `chat-visibility-save` pass; `auto-switch.test.tsx` still times out waiting for a save, and does so on `dev-nowaker` `487692859f` without this change.
 - Manual surface: the built binary under scratch XDG directories in a throwaway tmux socket on mini, on a copy of a real session. At 150 and 60 columns, unset, the Vibeterm default, shortened without squares, and nothing shown each drew the footer as configured beside `[ actions ]`; at 150 columns a click on the model and on the button opened its dialog in all four. A subagent reviewed the screenshots. An earlier build (`be0e503fdf`, before the rebases) covered the prompt row, the instant startup frame, task cards, the subagent footer, `opencode --mini`, the agent list by click and key, and two agents that shorten alike.
-- Not checked on screen: the task permission title, the next-turn override and the after-compaction label under `shortened` and `none`; the last one has a rendered test.
+- Not checked on screen: the after-compaction label under `shortened` and `none`, which has a rendered test. The task permission title and the next-turn override were checked on 2026-12-22, see [the follow-up session](../sessions/2026-12-22-agent-display-followups.md).
 
 ## Timeline
 
 - 2026-12-21 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-21-agent-display.md) - initial build and review fixes.
 - 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-21-agent-display.md) - rebase over the `[ actions ]` button and automatic input, and the model click fix.
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - landed on `645182ea77`: typecheck clean in `tui`, `opencode` and `plugin`; the seven test files it touches 71 pass, automatic-input-view with message-actions 17 pass, 0 fail.
+- 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-22-agent-display-followups.md) - follow-ups from the landing review.
 
 ## Current maintenance notes
 
 - In the assistant footer only the `▣` span sits inside `<Show when={local.agent.display("footer").square}>`; the row box, the growing text and `ActionsButton` belong to [message actions](./2026-12-21-message-actions-compaction-cut.md).
 - A new place that names an agent should go through `local.agent.label(name, surface)`.
 - Release note: without the setting, one thing changes. The subagent footer names agents with spaces or dashes, such as `Metis - Plan Consultant`, where it used to say `Subagent`.
-- Known gaps from the landing review ([`ses_d6208b3c8ffeYxdkE4MWqHKKGa`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6208b3c8ffeYxdkE4MWqHKKGa), accepted): agents whose names differ only by case can both shorten to the same text; the `Advanced: next turn` row and the auto-switch route labels always use full names; `--mini` task cards and permission titles ignore `notices`.
+- `shortenAgentName` and `createAgentLabel` take exact agent names; titlecase only when drawing. Names that differ only in case stay apart in the check but still look the same once titlecased, as they do without the setting.
+- Deliberately on full names: the advanced options dialog, the `--mini` subagent list, and plain `opencode run`, which reads no tui.json.
+- The three gaps from the landing review ([`ses_d6208b3c8ffeYxdkE4MWqHKKGa`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6208b3c8ffeYxdkE4MWqHKKGa)) are closed by `51d6d30b25` and `cf860936ce`.
