@@ -6109,6 +6109,7 @@ for (const probe of [
   { name: "does not advertise a shadowed opted-in task", tool: "task", optIn: false, lookup: true, shadow: true },
   { name: "does not expose the resolver to another tool", tool: "other", optIn: true, lookup: true },
   { name: "does not advertise a task with no loaded default source", tool: "task", optIn: true, lookup: true, noSource: true },
+  { name: "tells the task why the default could not be read", tool: "task", optIn: true, lookup: true, fails: true },
 ]) {
   it.instance(`task model default: ${probe.name}`, () =>
     Effect.gen(function* () {
@@ -6128,6 +6129,7 @@ for (const probe of [
           return {
             ${probe.noSource ? "" : `"experimental.task.modelDefault.resolve": async (input, output) => {
               requests.push(input)
+              ${probe.fails ? 'throw new Error("database is locked")' : ""}
               output.profile = ${JSON.stringify(profile)}
             },`}
             tool: {
@@ -6137,7 +6139,9 @@ for (const probe of [
                 ${probe.optIn ? "taskModelDefault: 1," : ""}
                 async execute(_args, context) {
                   const resolver = context.taskModelDefault
-                  const profile = ${probe.lookup} ? await resolver?.resolve({ kind: "category", name: "quick" }) : undefined
+                  const profile = ${probe.lookup}
+                    ? await resolver?.resolve({ kind: "category", name: "quick" }).catch((error) => error instanceof Error && error.message)
+                    : undefined
                   return JSON.stringify({
                     version: resolver?.version ?? null,
                     profile: profile ?? null,
@@ -6172,7 +6176,7 @@ for (const probe of [
         duringInit: false,
         supported,
         otherDirectory: false,
-        profile: called ? profile : null,
+        profile: probe.fails ? "database is locked" : called ? profile : null,
         requests: called ? [{
           version: 1,
           sessionID: part.sessionID,
