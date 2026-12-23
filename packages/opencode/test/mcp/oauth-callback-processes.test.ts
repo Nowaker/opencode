@@ -208,6 +208,44 @@ it.instance(
   20_000,
 )
 
+it.instance(
+  "a browser callback whose server then fails to connect still tells clients the status changed",
+  () =>
+    Effect.gen(function* () {
+      yield* reset
+      const server = yield* oauthMcp()
+      const redirectUri = yield* freeRedirectUri
+      const mcp = yield* MCP.Service
+      const events = yield* EventV2Bridge.Service
+      const name = crypto.randomUUID()
+      yield* mcp.add(name, { type: "remote", url: server.url, enabled: false, oauth: { redirectUri } })
+      const changed = yield* Deferred.make<void>()
+      const unsubscribe = yield* events.listen((event) => {
+        if (
+          event.type === MCP.ToolsChanged.type &&
+          Schema.is(Schema.Struct({ server: Schema.Literal(name) }))(event.data)
+        )
+          Deferred.doneUnsafe(changed, Effect.void)
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unsubscribe)
+
+      const started = yield* mcp.startAuth(name)
+      server.failConnection()
+      const page = yield* Effect.promise(() => fetch(started.authorizationUrl))
+
+      expect(page.status).toBe(200)
+      yield* awaitWithTimeout(
+        Deferred.await(changed),
+        "a failed connect after the browser callback published no status change",
+        "10 seconds",
+      )
+      expect((yield* mcp.status())[name]?.status).not.toBe("connected")
+      expect(server.exchanges).toHaveLength(1)
+    }),
+  20_000,
+)
+
 it.instance("pasting the code stops the sign-in's callback listener", () =>
   Effect.gen(function* () {
     yield* reset

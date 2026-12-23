@@ -1067,11 +1067,13 @@ const layer = Layer.effect(
           "error" in outcome
             ? Effect.logDebug("MCP sign-in stopped waiting for its browser callback", { mcpName, error: outcome.error })
             : finishAuth(mcpName, outcome.authorizationCode).pipe(
-                Effect.flatMap((status) =>
+                Effect.tap((status) =>
                   status.status === "connected"
-                    ? events.publish(ToolsChanged, { server: mcpName })
+                    ? Effect.void
                     : Effect.logWarning("MCP sign-in from the browser callback did not connect", { mcpName, status }),
                 ),
+                // Connected or not, the server's status changed: a client showing "needs auth" re-reads it.
+                Effect.ensuring(events.publish(ToolsChanged, { server: mcpName }).pipe(Effect.ignore)),
               ),
         ),
         Effect.catchCause((cause) =>
