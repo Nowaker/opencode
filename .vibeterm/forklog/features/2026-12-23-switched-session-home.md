@@ -26,7 +26,7 @@ Follow-up of [failed calls and the automatic switch](./2026-12-23-auto-switch-fa
 - The return no longer needs the budget check of a portable request. If the history does not fit, the size check before the return still pauses the session, as before.
 - The switch record stays after the return: `turnID` keeps a turn from switching twice, `autoReturnedTurnID` delays the next return after one that failed, and its presence tells that the history can hold steps of the other provider. A later turn can switch again.
 - A prompt behind a compaction request paused at every turn while away, since only a turn without tasks could return. Now one whose only tasks are compactions can. The return is recorded before the compaction starts. A plain `/compact` names no effort, which already ended the switch.
-- A return while a tool runs is recorded at once, so it can't wait for the turn to end. A Claude model with manual thinking refuses to go on from a tool call without it. Such requests go out with thinking disabled, until the last step has reasoning again or called no tool. Adaptive thinking is not touched.
+- A return while a tool runs is recorded at once, so it can't wait for the turn to end. A Claude model with manual thinking refuses to go on from a tool call without it. Such requests go out without the `thinking` field, until the last step has reasoning again or called no tool. Adaptive thinking is not touched.
 - Whether to leave reasoning out is read from the session's record. `AutoSwitch.inspect` answers nothing in an engine that doesn't own the session.
 
 ## Changes

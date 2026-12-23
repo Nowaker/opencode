@@ -638,15 +638,16 @@ for (const { name, home, away, homeWire, awayWire } of directions) {
 }
 
 it.instance("a Claude session with manual thinking leaves it out until the turn that ran a tool away is over", () => Effect.gen(function* () {
-  const ctx = yield* setup({ manualThinking: true, oneStepAway: true })
+  const older = { ...claude, modelID: ModelV2.ID.make("claude-opus-4-5") }
+  const ctx = yield* setup({ manualThinking: true, oneStepAway: true, routes: { source: gpt, target: older } })
   ctx.fixture.enqueue("anthropic", refusal, { tool: { ...todo, id: "toolu_home" } }, "home again", "next answer")
   ctx.fixture.enqueue("openai", { reasoning: gptReasoning, tool: todo })
-  yield* ctx.submit(submission(ctx.sessionID, claude, "Run a tool."))
-  yield* ctx.submit(submission(ctx.sessionID, claude, "Next."))
+  yield* ctx.submit(submission(ctx.sessionID, older, "Run a tool."))
+  yield* ctx.submit(submission(ctx.sessionID, older, "Next."))
 
   const home = ctx.fixture.captured.filter((request) => request.wire === "anthropic")
   expect(home.map((request) => (request.body.thinking as { type?: string } | undefined)?.type))
-    .toEqual(["enabled", "disabled", "disabled", "enabled"])
+    .toEqual(["enabled", undefined, undefined, "enabled"])
 }))
 
 it.instance("keeps a standing sticky alternate separate from a different one-turn profile", () => Effect.gen(function* () {
