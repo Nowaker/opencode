@@ -36,6 +36,7 @@ export type Transfer = {
 const REQUEST = "startup-draft.request.json"
 const RECEIPT = "startup-draft.receipt.json"
 const MAX_BYTES = 1024 * 1024
+const RECHECK_MS = 200
 
 export function transfer(directory: string | undefined, sessionID: string | null): Transfer | undefined {
   if (!directory || !path.isAbsolute(directory)) return
@@ -43,7 +44,8 @@ export function transfer(directory: string | undefined, sessionID: string | null
 }
 
 // Only the current editor runs a watcher. Transferring it installs the new watcher before
-// rereading the request, covering renames while there was no editor or watcher.
+// rereading the request, covering renames while there was no editor or watcher. macOS leaves some
+// renames unreported, so the request file is also looked at until the handover ends or Vibeterm removes the directory.
 export function watchStartupDraft(
   state: Transfer | undefined,
   adopt: (draft: StartupDraft) => Receipt["status"],
@@ -54,16 +56,21 @@ export function watchStartupDraft(
   const uid = process.getuid?.()
   let watcher: fs.FSWatcher | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let recheck: ReturnType<typeof setInterval> | undefined
+  let seen: string | undefined
 
   function close() {
     watcher?.close()
     watcher = undefined
     clearTimeout(timer)
+    clearInterval(recheck)
   }
 
   function receive() {
     if (!watcher || !state || state.finished) return
     if (!validDirectory(directory, uid)) return close()
+    // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
+    seen = requestVersion(directory)
     let value: unknown
     try {
       value = readRequest(directory, uid)
@@ -125,8 +132,25 @@ export function watchStartupDraft(
     throw error
   }
   if (state.deadline !== undefined) armDeadline(state.deadline)
+  recheck = setInterval(() => {
+    const version = requestVersion(directory)
+    if (version === undefined && !validDirectory(directory, uid)) return close()
+    if (version !== undefined && version !== seen) receive()
+  }, RECHECK_MS)
+  recheck.unref()
   receive()
   return close
+}
+
+// Each request is a new file renamed into place.
+function requestVersion(directory: string) {
+  try {
+    const stat = fs.lstatSync(path.join(directory, REQUEST), { throwIfNoEntry: false })
+    return stat && `${stat.ino}:${stat.mtimeMs}`
+  } catch (error) {
+    if (error instanceof Error) return
+    throw error
+  }
 }
 
 function validDirectory(directory: string, uid: number | undefined) {

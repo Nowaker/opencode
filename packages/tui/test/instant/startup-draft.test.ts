@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test"
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { expect, spyOn, test } from "bun:test"
+import { EventEmitter } from "node:events"
+import fs, { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InstantSession } from "../../src/instant/session"
 import { transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
@@ -106,3 +107,54 @@ test.each(["another session", "a modified repeated offer", "a locally edited emp
     expect(worker.editor.editor.text).toBe(scenario === "a modified repeated offer" ? offer.text : "")
   },
 )
+
+test.each([
+  { events: "never come", late: 0 },
+  { events: "come after the draft was already taken", late: 1 },
+  { events: "come twice, after the draft was already taken", late: 2 },
+])("an offer and a commit are each taken once when their file events $events", async ({ late }) => {
+  await using tmp = await tmpdir()
+  const silent = Object.assign(new EventEmitter(), { close() {}, ref() { return silent }, unref() { return silent } })
+  const listeners: ((event: string, name: string) => void)[] = []
+  const watch = spyOn(fs, "watch").mockImplementation(((_dir: string, _options: object, listener: (typeof listeners)[number]) => {
+    listeners.push(listener)
+    return silent
+  }) as unknown as typeof fs.watch)
+  const report = () => {
+    for (let count = 0; count < late; count++) listeners[0]("rename", "startup-draft.request.json")
+  }
+  const { editor, state, request, receipt } = fixture(tmp.path)
+  const taken = { offer: Promise.withResolvers<void>(), commit: Promise.withResolvers<void>() }
+  const adopted: string[] = []
+  const acknowledged: string[] = []
+  const close = watchStartupDraft(
+    state,
+    (draft) => {
+      adopted.push(draft.phase)
+      return editor.adopt(draft)
+    },
+    (draft) => {
+      acknowledged.push(draft.phase)
+      editor.acknowledge(draft)
+      taken[draft.phase].resolve()
+    },
+  )
+  try {
+    request(offer)
+    await taken.offer.promise
+    report()
+    expect(receipt()).toMatchObject({ phase: "offer", status: "accepted" })
+    request(commit)
+    await taken.commit.promise
+    report()
+    expect(receipt()).toMatchObject({ phase: "commit", status: "accepted" })
+    expect(listeners).toHaveLength(1)
+    expect(adopted).toEqual(["offer", "commit"])
+    expect(acknowledged).toEqual(["offer", "commit"])
+    expect(editor.editor.text).toBe(commit.text)
+    expect(editor.queued).toBeDefined()
+  } finally {
+    close?.()
+    watch.mockRestore()
+  }
+}, 10_000)
