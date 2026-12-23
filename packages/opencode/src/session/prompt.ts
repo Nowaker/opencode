@@ -3870,19 +3870,9 @@ const layer = Layer.effect(
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !reply.error && (reply.finish === "tool-calls" || reply.finish === "unknown")
-          // A /compact stored behind a linked step that ran goes on through linkedTurn, as the turn's own compaction does.
-          // While the newest such step leaves the turn open, each waiting request that names no input is given the linked
-          // one, as an automatic compaction is, before the receipt settles: after the summary the linked turn then goes on,
-          // and the summary is never the parent's answer. A step that answered in full is the answer, and the /compact
-          // runs after it like any other.
+          // A /compact stored behind a linked step that ran: the step was delivered, so its receipt settles, and the
+          // request runs as the turn's own compaction does, linked to the input where it runs.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {
-            const newest = history.reduce<SessionV1.Assistant | undefined>((step, { info }) =>
-              info.role === "assistant" && info.parentID === handoff.messageID && !!info.finish && !info.error &&
-                (!step || compareMessageTime(info, step) > 0) ? info : step, undefined)
-            if (newest?.finish === "tool-calls" || newest?.finish === "unknown")
-              for (const task of tasks)
-                if (task.type === "compaction" && task.continuation_message_id === undefined)
-                  yield* sessions.updatePart({ ...task, continuation_message_id: handoff.messageID })
             yield* settleSent(handoff)
             continue
           }
@@ -4172,6 +4162,11 @@ const layer = Layer.effect(
             const visible = msgs.length !== history.length ? new Set(msgs.map((msg) => msg.info.id)) : undefined
             if (linked && visible) for (const { info } of history) if (!visible.has(info.id)) behind.add(info.id)
             const compacted = yield* linkedTurn(stepSession, history, task.messageID)
+            // A request that names no input, such as a /compact, is given the linked one while the linked turn goes on
+            // after the summary, before or after its receipt settled: the summary is then never the parent's answer.
+            const linkedTask = compacted && resume && task.continuation_message_id === undefined
+              ? { ...task, continuation_message_id: compacted.id } : task
+            if (linkedTask !== task) yield* sessions.updatePart(linkedTask)
             const held = visible ? history.filter((msg) => !visible.has(msg.info.id)) : []
             const interrupted = last && profileOf(last)
             const override = rule.turnEnd && interrupted ? held.filter(isExplicitInput)
@@ -4204,7 +4199,7 @@ const layer = Layer.effect(
               profileDeferred,
               claimQueued: claimQueued(run),
               onContinuation: (part) => { run.continuation = part },
-              part: task,
+              part: linkedTask,
               sessionID,
               deferQueued: inflight || takesUp !== undefined,
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
