@@ -31,6 +31,7 @@ import {
   canceledPart,
   continuationPart,
   isExplicitInput,
+  isLinkedContinuation,
   isQueuedInput,
   owedContinuation,
   recoveredHistory,
@@ -461,7 +462,7 @@ function profileOf(step: SessionV1.Assistant): Profile {
 // turn's input or continuation, which run on another route than the row's.
 function wroteRow(msg: SessionV1.WithParts) {
   return !isDerivedInput(msg.parts) && !MessageV2.isOneTurn(msg.info) &&
-    !(msg.info.role === "user" && msg.info.resubmittedFrom) && !continuationPart(msg)
+    !(msg.info.role === "user" && msg.info.resubmittedFrom) && !isLinkedContinuation(msg)
 }
 
 /*

@@ -1073,6 +1073,54 @@ it.instance("a pending automatic compaction runs and continues on the session's 
   }),
 )
 
+// Only a linked turn's continuation runs on another route than the session row's. An ordinary one still tells a
+// machine turn's tool chain which profile it started on once the summary took every typed prompt out of view.
+it.instance("after a compaction that kept no prompt, a notice's tool chain stays on its model when a person picks another", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), compaction: { tail_turns: 0 } }))
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const compaction = yield* SessionCompaction.Service
+    const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+    yield* prompt.prompt({ sessionID: chat.id, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "work" }] })
+    yield* llm.text("worked")
+    yield* prompt.loop({ sessionID: chat.id })
+    yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: true })
+    yield* llm.text("summary")
+    yield* llm.text("continued")
+    yield* prompt.loop({ sessionID: chat.id })
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(
+      reply().tool("first", { value: "a" }).wait(deferredAsPromise(gate)),
+      reply().text("notice answered").stop(),
+      reply().text("typed answered").stop(),
+    )
+    yield* prompt.prompt({
+      sessionID: chat.id, agent: "build", model: ref, noReply: true,
+      parts: [{ type: "text", text: "omo notice\n<!-- OMO_INTERNAL_INITIATOR -->" }],
+    })
+    const turn = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
+    yield* llm.wait(4)
+    const typed = MessageID.ascending()
+    const answer = yield* prompt.prompt({ ...queuedPrompt(chat.id, typed, "typed on the other model"), model: other })
+      .pipe(Effect.forkChild)
+    yield* stored(chat.id, typed)
+    expect(yield* sessions.get(chat.id)).toMatchObject({ model: { id: other.modelID } })
+    yield* Deferred.succeed(gate, void 0)
+
+    const exits = yield* Effect.all([Fiber.await(turn), Fiber.await(answer)])
+
+    expect(exits.every(Exit.isSuccess)).toBe(true)
+    expect((yield* llm.hits).map((hit) => (hit.body as { model?: string }).model)).toEqual([
+      ref.modelID, ref.modelID, ref.modelID, ref.modelID, ref.modelID, other.modelID,
+    ])
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs[4]).not.toContain("typed on the other model")
+    expect(inputs[5]).toContain("typed on the other model")
+  }),
+  30_000,
+)
+
 it.instance("persists the original HEIC and never sends raw HEIC to the model", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig((url) => {

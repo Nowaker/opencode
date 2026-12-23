@@ -42,6 +42,13 @@ export function continuationPart(msg: SessionV1.WithParts) {
   )
 }
 
+const LINKED = "compaction_linked"
+
+/** A linked turn's continuation, stamped with that turn's route rather than the session row's. */
+export function isLinkedContinuation(msg: SessionV1.WithParts) {
+  return continuationPart(msg)?.metadata?.[LINKED] === true
+}
+
 export function recoveredHistory(messages: SessionV1.WithParts[]) {
   const recovered = new Set(messages.flatMap(recoveredBy))
   if (recovered.size === 0) return messages
@@ -386,6 +393,7 @@ const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Pr
         compaction_recovered: boundary.owed.debts.flatMap((debt) => [debt.info.id, ...debt.recovered]),
       }),
       ...(waits && { [WAITING]: true }),
+      ...(input.linked && { [LINKED]: true }),
     },
     text: overflow + "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
     time: { start: now, end: now },
