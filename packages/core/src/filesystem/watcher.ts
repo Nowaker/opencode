@@ -24,6 +24,36 @@ const SUBSCRIBE_TIMEOUT_MS = 10_000
 
 export const Event = FileSystemWatcher.Event
 
+type Handle = { readonly started: Promise<ParcelWatcher.AsyncSubscription>; ended?: Promise<void> }
+
+// Every watcher of this process, whatever location it belongs to.
+const handles = new Set<Handle>()
+
+function open(started: Promise<ParcelWatcher.AsyncSubscription>) {
+  const handle: Handle = { started }
+  handles.add(handle)
+  return handle
+}
+
+/** Ends a watcher once, however often it is asked to. One that never started or fails to end leaves nothing to do. */
+function close(handle: Handle) {
+  const forget = () => void handles.delete(handle)
+  return (handle.ended ??= handle.started.then((subscription) => subscription.unsubscribe()).then(forget, forget))
+}
+
+/**
+ * Ends all watchers, including those of locations still in use, and waits for that up to `limit` milliseconds.
+ *
+ * A worker must do this before it is terminated: an unsubscribe that finishes while its worker is torn down throws
+ * inside the native module, which aborts the whole process.
+ */
+export async function closeAll(limit: number) {
+  const waited = Promise.withResolvers<void>()
+  const timer = setTimeout(waited.resolve, limit)
+  await Promise.race([Promise.all([...handles].map(close)), waited.promise])
+  clearTimeout(timer)
+}
+
 const watcher = lazy((): typeof import("@parcel/watcher") | undefined => {
   try {
     const libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC
@@ -96,10 +126,8 @@ export const layerWith = (options?: LayerOptions) =>
       const git = yield* Git.Service
       const context = yield* Effect.context()
       const runFork = Effect.runForkWith(context)
-      const subscriptions: ParcelWatcher.AsyncSubscription[] = []
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => Promise.allSettled(subscriptions.map((subscription) => subscription.unsubscribe()))),
-      )
+      const subscriptions: Handle[] = []
+      yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(subscriptions.map(close))))
 
       const callback: ParcelWatcher.SubscribeCallback = (_error, updates) => {
         for (const update of updates) {
@@ -119,7 +147,7 @@ export const layerWith = (options?: LayerOptions) =>
             // and a kernel that refuses an inotify instance there parks that
             // thread forever instead of failing, so the window in which another
             // process can take the last instance stays one expression wide.
-            return { type: "started" as const, pending: w.subscribe(directory, callback, { ignore, backend }) }
+            return { type: "started" as const, handle: open(w.subscribe(directory, callback, { ignore, backend })) }
           })
 
           if (started.type === "unavailable") {
@@ -133,11 +161,11 @@ export const layerWith = (options?: LayerOptions) =>
           }
 
           yield* Effect.forkScoped(
-            Effect.promise(() => started.pending).pipe(
-              Effect.tap((subscription) => Effect.sync(() => subscriptions.push(subscription))),
+            Effect.promise(() => started.handle.started).pipe(
+              Effect.tap(() => Effect.sync(() => subscriptions.push(started.handle))),
               Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
               Effect.catchCause((cause) => {
-                started.pending.then((subscription) => subscription.unsubscribe()).catch(() => {})
+                void close(started.handle)
                 return Effect.logError("failed to subscribe", { directory, cause: Cause.pretty(cause) })
               }),
             ),

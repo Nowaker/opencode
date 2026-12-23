@@ -22,6 +22,7 @@ import { ErrorRecord } from "@opencode-ai/core/observability/error-record"
 import { StrayOutput } from "@opencode-ai/core/observability/stray-output"
 import { ErrorReport } from "@opencode-ai/core/observability/error-report"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import path from "path"
 import { InstanceRef } from "@/effect/instance-ref"
 import { ShellHandoff } from "@/tool/shell/handoff"
@@ -215,8 +216,12 @@ export const rpc = {
   async shutdown() {
     transport = "closed"
     WorkerApprovedAction.view(undefined)
+    // Started first: the TUI stops waiting for this shutdown after a while, and must not then terminate a worker
+    // whose watchers are still ending.
+    const watchers = Watcher.closeAll(1000)
     await InstanceRuntime.disposeAllInstances("exit")
     if (server) await server.stop(true)
+    await watchers
     process.off("unhandledRejection", onUnhandledRejection)
     process.off("uncaughtException", onUncaughtException)
   },
