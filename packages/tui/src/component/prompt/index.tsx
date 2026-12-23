@@ -2595,8 +2595,9 @@ export function Prompt(props: PromptProps) {
   const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
     (sessionID === null ? route.data.type === "home" : route.data.type === "session" && route.data.sessionID === sessionID)
   const startupProfile = createPromptProfile(local, () => ({ ready: startupReady(), sessionID: startupTarget() }))
+  // A history that failed to load counts as loaded: the session's own record still says which agent and model it is on.
   const startupReady = () => sync.ready && local.model.ready &&
-    (!props.sessionID || sync.data.message[props.sessionID] !== undefined)
+    (!props.sessionID || sync.data.message[props.sessionID] !== undefined || sync.data.history_error[props.sessionID] !== undefined)
   const startupTurnOptions = () => {
     const request = startupDraft()
     if (!request?.promptOptions || request.draftID !== typing.draftID || request.sessionID !== startupTarget()) return
@@ -2747,9 +2748,11 @@ export function Prompt(props: PromptProps) {
 
   function queueStartupEnter() {
     const request = startupDraft()
-    // Slash text the instant screen handed over with an Enter never opened the popup. Until it is edited, every Enter
-    // on it is queued like the first: submitting it from here would send a command of the TUI to the model.
-    if (!request && startupTaken && edits() === 0 && store.mode === "normal" && input.plainText.startsWith("/")) {
+    // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
+    // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
+    // after loading too: submitting it from here would send a command of the TUI to the model.
+    if (!request && startupTaken && edits() === 0 && store.mode === "normal" &&
+      (input.plainText.startsWith("/") || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
         setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() ?? startupTaken.selection })
       return true

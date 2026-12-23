@@ -102,7 +102,7 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; sessionID?: string; expired?: boolean; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; agent?: string; sessionID?: string; expired?: boolean; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
@@ -111,7 +111,7 @@ async function takenOver(
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
-    await whileRunning(input.sessionID ? { hydrate: true } : { home: true, slowPlugins: true, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
+    await whileRunning(input.sessionID ? { hydrate: true, session: input.session, commands: input.commands, onCommand: input.onCommand } : { home: true, slowPlugins: true, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
       await body(rig).finally(() => empty(rig))
     })
   } finally {
@@ -488,5 +488,70 @@ test("text the instant screen had to give up reaches the next prompt, unsent and
     expect(rig.prompts).toHaveLength(0)
     rig.input.pressKey("x")
     await hides(rig, TuiLayout.StartupNotice.interrupted)
+  })
+})
+
+test("a second Enter on ordinary text while the session loads does not skip the agent and model check", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan", sessionID }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    await history.answer(Response.json([]))
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+    // The prompt now shows the agent and model that loaded, so this Enter sends on them.
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("typed for another agent")
+  })
+})
+
+test("an Enter waiting for a session whose messages fail to load is sent", async () => {
+  await takenOver({ text: "send me anyway", sessionID }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+    await history.answer(Response.json({ message: "no history" }, { status: 500 }))
+    expect(typed((await rig.post()).sent)?.text).toBe("send me anyway")
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test("a session whose messages fail to load still checks the agent, and the next Enter sends", async () => {
+  await takenOver({ text: "typed for another agent", agent: "plan", sessionID }, async (rig) => {
+    const history = await rig.history()
+    await history.answer(Response.json({ message: "no history" }, { status: 500 }))
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("typed for another agent")
+  })
+})
+
+test("a slash command waiting for a session whose messages fail to load runs", async () => {
+  const ran: string[] = []
+  const commands = async () => Response.json([{ name: "init", template: "", hints: [] }])
+  await takenOver({ text: "/init", sessionID, commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+    const history = await rig.history()
+    await history.answer(Response.json({ message: "no history" }, { status: 500 }))
+    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a session that fails to load leaves the text of a waiting Enter on the home screen, unsent and with a message", async () => {
+  const answer = Promise.withResolvers<Response>()
+  const session = () => answer.promise.then((response) => response.clone())
+  await takenOver({ text: "keep me", sessionID, session }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    answer.resolve(Response.json({ message: "no session" }, { status: 500 }))
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    expect(rig.api.route.current.name).toBe("home")
+    expect(rig.api.prompt.read().input).toBe("keep me")
+    expect(rig.prompts).toHaveLength(0)
   })
 })

@@ -119,6 +119,8 @@ export async function whileRunning(
     sse?: boolean
     /** Plugins that take a while to start, as real ones do: agents and models are loaded before the prompt mounts. */
     slowPlugins?: boolean
+    /** Answers `GET /session/{id}`; the session itself without it. */
+    session?: () => Response | Promise<Response>
     /** Answers `GET /command`, the server's own commands; none without it. */
     commands?: () => Response | Promise<Response>
     /** Receives the body of each server command the TUI runs. */
@@ -166,7 +168,7 @@ export async function whileRunning(
     if (url.pathname === "/command" && options.commands) return options.commands()
     if (url.pathname === "/session") return json(request.method === "POST" ? session : [session])
     if (url.pathname === "/session/status") return json({ [sessionID]: { type: "busy" } })
-    if (url.pathname === `/session/${sessionID}`) return json(session)
+    if (url.pathname === `/session/${sessionID}`) return options.session ? options.session() : json(session)
     if (url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit")) {
       if (!options.hydrate) return json([])
       const load = withhold(url)
