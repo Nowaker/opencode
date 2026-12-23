@@ -73,7 +73,6 @@ import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
-import { DialogAlert } from "../../ui/dialog-alert"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
@@ -90,6 +89,7 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
+import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
@@ -124,7 +124,6 @@ import "./textarea"
 import type { PromptTextareaRenderable } from "./textarea"
 import { DEFAULT_INDENT_WIDTH } from "../../util/markdown-continuation"
 import { discardLine } from "../../util/line-discard"
-import { isClick } from "../../ui/click"
 
 registerOpencodeSpinner()
 
@@ -1541,29 +1540,36 @@ export function Prompt(props: PromptProps) {
     <Switch>
       <Match when={unconfirmed()[0]}>
         {(entry) => (
-          <box onMouseUp={(event) => isClick(event) && resendUnconfirmed()}>
-            <text fg={theme.warning} wrapMode="word">
-              Prompt may not have been received: {entry().error ?? "no response"}
-              <span style={{ fg: theme.textMuted }}> · click or {paletteShortcut()} "Resend unconfirmed prompt"</span>
-            </text>
+          <box flexDirection="row" gap={TuiLayout.Prompt.statusGap}>
+            <StatusMessage
+              title="Prompt delivery"
+              text={`Prompt may not have been received: ${entry().error ?? "no response"}`}
+              fg={theme.warning}
+            />
+            <StatusButton label="Resend" onPress={resendUnconfirmed} />
           </box>
         )}
       </Match>
       <Match when={admissionBusy()}>
         {(entry) => (
-          <Spinner color={theme.accent}>
-            {entry().state === "confirmed"
-              ? "Prompt accepted · syncing transcript"
-              : entry().state === "checking" ? "Checking whether the prompt was received" : "Submitting prompt"}
-          </Spinner>
+          <box flexDirection="row" gap={1}>
+            <Spinner color={theme.accent} />
+            <StatusMessage
+              title="Prompt delivery"
+              text={
+                entry().state === "confirmed"
+                  ? "Prompt accepted · syncing transcript"
+                  : entry().state === "checking"
+                    ? "Checking whether the prompt was received"
+                    : "Submitting prompt"
+              }
+              fg={theme.accent}
+            />
+          </box>
         )}
       </Match>
       <Match when={unsent()}>
-        {(notice) => (
-          <text fg={theme.error} wrapMode="word">
-            {notice()}
-          </text>
-        )}
+        {(notice) => <StatusMessage title="Prompt delivery" text={notice()} fg={theme.error} />}
       </Match>
     </Switch>
   )
@@ -2902,9 +2908,14 @@ export function Prompt(props: PromptProps) {
       {(notice) => (
         <Show
           when={notice().type === "queued"}
-          fallback={<text fg={theme.error}>{TuiLayout.StartupNotice[notice().type]}</text>}
+          fallback={
+            <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.error} />
+          }
         >
-          <Spinner color={theme.text}>{TuiLayout.StartupNotice.queued}</Spinner>
+          <box flexDirection="row" gap={1}>
+            <Spinner color={theme.text} />
+            <StatusMessage title="Startup" text={TuiLayout.StartupNotice.queued} fg={theme.text} />
+          </box>
         </Show>
       )}
     </Show>
@@ -3430,8 +3441,8 @@ export function Prompt(props: PromptProps) {
                 flexGrow={1}
                 justifyContent={status().type === "retry" ? "space-between" : "flex-start"}
               >
-                <box flexShrink={0} flexDirection="row" gap={1}>
-                  <box marginLeft={1}>
+                <box flexShrink={status().type === "retry" ? 1 : 0} flexDirection="row" gap={1}>
+                  <box marginLeft={1} flexShrink={0}>
                     <Show when={kv.get("animations_enabled", true)} fallback={<text fg={theme.textMuted}>[⋯]</text>}>
                       <spinner
                         color={spinnerDef().color}
@@ -3440,25 +3451,12 @@ export function Prompt(props: PromptProps) {
                       />
                     </Show>
                   </box>
-                  <box flexDirection="row" gap={1} flexShrink={0}>
+                  <box flexDirection="row" gap={1} flexShrink={1}>
                     {(() => {
                       const retry = createMemo(() => {
                         const s = status()
                         if (s.type !== "retry") return
                         return s
-                      })
-                      const message = createMemo(() => {
-                        const r = retry()
-                        if (!r) return
-                        if (r.message.includes("exceeded your current quota") && r.message.includes("gemini"))
-                          return "gemini is way too hot right now"
-                        if (r.message.length > 80) return r.message.slice(0, 80) + "…"
-                        return r.message
-                      })
-                      const isTruncated = createMemo(() => {
-                        const r = retry()
-                        if (!r) return false
-                        return r.message.length > 120
                       })
                       const [seconds, setSeconds] = createSignal(0)
                       onMount(() => {
@@ -3471,29 +3469,31 @@ export function Prompt(props: PromptProps) {
                           clearInterval(timer)
                         })
                       })
-                      const handleMessageClick = () => {
-                        const r = retry()
-                        if (!r) return
-                        if (isTruncated()) {
-                          void DialogAlert.show(dialog, "Retry Error", r.message)
-                        }
-                      }
-
-                      const retryText = () => {
-                        const r = retry()
-                        if (!r) return ""
-                        const baseMessage = message()
-                        const truncatedHint = isTruncated() ? " (click to expand)" : ""
+                      const due = () => {
                         const duration = formatDuration(seconds())
-                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}attempt #${r.attempt}]`
-                        return baseMessage + truncatedHint + retryInfo
+                        return duration ? `in ${duration} ` : ""
                       }
 
                       return (
                         <Show when={retry()}>
-                          <box onMouseUp={(event) => isClick(event) && handleMessageClick()}>
-                            <text fg={theme.error}>{retryText()}</text>
-                          </box>
+                          {(failed) => (
+                            <>
+                              <StatusMessage
+                                title="Retry error"
+                                text={
+                                  failed().message.includes("exceeded your current quota") &&
+                                  failed().message.includes("gemini")
+                                    ? "gemini is way too hot right now"
+                                    : failed().message
+                                }
+                                full={failed().message}
+                                fg={theme.error}
+                              />
+                              <text fg={theme.error} flexShrink={0} wrapMode="none">
+                                [retrying {due()}attempt #{failed().attempt}]
+                              </text>
+                            </>
+                          )}
                         </Show>
                       )
                     })()}
@@ -3512,7 +3512,8 @@ export function Prompt(props: PromptProps) {
                     </text>
                   </box>
                 </Show>
-                <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} flexShrink={1}>
+                {/* Only a notice gives way here; the interrupt hint stays whole beside a stage or a retry error. */}
+                <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} flexShrink={admissionShown() ? 1 : 0}>
                   <box flexShrink={0}>
                     <Show when={paused()?.state === "pending" && !aborting()}>
                       <text fg={theme.warning}>
@@ -3535,7 +3536,7 @@ export function Prompt(props: PromptProps) {
                     </Show>
                   </box>
                   <Show when={admissionShown()}>
-                    <box flexShrink={1} paddingRight={TuiLayout.Prompt.statusGap}>
+                    <box flexDirection="row" flexShrink={1}>
                       {admissionNotice()}
                     </box>
                   </Show>
@@ -3543,39 +3544,43 @@ export function Prompt(props: PromptProps) {
               </box>
             </Match>
             <Match when={paused()}>
-              {/* One line that truncates on the right, so its parts never wrap into misaligned columns. */}
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
-                <text fg={theme.warning} wrapMode="none" {...onClick(() => pauseAction("unpause"))}>
-                  paused <span style={{ fg: theme.textMuted }}>· /unpause</span>
-                  <Show when={pauseTools().deferred > 0}>
-                    <span style={{ fg: theme.textMuted }}>
-                      {" "}
-                      · {pauseTools().deferred} deferred, /discard
-                    </span>
-                  </Show>
-                  <Show when={paused()?.reason}>
-                    {(reason) => (
-                      <span style={{ fg: paused()?.error ? theme.error : theme.textMuted }}> · {reason()}</span>
-                    )}
-                  </Show>
-                </text>
+              <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexShrink={0}>
+                <text fg={theme.warning}>paused</text>
+                <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
+              </box>
+              {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
+              <box
+                flexDirection="row"
+                paddingLeft={TuiLayout.Prompt.statusGap}
+                flexGrow={1}
+                flexShrink={1}
+                flexBasis={0}
+                minWidth={TuiLayout.Prompt.statusGap + 1}
+              >
+                <StatusMessage
+                  title="Session paused"
+                  text={[pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`, paused()?.reason]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  fg={paused()?.error ? theme.error : theme.textMuted}
+                />
               </box>
             </Match>
             <Match when={approvedRunning()}>
               {/* No "esc interrupt": the model is idle, and this line only says the owner is running an action. */}
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
-                <text fg={theme.textMuted} wrapMode="none">
-                  approved action running
-                </text>
+              <box flexDirection="row" paddingLeft={3} flexGrow={1} flexShrink={1}>
+                <StatusMessage title="Approved action" text="approved action running" fg={theme.textMuted} />
               </box>
             </Match>
             <Match when={admissionShown()}>
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
+              <box flexDirection="row" paddingLeft={3} flexGrow={1} flexShrink={1}>
                 {admissionNotice()}
               </box>
             </Match>
             <Match when={!props.sessionID && startupNotice()}>
-              <box marginLeft={TuiLayout.Prompt.statusInset}>{startupNoticeView()}</box>
+              <box flexDirection="row" flexShrink={1} marginLeft={TuiLayout.Prompt.statusInset}>
+                {startupNoticeView()}
+              </box>
             </Match>
             <Match when={workspace.notice()}>
               {(notice) => (
@@ -3643,8 +3648,15 @@ export function Prompt(props: PromptProps) {
             </Match>
           </Switch>
           <Show when={status().type !== "retry"}>
-            {/* Only the left side wraps when the row is too narrow, so its layout stays predictable. */}
-            <box gap={TuiLayout.Prompt.statusGap} flexDirection="row" flexShrink={0}>
+            {/* Only the left side gives way when the row is too narrow, and never the gap between the two. A startup
+                notice too long for the row alone is cut at its width. */}
+            <box
+              gap={TuiLayout.Prompt.statusGap}
+              paddingLeft={TuiLayout.Prompt.statusGap}
+              flexDirection="row"
+              flexShrink={0}
+              maxWidth={props.sessionID && startupNotice() ? "100%" : undefined}
+            >
               <Show when={props.sessionID && startupNotice()}>{startupNoticeView()}</Show>
               <Show
                 when={
