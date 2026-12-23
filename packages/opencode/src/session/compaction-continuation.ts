@@ -163,10 +163,12 @@ function compactionRequest(msg: SessionV1.WithParts) {
 }
 
 /** The compactions still waiting to start after the last step: a cancel there finds no attempt to abort. */
-export function pendingCompactions(messages: SessionV1.WithParts[]) {
+export function pendingCompactions(messages: SessionV1.WithParts[], canceledAt: number) {
   const last = MessageV2.latest(messages).assistant
-  if (last && MessageV2.isCanceled(last)) return []
+  // One requested while an aborted step still ran is found by that step (`canceledBy`).
+  const covered = last && MessageV2.isCanceled(last) ? last.time.completed ?? last.time.created : -1
   return messages.filter((msg) => msg.info.role === "user" && (!last || compareMessageTime(msg.info, last) > 0) &&
+    msg.info.time.created > covered && msg.info.time.created <= canceledAt &&
     compactionRequest(msg) !== undefined && canceledStamp(msg) === undefined)
 }
 

@@ -12,6 +12,15 @@ export type Metadata =
 
 export interface State {
   metadata?: Metadata
+  /** The cancel behind `metadata`, which is copied into the stored error and so keeps only what belongs there. */
+  canceled?: { readonly at: number }
+}
+
+/** Records a cancel, unless something stopped the run before it. */
+export function markCanceled(state: State, options: CancelOptions = {}) {
+  if (state.metadata) return
+  state.metadata = { cause: "cancel", ...options }
+  state.canceled = { at: Date.now() }
 }
 
 export const Current = Context.Reference<State | undefined>("~opencode/SessionAbort", { defaultValue: () => undefined })

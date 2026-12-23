@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { eq } from "drizzle-orm"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { describe, expect, spyOn } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
@@ -39,6 +39,7 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionCompaction } from "../../src/session/compaction"
 import { SessionPause } from "../../src/session/pause"
+import { pendingCompactions } from "../../src/session/compaction-continuation"
 import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
@@ -6510,6 +6511,32 @@ it.instance("a rejected permission ends the turn, also in a conversation that ne
   }),
   30_000,
 )
+
+test("a cancel covers the compactions requested before it that no aborted step accounts for", () => {
+  const model = { providerID: ref.providerID, modelID: ref.modelID }
+  const user = (id: string, created: number, part: object) => ({
+    info: { id, sessionID: "ses_1", role: "user", agent: "build", model, time: { created } },
+    parts: [{ id: `prt_${id}`, sessionID: "ses_1", messageID: id, ...part }],
+  }) as unknown as SessionV1.WithParts
+  const step = (created: number, completed: number, aborted: boolean) => ({
+    info: {
+      id: "msg_2", sessionID: "ses_1", role: "assistant", parentID: "msg_1", ...model, time: { created, completed },
+      ...(aborted ? { error: { name: "MessageAbortedError", data: { message: "Aborted", cause: "cancel" } } } : { finish: "tool-calls" }),
+    },
+    parts: [],
+  }) as unknown as SessionV1.WithParts
+  const compaction = { type: "compaction", auto: true }
+  const pending = (aborted: boolean) => pendingCompactions([
+    user("msg_1", 1, { type: "text", text: "work" }),
+    step(2, 5, aborted),
+    user("msg_3", 4, compaction),
+    user("msg_4", 6, compaction),
+    // A person's /compact, sent once the cancel had freed the session.
+    user("msg_5", 8, compaction),
+  ], 7).map((msg) => String(msg.info.id))
+  expect(pending(false)).toEqual(["msg_3", "msg_4"])
+  expect(pending(true)).toEqual(["msg_4"])
+})
 
 it.instance("/compact after a cancel between an unpause and its run starts no turn on a note", () =>
   Effect.gen(function* () {
