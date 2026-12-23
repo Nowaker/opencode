@@ -3,9 +3,13 @@ import { Watcher } from "@opencode-ai/core/filesystem/watcher"
 import { OwnerQuiescence } from "../../src/owner/quiescence"
 import { InstanceRuntime } from "../../src/project/instance-runtime"
 
-onmessage = async (event: MessageEvent<string>) => {
+// Posted, because a rejection in here would only show as the test's timeout.
+onmessage = (event: MessageEvent<string>) =>
+  shutdown(event.data).then(() => postMessage("waited"), (error) => postMessage(`failed: ${error}`))
+
+async function shutdown(directory: string) {
   const { rpc } = await import("../../src/cli/tui/worker")
-  await InstanceRuntime.load({ directory: event.data })
+  await InstanceRuntime.load({ directory })
   const state = { ended: false }
   Watcher.watchers.open(Promise.resolve({
     unsubscribe: async () => {
@@ -19,5 +23,4 @@ onmessage = async (event: MessageEvent<string>) => {
   using _ = OwnerQuiescence.lease()
   await rejects(rpc.shutdown(), OwnerQuiescence.Sealed)
   strictEqual(state.ended, true)
-  postMessage("waited")
 }
