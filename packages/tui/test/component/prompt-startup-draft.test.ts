@@ -618,6 +618,29 @@ test.each([
   })
 })
 
+test("a late failure to list the commands does not drop the list a newer request brought", async () => {
+  const first = Promise.withResolvers<Response>()
+  const answers = [first.promise, Promise.resolve(Response.json([{ name: "init", template: "", hints: [] }]))]
+  const ran: string[] = []
+  const commands = () => answers.shift() ?? Promise.resolve(Response.json([]))
+  await takenOver({ text: "/init", commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressKey(ESCAPE)
+    await hides(rig, TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await rig.advance(15_000)
+    await shows(rig, TuiLayout.StartupNotice.commands)
+    rig.input.pressEnter()
+    for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+    expect(ran).toHaveLength(1)
+    first.resolve(Response.json({ message: "too late" }, { status: 500 }))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    await rig.input.typeText("/ini")
+    await shows(rig, "/init")
+  })
+})
+
 test("a mounted, empty prompt takes the text when the startup screen expires", async () => {
   const kept = { screen: true, text: "for a session that failed", caret: 3, placeholder: 0, queued: {}, revision: 1, homeBottomRows: 3, expired: { sessionID: "ses_gone" } }
   const claims: (typeof kept)[] = []

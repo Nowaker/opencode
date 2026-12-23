@@ -688,12 +688,18 @@ export const {
     const exit = useExit()
     const args = useArgs()
 
+    // Only the latest request counts. A failed one keeps the list already loaded for the same workspace.
+    const commandReads = { latest: 0, loaded: undefined as { workspace: string | undefined } | undefined }
     async function loadCommands(workspace = project.workspace.current()) {
+      const read = ++commandReads.latest
       setStore("command_status", "loading")
       const commands = await sdk.client.command.list({ workspace }).then((x) => x.data, () => undefined)
+      if (read !== commandReads.latest) return
+      if (commands) commandReads.loaded = { workspace }
+      const known = commandReads.loaded?.workspace === workspace && commandReads.loaded !== undefined
       batch(() => {
-        setStore("command", reconcile(commands ?? []))
-        setStore("command_status", commands ? "ready" : "failed")
+        if (commands || !known) setStore("command", reconcile(commands ?? []))
+        setStore("command_status", known ? "ready" : "failed")
       })
     }
 
