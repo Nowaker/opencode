@@ -16,6 +16,7 @@ import { SessionStatus } from "./status"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { observeDisposal } from "@/effect/instance-registry"
 import { SessionAbort } from "./abort"
+import { MessageV2 } from "./message-v2"
 import { AutoSwitch } from "./auto-switch"
 import type { MachineProvenance } from "./machine-provenance"
 import { type ExactOwnerFence, claimExactOwner } from "./exact-owner-fence"
@@ -89,6 +90,26 @@ const layer = Layer.effect(
       }),
     )
 
+    /*
+     * Whoever ends a turn stops the command it runs. One that a message moved to the background meanwhile is no
+     * exception: nobody asked for it to outlive the turn, as with one the model or the user put there. A cancel that goes
+     * on with the turn, as a recovery does, leaves it running for the turn to hear of its end.
+     */
+    const endMoved = Effect.fnUntraced(function* (run: SessionAbort.State) {
+      if (!run.canceled?.endsTurn || !run.moved) return
+      yield* Effect.forEach(
+        run.moved,
+        Effect.fnUntraced(function* ([jobID, call]) {
+          // Reported on the call, so that the exit notice does not start a turn in the session just stopped.
+          if (!(yield* background.cancel(jobID, { matches: () => true, source: "background_cancel" }))) return
+          const parts = yield* MessageV2.parts(call.messageID).pipe(Effect.provideService(Database.Service, database))
+          const part = parts.find((part): part is SessionV1.ToolPart => part.type === "tool" && part.callID === call.callID)
+          if (part) yield* sessions.updatePart(MessageV2.endedWithTurn(part))
+        }),
+        { concurrency: "unbounded", discard: true },
+      )
+    })
+
     const runner = Effect.fn("SessionRunState.runner")(function* (
       sessionID: SessionID,
       onInterrupt: Effect.Effect<SessionV1.WithParts>,
@@ -100,7 +121,9 @@ const layer = Layer.effect(
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
           abort = { metadata: data.disposal.metadata }
+          const current = abort
           return work.pipe(
+            Effect.onInterrupt(() => endMoved(current)),
             Effect.provideService(SessionAbort.Current, abort),
             Effect.provideService(DatabaseTransaction.Deadline, runDeadline(() => abort.metadata !== undefined)),
           )

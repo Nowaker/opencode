@@ -24368,7 +24368,7 @@
                       },
                       "reason": {
                         "type": "string",
-                        "enum": ["requested", "timeout", "user"]
+                        "enum": ["requested", "timeout", "user", "message"]
                       },
                       "timeoutMs": {
                         "type": "integer",
@@ -25776,6 +25776,28 @@
               "on_timeout": {
                 "type": "string",
                 "enum": ["background", "kill"]
+              },
+              "on_message": {
+                "type": "object",
+                "properties": {
+                  "prompt": {
+                    "type": "boolean"
+                  },
+                  "wake_now": {
+                    "type": "boolean"
+                  },
+                  "wake_later": {
+                    "type": "boolean"
+                  },
+                  "wake_never": {
+                    "type": "boolean"
+                  },
+                  "min_runtime": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "additionalProperties": false
@@ -39499,7 +39521,7 @@
               },
               "reason": {
                 "type": "string",
-                "enum": ["requested", "timeout", "user"]
+                "enum": ["requested", "timeout", "user", "message"]
               },
               "timeoutMs": {
                 "type": "integer",
@@ -42756,7 +42778,7 @@
               },
               "reason": {
                 "type": "string",
-                "enum": ["requested", "timeout", "user"]
+                "enum": ["requested", "timeout", "user", "message"]
               },
               "timeoutMs": {
                 "type": "integer",

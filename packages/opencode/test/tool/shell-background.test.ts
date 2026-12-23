@@ -31,6 +31,7 @@ import { Plugin } from "../../src/plugin"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { ShellTool } from "../../src/tool/shell"
 import { ShellHandoff } from "../../src/tool/shell/handoff"
+import { SessionAbort } from "../../src/session/abort"
 import { InstanceState } from "@/effect/instance-state"
 import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -1324,6 +1325,54 @@ exit 0`,
       ),
     30_000,
   )
+
+  for (const [cause, canceled] of [["a cancel", true], ["a broken stream", false]] as const) {
+    it.live(`${cause} in the tick a message is accepted ${canceled ? "ends the command" : "lets the move finish"}`, () =>
+      inProject(
+        { shell: "/bin/bash", bash_background: { on_message: { min_runtime: 0 } } },
+        Effect.gen(function* () {
+          const ctrl = new AbortController()
+          const run: SessionAbort.State = {}
+          const stored: unknown[] = []
+          const seen = yield* watch()
+          const result = yield* runShell(
+            { command: "while [ ! -e release ]; do sleep 0.02; done", timeout: 10_000 },
+            {
+              ...ctx,
+              abort: ctrl.signal,
+              metadata: ({ metadata }) => Effect.sync(() => void stored.push(metadata)),
+            },
+          ).pipe(
+            Effect.provideService(
+              ShellHandoff.WaitingMessage,
+              // A cancel is recorded on the run before it reaches the call's signal; the message is accepted in between.
+              Effect.sync(() => {
+                if (canceled) SessionAbort.markCanceled(run)
+                queueMicrotask(() => ctrl.abort())
+                return "prompt" as const
+              }),
+            ),
+            Effect.provideService(SessionAbort.Current, run),
+          )
+          const background = yield* BackgroundJob.Service
+          if (canceled) {
+            expect(result.output).toContain("User aborted the command")
+            expect(result.metadata).not.toHaveProperty("jobId")
+            expect(run.moved?.size ?? 0).toBe(0)
+            expect((yield* background.list()).every((job) => job.status !== "running")).toBe(true)
+            return
+          }
+          const started = yield* seen.started
+          expect(started.reason).toBe("message")
+          expect([...(run.moved?.keys() ?? [])]).toEqual([started.id])
+          expect(stored).toContainEqual({ background: true, jobId: started.id, outputPath: started.outputPath })
+          yield* background.cancel(started.id)
+          yield* seen.exited
+        }),
+      ),
+      20_000,
+    )
+  }
 
   it.live("rejects missing jobs and leaves non-Bash jobs to the legacy unscoped stop", () =>
     inProject({}, Effect.gen(function* () {
