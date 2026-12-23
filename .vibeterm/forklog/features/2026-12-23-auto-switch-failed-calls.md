@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `auto-switch-interrupted-calls` (on `455b13ef07`)
 - First local commit: `dfe00b6576`
-- Current local commit(s): `dfe00b6576`, `2f78d8567c`
+- Current local commit(s): `dfe00b6576`, `2f78d8567c`, `4af64ac14f`
 - Upstream base when introduced: fork only, the automatic switch is ours
 
 ## Original request
@@ -21,6 +21,8 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): a str
 
 - `project` checks the whole history at every step, so one blocked call blocks every later prompt on that route. Compaction is blocked there too.
 - An ordinary failed call was blocked by the same condition as an interrupted one. Both now go over as a call with its error text. An interrupted call that has output keeps the output instead, as in `toModelMessagesEffect`.
+- Reasoning is never sent on a switched route, so one without an end time, which a retry cut off, does not block.
+- The pause ends with "Send a new prompt to try again, or choose another model." Vibeterm's doctor matches only the beginning of that text (opencode-tools `1ad81e9`).
 - Pending and running calls still block: they have no outcome yet. So do cleared or truncated results, attachments and hosted tools.
 - A step that ended with an error goes over by the rule of the ordinary history, `replayable`: with its text and calls when a tool may have run or when it was aborted, without its last reasoning, and left out otherwise. A step a killed engine left unfinished still blocks.
 
@@ -30,6 +32,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): a str
 |---|---|---|---|
 | `dfe00b6576` | 2026-12-23 | Failed and interrupted calls are projected | `toolOutput`, `project` in `packages/opencode/src/session/auto-switch-transcript.ts` |
 | `2f78d8567c` | 2026-12-23 | A step that ended with an error is projected | `replayable` in `message-v2.ts`, used by `project` |
+| `4af64ac14f` | 2026-12-23 | Reasoning without an end time, the note behind partial output (branch `retry-followups`) | `project`, `toolOutput` |
 
 ## Verification
 

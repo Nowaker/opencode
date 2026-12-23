@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`
+- Development branch(es): `overflow-keeps-tools` (on `95df0e9307`), `overflow-followups`, `retry-followups`
 - First local commit: `06be22d96e`
-- Current local commit(s): `06be22d96e`, `a1fc93f3ee`
+- Current local commit(s): `06be22d96e`, `a1fc93f3ee`, `01ff9a90cd`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old behavior comes from upstream.
 
@@ -18,6 +18,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 
 - When a turn outgrows the model after its tools have run, the AI goes on from what they did instead of starting your prompt over.
 - After an automatic compaction, a turn keeps the answer format, the system text and the one-turn model its prompt asked for.
+- After a structured answer, your next prompt on another model is answered.
 
 ## Rationale and constraints
 
@@ -27,8 +28,11 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 - That prompt is not always the last user message: a prompt for another model or a notice can stand behind it.
 - The prompt is not repeated behind the summary then. It is in the summary request in full, or in the tail.
 - It does not loop: the tail counts embedded media by their size, so a large image cannot stay in it.
-- The text about large media attachments is written only when the summarized part has media. The plugin hook `experimental.compaction.autocontinue` still gets `overflow` for both.
-- The continuation after any automatic compaction carries `promptOptions`, `format` and `system` of the interrupted prompt (`asked`), unless another prompt takes the work over. A one-turn prompt also keeps its own agent and model; every other one goes on on the session's chosen profile.
+- The text about large media attachments is written only when media are most of the summarized part, by the length of their data; one behind a link counts as large. The plugin hook `experimental.compaction.autocontinue` still gets `overflow` for both.
+- The continuation after any automatic compaction carries `promptOptions`, `format` and `system` of the interrupted prompt (`asked`), unless another prompt takes the work over or the turn was already finished. A one-turn prompt also keeps its own agent and model; every other one goes on on the session's chosen profile.
+- A step with a structured answer has `finish: "tool-calls"`, but its turn is over (`endsTurn`).
+- When the summary fails too, the error says that the work of the turn's tools is kept.
+- A summary as the last message of a subagent is an error for its parent. It happens when a plugin turns the continuation off.
 - `Session.updateMessage` turns a stored `format` back into an instance of its class, which the event schema demands. Without that, storing such a prompt again failed and ended the turn.
 
 ## Changes
@@ -37,6 +41,7 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 |---|---|---|---|
 | `06be22d96e` | 2026-12-23 | Replay only while nothing is lost by it | `overflow` branch of `processCompaction` and `hasMedia` in `packages/opencode/src/session/compaction.ts`; `tooLarge` in `compaction-continuation.ts` |
 | `a1fc93f3ee` | 2026-12-23 | Own steps decide, no tail for a repeated prompt, the continuation carries format, system text and one-turn model | `own`, `asked` in `compaction.ts`; `Asked`, `writeContinuation` in `compaction-continuation.ts`; `userOf` in `prompt.ts`; `decodeFormat` in `session.ts` |
+| `01ff9a90cd` | 2026-12-23 | Structured answers end their turn; the gaps the reviews found | `endsTurn` in `prompt.ts`; `mostlyMedia` in `compaction.ts`; `outcome` in `background-task.ts` |
 
 ## Verification
 
@@ -49,7 +54,3 @@ Review of [the retry in a new step](./2026-12-23-retry-after-tool-ran.md): an ov
 ## Timeline
 
 - 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - written.
-
-## Current maintenance notes
-
-- A structured answer leaves its step with `finish: "tool-calls"`, so the turn still counts as unfinished. A next prompt on another model then goes unanswered. Older than this change; seen in a test.
