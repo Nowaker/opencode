@@ -144,7 +144,8 @@ for (const mode of ["release", "open", "never", "stop"] as const) {
                     shift += 60_000
                     return Effect.void
                   }
-                  if (!names.includes("SessionProcessor.cleanup")) return clock.sleep(duration)
+                  // Before a write gave up there is no retry to wait for: this is cleanup's short wait for an open tool call.
+                  if (exhausted === 0 || !names.includes("SessionProcessor.cleanup")) return clock.sleep(duration)
                   if (mode !== "release" && mode !== "open") return Effect.void
                   return Deferred.succeed(retrying, undefined).pipe(Effect.andThen(Deferred.await(unlocked)))
                 },
@@ -154,12 +155,14 @@ for (const mode of ["release", "open", "never", "stop"] as const) {
             Effect.forkScoped,
           )
 
+          // A failed assertion must not leave the run waiting for the writer: the scope waits for the run to end.
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (holder.inTransaction) holder.exec("ROLLBACK")
+            }).pipe(Effect.andThen(Deferred.succeed(unlocked, undefined))),
+          )
+
           if (mode === "stop") {
-            yield* Effect.addFinalizer(() =>
-              Effect.sync(() => {
-                if (holder.inTransaction) holder.exec("ROLLBACK")
-              }).pipe(Effect.andThen(Deferred.succeed(unlocked, undefined))),
-            )
             yield* awaitWithTimeout(Deferred.await(retrying), "the retried completion write never waited for the writer")
             yield* awaitWithTimeout(Fiber.interrupt(run), "Stop waited for the other process's SQLite writer")
             const exit = yield* Fiber.await(run)

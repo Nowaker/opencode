@@ -9,7 +9,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, spyOn } from "bun:test"
-import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schedule } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schedule, Tracer } from "effect"
 import path from "path"
 import { Busy } from "@/busy"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
@@ -3347,43 +3347,53 @@ const databaseFile = Effect.gen(function* () {
 
 /*
  * Another process that can hold SQLite's writer, and a shifted clock for work that waits for it: every retry of a
- * refused BEGIN moves it on by a second, so minutes of waiting pass in as many real milliseconds. Sleeps longer than
- * `retryMs` and shorter than a second take real time; the retries after a wait's first minute sleep up to 40 ms.
+ * refused BEGIN (2-40 ms) moves it on by a second, so minutes of waiting pass in as many real milliseconds. The pauses
+ * between two attempts to record a step's completion move it on by their length. Nothing else does: a background loop
+ * started under this clock would run round and round and carry it past every limit, so its sleeps only follow.
  */
-const otherWriter = Effect.fnUntraced(function* (retryMs = 8) {
+const otherWriter = Effect.fnUntraced(function* () {
   const writer = yield* newSqlite(yield* databaseFile)
   const clock = yield* Clock.Clock
   let shift = 0
   const now = () => clock.currentTimeMillisUnsafe() + shift
+  const follow = (duration: Duration.Duration) =>
+    Effect.suspend(() => {
+      const due = now() + Duration.toMillis(duration)
+      return clock.sleep(Duration.millis(1)).pipe(Effect.repeat({ until: () => now() >= due }), Effect.asVoid)
+    })
   const shifted = {
     currentTimeMillis: Effect.sync(now),
     currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
     currentTimeMillisUnsafe: now,
     currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
     sleep: (duration: Duration.Duration) =>
-      Effect.suspend(() => {
+      Effect.gen(function* () {
         const ms = Duration.toMillis(duration)
-        if (!writer.inTransaction || (ms > retryMs && ms < 1000)) return clock.sleep(duration)
+        if (!writer.inTransaction) return yield* clock.sleep(duration)
+        if (ms > 40 && !(yield* insideCleanup)) return yield* follow(duration)
         shift += Math.max(ms, 1000)
-        return clock.sleep(Duration.millis(1))
+        yield* clock.sleep(Duration.millis(1))
       }),
   }
-  return { writer, clock, now, shifted }
+  return { writer, now, shifted, follow }
 })
+
+const insideCleanup = Effect.currentSpan.pipe(
+  Effect.map((span) => {
+    for (let current: Tracer.AnySpan | undefined = span; current?._tag === "Span"; current = Option.getOrUndefined(current.parent))
+      if (current.name === "SessionProcessor.cleanup") return true
+    return false
+  }),
+  Effect.orElseSucceed(() => false),
+)
 
 // A turn whose answer arrives while another process holds SQLite's writer.
 const turnWithoutWriter = Effect.gen(function* () {
   const ctx = yield* setup()
   const sessionID = ctx.chat.id
-  const { writer, clock, now, shifted } = yield* otherWriter()
+  const { writer, now, shifted, follow } = yield* otherWriter()
   // For work beside the turn: it sleeps until the turn's retries have moved time that far.
-  const following = {
-    ...shifted,
-    sleep: (duration: Duration.Duration) => {
-      const due = now() + Duration.toMillis(duration)
-      return clock.sleep(Duration.millis(1)).pipe(Effect.repeat({ until: () => now() >= due }), Effect.asVoid)
-    },
-  }
+  const following = { ...shifted, sleep: follow }
   const gate = yield* Deferred.make<void>()
   yield* ctx.llm.hold("answered once", Effect.runPromise(Deferred.await(gate)))
   const turn = yield* ctx.prompt
@@ -3510,7 +3520,7 @@ fileBacked.instance(
     Effect.gen(function* () {
       const ctx = yield* setup()
       const sessionID = ctx.chat.id
-      const { writer, now, shifted } = yield* otherWriter(40)
+      const { writer, now, shifted } = yield* otherWriter()
       const children = yield* Effect.forEach(["First", "Second"], (title) => ctx.sessions.create({ parentID: sessionID, title }))
       yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
       yield* ctx.llm.text("answered")
@@ -3543,7 +3553,7 @@ fileBacked.instance(
     Effect.gen(function* () {
       const ctx = yield* setup()
       const sessionID = ctx.chat.id
-      const { writer, now, shifted } = yield* otherWriter(40)
+      const { writer, now, shifted } = yield* otherWriter()
       yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
       let began = 0
       const turn = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
