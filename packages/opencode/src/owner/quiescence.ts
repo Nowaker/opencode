@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { Context, Effect, Latch, Schema, Scope } from "effect"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { OmoIdleProof, PluginInput } from "@opencode-ai/plugin"
 import { InstanceActivity } from "@/project/instance-activity"
 import { makeOmoIdleRegistry } from "./omo-idle"
@@ -401,7 +402,8 @@ function defer<A>(work: () => PromiseLike<A>): Promise<A> {
 /*
  * Forks `work` under its own admission. A fork is detached work of its own unless `inherit` says it is the same
  * session's work (a session's run), so a title or summary still being generated keeps the owner busy while the
- * session waits for an unpause.
+ * session waits for an unpause. Either way it outlives the caller, so it does not share how long a run that is being
+ * closed still waits for SQLite's writer.
  */
 export function fork<A, E, R>(
   work: Effect.Effect<A, E, R>,
@@ -413,7 +415,9 @@ export function fork<A, E, R>(
     Effect.gen(function* () {
       const key = inherit ? yield* Subject : undefined
       const admission = yield* afterExclusive(() => Effect.sync(() => enter(false, key)))
+      const deadline = yield* DatabaseTransaction.Deadline
       const fiber = yield* subject(key)(work).pipe(
+        Effect.provideService(DatabaseTransaction.Deadline, deadline.detached ?? deadline),
         (work) => (scope ? Effect.forkIn(work, scope, { startImmediately }) : Effect.forkChild(work)),
         Effect.onError(() => Effect.sync(() => admission[Symbol.dispose]())),
       )

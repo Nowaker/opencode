@@ -785,6 +785,9 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
+    // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
+    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean }>()
+
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
       options?: SessionAbort.CancelOptions,
@@ -792,6 +795,7 @@ const layer = Layer.effect(
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
+      for (const start of starting) if (start.sessionID === sessionID) start.stopped = true
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
     })
@@ -1833,7 +1837,7 @@ const layer = Layer.effect(
           const chosen = isDerivedInput(parts)
             ? { agent: current.agent ?? stamped.agent, model: current.model ?? stamped.model }
             : stamped
-          if (
+          const profiled =
             !pauseNotice &&
             // A one-turn profile (promptOptions) runs this turn only; the session keeps its own agent and model.
             !MessageV2.isOneTurn(info) &&
@@ -1842,7 +1846,7 @@ const layer = Layer.effect(
               current.model?.id !== chosen.model.id ||
               (current.model?.variant === "default" ? undefined : current.model?.variant) !==
                 (chosen.model.variant === "default" ? undefined : chosen.model.variant))
-          ) {
+          if (profiled) {
             yield* sessions.setAgentModel({
               sessionID: input.sessionID,
               agent: chosen.agent,
@@ -1864,6 +1868,13 @@ const layer = Layer.effect(
             yield* sessions.updatePart(receipt.part)
           }
           const held = input.noReply !== true && heldWhilePaused(input) && (yield* hold(input.sessionID, message))
+          // Written here rather than after the commit, where a wait for the writer left an accepted prompt with no run
+          // to show or stop. A new profile, a cleared pause or a held prompt has already updated the session's time.
+          const permission = Object.entries(input.tools ?? {}).map(
+            ([permission, enabled]): PermissionV1.Rule => ({ permission, action: enabled ? "allow" : "deny", pattern: "*" }),
+          )
+          if (permission.length > 0) yield* sessions.setPermission({ sessionID: input.sessionID, permission })
+          else if (!profiled && !cleared && !held) yield* sessions.touch(input.sessionID)
           return { message, held, cleared }
         }).pipe((write) =>
           expectedPause
@@ -2406,7 +2417,16 @@ const layer = Layer.effect(
             progress = yield* Clock.currentTimeMillis
             return false
           }))
-      const skipped = yield* pass(yield* pass(yield* pauses.inherited(sessionID, own)))
+      const outer = yield* DatabaseTransaction.Deadline
+      const skipped = yield* pauses.inherited(sessionID, own).pipe(
+        Effect.flatMap(pass),
+        Effect.flatMap(pass),
+        // The write that waits when the time is up ends too, however long the caller would wait for one.
+        Effect.provideService(DatabaseTransaction.Deadline, {
+          ...outer,
+          until: (from, now) => Math.min(progress + RELEASE_STALL_MS, started + RELEASE_LIMIT_MS, outer.until(from, now)),
+        }),
+      )
       if (skipped.length)
         yield* Effect.logWarning("subagents left paused", { "session.id": sessionID, skipped: skipped.join(", ") })
       return { released, skipped: skipped.length }
@@ -3154,34 +3174,39 @@ const layer = Layer.effect(
       const { message, held, cleared } = yield* createUserMessage(input, expectedPause).pipe(
         Busy.track("prompt.admit", { session: input.sessionID, root: true }),
       )
+      if (input.noReply === true || held) {
+        yield* Deferred.succeed(admission, undefined)
+        return message
+      }
+      const start = { sessionID: input.sessionID, stopped: false }
+      starting.add(start)
       yield* Deferred.succeed(admission, undefined)
-      if (cleared) {
-        yield* finishRelease({ sessionID: input.sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
-          Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== input.sessionID))),
-          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
-          Effect.uninterruptible,
-        )
-      }
-      const permissions: PermissionV1.Rule[] = []
-      for (const [t, enabled] of Object.entries(input.tools ?? {})) {
-        permissions.push({ permission: t, action: enabled ? "allow" : "deny", pattern: "*" })
-      }
-      const touch = sessions.touch(input.sessionID)
-      yield* (permissions.length > 0
-        ? live.guard(input.sessionID, DatabaseTransaction.batch(db, touch.pipe(
-            Effect.andThen(sessions.setPermission({ sessionID: input.sessionID, permission: permissions })),
-          ))).pipe(Effect.catchTag("SqlError", Effect.die))
-        : touch).pipe(
-          Effect.mapError(MachineProvenance.afterAdmission),
-          Effect.onError(() => dropTakingUp(input.sessionID, cleared)),
-        )
-
-      if (input.noReply === true || held) return message
-      return yield* drive(input.sessionID, message.info.id).pipe(
+      let driven = false
+      return yield* Effect.gen(function* () {
+        if (cleared) yield* releaseAdmitted(input.sessionID, cleared)
+        driven = true
+        return yield* drive(input.sessionID, message.info.id, undefined, false, () => start.stopped)
+      }).pipe(
         Effect.mapError(MachineProvenance.afterAdmission),
         // A caller that went away leaves its run going, which takes the entry itself.
         Effect.onExit((exit) =>
-          Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+          driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+        Effect.ensuring(Effect.sync(() => starting.delete(start))),
+        // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
+        // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
+        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
+      )
+    })
+
+    // What an admitted prompt still writes for the pause it cleared, shown as busy although no run exists yet.
+    const releaseAdmitted = Effect.fnUntraced(function* (sessionID: SessionID, cleared: SessionPause.Info) {
+      const idle = (yield* status.get(sessionID)).type === "idle"
+      if (idle) yield* status.set(sessionID, { type: "busy" })
+      return yield* finishRelease({ sessionID, source: { kind: "api", client: "prompt" } }, cleared).pipe(
+        Effect.flatMap(({ orphans }) => resumeOrphans(orphans.filter((id) => id !== sessionID))),
+        Effect.uninterruptible,
+        Busy.track("session.start", { session: sessionID, root: true }),
+        Effect.onError(() => (idle && !runs.has(sessionID) ? status.set(sessionID, { type: "idle" }) : Effect.void)),
       )
     })
 
@@ -4408,14 +4433,16 @@ const layer = Layer.effect(
       messageID?: MessageID,
       again?: () => boolean,
       executionRecorded = false,
+      stopped: () => boolean = () => false,
     ) {
+      if (stopped()) return yield* lastAssistant(sessionID)
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
+        Effect.suspend(() => stopped() ? lastAssistant(sessionID) : tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
           Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
-        )),
+        ))),
         again ?? (messageID ? unread(sessionID, messageID) : undefined),
         executionRecorded,
       )
