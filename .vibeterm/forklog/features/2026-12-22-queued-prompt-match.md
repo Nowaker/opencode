@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `queued-prompt-match` (on `compaction-prompt-takeover` `427bc611ba`)
-- First local commit: `df3c108d5c`
-- Current local commit(s): `df3c108d5c`, `e29e2df227`, `5490c509e5`, `458c013ae1`, `c529420b3a`, `f890611bb8`, `aba5fa52f2`, `3444e7438c`
+- Development branch(es): `queued-prompt-match` (on `dev-nowaker` `f8770e4435`)
+- First local commit: `6d9d1ef4bc`
+- Current local commit(s): `6d9d1ef4bc`, `705b85822c`, `350d14b292`, `5841bb2e82`, `7c260bba0b`, `77f3521b67`, `b198a32f75`, `82a64f9742`, `93d3cbc339`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -27,7 +27,8 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 - A lone prompt on another model sent during a compaction takes the interrupted work over at once, after the summary.
 - Unmarked API and plugin prompts count as typed, so they can do this too. `queued_prompts_match: "profile"` keeps the old rule.
 - A session whose history holds a prompt that waited gets one changed prefix, and so one cache rewrite, after the upgrade.
-- A prompt queued before a compaction is no longer lost in the summary when it waited through a step or a pause came in between.
+- A prompt queued before a compaction is no longer lost in the summary when it waited through a step, or when a pause, a park for want of an account or a restart came in between.
+- A turn that `/compact` and a pause cut together goes on after the unpause.
 
 ## Goals
 
@@ -43,27 +44,30 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 
 - One rule decides whose prompt interrupted work goes on with: the newest waiting one on the model the work ran on, else the oldest. The summary's continuation, the one owed after a cancel, the restamp of a stored one and the turn's history share it, as any two that disagree separate a prompt from the work it continues.
 - The model the work ran on is not that of the last step: a summary can run on another model.
+- Whether queued input stays out of the summary in a new run comes from the pause (`stoppedAt`, held prompts), not from the last step: a rejected permission and a cancel between two steps leave the same step behind, and a note waiting there must start no turn.
 - A prompt goes after the steps that ran without it for the model only. A compaction cuts the history as it is stored.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `df3c108d5c` | 2026-12-22 | Setting and match rule; docs and SDK | `queued_prompts_match` in `packages/core/src/v1/config/config.ts`; `projectTurnHistory` in `packages/opencode/src/session/prompt.ts` |
-| `e29e2df227` | 2026-12-22 | TUI shows what a prompt ran on beside what it asked for | `packages/tui/src/routes/session/prompt-delivery.ts` |
-| `5490c509e5`, `458c013ae1` | 2026-12-22 | A prompt goes after the steps that ran without it | `placeWhereRead` in `prompt.ts` |
-| `c529420b3a`, `aba5fa52f2` | 2026-12-22 | A prompt that waited through a step or a pause stays out of the summary | `queuedPrompts` in `packages/opencode/src/session/compaction.ts`; `stoppedAtTools` in `prompt.ts` |
-| `f890611bb8`, `3444e7438c` | 2026-12-22 | The match rule after a compaction | `takerOf`, `readsMidTurn` in `packages/opencode/src/session/prompt-profile.ts`; `settleContinuation` in `compaction-continuation.ts` |
+| `6d9d1ef4bc` | 2026-12-22 | Setting and match rule; docs and SDK | `queued_prompts_match` in `packages/core/src/v1/config/config.ts`; `projectTurnHistory` in `packages/opencode/src/session/prompt.ts` |
+| `705b85822c` | 2026-12-22 | TUI shows what a prompt ran on beside what it asked for | `packages/tui/src/routes/session/prompt-delivery.ts` |
+| `350d14b292`, `5841bb2e82` | 2026-12-22 | A prompt goes after the steps that ran without it | `placeWhereRead` in `prompt.ts` |
+| `7c260bba0b`, `b198a32f75` | 2026-12-22 | A prompt that waited through a step or a pause stays out of the summary | `queuedPrompts` in `packages/opencode/src/session/compaction.ts` |
+| `93d3cbc339` | 2026-12-22 | A run after an unpause takes up what the pause cut or held | `takingUp`, `endPause` in `prompt.ts` |
+| `77f3521b67`, `82a64f9742` | 2026-12-22 | The match rule after a compaction | `takerOf`, `readsMidTurn` in `packages/opencode/src/session/prompt-profile.ts`; `settleContinuation` in `compaction-continuation.ts` |
 
 ## Verification
 
-- On `3444e7438c`, with the test server fix `e55756001f` applied: `bun test test/session/prompt.test.ts` 211 pass; compaction, message-v2, pause and approved-action tests 223 pass; `prompt-delivery.test.ts` and `queued-prompt-order.test.tsx` in `packages/tui` 33 pass; `bun typecheck` clean in both packages.
+- On `93d3cbc339`, on hania-arch: `bun test test/session/prompt.test.ts` 218 pass; compaction and message-v2 127 pass; pause and approved-action 96 pass, pause-refusal and async-snapshot 14 pass (both with `--timeout 60000`, as 12 tests hit the default 5 s limit at load 37); pause-contention and pause-list-bound 2 pass; `prompt-delivery.test.ts` and `queued-prompt-order.test.tsx` in `packages/tui` 33 pass. `bun typecheck` clean in `packages/opencode`.
 - Each fix after the first review was taken out again to see its test fail.
+- `93d3cbc339` in a real `opencode serve` from source, on a scratch home and a fake provider: a prompt queued behind a tool step, then an automatic compaction or `/compact`, a pause, `kill -9`, a restart and an unpause. The turn went on and the prompt was answered in both. On `eed6bb5421` the prompt was only summarized in both, and after `/compact` nothing went on.
 - Manual surface: not yet tried in a real tab.
 
 ## Timeline
 
-- 2026-12-22 `ses_d63b75b4fffe55RYk6tGVpL6ds` - initial build, two reviews. Evidence: the commits above.
+- 2026-12-22 `ses_d63b75b4fffe55RYk6tGVpL6ds` - initial build, three reviews. Evidence: the commits above.
 
 ## Current maintenance notes
 
