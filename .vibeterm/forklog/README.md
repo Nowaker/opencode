@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
+- [Prompts and tools an interruption left behind are settled](./features/2026-12-23-interrupted-turn-followups.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
