@@ -6197,6 +6197,7 @@ for (const when of [
   "",
   ", also when the first waited through a step",
   ", also when a pause left the compaction to the next run",
+  ", also when a pause left a /compact to the next run",
   ", also in a second compaction, after a summary on the other model",
 ] as const) {
   it.instance(
@@ -6208,12 +6209,14 @@ for (const when of [
         const away = (sessionID: SessionID) => typedInput(sessionID, "for the other model", { agent: "plan", model: other })
         const back = (sessionID: SessionID) => typedInput(sessionID, "back on the first model", { variant: "high" })
         const compact = (sessionID: SessionID) => compaction.create({ sessionID, agent: "build", model: ref, auto: true })
-        const both = (sessionID: SessionID) =>
-          queueInputs([away(sessionID), back(sessionID)]).pipe(Effect.tap(() => compact(sessionID)))
+        const both = (sessionID: SessionID, auto = true) =>
+          queueInputs([away(sessionID), back(sessionID)]).pipe(
+            Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto })),
+          )
         const first = reply().tool("first", { value: "a" })
         const then = [reply().text("the summary").stop(), reply().tool("first", { value: "c" }), reply().text("done").stop()]
         const cases = {
-          "": { send: both },
+          "": { send: (sessionID: SessionID) => both(sessionID) },
           ", also when the first waited through a step": {
             send: (sessionID: SessionID) => queueInputs([away(sessionID)]),
             second: {
@@ -6224,9 +6227,12 @@ for (const when of [
           ", also when a pause left the compaction to the next run": {
             send: (sessionID: SessionID) => both(sessionID).pipe(Effect.tap(() => prompt.pause({ sessionID }))),
           },
+          ", also when a pause left a /compact to the next run": {
+            send: (sessionID: SessionID) => both(sessionID, false).pipe(Effect.tap(() => prompt.pause({ sessionID }))),
+          },
           ", also in a second compaction, after a summary on the other model": {
             send: (sessionID: SessionID) => compact(sessionID).pipe(Effect.as([])),
-            second: { reply: reply().text("an earlier summary").stop(), send: both },
+            second: { reply: reply().text("an earlier summary").stop(), send: (sessionID: SessionID) => both(sessionID) },
             config: { agent: { compaction: { model: "test/other-model" } } },
           },
         }
@@ -6252,13 +6258,18 @@ for (const when of [
   )
 }
 
-for (const auto of [true, false]) {
-  it.instance(`a prompt queued before ${auto ? "an automatic compaction" : "/compact"} is answered when a pause left both to the next run`, () =>
+for (const [name, auto, answered] of [
+  ["an automatic compaction", true, false],
+  ["/compact", false, false],
+  ["an automatic compaction behind a final answer", true, true],
+  ["/compact behind a final answer", false, true],
+] as const) {
+  it.instance(`a prompt queued before ${name} is answered when a pause left both to the next run`, () =>
     Effect.gen(function* () {
       const compaction = yield* SessionCompaction.Service
       const prompt = yield* SessionPrompt.Service
       const { llm, sessionID } = yield* sendDuringStep({
-        first: reply().tool("first", { value: "a" }),
+        first: answered ? reply().text("the final answer").stop() : reply().tool("first", { value: "a" }),
         send: (sessionID) => queueInputs([typedInput(sessionID, "the queued prompt")]).pipe(
           Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto })),
           Effect.tap(() => prompt.pause({ sessionID })),
@@ -6276,6 +6287,87 @@ for (const auto of [true, false]) {
       expect(inputs[2]).toContain("the queued prompt")
     }),
     { git: true },
+    30_000,
+  )
+}
+
+it.instance("a prompt held while the session is paused at rest is answered after a /compact sent with it", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const compaction = yield* SessionCompaction.Service
+    const prompt = yield* SessionPrompt.Service
+    const { id: sessionID } = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+    for (const text of ["first answer", "the summary", "answered", "unexpected extra response"]) yield* llm.text(text)
+    yield* prompt.prompt(typedInput(sessionID, "first question"))
+    yield* prompt.pause({ sessionID })
+    yield* prompt.prompt(typedInput(sessionID, "the held prompt"))
+    yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+    yield* prompt.unpause({ sessionID })
+    yield* prompt.loop({ sessionID })
+
+    const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    expect(inputs).toHaveLength(3)
+    expect(inputs[1]).not.toContain("the held prompt")
+    expect(inputs[2]).toContain("the held prompt")
+  }),
+  30_000,
+)
+
+// The first and last end the turn on a step of tool calls that has no error, as a pause does. An unpause while a turn
+// still runs is over with that turn, and says nothing about a later compaction.
+for (const stopped of ["a rejected permission", "a turn that was paused and unpaused while it ran", "a cancel between two steps"] as const) {
+  it.instance(`/compact after ${stopped} starts no turn on a note`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const compaction = yield* SessionCompaction.Service
+      const permission = yield* Permission.Service
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({
+        title: "Pinned",
+        permission: [...allowAll, { permission: "glob", pattern: "*", action: "ask" }],
+      })
+      const note = { ...typedInput(sessionID, "a note"), noReply: true }
+      if (stopped === "a cancel between two steps") {
+        const { info } = yield* prompt.prompt({ ...typedInput(sessionID, "find files"), noReply: true })
+        const { id: messageID } = yield* sessions.createMessage({
+          id: MessageID.ascending(), sessionID, role: "assistant", parentID: info.id, finish: "tool-calls",
+          mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+          path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: Date.now(), completed: Date.now() },
+        })
+        yield* sessions.updatePart({
+          id: PartID.ascending(), messageID, sessionID, type: "tool", tool: "first", callID: "call-1",
+          state: { status: "completed", input: { value: "a" }, output: "a", title: "first", metadata: {}, time: { start: 1, end: 2 } },
+        })
+      } else {
+        const paused = stopped === "a turn that was paused and unpaused while it ran"
+        yield* llm.tool("glob", { pattern: "**/*.txt" })
+        if (paused) yield* llm.text("answer to the held prompt")
+        const turn = yield* prompt.prompt(typedInput(sessionID, "find files")).pipe(Effect.forkChild)
+        const request = yield* pollWithTimeout(
+          permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))),
+          "permission was never asked",
+        )
+        if (paused) {
+          yield* prompt.pause({ sessionID })
+          const messageID = MessageID.ascending()
+          yield* prompt.prompt({ ...typedInput(sessionID, "the held prompt"), messageID }).pipe(Effect.forkChild)
+          yield* stored(sessionID, messageID)
+          yield* prompt.unpause({ sessionID })
+        }
+        yield* permission.reply({ requestID: request.id, reply: paused ? "once" : "reject" })
+        yield* Fiber.await(turn)
+      }
+      const calls = yield* llm.calls
+      yield* llm.text("the summary")
+      yield* llm.text("unexpected extra response")
+
+      yield* prompt.prompt(note)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* prompt.loop({ sessionID })
+      expect(yield* llm.calls).toBe(calls + 1)
+    }),
     30_000,
   )
 }

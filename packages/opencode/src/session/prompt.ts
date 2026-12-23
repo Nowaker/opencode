@@ -516,12 +516,8 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
-  return stoppedAtTools(msgs) || promptWaits(msgs)
-}
-
-function stoppedAtTools(msgs: SessionV1.WithParts[]) {
   const { assistant } = latestWork(msgs)
-  return !!assistant && !assistant.error && assistant.finish === "tool-calls"
+  return (!!assistant && !assistant.error && assistant.finish === "tool-calls") || promptWaits(msgs)
 }
 
 function promptWaits(msgs: SessionV1.WithParts[]) {
@@ -1986,6 +1982,9 @@ const layer = Layer.effect(
     // Prompts an unpause let through, announced when the loop that answers them reaches its next model call.
     const releasing = new Map<SessionID, SessionPause.Held[]>()
     const releasedInput = new Map<SessionID, MessageID>()
+    // Sessions whose next run takes up what an unpause let go: a turn the pause cut, or the prompts it held. The stored
+    // history does not tell a turn a pause cut from one a person ended, whose waiting notes must start no turn.
+    const takingUp = new Set<SessionID>()
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, Deferred.Deferred<void>>()
 
@@ -2183,6 +2182,14 @@ const layer = Layer.effect(
     const hasPauseExpectation = (input: SessionPause.Expected) =>
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
+    // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run.
+    const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+      yield* pauses.write(sessionID, undefined)
+      const run = runs.get(sessionID)
+      if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.add(sessionID)))
+    })
+
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
       input: UnpauseInput,
@@ -2249,7 +2256,7 @@ const layer = Layer.effect(
               releasedInput.set(input.sessionID, messageID)
             }))
           }
-          yield* pauses.write(input.sessionID, undefined)
+          yield* endPause(input.sessionID, current)
           return current
         }),
       )
@@ -2272,7 +2279,7 @@ const layer = Layer.effect(
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&
               !(yield* sessions.recordExecution(id, (row) => Effect.succeed(row.time.archived === undefined))))
               return undefined
-            yield* pauses.write(id, undefined)
+            yield* endPause(id, current)
             return current
           }),
         ).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
@@ -2469,7 +2476,7 @@ const layer = Layer.effect(
           } else if (selection && user?.role === "user") yield* applyResumeSelection(user, selection, true)
           const recorded = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
           if (!recorded) return yield* new SessionPause.ChangedError({ sessionID })
-          yield* pauses.write(sessionID, undefined)
+          yield* endPause(sessionID, current)
           return { pause: current, deferred }
         }),
       )).pipe(Effect.ensuring(resume ? Deferred.succeed(resume.committed, false) : Effect.void))
@@ -3029,6 +3036,7 @@ const layer = Layer.effect(
         let nextInput: MessageID | undefined
         let activeRelease: MessageID | undefined
         const session = yield* sessions.requireExecutionHome(sessionID)
+        const takesUp = takingUp.delete(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
         // After a compaction failed in this run, how full the conversation must be for another one on the same model.
@@ -3323,11 +3331,12 @@ const layer = Layer.effect(
               break
             }
             // Past the first step this loop was already running a turn, which the compaction cut into between
-            // two of its steps; that turn resumes afterwards unless its last step had ended it.
+            // two of its steps; that turn resumes afterwards unless its last step had ended it. So does one a pause cut.
             const inflight = step > 1
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
-              : task.cut !== undefined && leftUnfinished(msgs)
+              : (task.cut !== undefined && leftUnfinished(msgs)) ||
+                (takesUp && !!lastAssistant && !lastAssistant.error && hasToolCalls)
             yield* compactionDebug({
               event: "compaction_task_start",
               sessionID,
@@ -3367,8 +3376,7 @@ const layer = Layer.effect(
               onContinuation: (part) => { run.continuation = part },
               part: task,
               sessionID,
-              // A pause or a restart can leave the compaction to a new run, with the turn it cut into just as unfinished.
-              deferQueued: inflight || stoppedAtTools(msgs),
+              deferQueued: inflight || takesUp,
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? continuation ?? interrupted : undefined,
