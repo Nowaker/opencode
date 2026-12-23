@@ -2395,6 +2395,21 @@ describe("session.message-v2.latest", () => {
     })
   }
 
+  // Before 507c2e3285 a command's step was stored under the newest user message. While that prompt is in the history it
+  // decides: the step counts for the turn, as it did then, or the old command would run a second time.
+  test("a command whose step an older engine stored under a later prompt does not run again", () => {
+    const state = MessageV2.latest([
+      step,
+      { info: { ...userInfo("msg_b_command"), time: { created: 200 } },
+        parts: [{ ...basePart("msg_b_command", "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[] },
+      { info: { ...userInfo("msg_c_prompt"), time: { created: 300 } }, parts: [{ ...basePart("msg_c_prompt", "x"), type: "text", text: "and then this" }] as SessionV1.Part[] },
+      { info: { ...assistantInfo("msg_d_ran", "msg_c_prompt"), time: { created: 400 }, finish: "tool-calls" } as SessionV1.Assistant,
+        parts: [{ ...basePart("msg_d_ran", "t"), type: "tool", tool: "task", callID: "call_task",
+          state: { status: "completed", input: {}, output: "done", title: "inspect", metadata: {}, time: { start: 400, end: 410 } } }] as SessionV1.Part[] },
+    ])
+    expect(state.tasks).toEqual([])
+  })
+
   // Only a person's request stored directly before an automatic one is served by it; the other way round both run.
   test("a /compact directly before an automatic compaction is served by it, and one after it is not", () => {
     const served = MessageV2.latest([step, request("msg_b_typed", 200, false), request("msg_c_auto", 300, true)])
