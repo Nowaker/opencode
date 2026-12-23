@@ -463,6 +463,8 @@ This command only controls whether thinking blocks are **displayed** - it does n
 
 Undo last message in the conversation. Removes the most recent user message and all subsequent responses. Files stay as they are unless [`revert.files`](#options) is `true`, which also reverts the file changes those messages made.
 
+The undone prompt goes back into the prompt box. So that one Enter too many does not send it again, Enter does nothing there until you press another key or change the text.
+
 :::tip
 `/undo-messages` always keeps the files and `/undo-files` always reverts them, whatever `revert.files` says.
 :::

@@ -176,7 +176,8 @@ export type PromptRef = {
   }
   focused: boolean
   current: PromptInfo & { promptOptions?: TuiPromptOptions }
-  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }): void
+  /** With `holdEnter`, Enter does not send the text until another key is pressed or the text changes. */
+  set(prompt: PromptInfo & { promptOptions?: TuiPromptOptions }, options?: { holdEnter?: boolean }): void
   reset(): void
   blur(): void
   focus(): void
@@ -1299,16 +1300,17 @@ export function Prompt(props: PromptProps) {
     blur() {
       input.blur()
     },
-    set(prompt) {
+    set(prompt, options) {
       whileOpen(() => {
         typing.replace(prompt.draftID, prompt.draftID === typing.draftID ? undefined : "replaced")
         input.setText(prompt.input)
-        const { promptOptions: options, ...info } = prompt
+        const { promptOptions, ...info } = prompt
         setStore("prompt", info)
         if (prompt.mode !== undefined) setStore("mode", prompt.mode)
-        if (options !== undefined) setPromptOptions(readPromptOptions(options))
+        if (promptOptions !== undefined) setPromptOptions(readPromptOptions(promptOptions))
         restoreExtmarksFromParts(prompt.parts)
         input.gotoBufferEnd()
+        heldText = options?.holdEnter ? input.plainText : undefined
       })
     },
     reset() {
@@ -2759,7 +2761,20 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
+  // it again. Enter is held until another key shows the person is at the prompt.
+  let heldText: string | undefined
+  onCleanup(keymap.intercept("key", ({ event }) => {
+    if (event.name !== "return" && event.name !== "kpenter") heldText = undefined
+  }))
+  function enterHeld() {
+    if (heldText === undefined || heldText !== input.plainText) return false
+    toast.show({ message: "Not sent: undo put this prompt back. Press any other key first, then Enter.", variant: "info", duration: 4000 })
+    return true
+  }
+
   function submitTyped() {
+    if (enterHeld()) return true
     return queueStartupEnter() || submit({ typed: true })
   }
 
@@ -3070,6 +3085,8 @@ export function Prompt(props: PromptProps) {
               void whilePending(async () => {
                 await Bun.sleep(0)
                 await Bun.sleep(0)
+                // Undo can fill an empty box during that wait.
+                if (enterHeld()) return
                 await submit({ typed: true })
               })
             }}

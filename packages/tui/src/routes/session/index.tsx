@@ -750,7 +750,7 @@ export function Session(props: {
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),
     )
-    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []))
+    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }
 
