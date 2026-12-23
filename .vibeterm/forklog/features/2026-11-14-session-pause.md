@@ -67,6 +67,8 @@ Session [`ses_e26c25ca4ffeYUicqdusaViOJa`](../sessions/2026-11-14-session-pause.
 - `bun run test test/session/pause.test.ts` (packages/opencode) - 9 pass, repeated 3 times.
 - `test/session/prompt.test.ts` 106 pass, 1 skip; processor, message-v2, tools, async-snapshot, run-state, fork and compaction suites 158 pass, 1 skip; `test/server/httpapi-session.test.ts` with the new pause route test pass.
 - Real TUI on a throwaway tmux socket with a scripted fake provider, against both the worktree and the installed `1.19.5-vt-486-006d837c50`: 13 of 13 checks.
+- 2026-12-09 [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp) - `46d13677a4`, test only: the case where a subagent is paused through its parent waits for each exact state, and a wait that runs out reports parent and child. Reported by the commit on hania-arch: 10 of 10 runs, then the whole file 60 of 60.
+- 2026-12-09 [`ses_da68dd812ffehONKsx2weCsnSp`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_da68dd812ffehONKsx2weCsnSp) - `c85df0a6f1`, test only: four `pause.test.ts` cases wait for the exact state instead of racing the engine, and a wait that runs out reports the session's status, pause and messages (`settledWithin`). `1bb2412d6a` (2026-12-10) gives the six cases built on `pausedWithThreeCalls` 240 s, so that report prints before the test times out.
 
 ## Timeline
 

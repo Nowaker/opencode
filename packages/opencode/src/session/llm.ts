@@ -195,7 +195,7 @@ const live: Layer.Layer<
           singleDispatch: input.retries === 0,
           dispatch: (send: () => Promise<Response>) => bridge.promise(Effect.gen(function* () {
             if (!(yield* validate())) return yield* Effect.fail(new MeridianRouting.DispatchBlocked())
-            const started = yield* AutoSwitch.withOwnerDispatch(Effect.gen(function* () {
+            const started = yield* AutoSwitch.withOwnerDispatch(SessionID.make(input.sessionID))(Effect.gen(function* () {
               if (!(yield* beforeDispatch())) return yield* Effect.fail(new MeridianRouting.DispatchBlocked())
               return yield* Effect.try({ try: () => ({ result: send() }), catch: (error) => error })
             }))

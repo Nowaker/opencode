@@ -32,6 +32,7 @@ import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { textStop } from "./text-stop"
@@ -70,6 +71,11 @@ type SnapshotSkip = {
   readonly failed: () => boolean
   readonly retryIfRecovered: boolean
   readonly unmark: Effect.Effect<void>
+}
+
+export interface ProcessOptions {
+  readonly draft?: boolean
+  readonly dropped?: Effect.Effect<boolean>
 }
 
 export interface Handle {
@@ -113,7 +119,14 @@ export interface Handle {
     readonly stage: (output: ToolOutput) => void
     readonly completeUnclaimed: (output: ToolOutput) => Effect.Effect<void>
   }
-  readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+  /** What the provider said when it refused the request for its size, which `process` answers with `compact`. */
+  readonly overflow?: string | undefined
+  /**
+   * A `draft` leaves the message unfinished and its text to the caller: one part of a summary that others follow. Plugins
+   * get to complete only the text that stays. Once `dropped` holds, an interruption is the caller's own doing, which then
+   * says on the message why it ended. A cancel still counts as one.
+   */
+  readonly process: (streamInput: LLM.StreamInput, options?: ProcessOptions) => Effect.Effect<Result>
   /**
    * Waits for every file snapshot this session has started so far. Tools that may modify the worktree call
    * this before executing, so their changes always land after the step's "before" snapshot and after the
@@ -260,6 +273,8 @@ const layer = Layer.effect(
       let stopped: number | undefined
       let acceptedNarrative = false
       let completingText = false
+      let draft = false
+      let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
@@ -501,7 +516,12 @@ const layer = Layer.effect(
         )
       const summarizeSnapshots = summary
         .summarize({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.parentID })
-        .pipe(Effect.ignore, Effect.forkIn(scope))
+        .pipe(
+          Effect.ignore,
+          // Nothing waits for it, so it does not share the closing minute of a stopped run.
+          Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.patient),
+          Effect.forkIn(scope),
+        )
       const clearRaw = () => {
         for (const call of Object.values(ctx.toolcalls)) {
           call.raw = ""
@@ -633,6 +653,7 @@ const layer = Layer.effect(
         toolCallID: string,
         output: ToolOutput,
         publication?: ForegroundPublication,
+        write: (part: SessionV1.ToolPart) => Effect.Effect<unknown> = session.updatePart,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
@@ -655,7 +676,7 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
-        yield* session.updatePart({
+        yield* write({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
@@ -865,8 +886,8 @@ const layer = Layer.effect(
             throw new Error("Compaction produced no accepted narrative")
           }
         }
-        completingText = true
-        const text = (
+        completingText = !draft
+        const text = draft ? ctx.currentText.text : (
           yield* plugin.trigger(
             "experimental.text.complete",
             {
@@ -904,7 +925,7 @@ const layer = Layer.effect(
           ...localStop,
         })
         yield* finishText()
-        ctx.assistantMessage.finish = "stop"
+        if (!draft) ctx.assistantMessage.finish = "stop"
       })
 
       const toolResultOutput = (
@@ -1203,7 +1224,7 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
-            ctx.assistantMessage.finish = value.reason
+            if (!draft) ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             const finish = {
@@ -1288,6 +1309,10 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
+        // Every part this closes is written with the step's completion, in one transaction: one wait for SQLite's
+        // writer, and no part that gives up on it can leave the step without its completion.
+        const closing: SessionV1.Part[] = []
+        const close = (part: SessionV1.Part) => Effect.sync(() => closing.push(part))
         yield* mutateTool(
           Effect.gen(function* () {
             acceptingToolCalls = false
@@ -1295,13 +1320,13 @@ const layer = Layer.effect(
             if (ctx.currentText) {
               const end = Date.now()
               ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
-              yield* session.updatePart(ctx.currentText)
+              yield* close(ctx.currentText)
               ctx.currentText = undefined
             }
 
             for (const part of Object.values(ctx.reasoningMap)) {
               const end = Date.now()
-              yield* session.updatePart({
+              yield* close({
                 ...part,
                 time: { start: part.time.start ?? end, end },
               })
@@ -1333,7 +1358,7 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 if (ctx.toolcalls[toolCallID]?.done !== call.done) return
                 if (output && owner && foreground.get(call.done) === owner) {
-                  yield* completeToolCallNow(toolCallID, output, owner)
+                  yield* completeToolCallNow(toolCallID, output, owner, close)
                   return
                 }
                 const match = yield* readToolCall(toolCallID)
@@ -1344,7 +1369,7 @@ const layer = Layer.effect(
                 const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
                 const started = part.state.status === "running" ||
                   (isRecord(metadata.engine) && metadata.engine.phase === "running")
-                yield* session.updatePart({
+                yield* close({
                   ...part,
                   state: {
                     ...part.state,
@@ -1369,7 +1394,18 @@ const layer = Layer.effect(
           }),
         )
         ctx.assistantMessage.time.completed = Date.now()
-        yield* recordCompletion(session.updateMessage(ctx.assistantMessage), ctx.sessionID, ctx.assistantMessage.id)
+        yield* recordCompletion(
+          mutate(
+            DatabaseTransaction.boundedBatch(
+              database.db,
+              Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
+                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+              ),
+            ),
+          ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
+          ctx.sessionID,
+          ctx.assistantMessage.id,
+        )
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
@@ -1397,7 +1433,10 @@ const layer = Layer.effect(
             return
           }
           ctx.needsCompaction = true
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          overflow = [error.data.message, error.data.responseBody].filter(Boolean).join("\n")
+          // A summary is asked for again in a smaller request. If that fails too, the compaction says so.
+          if (!ctx.assistantMessage.summary)
+            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
@@ -1434,11 +1473,16 @@ const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
-      const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
+      const process = Effect.fn("SessionProcessor.process")(function* (
+        streamInput: LLM.StreamInput,
+        options?: ProcessOptions,
+      ) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
           messageID: input.assistantMessage.id,
         })
+        draft = options?.draft === true
+        overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
         ctx.retry = undefined
@@ -1585,7 +1629,8 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 aborted = true
                 abort = yield* SessionAbort.metadata
-                if (!ctx.assistantMessage.error) {
+                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+                if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
                 }
               }),
@@ -1614,6 +1659,9 @@ const layer = Layer.effect(
       }))))
 
       return {
+        get overflow() {
+          return overflow
+        },
         get message() {
           return ctx.assistantMessage
         },
@@ -1648,7 +1696,7 @@ const layer = Layer.effect(
   }),
 )
 
-// A transaction gives up acquiring SQLite's writer after 60 s. The step's completion write runs as a finalizer, where
+// A transaction gives up acquiring SQLite's writer after 60 s. The write that closes a step runs as a finalizer, where
 // that defect would end the run and fail every prompt waiting on it, so a writer another process holds longer is
 // waited out: retried with backoff for about ten more minutes, and finally logged with the step left uncompleted.
 // Only an acquisition timeout is retried; it wrote nothing. The retries run interruptible, so a Stop lands in a
@@ -1659,7 +1707,15 @@ const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
 )
 
 function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
-  const attempt = write.pipe(
+  const attempt = DatabaseTransaction.Deadline.use((deadline) =>
+    write.pipe(
+      // One minute an attempt, as COMPLETION_RETRY assumes, and less once the run was stopped.
+      Effect.provideService(DatabaseTransaction.Deadline, {
+        ...deadline,
+        until: (started, now) => Math.min(started + 60_000, deadline.until(started, now)),
+      }),
+    ),
+  ).pipe(
     Effect.catchDefect((defect) => {
       const sqlite = TransactionDiagnostic.get(defect)
       return sqlite?.phase === "acquire" && sqlite.retryAcquisition ? Effect.fail(defect) : Effect.die(defect)

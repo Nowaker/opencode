@@ -44,7 +44,7 @@ The label contract it set:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `f2cd6fe8e3` | 2026-11-16 | `promptDeliveries` returns `{ state, wakesAt }` with `paused`/`inbox`; `inboxWake` reads the metadata block; `deliveryBadge` formats it; `UserMessage` renders it | `promptDeliveries`, `inboxWake`, `deliveryBadge`, `DeliveryLabel` in `packages/tui/src/routes/session/prompt-delivery.ts`; `deliveries` memo and `UserMessage` badge in `routes/session/index.tsx` |
-| `8d9e1a4145` | 2026-12-14 | Queue-only composer prompts use the existing INBOX state and keep provenance collapsed by default | `queuedPromptBody`, `inboxWake`, `vibetermHead` |
+| `a9da232d3e` | 2026-12-14 | Queue-only composer prompts use the existing INBOX state and keep provenance collapsed by default | `queuedPromptBody`, `inboxWake`, `vibetermHead` |
 
 ## Verification
 

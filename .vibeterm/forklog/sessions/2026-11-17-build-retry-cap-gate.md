@@ -18,6 +18,7 @@ The retry-header cap (opencode-tools `docs/opencode-patches/retry-header-delay-c
 
 - `.vibeterm/build.sh` (v1): a source whose `retry.ts` lacks `OPENCODE_RETRY_MAX_HEADER_DELAY_MS` gets the canonical patch (`OPENCODE_RETRY_CAP_PATCH`, else the opencode-tools checkout found the way the guard is) applied for the build and reversed on exit; a missing or non-applying patch builds nothing. A built binary without the marker is not installed. `OPENCODE_ALLOW_MISSING_RETRY_CAP=1` skips both, with a warning.
 - `.vibeterm/build.test.sh`: one case for all of it; it fails against the previous build.sh (which installed a capless binary).
+- 2026-12-17 `c6c41f021b` (`ses_d797831efffeXjbIxgnRvQ39Nn`), comment only: `build.sh` now says the patch is never committed and never left applied in a checkout, where it only made the primary checkout dirty. The script applies it for each build and reverses it. That replaces the "kept applied but uncommitted" practice described above.
 
 ## Validation
 

@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `homebrew-sqlite`
-- First local commit: `0f28878161` (before landing; the rebased commit on `dev-nowaker` is the one to read)
-- Current local commit(s): see `git log --grep "load Homebrew's SQLite on macOS" dev-nowaker`
+- First local commit: `c402afd7f9`
+- Current local commit(s): `c402afd7f9`
 - Upstream base when introduced: `TBD` (the `dev-nowaker` tip `87df7a9af5` it lands on)
 - Last checked against upstream: `TBD`
 
@@ -37,7 +37,7 @@ From coordinator `ses_db3847fb5ffejnoEK26vSvBe4c` to worker `ses_da6774cadffeaGZ
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `0f28878161` | 2026-12-08 | Select Homebrew's library first thing; `checkpoint_fullfsync` on every core connection | `packages/core/src/database/sqlite-library.ts` (`SqliteLibrary.choose`, `selection`), first import of `packages/opencode/src/boot.ts`, import and `PRAGMA checkpoint_fullfsync` in `packages/core/src/database/sqlite.bun.ts` `nativeLayer` |
+| `c402afd7f9` | 2026-12-08 | Select Homebrew's library first thing; `checkpoint_fullfsync` on every core connection | `packages/core/src/database/sqlite-library.ts` (`SqliteLibrary.choose`, `selection`), first import of `packages/opencode/src/boot.ts`, import and `PRAGMA checkpoint_fullfsync` in `packages/core/src/database/sqlite.bun.ts` `nativeLayer` |
 
 ## Verification
 

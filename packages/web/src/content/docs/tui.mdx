@@ -731,7 +731,7 @@ You can also drag a sidebar section by its header to a new place with the mouse.
 Several settings can also be flipped while OpenCode runs, from the command palette, a slash command, a click or a drag. tui.json and the toggle never fight over the same setting:
 
 - **Set in tui.json**, the setting decides on every start. The toggle lasts until OpenCode exits, and a toast says so. Toggling back to the tui.json value clears it.
-- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory.
+- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`.
 
 | Setting | Toggle |
 | --- | --- |

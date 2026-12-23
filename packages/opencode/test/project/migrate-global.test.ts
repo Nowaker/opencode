@@ -12,7 +12,12 @@ import { $ } from "bun"
 import { tmpdirScoped } from "../fixture/fixture"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
-import { Effect } from "effect"
+import { Deferred, Effect, Fiber } from "effect"
+import { WriteHold } from "@opencode-ai/core/database/write-hold"
+import { PermissionTable } from "@opencode-ai/core/permission/sql"
+import { PermissionSaved } from "@opencode-ai/core/permission/saved"
+import { ProjectDirectoryTable } from "@opencode-ai/core/project/sql"
+import { Hash } from "@opencode-ai/core/util/hash"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(LayerNode.compile(LayerNode.group([Project.node, Database.node, CrossSpawnSpawner.node])))
@@ -202,5 +207,162 @@ describe("migrateFromGlobal", () => {
       // Should remain under "global" — not stolen
       expect(row!.project_id).toBe(ProjectV2.ID.global)
     }),
+  )
+})
+
+/*
+ * A changed git remote gives a project a new ID, and everything stored under the old one moves. m4max has 4,700
+ * sessions under one ID of a repository; moving them in one transaction would hold the shared write lock throughout.
+ */
+describe("a project whose ID changed", () => {
+  const SESSIONS = 1000
+
+  const renamed = Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    const tmp = yield* tmpdirScoped({ git: true })
+    const projects = yield* Project.Service
+    const { project: old } = yield* projects.fromDirectory(tmp)
+    const now = Date.now()
+    const ids = Array.from({ length: SESSIONS }, () => legacySessionID())
+    for (let index = 0; index < ids.length; index += 200)
+      yield* db
+        .insert(SessionTable)
+        .values(
+          ids.slice(index, index + 200).map((id) => ({
+            id,
+            project_id: old.id,
+            slug: id,
+            directory: tmp,
+            title: "test",
+            version: "0.0.0-test",
+            time_created: now,
+            time_updated: 123,
+          })),
+        )
+        .run()
+        .pipe(Effect.orDie)
+    yield* Effect.promise(() => $`git remote add origin git@github.com:acme/renamed.git`.cwd(tmp).quiet())
+    const newID = ProjectV2.ID.make(Hash.fast("git-remote:github.com/acme/renamed"))
+    const count = (project: ProjectV2.ID) =>
+      db
+        .all<{ id: string; updated: number }>(
+          sql`select id, time_updated as updated from ${SessionTable} where project_id = ${project}`,
+        )
+        .pipe(Effect.orDie)
+    const row = (project: ProjectV2.ID) =>
+      db.select().from(ProjectTable).where(eq(ProjectTable.id, project)).get().pipe(Effect.orDie)
+    return { db, tmp, projects, old: old.id, newID, ids, count, row }
+  })
+
+  const permission = (project: ProjectV2.ID, id: string, resource: string) => ({
+    id: PermissionSaved.ID.make(id),
+    project_id: project,
+    action: "bash",
+    resource,
+    time_created: 1,
+    time_updated: 1,
+  })
+
+  it.live(
+    "moves its sessions in many short transactions and loses nothing",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* renamed
+        yield* ctx.db.insert(PermissionTable).values(permission(ctx.old, "per_old", "ls")).run().pipe(Effect.orDie)
+        const holds: WriteHold.Released[] = []
+        const stop = WriteHold.observe((hold) => holds.push(hold))
+        const { project } = yield* ctx.projects.fromDirectory(ctx.tmp).pipe(Effect.ensuring(Effect.sync(stop)))
+
+        expect(project.id).toBe(ctx.newID)
+        const moved = yield* ctx.count(ctx.newID)
+        expect(new Set(moved.map((row) => row.id))).toEqual(new Set(ctx.ids))
+        expect(new Set(moved.map((row) => row.updated))).toEqual(new Set([123]))
+        expect(yield* ctx.count(ctx.old)).toEqual([])
+        expect(yield* ctx.row(ctx.old)).toBeUndefined()
+        expect((yield* ctx.db.select().from(PermissionTable).all().pipe(Effect.orDie)).map((row) => row.project_id)).toEqual([
+          ctx.newID,
+        ])
+        const directories = yield* ctx.db.select().from(ProjectDirectoryTable).all().pipe(Effect.orDie)
+        expect(directories.every((row) => row.project_id === ctx.newID)).toBe(true)
+        expect(holds.filter((hold) => hold.operation?.startsWith("Project.migrateProjectId")).length).toBeGreaterThanOrEqual(
+          SESSIONS / 100,
+        )
+      }),
+    60_000,
+  )
+
+  it.live(
+    "keeps every session when the move stops halfway, and the next open finishes it",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* renamed
+        const started = yield* Deferred.make<void>()
+        let holds = 0
+        const stop = WriteHold.observe(() => {
+          if (++holds === 3) Effect.runSync(Deferred.succeed(started, undefined))
+        })
+        yield* Effect.addFinalizer(() => Effect.sync(stop))
+        const open = yield* ctx.projects.fromDirectory(ctx.tmp).pipe(Effect.forkScoped)
+        yield* Deferred.await(started).pipe(Effect.timeout("20 seconds"))
+        yield* Fiber.interrupt(open)
+
+        const [left, moved] = [yield* ctx.count(ctx.old), yield* ctx.count(ctx.newID)]
+        expect(left.length).toBeGreaterThan(0)
+        expect(moved.length).toBeGreaterThan(0)
+        expect(new Set([...left, ...moved].map((row) => row.id))).toEqual(new Set(ctx.ids))
+        expect(yield* ctx.row(ctx.old)).toBeDefined()
+
+        yield* ctx.projects.fromDirectory(ctx.tmp)
+        expect(yield* ctx.count(ctx.newID)).toHaveLength(SESSIONS)
+        expect(yield* ctx.row(ctx.old)).toBeUndefined()
+      }),
+    60_000,
+  )
+
+  it.live(
+    "takes along a session filed under the old ID during the move, also with two engines moving at once",
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* renamed
+        const started = yield* Deferred.make<void>()
+        const stop = WriteHold.observe(() => {
+          Effect.runSync(Deferred.succeed(started, undefined))
+        })
+        yield* Effect.addFinalizer(() => Effect.sync(stop))
+        const opens = yield* Effect.all([ctx.projects.fromDirectory(ctx.tmp), ctx.projects.fromDirectory(ctx.tmp)], {
+          concurrency: "unbounded",
+        }).pipe(Effect.forkScoped)
+        yield* Deferred.await(started).pipe(Effect.timeout("20 seconds"))
+        const late = legacySessionID()
+        yield* seed({ id: late, dir: ctx.tmp, project: ctx.old })
+
+        expect((yield* Fiber.join(opens)).map((result) => result.project.id)).toEqual([ctx.newID, ctx.newID])
+        expect(new Set((yield* ctx.count(ctx.newID)).map((row) => row.id))).toEqual(new Set([...ctx.ids, late]))
+        expect(yield* ctx.row(ctx.old)).toBeUndefined()
+      }),
+    60_000,
+  )
+
+  it.live("keeps one saved permission when both IDs have the same", () =>
+    Effect.gen(function* () {
+      const ctx = yield* renamed
+      yield* ctx.db
+        .insert(ProjectTable)
+        .values({ ...(yield* ctx.row(ctx.old))!, id: ctx.newID })
+        .run()
+        .pipe(Effect.orDie)
+      yield* ctx.db
+        .insert(PermissionTable)
+        .values([permission(ctx.old, "per_a", "ls"), permission(ctx.old, "per_b", "pwd"), permission(ctx.newID, "per_c", "ls")])
+        .run()
+        .pipe(Effect.orDie)
+      yield* ctx.projects.fromDirectory(ctx.tmp)
+      const saved = yield* ctx.db.select().from(PermissionTable).all().pipe(Effect.orDie)
+      expect(saved.map((row) => [row.project_id, row.resource]).toSorted()).toEqual([
+        [ctx.newID, "ls"],
+        [ctx.newID, "pwd"],
+      ])
+    }),
+    60_000,
   )
 })

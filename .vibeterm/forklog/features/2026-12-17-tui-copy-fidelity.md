@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `copy-fidelity` (worktree off `dev-nowaker`); OpenTUI fork branch `copy-blank-rows` (off `main-nowaker`)
-- First local commit: `d5fc6a33ff`
-- Current local commit(s): `d5fc6a33ff`, `0fdb726376`, `85860c9191`
+- First local commit: `178e17c706`
+- Current local commit(s): `178e17c706`, `45f50a011c`, `85860c9191`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none yet. The OpenTUI side lives on github.com/Nowaker/opentui `copy-blank-rows` (`f1f3f3e7`, `8aa1d3d4`, `777747af`, `541326f6`, `c7f03e6d`, `3eed1396`, `63fc6d43`, `26a8b4ff`, `67110629`); opencode consumes it through the `@opentui/core@0.4.5` bun patch until a release carries it.
@@ -60,8 +60,8 @@ And from an earlier ask: "Drag starts anywhere incl. clickable text and modals w
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `d5fc6a33ff` | 2026-12-17 | blank rows and column gaps in copies; sidebar headings copy but never start a selection | `Selection.getSelectedText` and `joinSelectionRow` in `patches/@opentui%2Fcore@0.4.5.patch` (bun and node chunks); `headingText` in `packages/tui/src/feature-plugins/sidebar/click.ts` and its use in `feature-plugins/sidebar/{context,files,lsp,mcp,todo}.tsx` |
-| `0fdb726376` | 2026-12-17 | drag selects from any cell | `selectionStartsAnywhere`, `pendingSelection`, `beginSelection` in the patch's `CliRenderer` chunks and `renderer.d.ts`; `selectionStartsAnywhere: true` in `createCliRenderer` in `packages/tui/src/app.tsx`; `preventDefault` on the header press in the `wrap` box of `packages/tui/src/plugin/slots.tsx` and on `press` in `component/instant-screen.ts`; `pointerGesture`/`pointerMoved`, `pendingAnchor` and the release-time `updateSelection` in the patch's `CliRenderer`; `renderer.pointerMoved` guards in `ui/dialog.tsx`, `ui/dialog-select.tsx`, `ui/click.ts`, `ui/text-click.ts`, `ReasoningPart` and the message rows in `routes/session/index.tsx`, `question.tsx`, `hidden-divider.tsx`, `history-error.tsx`; `clipboard` in `TuiInput` (`app.tsx`) |
+| `178e17c706` | 2026-12-17 | blank rows and column gaps in copies; sidebar headings copy but never start a selection | `Selection.getSelectedText` and `joinSelectionRow` in `patches/@opentui%2Fcore@0.4.5.patch` (bun and node chunks); `headingText` in `packages/tui/src/feature-plugins/sidebar/click.ts` and its use in `feature-plugins/sidebar/{context,files,lsp,mcp,todo}.tsx` |
+| `45f50a011c` | 2026-12-17 | drag selects from any cell | `selectionStartsAnywhere`, `pendingSelection`, `beginSelection` in the patch's `CliRenderer` chunks and `renderer.d.ts`; `selectionStartsAnywhere: true` in `createCliRenderer` in `packages/tui/src/app.tsx`; `preventDefault` on the header press in the `wrap` box of `packages/tui/src/plugin/slots.tsx` and on `press` in `component/instant-screen.ts`; `pointerGesture`/`pointerMoved`, `pendingAnchor` and the release-time `updateSelection` in the patch's `CliRenderer`; `renderer.pointerMoved` guards in `ui/dialog.tsx`, `ui/dialog-select.tsx`, `ui/click.ts`, `ui/text-click.ts`, `ReasoningPart` and the message rows in `routes/session/index.tsx`, `question.tsx`, `hidden-divider.tsx`, `history-error.tsx`; `clipboard` in `TuiInput` (`app.tsx`) |
 
 ## Verification
 
@@ -70,7 +70,7 @@ Reported by `ses_d791365deffeT35uCSpY321Hcb`; see its [session record](../sessio
 ## Timeline
 
 - 2026-12-18 [Sidebar repeat-copy follow-up](../sessions/2026-12-18-sidebar-repeat-copy.md) - a one-column slip left pointer capture behind and swallowed the next press. On m2pro, installed vt-878 copied on releases 1 and 3; candidate source copied the heading and first item on all four. Header reorder and ordinary clicks still work. Source: OpenTUI `f7dfa0d02f` and bundled OpenCode `85860c9191`.
-- 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](../sessions/2026-12-17-tui-copy-fidelity.md) - introduce, then rework after three rounds of the coordinator's Oracle review (movement decides click or drag, selection refreshed on release and wheel, lines placed by screen row, margin anchor, drag releases run no click handler, focus loss cancels a gesture): copy fidelity, sidebar headings, drag from any cell. Evidence: `d5fc6a33ff`, `0fdb726376`; `test/routes/session/copy-selection.test.tsx`.
+- 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](../sessions/2026-12-17-tui-copy-fidelity.md) - introduce, then rework after three rounds of the coordinator's Oracle review (movement decides click or drag, selection refreshed on release and wheel, lines placed by screen row, margin anchor, drag releases run no click handler, focus loss cancels a gesture): copy fidelity, sidebar headings, drag from any cell. Evidence: `178e17c706`, `45f50a011c`; `test/routes/session/copy-selection.test.tsx`.
 
 ## Current maintenance notes
 

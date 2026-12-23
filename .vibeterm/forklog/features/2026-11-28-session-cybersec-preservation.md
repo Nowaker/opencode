@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `session-quota-routing`
 - First local commit: `78aca81723`
-- Current local commit(s): `78aca81723`, `41fa9fd498`, `95695a8e4b`, `28d122d55a`, `82a49540bc`, `940e6f8310`, `039ee127bf`, `d7791f0cd8`, `7ae4ed6c14`, `92bd7e687a`, `a11512ad30`, `3d96a94cf1`; merge `7942bb135b`
+- Current local commit(s): `78aca81723`, `41fa9fd498`, `95695a8e4b`, `28d122d55a`, `82a49540bc`, `940e6f8310`, `039ee127bf`, `d7791f0cd8`, `7ae4ed6c14`, `92bd7e687a`, `a11512ad30`, `3d96a94cf1`; merge `7942bb135b`, `7cf8549a78`
 - Upstream base when introduced: `006d837c50` (v1.19.5)
 - Last checked against upstream: `006d837c50`
 
@@ -47,6 +47,7 @@ TBD - requested through the Meridian coordinator (ses_fe8a27c6effe6KEx3TRNvOLgUo
 | `7ae4ed6c14` | 2026-11-28 | Bind native startup sessions to the local worker | `cli/tui/worker.ts`, `tui/src/app.tsx` |
 | `92bd7e687a` | 2026-11-28 | Keep model search through the picker | `tui/src/ui/dialog-select.tsx` |
 | `a11512ad30` | 2026-11-28 | Keep the active model marker | `tui/src/component/dialog-model.tsx` |
+| `7cf8549a78` | 2026-12-17 | Back from the quota choice, the model dialog selects the row the person was on at once. Before, that ran in a timer, and a fast Enter picked the active model instead | first run of the filter effect in `DialogSelect`, `packages/tui/src/ui/dialog-select.tsx`; the quota-row test in `cybersec.test.tsx` |
 | `3d96a94cf1` | 2026-12-19 | the preference has its own allowlist, `VIBETERM_MERIDIAN_PRESERVATION_ENDPOINTS` (opencode-tools `47c865c` hands it to every tab, attribution on or off); it alone decides where the header goes; without the env every path keeps its earlier answer | `preservationEndpoints`, `allowsPreservation`, `matchesPreservationBase`, `listsTransportEndpoint` in `provider/meridian-attribution.ts`; `canPreserve` and `dispatchFetch` in `provider/meridian-routing.ts`; `timeoutFetch`/`getLanguage` in `provider/provider.ts`; `session/llm/native-runtime.ts`; tests `test/provider/meridian-dispatch.test.ts`, `test/session/meridian-preservation-wire.test.ts`, `test/session/auto-switch-v1-matrix.test.ts` |
 
 ## Verification
@@ -57,3 +58,4 @@ TBD - requested through the Meridian coordinator (ses_fe8a27c6effe6KEx3TRNvOLgUo
 ## Timeline
 
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - preservation allowlist separate from attribution (Meridian coordinator option (i)); fixes the header lost since `70670dfde3` when a routing transport named another endpoint (`3d96a94cf1`); vt-895.
+- 2026-12-17 [`ses_d791365deffeT35uCSpY321Hcb`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d791365deffeT35uCSpY321Hcb) - the restored row is selected before Enter can land elsewhere (`7cf8549a78`).

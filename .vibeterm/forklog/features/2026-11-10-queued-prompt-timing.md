@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `mid-turn-delivery` (cut from `dev-nowaker` `9911a26b09`)
 - First local commit: `68e4a9e291`
-- Current local commit(s): `68e4a9e291`, merge `3233e3566e`; tail-window fix `a048180f1c`, merge `c83a1896e7`
+- Current local commit(s): `68e4a9e291`, merge `3233e3566e`; tail-window fix `a048180f1c`, merge `c83a1896e7`; queued profiles `004ead562e`, docs `9f30052cfd`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`, `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -49,6 +49,7 @@ Widened by the user: "And vtns also. Generally everything that prompts into the 
 | `68e4a9e291` | 2026-11-10 | Docs | `packages/web/src/content/docs/config.mdx` "Queued prompts", `tui.mdx` queued paragraph |
 | `3233e3566e` | 2026-11-10 | Fork merge, no conflicts | - |
 | `a048180f1c` | 2026-11-10 | A prompt stored after the run's last read (turn ended, snapshots still settling) joined the run and got its old answer; the joined run now runs again unless it read or unqueued the prompt | `again` in `Runner.ensureRunning`/`finishRun`, `packages/opencode/src/effect/runner.ts`; `drive`/`unread` in `packages/opencode/src/session/prompt.ts`; tail-window tests in `test/session/async-snapshot.test.ts` |
+| `004ead562e` | 2026-12-10 | Queued input on another agent, model or variant no longer changes the running turn's; it applies when its own turn starts | `projectTurnHistory` and `runLoop` in `packages/opencode/src/session/prompt.ts`; `packages/opencode/src/session/compaction.ts`; `packages/opencode/src/session/pause.ts` |
 
 opencode-tools `2205df613b2` sets `queued_prompts: "next_step"` from the spawn plugin's `config` hook unless the user set it, and corrects the vtps/vtns delivery wording.
 
@@ -63,7 +64,7 @@ opencode-tools `2205df613b2` sets `queued_prompts: "next_step"` from the spawn p
 
 ## Timeline
 
-- 2026-12-10 [Pause release profile fix](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d9d194047ffebV86mdUXzvrGOy) - keep a different agent, model or variant out of a running tool chain. A real isolated TUI reproduced the wrong-profile continuation both during a busy turn and after unpause, then passed on the patched binary. A refused first step retains its exact origin input for retry; compaction keeps deferred input out of the summary and answers it later.
+- 2026-12-10 [Pause release profile fix](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d9d194047ffebV86mdUXzvrGOy) - keep a different agent, model or variant out of a running tool chain. A real isolated TUI reproduced the wrong-profile continuation both during a busy turn and after unpause, then passed on the patched binary. A refused first step retains its exact origin input for retry; compaction keeps deferred input out of the summary and answers it later. Evidence: `004ead562e`, docs `9f30052cfd`.
 - 2026-11-19 [Manual unpause uses the composer selection](../sessions/2026-11-19-unpause-composer.md) - `turn_end` preserves a later prompt's order and routing when a manual selection changes the current tool continuation.
 - 2026-11-10 [`ses_e3b33afadffe7NYeYU6qMrEk6L`](../sessions/2026-11-10-queued-prompt-timing.md) - initial build. Evidence: `68e4a9e291`, merge `3233e3566e`, vt-426 on both hosts.
 - 2026-11-10 [`ses_e38278d63ffeEgUW2xNFxMfVpm`](../sessions/2026-11-10-tail-wake.md) - fix: a prompt or OMO notice stored while a finished turn's run waits for its snapshots was never answered. Evidence: `a048180f1c`, merge `c83a1896e7`, vt-441 on desktop.

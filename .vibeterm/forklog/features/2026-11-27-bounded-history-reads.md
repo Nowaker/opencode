@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `bound-history-reads`
 - First local commit: `b0107b9fa3`
-- Current local commit(s): `b0107b9fa3`, `e0ec87f0da`, `58ea851627`, `8c6e8a5eb5`, `285189d07b`, `17847dc906`; merge `fa424e4b8c`
+- Current local commit(s): `b0107b9fa3`, `e0ec87f0da`, `58ea851627`, `8c6e8a5eb5`, `285189d07b`, `17847dc906`; merge `fa424e4b8c`, `91b3f2f9cb`
 - Upstream base when introduced: `006d837c50` (v1.19.5, from the `vt-644` build stamp)
 - Last checked against upstream: `006d837c50`
 
@@ -42,6 +42,7 @@ TBD - no surviving user prompt for the engine change. It came from the desktop C
 | `8c6e8a5eb5` | 2026-11-27 | History reads omit diff bodies in SQL; exact reads keep them | `projectedMessageColumns`, `includeDiffBodies` |
 | `285189d07b` | 2026-11-27 | Web timeline/review fetch a turn's patch on demand | `summary-diffs.ts`, `/session/:id/diff?messageID=` |
 | `17847dc906` | 2026-11-27 | Refresh cached turn patches when summaries change | `message-timeline.tsx` |
+| `91b3f2f9cb` | 2026-12-10 | The diffs left in a history read stay a JSON array. With Homebrew's SQLite 3.55.0 on macOS the grouped list came back as a string, and `GET /session/:id/message` answered 400 for every user message with a summary | `json()` around the subquery in `projectedMessageColumns`, `packages/opencode/src/session/message-v2.ts`; "returns an empty diff array in child session history" in `test/server/session-diff-missing-patch.test.ts` |
 
 ## Verification
 
@@ -55,3 +56,4 @@ TBD - no surviving user prompt for the engine change. It came from the desktop C
 | Workday | Event |
 |---|---|
 | 2026-11-27 | Heap growth reported; cause found (historical diffs re-materialized per prompt); fixed and merged as `fa424e4b8c` |
+| 2026-12-10 | Diff lists returned as strings under Homebrew's SQLite ([that change](./2026-12-08-homebrew-sqlite.md)); fixed in `91b3f2f9cb` by [`ses_d9edc3600ffegaEbRdwoNbsNL1`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d9edc3600ffegaEbRdwoNbsNL1) |

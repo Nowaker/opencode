@@ -5,7 +5,7 @@
 - Workday: 2026-12-14 (America/Chicago).
 - Session: [`ses_d8cb9d79dffehKrw4iW98Tx67X`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8cb9d79dffehKrw4iW98Tx67X); reported by [the machine-return-safety worker](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d9d5eb938ffeZRPCq6IVCRJik2).
 - Integration: `dev-nowaker`; development branch `fix/tui-send-there-revision-after-refusal`, cut from `892f0bde48`.
-- Source and forklog: this record's introducing commit.
+- Source and forklog: `689343f493`.
 
 ## Contract
 

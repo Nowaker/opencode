@@ -18,6 +18,11 @@ describe("formatStage", () => {
     )
   })
 
+  test("says which part of a long conversation is being summarized", () => {
+    const path = [{ name: "compaction.run", since: now }, { name: "compaction.part", detail: "2 of 3", since: now - 5_000 }]
+    expect(formatStage({ path }, now, 200)).toBe("compaction › part 2 of 3 5s")
+  })
+
   test("drops the outermost text first when the line is narrow", () => {
     const text = formatStage(stage, now, 40)
     expect(text).toHaveLength(40)
@@ -53,6 +58,11 @@ describe("formatStage", () => {
       ],
     }, now, 200)
     expect(model).toBe("request anthropic/claude-opus-5-5 › waiting for model 12s")
+  })
+
+  test("names a wait for the database and how long it has lasted", () => {
+    const path = [{ name: "session.step", detail: "3", since: now - 90_000 }, { name: "sqlite.wait", since: now - 75_000 }]
+    expect(formatStage({ path }, now, 200)).toBe("step 3 › waiting for the database 1m 15s")
   })
 
   test("shows an unknown span by its engine name", () => {

@@ -67,6 +67,7 @@ Damian, relayed by coordinator [`ses_d696c6f99ffegsLItLaj4RfyVS`](https://portal
 - 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-21-agent-display.md) - rebase over the `[ actions ]` button and automatic input, and the model click fix.
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - landed on `645182ea77`: typecheck clean in `tui`, `opencode` and `plugin`; the seven test files it touches 71 pass, automatic-input-view with message-actions 17 pass, 0 fail.
 - 2026-12-22 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-22-agent-display-followups.md) - follow-ups from the landing review.
+- 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - `53187a123e`, docs only: `tui.mdx` and a code comment no longer promise that two agents never look alike. Names that differ only in letter case still draw the same.
 
 ## Current maintenance notes
 

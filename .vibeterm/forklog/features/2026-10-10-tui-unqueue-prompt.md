@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `revert-modes`; upstream `v1-unqueue-prompt`
 - First local commit: `ddfb911883`
-- Current local commit(s): `ddfb911883`
+- Current local commit(s): `ddfb911883`, `296a2bf922`
 - Upstream base when introduced: `907b3bc518` (upstream `dev`, contains `v1.18.34`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: PR [#54437](https://github.com/anomalyco/opencode/pull/54437) (`v1-unqueue-prompt`, `d86f7b11ea`), stacked on #54436. **Needs a v2 port later.**
@@ -71,7 +71,7 @@ the user:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `ddfb911883` | 2026-10-10 | Unqueue route, loop pickup guard, `PromptNotQueuedError`, TUI "Unqueue" action and composer restore, docs | `SessionPrompt.unqueue`, `runs`/`tracked`/`pickUp` in `packages/opencode/src/session/prompt.ts`; `POST /session/:id/message/:messageID/unqueue` (`session.unqueue`); `PromptNotQueuedError` in `httpapi/errors.ts`; `DialogMessage` `queued`/`restorePrompt`; generated `session.unqueue` |
-| `8865ff426d` | 2026-12-17 | Unqueue accepts a prompt held unread behind a turn that started after it; "already read" follows the TUI badge rule instead of the run's start time | `MessageV2.answered` in `packages/opencode/src/session/message-v2.ts`; `SessionPrompt.unqueue` |
+| `296a2bf922` | 2026-12-17 | Unqueue accepts a prompt held unread behind a turn that started after it; "already read" follows the TUI badge rule instead of the run's start time | `MessageV2.answered` in `packages/opencode/src/session/message-v2.ts`; `SessionPrompt.unqueue` |
 
 ## Verification
 
@@ -103,7 +103,7 @@ Session [`ses_ed759a0b4ffeCubC9xxc8hYgHY`](../sessions/2026-10-10-revert-unqueue
 - 2026-12-17 [`ses_ef8235798ffejGr4sa22eXmVNv`](../sessions/2026-12-17-unqueue-held-prompt.md) -
   unqueue of a QUEUED prompt held behind another profile's turn was refused
   as "not queued behind a running turn"; fixed by `MessageV2.answered`.
-  Evidence: `8865ff426d`.
+  Evidence: `296a2bf922`.
 
 ## Current maintenance notes
 
