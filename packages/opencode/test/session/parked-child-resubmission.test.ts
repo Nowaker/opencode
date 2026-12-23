@@ -880,6 +880,19 @@ it.instance("a linked child that is paused, compacted and unpaused answers its w
   }), autoCompact),
 )
 
+it.instance("a journal a fork copied from another session reads as empty, and a malformed one still refuses", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const original = yield* sessions.create({ title: "Original" })
+    const fork = yield* sessions.create({ title: "Fork made by an older OpenCode" })
+    const reading = (journal: unknown) => ParkedChildResubmission.receipts({ ...fork, metadata: { parkedChildResubmissions: journal } })
+    expect(reading({ sessionID: original.id, receipts: [] })).toEqual([])
+    expect(reading({ sessionID: fork.id, receipts: [] })).toEqual([])
+    expect(reading({ sessionID: original.id })).toBeUndefined()
+    expect(reading({ sessionID: fork.id, receipts: "not a list" })).toBeUndefined()
+  }),
+)
+
 const glob = { name: "glob", input: { pattern: "*.no-such-fixture" } }
 const linkedReceipt = (sessionID: Session.Info["id"], messageID: MessageID) => Effect.gen(function* () {
   const sessions = yield* Session.Service

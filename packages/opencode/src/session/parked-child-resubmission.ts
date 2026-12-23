@@ -63,7 +63,10 @@ export function receipts(session: Session.Info): readonly Receipt[] | undefined 
   const raw = session.metadata?.parkedChildResubmissions
   if (raw === undefined) return []
   const journal = Option.getOrUndefined(decode(raw))
-  if (journal?.sessionID !== session.id || new Set(journal.receipts.map(({ operationID }) => operationID)).size !== journal.receipts.length ||
+  if (!journal) return undefined
+  // An older OpenCode's fork copied its source's journal; none of those receipts belong to this session.
+  if (journal.sessionID !== session.id) return []
+  if (new Set(journal.receipts.map(({ operationID }) => operationID)).size !== journal.receipts.length ||
       new Set(journal.receipts.map(({ messageID }) => messageID)).size !== journal.receipts.length) return undefined
   return journal.receipts
 }
