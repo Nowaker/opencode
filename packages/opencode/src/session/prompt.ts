@@ -3745,15 +3745,17 @@ const layer = Layer.effect(
               // re-dispatched with no new user turn. That makes the request end
               // on an assistant message, which claude-opus-4.x and gpt-5.x-codex
               // reject as an unsupported prefill (HTTP 400). Drop that tail so
-              // the request ends on the preceding user/tool content. One whose
-              // tools ran ends on their results and stays: the model must know
-              // what is already done.
+              // the request ends on the preceding user/tool content. What ends
+              // on the results of its tools stays: the model must know what is
+              // already done.
               const lastMsg = requestMessages[requestMessages.length - 1]
               const cutOff = lastMsg?.info.role === "assistant" && (!lastMsg.info.finish || !!lastMsg.info.error)
               const convert = Effect.gen(function* () {
                 const converted = yield* MessageV2.toModelMessagesEffect(requestMessages, model)
                 if (!cutOff || converted.at(-1)?.role !== "assistant") return converted
-                return yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, -1), model)
+                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, -1), model)
+                const end = converted.findLastIndex((message) => message.role !== "assistant") + 1
+                return converted.slice(0, Math.max(before.length, end))
               })
 
               const projected = input.projectHistory

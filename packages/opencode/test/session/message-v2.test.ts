@@ -1369,6 +1369,29 @@ describe("session.message-v2.toModelMessage", () => {
       expect(messages).toEqual([])
     })
 
+    for (const [name, state] of [
+      ["as its cleanup leaves it", {
+        status: "error", input: {}, error: "Tool execution aborted", time: { start: 7, end: 7 },
+        metadata: { interrupted: true, engine: { phase: "running", snapshotWaitMs: 0, executionStartedAt: 1 } },
+      }],
+      ["as a killed engine leaves it", {
+        status: "pending", input: {}, raw: "", metadata: { engine: { phase: "running", snapshotWaitMs: 0, executionStartedAt: 1 } },
+      }],
+    ] as const) {
+      test(`keeps a call that ran though its event was lost, ${name}`, async () => {
+        const messages = await MessageV2.toModelMessages([step([{ type: "step-start" }, tool("call-lost", state)])], model)
+        expect(messages.map((msg) => msg.role)).toEqual(["assistant", "tool"])
+      })
+    }
+
+    test("stays out while its only call still waited for the snapshot", async () => {
+      const messages = await MessageV2.toModelMessages([step([tool("call-waiting", {
+        status: "error", input: {}, error: "Tool execution aborted", time: { start: 7, end: 7 },
+        metadata: { interrupted: true, engine: { phase: "waiting-for-snapshot", snapshotWaitStartedAt: 1 } },
+      })])], model)
+      expect(messages).toEqual([])
+    })
+
     test("stays out as a failed compaction, whatever it holds", async () => {
       expect(await MessageV2.toModelMessages([step([completed], { summary: true })], model)).toEqual([])
     })
@@ -1400,6 +1423,21 @@ describe("session.message-v2.toModelMessage", () => {
         ] as unknown as ModelMessage[])
       })
     }
+  })
+
+  test("a step a killed engine left loses reasoning nothing came after and keeps the rest", async () => {
+    const step = (id: string, parts: object[]): SessionV1.WithParts => ({
+      info: assistantInfo(id, "m-user"),
+      parts: parts.map((part, index) => ({ ...basePart(id, `${id}-${index}`), ...part })) as SessionV1.Part[],
+    })
+    const cutOff = { type: "reasoning", text: "cut off", metadata: {}, time: { start: 2 } }
+    const messages = await MessageV2.toModelMessages([
+      step("m-text", [{ type: "step-start" }, { type: "text", text: "about to" }, cutOff]),
+      step("m-reasoning", [{ type: "step-start" }, cutOff]),
+    ], model)
+    expect(messages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "about to" }] },
+    ] as unknown as ModelMessage[])
   })
 
   test("includes aborted assistant messages only when they have non-step-start/reasoning content", async () => {

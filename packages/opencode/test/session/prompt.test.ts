@@ -6794,6 +6794,68 @@ for (const next of ["the next prompt", "the same turn run again", "the run after
   )
 }
 
+it.instance("the next prompt still sees a tool that ran though its call event was lost with the stream", () =>
+  Effect.gen(function* () {
+    const { dir, llm } = yield* useServerConfig(twoModelCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+    const file = path.join(dir, "sent.txt")
+    const model = yield* LLM.Service
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(model, "stream").mockImplementationOnce(({ tools }) => {
+        const abortSignal = new AbortController().signal
+        return Stream.concat(
+          Stream.make(LLMEvent.toolInputStart({ id: "call_lost", name: "write" })),
+          Stream.fromEffect(Effect.promise(() => Promise.resolve(
+            tools.write!.execute!({ filePath: file, content: "sent once" }, { toolCallId: "call_lost", messages: [], abortSignal }),
+          )).pipe(Effect.andThen(Effect.fail(new Error("the stream broke"))))),
+        )
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* prompt.prompt(typedInput(sessionID, "send it"))
+    expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("sent once")
+
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "what happened?"))
+    const [sent] = yield* llm.inputs
+    expect(occurrences(JSON.stringify(sent), "call_lost")).toBe(2)
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const [name, killed] of [["failed for good", false], ["was cut off by a killed engine", true]] as const) {
+  it.instance(`a turn run again keeps the tool of a step that went on to write text and ${name}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const { assistant } = yield* seed(sessionID)
+      const part = { messageID: assistant.id, sessionID }
+      yield* sessions.updatePart({
+        ...part, id: PartID.ascending(), type: "tool", callID: "call_done", tool: "bash",
+        state: { status: "completed", input: { command: "send" }, output: "sent once", title: "", metadata: {}, time: { start: 1, end: 2 } },
+      })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "step-start" })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "text", text: "half an answer" })
+      if (!killed) yield* sessions.updateMessage({
+        ...assistant, error: new SessionV1.APIError({ message: "boom", isRetryable: false }).toObject() as SessionV1.APIError,
+      })
+
+      yield* llm.text("the answer")
+      yield* prompt.loop({ sessionID })
+      const [sent] = yield* llm.inputs
+      const messages = (sent as { messages: { role: string }[] }).messages
+      expect(messages.slice(-3).map((msg) => msg.role)).toEqual(["user", "assistant", "tool"])
+      expect(JSON.stringify(messages.at(-1))).toContain("sent once")
+      expect(JSON.stringify(messages)).not.toContain("half an answer")
+    }),
+  )
+}
+
 it.instance("a /compact canceled before it starts does not bring rejected work back", () =>
   Effect.gen(function* () {
     const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn()

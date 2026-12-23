@@ -533,24 +533,26 @@ function providerMeta(metadata: Record<string, any> | undefined) {
  * What the model still gets of a step that ended with an error. A tool that ran has done its work, whatever became of
  * the step: without its call the model did not know and nearly sent two prompts to other sessions a second time
  * (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-23). A step without one stays out, so that a request the provider refused
- * is not sent again with every later one. An aborted step also keeps its text.
+ * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left.
  *
  * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
  * OpenAI refuses it without the item that followed.
  */
-function replayable(error: NonNullable<Assistant["error"]>, parts: Part[]) {
-  const keep = AbortedError.isInstance(error)
-    ? parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
-    : parts.some(mayHaveRun)
-  if (!keep) return []
+function replayable({ info, parts }: WithParts) {
+  if (info.role !== "assistant" || (info.finish && !info.error)) return parts
+  const refused = info.error && !AbortedError.isInstance(info.error)
+  if (refused && !parts.some(mayHaveRun)) return []
   const end = parts.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
   return parts.slice(0, end + 1)
 }
 
 // The processor settles a call whose input never arrived in full like one it interrupted, with no time between start
-// and end. One that was running had at least the grace period to finish in.
+// and end. One that was running had at least the grace period to finish in. A tool that may write notes when it starts,
+// which tells even when the stream broke before the processor got to its call.
 function mayHaveRun(part: Part) {
-  if (part.type !== "tool" || part.state.status === "pending") return false
+  if (part.type !== "tool") return false
+  if (part.state.status !== "completed" && part.state.metadata?.engine?.phase === "running") return true
+  if (part.state.status === "pending") return false
   return !(part.state.status === "error" && part.state.metadata?.interrupted === true &&
     part.state.time.start === part.state.time.end)
 }
@@ -706,7 +708,7 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
-      const parts = msg.info.error ? replayable(msg.info.error, msg.parts) : msg.parts
+      const parts = replayable(msg)
       if (parts.length === 0) continue
       const assistantMessage: UIMessage = {
         id: msg.info.id,
