@@ -2810,7 +2810,7 @@ export function Prompt(props: PromptProps) {
     }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
       return false
-    if (startupSubmission() === edits()) return true
+    if (startupSubmission() === edits() || startupNotice()?.type === "queued") return true
     queueMountedEnter(startupSelection())
     return true
   }
@@ -2819,10 +2819,10 @@ export function Prompt(props: PromptProps) {
     // Asks for the commands again when the last answer was a failure or never came.
     if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
       void sync.loadCommands()
-    // Early: pressed before the draft's own agent, model and variant were applied, so the prompt did not show yet
-    // whether it is on them.
+    // Early: pressed before the session had loaded or the draft's own agent, model and variant were applied, so the
+    // prompt did not show yet what it would be sent on.
     const request = startupDraft()
-    setStartupNotice({ type: "queued", mountedEnter: request?.profile && resolvedProfile !== request ? "early" : "settled", selection })
+    setStartupNotice({ type: "queued", mountedEnter: !startupReady() || (request?.profile && resolvedProfile !== request) ? "early" : "settled", selection })
   }
 
   // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
@@ -2903,6 +2903,12 @@ export function Prompt(props: PromptProps) {
     return current !== undefined && current.agent === expected.agent && current.providerID === expected.providerID &&
       current.modelID === expected.modelID && current.variant === expected.variant
   }
+  // Without messages only the session's record says what it runs on; without that too, the prompt shows a default.
+  function startupPickUnknown() {
+    if (!props.sessionID || sync.data.message[props.sessionID] !== undefined) return false
+    const pick = sessionPick()
+    return !pick || !local.agent.list().some((agent) => agent.name === pick.agent) || !local.model.valid(pick.model)
+  }
   let resolvedProfile: StartupDraft | undefined
   let appliedProfile: ReturnType<typeof startupSelection>
   let profileConfirmed = false
@@ -2941,11 +2947,15 @@ export function Prompt(props: PromptProps) {
         local.model.variants(options.model ?? (options.agent ? local.model.forAgent(options.agent) : undefined) ?? current).includes(options.variant))
     const explicit = notice.inherited || notice.mountedEnter === "early" ? request?.profile : undefined
     const cached = notice.selection
+    // Another agent or model brings a model or variant of its own; what was applied is compared with appliedProfile.
+    const otherAgent = cached && explicit?.agent !== undefined && explicit.agent !== cached.agent
+    const otherModel = otherAgent || (cached && explicit?.model !== undefined &&
+      (explicit.model.providerID !== cached.providerID || explicit.model.modelID !== cached.modelID))
     const cachedMatches = cached ? (explicit?.agent !== undefined || current.agent === cached.agent) &&
-      (explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
-      (explicit?.variant !== undefined || current.variant === cached.variant) : !!request
+      (otherModel || explicit?.model !== undefined || (current.providerID === cached.providerID && current.modelID === cached.modelID)) &&
+      (otherModel || explicit?.variant !== undefined || current.variant === cached.variant) : !!request
     const same = cachedMatches && (notice.mountedEnter === "settled" ||
-      (profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
+      (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) return setStartupNotice({ type: "changed" })
     const revision = edits()
     const draftID = typing.draftID

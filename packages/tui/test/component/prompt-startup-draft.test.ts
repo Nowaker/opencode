@@ -544,6 +544,18 @@ test("a session whose messages fail to load still checks the agent, and the next
   })
 })
 
+test("a session with neither messages nor a recorded agent asks for another Enter", async () => {
+  await takenOver({ text: "on which agent?", sessionID }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await history.answer(Response.json({ message: "no history" }, { status: 500 }))
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("on which agent?")
+  })
+})
+
 test("a slash command waiting for a session whose messages fail to load runs", async () => {
   const ran: string[] = []
   const commands = async () => Response.json([{ name: "init", template: "", hints: [] }])
@@ -615,6 +627,33 @@ test.each([
     // The prompt has shown the agent it is on since, so this Enter means that one.
     rig.input.pressEnter()
     expect(typed((await rig.post()).sent)?.text).toBe("on the agent I chose")
+  })
+})
+
+test("an Enter pressed early sends on a chosen agent that brings its own model", async () => {
+  await handedOver({ draft: { ...drafted("on deep"), profile: { agent: "deep" } }, hydrate: true, secondAgent: true }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await history.answer(Response.json([]))
+    expect((await rig.post()).sent).toMatchObject({ agent: "deep", model: { providerID: "test", modelID: "other" } })
+  })
+})
+
+test("a second early Enter does not skip the check of a refused agent while the commands load", async () => {
+  const commands = Promise.withResolvers<Response>()
+  const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressEnter()
+    await history.answer(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.queued)
+    rig.input.pressEnter()
+    await rig.advance(0)
+    commands.resolve(Response.json([]))
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
   })
 })
 
