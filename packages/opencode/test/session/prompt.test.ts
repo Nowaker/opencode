@@ -2762,6 +2762,29 @@ for (const [queued_prompts, name, override] of [
   )
 }
 
+for (const queued_prompts of ["next_step", "turn_end"] as const) {
+  it.instance(`with ${queued_prompts}, a prompt for another model after a canceled compaction is read with the work it continues`, () =>
+    Effect.gen(function* () {
+      const { llm, ask, step, requests } = yield* canceledCompaction({ queued_prompts })
+      const gate = yield* Deferred.make<void>()
+      yield* Deferred.succeed(gate, undefined)
+      yield* llm.push(step(gate))
+      yield* llm.text("done instead")
+      yield* llm.text("unexpected extra response")
+      yield* ask("do this instead", otherProfile)
+
+      const sent = yield* requests
+      expect(sent).toHaveLength(2)
+      expect((yield* llm.hits).slice(-2).map((hit) => hit.body.model)).toEqual([takeover.modelID, takeover.modelID])
+      for (const body of sent) {
+        expect(body.indexOf(goOn)).toBeGreaterThan(0)
+        expect(body.indexOf(goOn)).toBeLessThan(body.indexOf("do this instead"))
+      }
+    }),
+    30_000,
+  )
+}
+
 it.instance("a delivery for another model after a canceled compaction is answered on it, not held behind the canceled turn", () =>
   Effect.gen(function* () {
     const { llm, ask, requests } = yield* canceledCompaction({})
