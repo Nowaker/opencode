@@ -3866,10 +3866,11 @@ const layer = Layer.effect(
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
           // A linked input whose receipt settled after it was sent continues like any other turn, but only while its
           // newest step asked for more: a step that failed already answered its waiter, and replaying it sends it again.
-          const reply = history.findLast(({ info }) => info.role === "assistant" && info.parentID === lastUser.id)?.info
+          const replied = history.findLast(({ info }) => info.role === "assistant" && info.parentID === lastUser.id)
+          const reply = replied?.info
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
-          const delivered = sent && !reply.error && (reply.finish === "tool-calls" || reply.finish === "unknown")
+          const delivered = sent && !!reply.finish && !reply.error && !!replied && hasOutstandingTurn(replied)
           // A /compact stored behind a linked step that ran: the step was delivered, so its receipt settles, and the
           // request runs as the turn's own compaction does, linked to the input where it runs.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {

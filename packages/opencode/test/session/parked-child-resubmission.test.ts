@@ -1179,6 +1179,35 @@ it.instance("a /compact stored while a linked child is paused goes on with the l
   })),
 )
 
+// A step that stopped with "end_turn" after calling a tool still leaves its turn open by the loop's rule: once its receipt
+// settled, the linked turn goes on with the tool's result instead of ending on that step.
+it.instance("a linked step that stops after a tool call goes on after its receipt settled", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const first = yield* Latch.make()
+    yield* Effect.addFinalizer(() => first.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { tool: glob, stopReason: "end_turn", wait: Effect.runPromise(first.await) }, "Linked answer")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "stop-after-tool", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* settleAfterFirstStep(fixture, child.id, handoff.messageID, first)
+    const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+    expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic", "anthropic"])
+    // The scenario itself: the first linked step stopped although it called a tool.
+    expect((yield* sessions.messages({ sessionID: child.id })).some(({ info, parts }) => info.role === "assistant" &&
+      info.parentID === handoff.messageID && info.finish === "stop" && parts.some((part) => part.type === "tool"))).toBe(true)
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+  })),
+)
+
 it.instance("a /compact stored while a linked step runs compacts on the linked route and answers the waiter once", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
