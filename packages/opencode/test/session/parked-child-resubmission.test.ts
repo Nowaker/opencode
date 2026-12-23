@@ -467,6 +467,7 @@ for (const escape of ["guarded unpause", "tui unpause", "resubmit", "unpause rac
         else {
           expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
           expect(yield* pauses.get(child.id)).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
+          yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
         }
         expect(posts()).toEqual(["openai", "anthropic"])
         return
@@ -910,8 +911,21 @@ const takeOver = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
   }).where(eq(SessionTable.id, sessionID)).run()
 })
 
-for (const held of ["no pause", "a user pause"] as const) {
-  it.instance(`a linked first step refused without proof it never ran is outcome unknown, with ${held}`, () =>
+// The caller of a child that may already have run gets the relaunch text once, as an error nothing retries by itself.
+const expectRelaunchReply = Effect.fnUntraced(function* (waiter: Fiber.Fiber<SessionV1.WithParts, unknown>, sessionID: Session.Info["id"], linkedID: MessageID,
+  recovery: SessionPause.Info["recovery"] = "outcome-unknown") {
+  const sessions = yield* Session.Service
+  const pauses = yield* SessionPause.Service
+  const reply = yield* awaitWithTimeout(Fiber.join(waiter), "the caller still waits on a pause nothing can lift", "10 seconds")
+  const pause = yield* pauses.get(sessionID)
+  expect(pause).toMatchObject({ recovery, reason: expect.stringContaining("Relaunch the subagent.") })
+  expect(reply.info).toMatchObject({ role: "assistant", parentID: linkedID, finish: "error" })
+  expect(reply.info.role === "assistant" && reply.info.error).toEqual({ name: "UnknownError", data: { message: pause?.reason ?? "" } })
+  expect((yield* sessions.messages({ sessionID })).filter(({ info }) => info.role === "assistant" && info.parentID === linkedID)).toHaveLength(1)
+})
+
+for (const held of ["no pause", "a user pause", "an inherited pause"] as const) {
+  it.instance(`a linked first step refused without proof it never ran is outcome unknown and ends its caller, with ${held}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
@@ -924,7 +938,7 @@ for (const held of ["no pause", "a user pause"] as const) {
       fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Never sent again on the original route")
       fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" },
         "Never sent again on the chosen route")
-      yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `no-proof-${held}` })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
@@ -937,6 +951,10 @@ for (const held of ["no pause", "a user pause"] as const) {
           parts: [{ type: "text", text: "A prompt held by the user's pause" }] })
         expect((yield* pauses.get(child.id))?.held?.map(({ messageID }) => messageID)).toEqual([queued])
       }
+      if (held === "an inherited pause") {
+        yield* prompts.pause({ sessionID: parent.id, source: { kind: "tui" } })
+        expect(yield* pauses.get(child.id)).toMatchObject({ root: parent.id })
+      }
       yield* boundary.open
       const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
         pause?.state === "paused" && pause.stoppedAt !== undefined ? pause : undefined)), "the refused step never stopped", "10 seconds")
@@ -945,12 +963,42 @@ for (const held of ["no pause", "a user pause"] as const) {
       expect(pause.error).toBeUndefined()
       expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
         .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
+      yield* expectRelaunchReply(waiter, child.id, handoff.messageID)
+      expect(pause.reason).toContain("refused")
       expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } }).pipe(Effect.flip)).toMatchObject({ _tag: "PauseChangedError" })
       expect(yield* pauses.get(child.id)).toMatchObject({ recovery: "outcome-unknown" })
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
     })),
   )
 }
+
+it.instance("a linked first step refused after its source was edited ends its caller: nothing can send that input any more", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const boundary = yield* Latch.make()
+    yield* Effect.addFinalizer(() => boundary.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted" })
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "edited-in-flight" })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
+      "the provider did not receive the claimed input", "10 seconds")
+    const part = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)?.parts.find((entry) => entry.type === "text")
+    if (part?.type !== "text") return yield* Effect.die(new Error("fixture source text is missing"))
+    yield* sessions.updatePart({ ...part, text: "Edited in flight" })
+    yield* boundary.open
+    yield* expectRelaunchReply(waiter, child.id, handoff.messageID, "never-dispatched")
+    expect((yield* pauses.get(child.id))?.error).toBeUndefined()
+    expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai", "anthropic"])
+  })),
+)
 
 // A child whose engine crashed while a person's or its parent's pause held an input whose first step was refused unsent.
 const crashedUnderPause = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string,
@@ -1035,7 +1083,7 @@ const takenOverRecovery = Effect.fnUntraced(function* (fixture: ReturnType<typeo
     const pause = yield* pauses.get(child.id)
     expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
     expect(pause?.error).toBeUndefined()
-    expect(pause?.reason).toContain("Cancel and relaunch")
+    expect(pause?.reason).toContain("Relaunch the subagent")
     expect(ParkedChildResubmission.receipts(yield* sessions.get(child.id))?.find(({ messageID }) => messageID === handoff.messageID))
       .toMatchObject({ state: "settled", recovery: "outcome-unknown" })
     expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
@@ -1101,7 +1149,7 @@ it.instance("a prompt that unpauses a child whose input may have run is refused 
     const refused = yield* prompts.prompt({ sessionID: child.id, messageID, model: source, variant: source.variant, agent: "general", unpause: true,
       parts: [{ type: "text", text: "Go on" }] }).pipe(Effect.flip)
     expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
-    expect(refused).toMatchObject({ message: expect.stringContaining("Cancel and relaunch") })
+    expect(refused).toMatchObject({ message: expect.stringContaining("Relaunch the subagent") })
     expect(yield* pauses.get(child.id)).toEqual(pause)
     expect((yield* sessions.messages({ sessionID: child.id })).some(({ info }) => info.id === messageID)).toBe(false)
     expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
@@ -1159,7 +1207,7 @@ for (const unpause of [false, true]) {
       if (unpause) {
         const refused = yield* sent.pipe(Effect.flip)
         expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
-        expect(refused).toMatchObject({ message: expect.stringContaining("Cancel and relaunch") })
+        expect(refused).toMatchObject({ message: expect.stringContaining("Relaunch the subagent") })
       } else expect((yield* sent).info.id).toBe(messageID)
       const pause = yield* expectRelaunch
       expect(pause?.held?.map((held) => held.messageID)).toEqual(unpause ? undefined : [messageID])
@@ -1279,7 +1327,7 @@ for (const guarded of [false, true]) {
       const pause = yield* pauses.get(child.id)
       expect(pause).toMatchObject({ source: { kind: "api", client: "parked-child-recovery" }, recovery: "outcome-unknown" })
       expect(pause?.root).toBeUndefined()
-      expect(pause?.reason).toContain("Cancel and relaunch")
+      expect(pause?.reason).toContain("Relaunch the subagent")
       expect(yield* receipt()).toMatchObject({ state: "settled", recovery: "outcome-unknown" })
       expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
     })),
@@ -1558,7 +1606,7 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
         if (!recovered) return yield* Effect.die(new Error("missing recovery pause"))
         expect(recovered.recovery).toBe("outcome-unknown")
         expect(recovered.reason).toContain("may already have run")
-        expect(recovered.reason).toContain("Cancel and relaunch")
+        expect(recovered.reason).toContain("Relaunch the subagent")
         expect(recovered.error).toBeUndefined()
         expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "accepted", messageID: handoff.messageID, dispatch: "claimed" })
         expect(yield* pauses.get(child.id)).toEqual(recovered)

@@ -17,20 +17,28 @@ import type { MessageID, SessionID } from "./schema"
 import type { Session } from "./session"
 
 const client = "parked-child-recovery"
-const OUTCOME_UNKNOWN = "The engine running this subagent stopped after sending its input, so the step may already have run. " +
-  "It was not sent again. Cancel and relaunch the subagent."
+// OMO matches error text for transient failures ("not found", "try again", "quota", status numbers): keep those out.
+const RELAUNCH = "so the step may already have run. It was not sent again. Relaunch the subagent."
+const OUTCOME_UNKNOWN = `The engine running this subagent stopped after sending its input, ${RELAUNCH}`
+/** The route refused the input, but its refusal does not prove the step never ran. */
+export const REFUSED_UNPROVEN = `The model's route refused this subagent's resubmitted input without proof that it had not run, ${RELAUNCH}`
 /**
- * A pause that stops a child whose linked input may already have run: nothing lifts it but a cancel and relaunch. It
- * keeps the prompts the pause it replaces held.
+ * A pause that stops a child whose linked input may already have run: nothing lifts it, and the run it stops ends with
+ * its reason, which tells the parent to relaunch. It keeps the prompts the pause it replaces held.
  */
-export function outcomeUnknownPause(replaced: SessionPause.Info | undefined): SessionPause.Info {
+export function outcomeUnknownPause(replaced: SessionPause.Info | undefined, reason = OUTCOME_UNKNOWN): SessionPause.Info {
   const at = Date.now()
-  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason: OUTCOME_UNKNOWN, recovery: "outcome-unknown",
+  return { at, mode: "soft", state: "paused", stoppedAt: at, source: { kind: "api", client }, reason, recovery: "outcome-unknown",
     ...(replaced?.held && { held: replaced.held }) }
 }
 
 export function isRecovery(pause: SessionPause.Info | undefined) {
   return pause?.source.kind === "api" && pause.source.client === client
+}
+
+/** A recovery pause nothing lifts: its input may have run, or can no longer be sent as it was. The parent has to relaunch. */
+export function isFinal(pause: SessionPause.Info | undefined) {
+  return isRecovery(pause) && pause?.error?.resubmissionEvidence === undefined
 }
 
 // `ps` reports elapsed time in whole seconds and the runtime starts a moment after exec.
@@ -298,7 +306,7 @@ const settle = Effect.fnUntraced(function* (input: {
   const reason = recovery === "outcome-unknown"
     ? OUTCOME_UNKNOWN
     : !resendable
-      ? "The engine running this subagent stopped and its input can no longer be sent as it was. Cancel and relaunch the subagent."
+      ? "This subagent's resubmitted input can no longer be sent as it was. Relaunch the subagent."
       : recovery === "source-changed"
         ? "The original input changed after admission. The selected provider was not sent the request."
         : refused

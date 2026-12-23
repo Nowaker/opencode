@@ -2761,7 +2761,7 @@ const layer = Layer.effect(
             yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => !settles(entry) ? entry
               : earlier ? { ...entry, state: "settled" as const } : { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const }))
             if (!earlier) {
-              const next = ParkedChildRecovery.outcomeUnknownPause(current)
+              const next = ParkedChildRecovery.outcomeUnknownPause(current, ParkedChildRecovery.REFUSED_UNPROVEN)
               yield* pauses.write(sessionID, next)
               return { pause: next, created: false }
             }
@@ -2839,9 +2839,11 @@ const layer = Layer.effect(
 
     /*
      * A subagent paused through its parent waits here instead of ending its turn: the parent's task tool is still
-     * running it, and an ended child turn would hand the parent a half-done answer as the task's result.
+     * running it, and an ended child turn would hand the parent a half-done answer as the task's result. Nothing lifts
+     * a final recovery pause, so there is no waiting in one: the loop's next pass ends the run with its reason.
      */
     const waitForUnpause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
+      if (ParkedChildRecovery.isFinal(pause)) return
       const input = yield* Runner.CurrentInput
       yield* input?.advance(true) ?? Effect.void
       if (!(yield* stopForPause(sessionID, pause))) return
@@ -2865,7 +2867,11 @@ const layer = Layer.effect(
       // A different process cannot signal this waiter. A guarded release publishes the clear only with this child's
       // execution claim, including when the child inherits the pause from its parent.
       const cleared = Effect.gen(function* () {
-        while (yield* pauses.get(sessionID)) yield* Effect.sleep("2 seconds")
+        while (true) {
+          const current = yield* pauses.get(sessionID)
+          if (!current || ParkedChildRecovery.isFinal(current)) return
+          yield* Effect.sleep("2 seconds")
+        }
       })
       // Only waiting, so the owner may be sealed and replaced meanwhile: the replacement resumes the turn.
       return yield* claimWaiter(sessionID, pause, localOwner).pipe(
@@ -3218,6 +3224,35 @@ const layer = Layer.effect(
       throw new Error("Impossible")
     })
 
+    // Answers an input with an error instead of a step, so the turn it opened is over.
+    const errorReply = Effect.fnUntraced(function* (input: {
+      readonly sessionID: SessionID
+      readonly parentID: MessageID
+      readonly agent: string
+      readonly model: SessionV1.User["model"]
+      readonly error: NonNullable<SessionV1.Assistant["error"]>
+    }) {
+      const ctx = yield* InstanceState.context
+      const now = Date.now()
+      return yield* sessions.createMessage({
+        id: MessageID.ascending(),
+        parentID: input.parentID,
+        role: "assistant",
+        mode: input.agent,
+        agent: input.agent,
+        variant: input.model.variant,
+        path: { cwd: ctx.directory, root: ctx.worktree },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        modelID: input.model.modelID,
+        providerID: input.model.providerID,
+        time: { created: now, completed: now },
+        error: input.error,
+        finish: "error",
+        sessionID: input.sessionID,
+      })
+    })
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const ctx = yield* InstanceState.context
@@ -3233,6 +3268,8 @@ const layer = Layer.effect(
         // Whether this run works on a linked turn: it then ends with that turn's own answer and goes again for the input
         // that waited behind it, `behind` naming what its compactions stored again under new IDs.
         let carriesLinked = false
+        // Whether this run got to work: a recovery pause that turns final under it ends it with an answer for its caller.
+        let started = false
         const behind = new Set<MessageID>()
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -3279,6 +3316,16 @@ const layer = Layer.effect(
           }
           if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
+          if (started && paused && ParkedChildRecovery.isFinal(paused)) {
+            const lost = journal.findLast((receipt) => receipt.recovery === paused.recovery)
+            if (!lost) return yield* Effect.die(new AdmissionRejected({ message: "This child needs an explicit resubmission after owner loss" }))
+            const error = new NamedError.Unknown({ message: paused.reason ?? "Relaunch the subagent." }).toObject()
+            const { agent, model } = lost.selection
+            yield* events.publish(Session.Event.Error, { sessionID, error })
+            const info = yield* errorReply({ sessionID, parentID: lost.messageID, agent, model, error })
+            handoffResult = { info, parts: [] }
+            break
+          }
           const linked = journal.length > 0 ? yield* linkedTurn(currentSession, history) : undefined
           if (linked) carriesLinked = true
           else if (carriesLinked && !handoff) break
@@ -3297,10 +3344,13 @@ const layer = Layer.effect(
           if (ParkedChildRecovery.isRecovery(paused)) {
             if (!paused || !(yield* RecoverChildWait) || !paused.error?.resubmissionEvidence)
               return yield* Effect.die(new AdmissionRejected({ message: "This child needs an explicit resubmission after owner loss" }))
+            started = true
             childHandoff = yield* waitForUnpause(sessionID, paused)
-            if (!childHandoff) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            if (!childHandoff && !(yield* pauses.get(sessionID))) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
             continue
           }
+
+          started = true
 
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
           // A linked input whose receipt settled after it was sent continues like any other turn, but only while its
@@ -3478,26 +3528,8 @@ const layer = Layer.effect(
           // (2026-12-16/17: a model-fallback "continue" on openai-meridian/claude-opus-5-5 wedged two sessions).
           const providerID = ProviderV2.ID.make(effectiveRoute.providerID)
           const modelID = ModelV2.ID.make(effectiveRoute.modelID)
-          const endWithError = (parentID: MessageID, error: NonNullable<SessionV1.Assistant["error"]>) => {
-            const now = Date.now()
-            return sessions.createMessage({
-              id: MessageID.ascending(),
-              parentID,
-              role: "assistant",
-              mode: effectiveRoute.agent,
-              agent: effectiveRoute.agent,
-              variant: effectiveRoute.variant ?? undefined,
-              path: { cwd: ctx.directory, root: ctx.worktree },
-              cost: 0,
-              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-              modelID,
-              providerID,
-              time: { created: now, completed: now },
-              error,
-              finish: "error",
-              sessionID,
-            })
-          }
+          const endWithError = (parentID: MessageID, error: NonNullable<SessionV1.Assistant["error"]>) =>
+            errorReply({ sessionID, parentID, agent: effectiveRoute.agent, model: { providerID, modelID, variant: effectiveRoute.variant ?? undefined }, error })
           const resolved = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
           if (Exit.isFailure(resolved)) {
             const err = Cause.squash(resolved.cause)
@@ -3693,7 +3725,7 @@ const layer = Layer.effect(
             if (!ParkedChildRecovery.isRecovery(paused) || paused?.error?.retryMessageID !== receipt.messageID)
               return yield* Effect.die(new AdmissionRejected({ message: "Could not re-park a changed linked source" }))
             const next = yield* waitForUnpause(sessionID, paused)
-            if (!next) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
+            if (!next && !(yield* pauses.get(sessionID))) return yield* Effect.die(new AdmissionRejected({ message: "The recovery pause cleared without an exact resubmission" }))
             return next
           })
           const stepMessages = msgs.some(({ info }) => info.role === "user" && info.resubmittedFrom) ?
