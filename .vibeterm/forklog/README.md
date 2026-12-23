@@ -37,6 +37,8 @@ carries every feature forward unchanged. That commit includes the full
 - [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
 - [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
 - [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
+- [The file finder scans when searched, not on every file change](./features/2026-12-22-file-finder-on-demand.md)
+- [Each directory's location services start once](./features/2026-12-22-location-services-once.md)
 - [A prompt sent around a compaction takes the interrupted work over](./features/2026-12-22-compaction-prompt-takeover.md)
 - [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
 - [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
@@ -216,6 +218,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-22 idle TUIs stop paying for fff's file watcher](./sessions/2026-12-22-file-finder-on-demand.md) - `41f825d4c2` turns fff's watcher off and rescans when a search finds the index over 2 s old; `45c170ae05` creates the finder on first search; `35c1e88150` starts each directory's location services once instead of twice. Idle CPU in opencode-tools on mini 5-10% of a core before, 3-6% after; pr-queue 19 not filed.
 - [2026-12-19 the wait for a Meridian answer split into Meridian's stages and the model's](./sessions/2026-12-19-meridian-timing.md) - `f61f85b6e4` sends `x-request-id` on every Meridian request, records it as `requestID` on `llm.request` and in `meridianRequestIDs`, and turns Meridian's `Server-Timing` into `meridian.*` spans under `llm.wait` with `llm.model` and `llm.upstream.derived`; `e7697f15d5` reads a Claude stream's `: meridian-server-timing` comment; the TUI says `waiting for meridian`, then `waiting for model`. With Nowaker/meridian `cd507fc4`; in vt-1025/1027 on mini, hania-arch and m4max.
 - [2026-12-21 opencode reports its own errors to GlitchTip](./sessions/2026-12-21-error-report-dsn.md) - `25903a3c70` reports opencode's uncaught exceptions and unhandled rejections to `OPENCODE_ERROR_REPORT_DSN` with the rules of Vibeterm's own reporter; `8926e29795` reports survived ones as errors; opencode-tools `88efae4` points managed tabs at the machine's GlitchTip. vt-1025 on mini, hania-arch and m4max; pr-queue 100 holding.
 - [2026-12-19 the session's next-turn override, engine to TUI and catalog](./sessions/2026-12-19-next-turn-override.md) - the authoring session: owner route and admission (`5adda46b22`, `f416177278`), the one-turn sticky fix (`668590b0fe`), the TUI wiring (`078e45c8ea`), the opencode-tools `session.nextTurn` catalog row and end-to-end test, and the review follow-ups up to `1db7f46a42`.
