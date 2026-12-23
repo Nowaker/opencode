@@ -639,6 +639,7 @@ const layer = Layer.effect(
         toolCallID: string,
         output: ToolOutput,
         publication?: ForegroundPublication,
+        write: (part: SessionV1.ToolPart) => Effect.Effect<unknown> = session.updatePart,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
@@ -661,7 +662,7 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
-        yield* session.updatePart({
+        yield* write({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
@@ -1294,6 +1295,10 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
+        // Every part this closes is written with the step's completion, in one transaction: one wait for SQLite's
+        // writer, and no part that gives up on it can leave the step without its completion.
+        const closing: SessionV1.Part[] = []
+        const close = (part: SessionV1.Part) => Effect.sync(() => closing.push(part))
         yield* mutateTool(
           Effect.gen(function* () {
             acceptingToolCalls = false
@@ -1301,13 +1306,13 @@ const layer = Layer.effect(
             if (ctx.currentText) {
               const end = Date.now()
               ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
-              yield* session.updatePart(ctx.currentText)
+              yield* close(ctx.currentText)
               ctx.currentText = undefined
             }
 
             for (const part of Object.values(ctx.reasoningMap)) {
               const end = Date.now()
-              yield* session.updatePart({
+              yield* close({
                 ...part,
                 time: { start: part.time.start ?? end, end },
               })
@@ -1339,7 +1344,7 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 if (ctx.toolcalls[toolCallID]?.done !== call.done) return
                 if (output && owner && foreground.get(call.done) === owner) {
-                  yield* completeToolCallNow(toolCallID, output, owner)
+                  yield* completeToolCallNow(toolCallID, output, owner, close)
                   return
                 }
                 const match = yield* readToolCall(toolCallID)
@@ -1350,7 +1355,7 @@ const layer = Layer.effect(
                 const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
                 const started = part.state.status === "running" ||
                   (isRecord(metadata.engine) && metadata.engine.phase === "running")
-                yield* session.updatePart({
+                yield* close({
                   ...part,
                   state: {
                     ...part.state,
@@ -1373,7 +1378,18 @@ const layer = Layer.effect(
           }),
         )
         ctx.assistantMessage.time.completed = Date.now()
-        yield* recordCompletion(session.updateMessage(ctx.assistantMessage), ctx.sessionID, ctx.assistantMessage.id)
+        yield* recordCompletion(
+          mutate(
+            DatabaseTransaction.boundedBatch(
+              database.db,
+              Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
+                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+              ),
+            ),
+          ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
+          ctx.sessionID,
+          ctx.assistantMessage.id,
+        )
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
@@ -1652,7 +1668,7 @@ const layer = Layer.effect(
   }),
 )
 
-// A transaction gives up acquiring SQLite's writer after 60 s. The step's completion write runs as a finalizer, where
+// A transaction gives up acquiring SQLite's writer after 60 s. The write that closes a step runs as a finalizer, where
 // that defect would end the run and fail every prompt waiting on it, so a writer another process holds longer is
 // waited out: retried with backoff for about ten more minutes, and finally logged with the step left uncompleted.
 // Only an acquisition timeout is retried; it wrote nothing. The retries run interruptible, so a Stop lands in a

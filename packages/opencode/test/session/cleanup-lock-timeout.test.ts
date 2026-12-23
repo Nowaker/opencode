@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { join } from "node:path"
-import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, Logger, Option, Tracer } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Layer, Logger, Option, Stream, Tracer } from "effect"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -8,10 +8,13 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
+import { LLMEvent } from "@opencode-ai/llm"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { InstanceBootstrap } from "@/project/bootstrap-service"
 import { InstanceStore } from "@/project/instance-store"
 import { Provider } from "@/provider/provider"
+import { LLM } from "@/session/llm"
+import { MessageV2 } from "@/session/message-v2"
 import { SessionProcessor } from "@/session/processor"
 import { MessageID } from "@/session/schema"
 import { Session } from "@/session/session"
@@ -37,9 +40,10 @@ const root = LayerNode.group([
 const titles = {
   release: "a step's completion write outlasts the acquire budget and lands once the writer is released",
   never: "a completion write that never gets the writer is logged and does not end the run",
+  open: "text, reasoning and a tool call left open are closed with the step once the writer is released",
   stop: "Stop ends a run whose completion write waits for another process's SQLite writer",
 }
-for (const mode of ["release", "never", "stop"] as const) {
+for (const mode of ["release", "open", "never", "stop"] as const) {
   it.live(
     titles[mode],
     () =>
@@ -65,6 +69,7 @@ for (const mode of ["release", "never", "stop"] as const) {
           [InstanceStore.bootstrapNode, Layer.succeed(InstanceBootstrap.Service, { run: Effect.void })],
           [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, pure: true, disableDefaultPlugins: true })],
           [SessionSummary.node, Layer.mock(SessionSummary.Service, { summarize: () => Effect.void })],
+          ...(mode === "open" ? [[LLM.node, Layer.mock(LLM.Service, { stream: () => interrupted })] as const] : []),
         ])
 
         yield* Effect.gen(function* () {
@@ -132,7 +137,7 @@ for (const mode of ["release", "never", "stop"] as const) {
                 onSuccess: (span) => {
                   if (!holder.inTransaction) return clock.sleep(duration)
                   const names = spanNames(span)
-                  if (names.includes("Session.updateMessage")) {
+                  if (names.some((name) => WRITES.has(name))) {
                     exhausted++
                     if (mode === "stop" && exhausted > 1)
                       return Deferred.succeed(retrying, undefined).pipe(Effect.andThen(Deferred.await(unlocked)))
@@ -140,7 +145,7 @@ for (const mode of ["release", "never", "stop"] as const) {
                     return Effect.void
                   }
                   if (!names.includes("SessionProcessor.cleanup")) return clock.sleep(duration)
-                  if (mode !== "release") return Effect.void
+                  if (mode !== "release" && mode !== "open") return Effect.void
                   return Deferred.succeed(retrying, undefined).pipe(Effect.andThen(Deferred.await(unlocked)))
                 },
               })),
@@ -188,6 +193,17 @@ for (const mode of ["release", "never", "stop"] as const) {
           yield* Deferred.succeed(unlocked, undefined)
 
           const exit = yield* awaitWithTimeout(Fiber.await(run), "processor did not finish after the writer was released")
+          if (mode === "open") {
+            expect(Exit.isSuccess(exit) ? exit.value : Exit.isSuccess(exit)).toBe("stop")
+            expect(completed()).toBe(handle.message.time.completed ?? -1)
+            const parts = (yield* session.messages({ sessionID: chat.id })).find((msg) => msg.info.id === assistant.id)?.parts
+            const part = <T extends SessionV1.Part["type"]>(type: T) =>
+              parts?.find((item): item is Extract<SessionV1.Part, { type: T }> => item.type === type)
+            expect(part("text")).toMatchObject({ text: "half an answer", time: { end: expect.any(Number) } })
+            expect(part("reasoning")).toMatchObject({ text: "half a thought", time: { end: expect.any(Number) } })
+            expect(part("tool")?.state).toMatchObject({ status: "error", error: MessageV2.INTERRUPTED_CALL, input: { value: 1 } })
+            return
+          }
           expect(Exit.isSuccess(exit) ? exit.value : Exit.isSuccess(exit)).toBe("continue")
           expect(handle.message.finish).toBe("stop")
           expect(completed()).toBe(handle.message.time.completed ?? -1)
@@ -195,6 +211,22 @@ for (const mode of ["release", "never", "stop"] as const) {
       }),
   )
 }
+
+// Where cleanup waits for the writer, as opposed to the backoff between two of its attempts.
+const WRITES = new Set(["Session.updatePart", "Session.updateMessage", "SessionProcessor.closeStep"])
+
+// A model stream that breaks off while everything it started is still open.
+const interrupted = Stream.concat(
+  Stream.make(
+    LLMEvent.reasoningStart({ id: "thought" }),
+    LLMEvent.reasoningDelta({ id: "thought", text: "half a thought" }),
+    LLMEvent.textStart({ id: "answer" }),
+    LLMEvent.textDelta({ id: "answer", text: "half an answer" }),
+    LLMEvent.toolInputStart({ id: "call", name: "lookup" }),
+    LLMEvent.toolCall({ id: "call", name: "lookup", input: { value: 1 } }),
+  ),
+  Stream.fail(new Error("the stream broke off")),
+)
 
 function spanNames(span: Tracer.AnySpan) {
   const names: string[] = []
