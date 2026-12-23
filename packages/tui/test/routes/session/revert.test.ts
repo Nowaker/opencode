@@ -99,6 +99,24 @@ describe("messagePrompt", () => {
     ] as never)
     expect(messagePrompt([part("prt_5", image)]).input).toBe("[Image 1] ")
   })
+
+  test("puts each file on its label in the text that was sent, wherever its stored position points", () => {
+    const text = (value: string) => ({ id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: value }) as Part
+    const file = (value: string, start: number) => ({
+      id: `prt_${start}`, sessionID, messageID: "msg_1", type: "file", mime: "image/png", url: "data:image/png;base64,AA==",
+      source: { type: "file", path: "a.png", text: { start, end: start + value.length, value } },
+    }) as Part
+    const spans = (parts: Part[]) => messagePrompt(parts).parts.map((item) => item.type === "file" && item.source?.text)
+
+    // A pasted text was expanded on submit, which moved the label after the position was stored.
+    expect(spans([text("看 three pasted lines [Image 1] end"), file("[Image 1]", 4)])).toEqual([{ start: 22, end: 31, value: "[Image 1]" }])
+    // A stored position that is right decides between two places with the same text.
+    expect(spans([text("not @a.tsx but @a.ts"), file("@a.ts", 15)])).toEqual([{ start: 15, end: 20, value: "@a.ts" }])
+    // Two files never share one label.
+    const twice = [text("see [Image 1]"), file("[Image 1]", 4), file("[Image 1]", 0)]
+    expect(messagePrompt(twice).input).toBe("see [Image 1] [Image 2] ")
+    expect(spans(twice)).toEqual([{ start: 4, end: 13, value: "[Image 1]" }, { start: 14, end: 23, value: "[Image 2]" }])
+  })
 })
 
 describe("revertSession", () => {

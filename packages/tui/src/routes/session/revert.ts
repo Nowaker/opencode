@@ -3,7 +3,7 @@ import type { useSync } from "../../context/sync"
 import type { useSDK } from "../../context/sdk"
 import type { useToast } from "../../ui/toast"
 import type { PromptInfo } from "../../component/prompt/history"
-import { promptOffsetWidth } from "../../prompt/display"
+import { displaySlice, promptOffsetWidth } from "../../prompt/display"
 import { freePlaceholder, stripPromptPartIDs } from "../../prompt/part"
 import { errorMessage } from "../../util/error"
 import { requireMessageCut } from "./compact-cut"
@@ -36,22 +36,39 @@ export function revertChoices(filesByDefault: boolean) {
  * A message as a prompt the composer can take back: what the user wrote and the files. Automatic input stays out, as
  * the next submit would send it as if the user had typed it. A file sent without a placeholder in the text, as Portal
  * and API clients send one, gets one after it: the composer keeps an attachment only while its placeholder is there.
+ * The place of one it has is looked up in the text, as a stored position is off once a pasted text was expanded.
  */
 export function messagePrompt(parts: readonly Part[]) {
   let input = AutomaticInput.typedText(parts)
+  const taken = new Set<number>()
   const files = parts.flatMap((part) => {
     if (part.type !== "file") return []
     const file = stripPromptPartIDs(part)
-    const own = file.source?.text.value
-    if (own && input.includes(own)) return [file]
+    const own = file.source?.text
+    const at = own?.value ? placeOf(own, input, taken) : -1
+    if (file.source && own && at !== -1) {
+      taken.add(at)
+      const start = promptOffsetWidth(input.slice(0, at))
+      return [{ ...file, source: { ...file.source, text: { ...own, start, end: start + promptOffsetWidth(own.value) } } }]
+    }
     const value = freePlaceholder(input, file.mime)
     if (input && !/\s$/.test(input)) input += " "
     const start = promptOffsetWidth(input)
+    taken.add(input.length)
     input += `${value} `
     const text = { start, end: start + promptOffsetWidth(value), value }
     return [{ ...file, source: file.source ? { ...file.source, text } : { type: "file" as const, path: file.filename ?? "", text } }]
   })
   return { input, parts: files as PromptInfo["parts"] }
+}
+
+// Where a file's label stands in the text: at its stored position when it is there, else the first place no other file has.
+function placeOf(label: { start: number; end: number; value: string }, text: string, taken: ReadonlySet<number>) {
+  const stored = displaySlice(text, 0, label.start).length
+  if (!taken.has(stored) && text.startsWith(label.value, stored)) return stored
+  let at = text.indexOf(label.value)
+  while (taken.has(at)) at = text.indexOf(label.value, at + 1)
+  return at
 }
 
 /** Whether a user message asks for something: a text its author typed, or a file. */
