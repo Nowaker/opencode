@@ -218,10 +218,14 @@ export const rpc = {
     WorkerApprovedAction.view(undefined)
     // Started first: the TUI stops waiting for this shutdown after a while, and must not then terminate a worker
     // whose watchers are still ending.
-    const watchers = Watcher.closeAll(1000)
-    await InstanceRuntime.disposeAllInstances("exit")
-    if (server) await server.stop(true)
-    await watchers
+    const watchers = Watcher.watchers.closeAll(1000)
+    try {
+      await InstanceRuntime.disposeAllInstances("exit")
+      if (server) await server.stop(true)
+    } finally {
+      // Disposal is refused while the owner is sealed, and the TUI terminates the worker then as well.
+      await watchers
+    }
     process.off("unhandledRejection", onUnhandledRejection)
     process.off("uncaughtException", onUncaughtException)
   },
