@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [Undo finds files under any spelling and keeps what it cannot place](./features/2026-12-23-undo-keeps-unclear-files.md)
 - [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
 - [A returned prompt keeps its files, their labels and the caret in place](./features/2026-12-23-returned-prompt-files.md)
 - [A turn that grew too large is summarized with its tools](./features/2026-12-23-overflow-keeps-tools.md)
@@ -227,6 +228,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-23 undo keeps files it cannot place](./sessions/2026-12-23-undo-keeps-unclear-files.md) - `e44fcbc0ae` undoes files listed through a symlink; `943c64ae7f` keeps and reports every file undo cannot tell the session made. Real sessions on mini and m2pro: every file right. Not installed yet.
 - [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
 - [2026-12-22 idle TUIs stop paying for fff's file watcher](./sessions/2026-12-22-file-finder-on-demand.md) - `41f825d4c2` turns fff's watcher off and rescans when a search finds the index over 2 s old; `45c170ae05` creates the finder on first search; `35c1e88150` starts each directory's location services once instead of twice. Idle CPU in opencode-tools on mini 5-10% of a core before, 3-6% after; pr-queue 19 not filed.
 - [2026-12-19 the wait for a Meridian answer split into Meridian's stages and the model's](./sessions/2026-12-19-meridian-timing.md) - `f61f85b6e4` sends `x-request-id` on every Meridian request, records it as `requestID` on `llm.request` and in `meridianRequestIDs`, and turns Meridian's `Server-Timing` into `meridian.*` spans under `llm.wait` with `llm.model` and `llm.upstream.derived`; `e7697f15d5` reads a Claude stream's `: meridian-server-timing` comment; the TUI says `waiting for meridian`, then `waiting for model`. With Nowaker/meridian `cd507fc4`; in vt-1025/1027 on mini, hania-arch and m4max. Follow-up 2026-12-22: `d40ccedef6` lays the header's and comments' stages end to end when they arrive together, `47db412ca7` makes the blocking-attribution tests independent of host speed.
