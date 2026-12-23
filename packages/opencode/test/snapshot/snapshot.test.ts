@@ -89,6 +89,8 @@ const bootstrapScoped = Effect.fn("SnapshotTest.bootstrapScoped")(function* () {
   return { path: dir, extra: yield* initialize(dir) }
 })
 
+const scopedTmpdir = () => tmpdirScoped().pipe(Effect.provide(LayerNode.compile(CrossSpawnSpawner.node)))
+
 const scopedGitTmpdir = () =>
   tmpdirScoped({ git: true }).pipe(Effect.provide(LayerNode.compile(CrossSpawnSpawner.node)))
 
@@ -784,6 +786,170 @@ it.instance(
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
     }),
   ),
+  { git: true },
+)
+
+// The same checkout reached through a symlink, as `~/projects` is on some machines.
+const withAlias = <A, E, R>(
+  fn: (input: { tmp: Bootstrapped; snapshot: Snapshot.Interface; before: string; alias: string }) => Effect.Effect<A, E, R>,
+) =>
+  withTrackedSnapshot((input) =>
+    Effect.gen(function* () {
+      const outside = yield* scopedTmpdir()
+      const alias = path.join(outside, "alias")
+      yield* Effect.promise(() => fs.symlink(input.tmp.path, alias, "dir"))
+      return yield* fn({ ...input, alias })
+    }),
+  )
+
+it.instance(
+  "revert restores and deletes files listed through a symlink to the worktree",
+  withAlias(({ tmp, snapshot, before, alias }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/a.txt`, "CHANGED")
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      yield* write(`${tmp.path}/sub/dir/new.txt`, "NEW")
+      const after = yield* snapshot.track()
+      const patch = yield* snapshot.patch(before)
+      const files = patch.files.map((file) => file.replace(fwd(tmp.path), fwd(alias)))
+      expect(files).toContain(fwd(alias, "new.txt"))
+
+      expect(yield* snapshot.revert([{ hash: before, files }])).toEqual([])
+
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+      expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
+      expect(yield* exists(`${tmp.path}/sub/dir/new.txt`)).toBe(false)
+      expect((yield* Effect.promise(() => fs.lstat(alias))).isSymbolicLink()).toBe(true)
+
+      yield* snapshot.restore(after!)
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe("CHANGED")
+      expect(yield* readText(`${tmp.path}/sub/dir/new.txt`)).toBe("NEW")
+    }),
+  ),
+  { git: true },
+)
+
+for (const aliasFirst of [true, false])
+  it.instance(
+    `revert takes the earliest version of a file listed under two spellings, symlink ${aliasFirst ? "first" : "second"}`,
+    withAlias(({ tmp, snapshot, before, alias }) =>
+      Effect.gen(function* () {
+        yield* write(`${tmp.path}/a.txt`, "SECOND")
+        const middle = yield* snapshot.track()
+        yield* write(`${tmp.path}/a.txt`, "THIRD")
+        const spelled = [fwd(alias, "a.txt"), fwd(tmp.path, "a.txt")]
+        const [first, second] = aliasFirst ? spelled : spelled.toReversed()
+
+        expect(
+          yield* snapshot.revert([
+            { hash: before, files: [first!] },
+            { hash: middle!, files: [second!] },
+          ]),
+        ).toEqual([])
+        expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+      }),
+    ),
+    { git: true },
+  )
+
+it.instance(
+  "revert restores a file listed through a symlink when its folder is gone",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/gone/deep/file.txt`, "ORIGINAL")
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    const alias = path.join(yield* scopedTmpdir(), "alias")
+    yield* Effect.promise(() => fs.symlink(tmp.path, alias, "dir"))
+    yield* rm(`${tmp.path}/gone`)
+
+    expect(
+      yield* snapshot.revert([
+        { hash: before!, files: [fwd(alias, "gone/deep/file.txt"), fwd(alias, "never/there.txt")] },
+      ]),
+    ).toEqual([])
+    expect(yield* readText(`${tmp.path}/gone/deep/file.txt`)).toBe("ORIGINAL")
+  }),
+  { git: true },
+)
+
+it.instance(
+  "revert removes a created symlink itself and never what it points to",
+  withAlias(({ tmp, snapshot, before, alias }) =>
+    Effect.gen(function* () {
+      const target = path.join(yield* scopedTmpdir(), "target.txt")
+      yield* write(target, "OUTSIDE")
+      yield* Effect.promise(() => fs.symlink(target, `${tmp.path}/link.txt`, "file"))
+
+      expect(yield* snapshot.revert([{ hash: before, files: [fwd(alias, "link.txt")] }])).toEqual([])
+      expect(yield* Effect.promise(() => fs.readdir(tmp.path))).not.toContain("link.txt")
+      expect(yield* readText(target)).toBe("OUTSIDE")
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "revert leaves and reports a file that lies outside the worktree",
+  withAlias(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      const outside = yield* scopedTmpdir()
+      yield* write(`${outside}/a.txt`, "OUTSIDE")
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      const files = [fwd(outside, "a.txt"), fwd(outside, "gone/b.txt"), fwd(tmp.path, "new.txt")]
+
+      expect(yield* snapshot.revert([{ hash: before, files }])).toEqual(files.slice(0, 2))
+      expect(yield* readText(`${outside}/a.txt`)).toBe("OUTSIDE")
+      expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "revert never reaches through a folder that became a symlink",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/dir/tracked.txt`, "TRACKED")
+    yield* write(`${tmp.path}/other/created.txt`, "OTHER")
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    const outside = yield* scopedTmpdir()
+    yield* write(`${outside}/tracked.txt`, "OUTSIDE")
+    yield* write(`${outside}/created.txt`, "OUTSIDE")
+    yield* rm(`${tmp.path}/dir`)
+    yield* Effect.promise(() => fs.symlink(outside, `${tmp.path}/dir`, "dir"))
+    yield* Effect.promise(() => fs.symlink(`${tmp.path}/other`, `${tmp.path}/inner`, "dir"))
+
+    const reached = [fwd(tmp.path, "dir/created.txt"), fwd(tmp.path, "inner/created.txt")]
+    expect(yield* snapshot.revert([{ hash: before!, files: reached }])).toEqual(reached)
+    expect(yield* readText(`${tmp.path}/other/created.txt`)).toBe("OTHER")
+
+    expect(yield* snapshot.revert([{ hash: before!, files: [fwd(tmp.path, "dir/tracked.txt")] }])).toEqual([])
+    expect(yield* readText(`${tmp.path}/dir/tracked.txt`)).toBe("TRACKED")
+    expect(yield* readText(`${outside}/tracked.txt`)).toBe("OUTSIDE")
+    expect(yield* readText(`${outside}/created.txt`)).toBe("OUTSIDE")
+  }),
+  { git: true },
+)
+
+it.instance(
+  "revert restores several tracked files whose names git quotes",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const names = ["zażółć.txt", "日本語.txt", 'say "hi".txt', "plain.txt"].filter(
+      (name) => process.platform !== "win32" || !name.includes('"'),
+    )
+    for (const name of names) yield* write(`${tmp.path}/${name}`, `was ${name}`)
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    for (const name of names) yield* write(`${tmp.path}/${name}`, "CHANGED")
+
+    expect(yield* snapshot.revert([{ hash: before!, files: names.map((name) => fwd(tmp.path, name)) }])).toEqual([])
+    expect(yield* Effect.forEach(names, (name) => readText(`${tmp.path}/${name}`))).toEqual(
+      names.map((name) => `was ${name}`),
+    )
+  }),
   { git: true },
 )
 

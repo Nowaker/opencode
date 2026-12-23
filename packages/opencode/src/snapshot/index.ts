@@ -807,24 +807,74 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
+        // Finds a stored file's path within the worktree. A copied session, or one opened through a symlink, spells the
+        // way into the worktree differently. Only that way is resolved: a link inside the worktree is a tracked file.
+        const locator = Effect.fnUntraced(function* () {
+          const root = yield* fs.realPath(state.worktree).pipe(Effect.orElseSucceed(() => state.worktree))
+          const entries = new Map<string, string | undefined>()
+          const entry = Effect.fnUntraced(function* (folder: string) {
+            if (entries.has(folder)) return entries.get(folder)
+            const real = yield* fs.realPath(folder).pipe(Effect.orElseSucceed(() => undefined))
+            const inside = real !== undefined && FSUtil.contains(root, real) ? path.relative(root, real) : undefined
+            entries.set(folder, inside)
+            return inside
+          })
+          return Effect.fnUntraced(function* (file: string) {
+            const absolute = path.resolve(file)
+            if (absolute !== state.worktree && FSUtil.contains(state.worktree, absolute))
+              return path.relative(state.worktree, absolute)
+            // On macOS a lookup below these folders can wait for the automounter.
+            if (process.platform === "darwin" && /^(\/system\/volumes\/data)?\/(home|net)(\/|$)/i.test(absolute)) return
+            const { root: top } = path.parse(absolute)
+            const folders = path.dirname(absolute).slice(top.length).split(path.sep)
+            for (const index of folders.keys()) {
+              const folder = path.join(top, ...folders.slice(0, index + 1))
+              const inside = yield* entry(folder)
+              if (inside !== undefined) return path.join(inside, path.relative(folder, absolute))
+            }
+          })
+        })
+
         const revert = Effect.fnUntraced(function* (patches: Patch[]) {
           return yield* writeLocked(
             Effect.gen(function* () {
               const ops: { hash: string; file: string; rel: string }[] = []
+              const kept: string[] = []
               const seen = new Set<string>()
+              const locate = yield* locator()
               for (const item of patches) {
                 for (const file of item.files) {
-                  if (seen.has(file)) continue
-                  seen.add(file)
+                  const located = yield* locate(file)
+                  const key = located ?? file
+                  if (seen.has(key)) continue
+                  seen.add(key)
+                  if (located === undefined) {
+                    yield* Effect.logWarning("file is outside the worktree, keeping", { file, hash: item.hash })
+                    kept.push(file)
+                    continue
+                  }
                   ops.push({
                     hash: item.hash,
-                    file,
-                    rel: path.relative(state.worktree, file).replaceAll("\\", "/"),
+                    file: path.join(state.worktree, located).replaceAll("\\", "/"),
+                    rel: located.replaceAll("\\", "/"),
                   })
                 }
               }
 
-              const kept: string[] = []
+              // git tracks no file behind a symlinked folder, so where a folder has become one, the path now reaches
+              // some other file.
+              const removeCreated = Effect.fnUntraced(function* (op: (typeof ops)[number]) {
+                const folders = op.rel.split("/").slice(0, -1)
+                for (const index of folders.keys()) {
+                  const folder = path.join(state.worktree, ...folders.slice(0, index + 1))
+                  if (Option.isNone(yield* fs.readLink(folder).pipe(Effect.option))) continue
+                  yield* Effect.logWarning("file is behind a symlinked folder, keeping", { file: op.file, folder })
+                  kept.push(op.file)
+                  return
+                }
+                yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
+                yield* remove(op.file)
+              })
 
               // A file is deleted only when the snapshot tree is readable and has no entry for it. A tree the
               // store no longer has (pruned by cleanup, or a store recreated for a moved worktree) makes ls-tree
@@ -847,8 +897,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   kept.push(op.file)
                   return
                 }
-                yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                yield* remove(op.file)
+                yield* removeCreated(op)
               })
 
               const clash = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
@@ -873,7 +922,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                 }
 
                 const tree = yield* git(
-                  [...core, ...args(["ls-tree", "--name-only", first.hash, "--", ...run.map((item) => item.rel)])],
+                  [...core, ...args(["ls-tree", "-z", "--name-only", first.hash, "--", ...run.map((item) => item.rel)])],
                   {
                     cwd: state.worktree,
                   },
@@ -891,13 +940,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   continue
                 }
 
-                const have = new Set(
-                  tree.text
-                    .trim()
-                    .split("\n")
-                    .map((item) => item.trim())
-                    .filter(Boolean),
-                )
+                // Without -z git quotes a name with special characters, and a tracked file would look absent.
+                const have = new Set(tree.text.split("\0").filter(Boolean))
                 const list = run.filter((item) => have.has(item.rel))
                 if (list.length) {
                   yield* Effect.logInfo("reverting", { hash: first.hash, files: list.length })
@@ -922,8 +966,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
                 for (const op of run) {
                   if (have.has(op.rel)) continue
-                  yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                  yield* remove(op.file)
+                  yield* removeCreated(op)
                 }
 
                 i = j
