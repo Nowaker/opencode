@@ -42,7 +42,7 @@ function prompt(rig: Rig, id: string, seconds: number, body: string, profile: ty
   text(rig, id, body)
 }
 
-function step(rig: Rig, id: string, parentID: string, seconds: number, body: string, finish?: "tool-calls" | "stop") {
+function step(rig: Rig, id: string, parentID: string, seconds: number, body: string, finish?: "tool-calls" | "stop", agent = "build") {
   const at = created + seconds * 1000
   rig.emit({
     id: `evt_${id}_${finish ?? "running"}`,
@@ -54,8 +54,8 @@ function step(rig: Rig, id: string, parentID: string, seconds: number, body: str
         sessionID,
         role: "assistant",
         parentID,
-        mode: "build",
-        agent: "build",
+        mode: agent,
+        agent,
         providerID: "test",
         modelID: "model",
         path: { cwd: directory, root: directory },
@@ -157,5 +157,25 @@ test("a prompt the turn answered on its own model crosses out the one it asked f
     expect(rig.struck()).toEqual(["Plan · Other"])
     expect(border("try the other model")).toEqual(border("never mind"))
     await rig.evidence("queued-prompt-overruled")
+  })
+})
+
+const other = { providerID: "test", modelID: "other" }
+
+test.each([
+  { name: "full", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Hephaestus - Deep Agent · Other → Sisyphus - Ultraworker · Model" },
+  { name: "shortened", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Hephaestus · Other → Sisyphus · Model" },
+  { name: "none", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Other → Model" },
+  // Names that come out alike would leave a line that shows no difference.
+  { name: "none", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: asked.model, footer: "Hephaestus - Deep Agent · Model → Sisyphus - Ultraworker · Model" },
+  { name: "shortened", agent: "Foo - One", ran: "Foo - Two", model: asked.model, footer: "Foo - One · Model → Foo - Two · Model" },
+] as const)("agent_display.notices $name names what a prompt ran on: $footer", async ({ name, agent, ran, model, footer }) => {
+  await withApp({ width: 140, choices: true, config: { ...config, agent_display: { notices: { name } } } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work", { agent, model })
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "stop", ran)
+    await rig.until("the footer", () => rig.frame().includes(" → "))
+    expect(rig.frame()).toContain(`  ${footer} · 2023-11-16`)
+    expect(rig.struck()).toEqual([footer.split(" → ")[0]])
   })
 })

@@ -867,7 +867,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
 | `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
 | `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
-| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
 
 ```json title="tui.json"
 {
@@ -881,7 +881,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
-With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`.
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 
