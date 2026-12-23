@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `bounded-stored-diffs`
+- Development branch(es): `bounded-stored-diffs`, `bounded-diffs-followups`
 - First local commit: `011457a5b2`
-- Current local commit(s): `011457a5b2`
+- Current local commit(s): `011457a5b2`, `d4191436be`, `884825175a`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -19,7 +19,8 @@ From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`
 ## Goals
 
 - The diff stored on a user message, and copied into its `message.updated` event, grows with the change and not with the file.
-- One message's patches take at most 1 MiB.
+- One message's patches take at most 1 MiB as stored, that is, counted in JSON.
+- Computing them never blocks the process for seconds, and never happens while a write transaction is open.
 
 ## Non-goals
 
@@ -32,6 +33,9 @@ From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`
 - Above the bound a file keeps its name, status and counts with an empty patch. Later, smaller patches that still fit are kept.
 - The web app's `completePatchContents` takes a single leading hunk for the whole file when the header has a tab after the file name. `diffFull` writes that tab only for added and deleted files.
 - Expanding hidden lines in the web app's turn view needs whole files, so it no longer works for modified files. The git and branch views read `/vcs/diff` and are unchanged.
+- jsdiff runs on the main thread and its time grows with the square of the changed lines: 1,000 rewritten lines took 0.3 s, 5,000 took 15 s and 10,000 took 44 s. So a modified file with more than 500 changed lines (`maxLineDiff`) is diffed by git, in a process the diff timeout can stop. Below that, and for whole added or deleted files, jsdiff stays: 200,000 added lines took 143 ms.
+- A file whose changed lines alone would pass the bound is skipped before its contents are read.
+- Known limit: git and jsdiff can pair up the lines of a large rewrite differently. If a turn with such a file is summarized again after an update, its row is written once more. The same goes for a file whose name git used to quote.
 - Known limit: when a message stored in the old form is over the bound, a file whose new patch is left out counts as unchanged if its counts are the same.
 
 ## Changes
@@ -39,11 +43,14 @@ From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `011457a5b2` | 2026-12-23 | 3 context lines, 1 MiB per result, old rows left alone, web readers | `maxPatchBytes` and `patch` in `diffFull`, `packages/opencode/src/snapshot/index.ts`; `sameChanges` in `packages/opencode/src/session/summary.ts`; `selectionText` and `omitted` in `packages/session-ui/src/components/session-diff.ts` |
+| `d4191436be` | 2026-12-23 | large rewrites diffed by git, bound counted in stored JSON, no patch parsing in the write transaction, names git would quote | `maxLineDiff`, `patchBytes` and `gitHunks` in `packages/opencode/src/snapshot/index.ts`; `summarize` in `packages/opencode/src/session/summary.ts` |
+| `884825175a` | 2026-12-23 | web app: no "too large" while loading, a note for a left-out patch in the session turn, no dead expand toggle | `loading` in `session-review-file-preview-v2.tsx`, `expandable` in `session-review-v2.tsx` |
 
 ## Verification
 
 - One-line change in a 2.8 MB file on a scratch database: message row 2,856,345 bytes before, 1,055 after; `message.updated` events 2,857,204 before, 1,914 after.
 - `snapshot.test.ts`, `summary-events.test.ts` and `session-diff.test.ts` have new cases that failed before the change.
+- Follow-ups: the cases for stored JSON size and quoted names failed before the change. A 4,000-line rewrite gives a patch that applies cleanly, before and after.
 - Not checked in a browser: the web app's turn view with the new patches.
 
 ## Timeline
