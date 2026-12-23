@@ -52,4 +52,8 @@ From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`
 
 ## Current maintenance notes
 
+- Known second copy, measured 2026-12-23 and not changed: `message.updated` is a durable event, so the `event` table stores the message's patches again. One turn with a one-line change in a 2.8 MB file wrote 2,857,204 bytes of these events before this change and 1,914 after.
+  - Why it can't just be dropped from the event: the projector (`MessageUpdated` in `packages/core/src/session/projector.ts`) writes the message row from the event, so patches missing there would be missing from the row, and from any copy built by replaying events.
+  - Stopping it would take writing the patches to the row separately, in the same transaction, and a decision whether replayed copies may lack them. This comes from reading the code; it was not tried.
+  - The fork coordinator reports that mini prunes these events after 3 days, so it was left as it is.
 - On an upstream bump, check that `diffFull` still has the bound and that no new reader rebuilds a file from the patch.
