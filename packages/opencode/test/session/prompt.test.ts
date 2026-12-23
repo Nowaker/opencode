@@ -2425,10 +2425,10 @@ for (const timing of ["before summary", "before summary with turn_end", "during 
   it.instance(`a profile chosen ${timing} receives the continuation and its prompt in the first post-summary request`, () =>
     Effect.gen(function* () {
       const paused = timing === "during summary while paused"
-      // Matching by model, the later prompt would take the selected one back to the turn's own model.
       const { llm } = yield* useServerConfig((url) => ({
         ...takeoverConfig(url, timing === "before summary" ? "next_step" : "turn_end"),
-        queued_prompts_match: "profile" as const,
+        // Matching by model, the later prompt would take the selected one back to the turn's own model.
+        ...(timing === "before summary" && { queued_prompts_match: "profile" as const }),
       }))
       const sessions = yield* Session.Service
       const prompt = yield* SessionPrompt.Service
@@ -2789,6 +2789,24 @@ for (const queued_prompts of ["next_step", "turn_end"] as const) {
     30_000,
   )
 }
+
+it.instance("a person who goes back to the canceled work's own model has it and both prompts read there", () =>
+  Effect.gen(function* () {
+    const { llm, ask, requests } = yield* canceledCompaction({})
+    yield* llm.text("one answer")
+    yield* llm.text("unexpected extra response")
+    yield* ask("for the other model", { ...otherProfile, noReply: true })
+    yield* ask("back on the first model")
+
+    const sent = yield* requests
+    expect(sent).toHaveLength(1)
+    expect((yield* llm.hits).at(-1)?.body.model).toBe(ref.modelID)
+    const at = [goOn, "for the other model", "back on the first model"].map((text) => sent[0]!.indexOf(text))
+    expect(at[0]).toBeGreaterThan(0)
+    expect(at).toEqual(at.toSorted((left, right) => left - right))
+  }),
+  30_000,
+)
 
 it.instance("a person who goes back to a machine turn's model has the canceled work and both prompts read there", () =>
   Effect.gen(function* () {
@@ -6153,6 +6171,87 @@ for (const [name, usage] of [["/compact sent during", 100], ["an automatic compa
   )
 }
 
+it.instance("prompts for another model that waited through the same step are answered after it in the order they were sent", () =>
+  Effect.gen(function* () {
+    const away = { agent: "build", model: other }
+    const run = yield* sendDuringStep({
+      first: reply().tool("first", { value: "a" }),
+      send: (sessionID) => queueInputs([typedInput(sessionID, "sent first", away), typedInput(sessionID, "sent second", away)]),
+      then: [reply().text("the turn's last words").stop(), reply().tool("first", { value: "b" }), reply().text("done").stop()],
+    })
+
+    expect(run.inputs).toHaveLength(4)
+    for (const text of ["sent first", "sent second"]) expect(run.inputs[1]).not.toContain(text)
+    // Both the request that first holds them and the one after its step.
+    for (const body of run.inputs.slice(2)) {
+      const at = ["the turn's last words", "sent first", "sent second"].map((text) => body.indexOf(text))
+      expect(at[0]).toBeGreaterThan(0)
+      expect(at).toEqual(at.toSorted((left, right) => left - right))
+    }
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const when of [
+  "",
+  ", also when the first waited through a step",
+  ", also when a pause left the compaction to the next run",
+  ", also in a second compaction, after a summary on the other model",
+] as const) {
+  it.instance(
+    `a compaction keeps both prompts of a person who went back to the turn's model on it${when}`,
+    () =>
+      Effect.gen(function* () {
+        const compaction = yield* SessionCompaction.Service
+        const prompt = yield* SessionPrompt.Service
+        const away = (sessionID: SessionID) => typedInput(sessionID, "for the other model", { agent: "plan", model: other })
+        const back = (sessionID: SessionID) => typedInput(sessionID, "back on the first model", { variant: "high" })
+        const compact = (sessionID: SessionID) => compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+        const both = (sessionID: SessionID) =>
+          queueInputs([away(sessionID), back(sessionID)]).pipe(Effect.tap(() => compact(sessionID)))
+        const first = reply().tool("first", { value: "a" })
+        const then = [reply().text("the summary").stop(), reply().tool("first", { value: "c" }), reply().text("done").stop()]
+        const cases = {
+          "": { send: both },
+          ", also when the first waited through a step": {
+            send: (sessionID: SessionID) => queueInputs([away(sessionID)]),
+            second: {
+              reply: reply().tool("first", { value: "b" }),
+              send: (sessionID: SessionID) => queueInputs([back(sessionID)]).pipe(Effect.tap(() => compact(sessionID))),
+            },
+          },
+          ", also when a pause left the compaction to the next run": {
+            send: (sessionID: SessionID) => both(sessionID).pipe(Effect.tap(() => prompt.pause({ sessionID }))),
+          },
+          ", also in a second compaction, after a summary on the other model": {
+            send: (sessionID: SessionID) => compact(sessionID).pipe(Effect.as([])),
+            second: { reply: reply().text("an earlier summary").stop(), send: both },
+            config: { agent: { compaction: { model: "test/other-model" } } },
+          },
+        }
+        const run = yield* sendDuringStep({ first, then, ...cases[when] })
+        yield* prompt.unpause({ sessionID: run.sessionID })
+        yield* prompt.loop({ sessionID: run.sessionID })
+
+        const inputs = (yield* run.llm.inputs).map((body) => JSON.stringify(body))
+        expect(inputs).toHaveLength("second" in cases[when] ? 5 : 4)
+        const [summary, next, last] = inputs.slice(-3)
+        const texts = [goOn, "for the other model", "back on the first model"]
+        for (const text of texts.slice(1)) expect(summary).not.toContain(text)
+        for (const body of [next!, last!]) {
+          const at = texts.map((text) => body.indexOf(text))
+          expect(at[0]).toBeGreaterThan(0)
+          expect(at).toEqual(at.toSorted((left, right) => left - right))
+        }
+        const messages = yield* (yield* Session.Service).messages({ sessionID: run.sessionID })
+        expect(stepProfiles(messages).slice(-2)).toEqual(Array(2).fill(["build", model("test-model"), "high"]))
+      }),
+    { git: true },
+    30_000,
+  )
+}
+
 for (const auto of [true, false]) {
   it.instance(`a prompt queued before ${auto ? "an automatic compaction" : "/compact"} is answered when a pause left both to the next run`, () =>
     Effect.gen(function* () {
@@ -6181,43 +6280,26 @@ for (const auto of [true, false]) {
   )
 }
 
-for (const waited of [false, true]) {
-  it.instance(
-    `a compaction keeps both prompts of a person who went back to the turn's model on it${waited ? ", also when the first waited through a step" : ""}`,
-    () =>
-      Effect.gen(function* () {
-        const compaction = yield* SessionCompaction.Service
-        const away = (sessionID: SessionID) => typedInput(sessionID, "for the other model", { agent: "plan", model: other })
-        const back = (sessionID: SessionID) => typedInput(sessionID, "back on the first model", { variant: "high" })
-        const compact = (sessionID: SessionID) => compaction.create({ sessionID, agent: "build", model: ref, auto: true })
-        const run = yield* sendDuringStep({
-          first: reply().tool("first", { value: "a" }),
-          send: (sessionID) => waited ? queueInputs([away(sessionID)])
-            : queueInputs([away(sessionID), back(sessionID)]).pipe(Effect.tap(() => compact(sessionID))),
-          ...(waited && {
-            second: {
-              reply: reply().tool("first", { value: "b" }),
-              send: (sessionID) => queueInputs([back(sessionID)]).pipe(Effect.tap(() => compact(sessionID))),
-            },
-          }),
-          then: [reply().text("the summary").stop(), reply().tool("first", { value: "c" }), reply().text("done").stop()],
-        })
+it.instance("two prompts for another model with different agents are both read after a compaction, on the newer one's agent", () =>
+  Effect.gen(function* () {
+    const compaction = yield* SessionCompaction.Service
+    const run = yield* sendDuringStep({
+      first: reply().tool("first", { value: "a" }),
+      send: (sessionID) => queueInputs([
+        typedInput(sessionID, "plan it", { agent: "plan", model: other }), typedInput(sessionID, "build it", { agent: "build", model: other }),
+      ]).pipe(Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto: true }))),
+      then: [reply().text("the summary").stop(), reply().text("done").stop()],
+    })
 
-        const [summary, next, last] = run.inputs.slice(waited ? 2 : 1)
-        expect(run.inputs).toHaveLength(waited ? 5 : 4)
-        const texts = ["Continue if you have next steps", "for the other model", "back on the first model"]
-        for (const text of texts) expect(summary).not.toContain(text)
-        for (const body of [next!, last!]) {
-          const at = texts.map((text) => body.indexOf(text))
-          expect(at[0]).toBeGreaterThan(0)
-          expect(at).toEqual(at.toSorted((left, right) => left - right))
-        }
-        expect(stepProfiles(run.messages).slice(-2)).toEqual(Array(2).fill(["build", model("test-model"), "high"]))
-      }),
-    { git: true },
-    30_000,
-  )
-}
+    expect(run.inputs).toHaveLength(3)
+    const at = [goOn, "plan it", "build it"].map((text) => run.inputs[2]!.indexOf(text))
+    expect(at[0]).toBeGreaterThan(0)
+    expect(at).toEqual(at.toSorted((left, right) => left - right))
+    expect(stepProfiles(run.messages).at(-1)?.slice(0, 2)).toEqual(["build", model("other-model")])
+  }),
+  { git: true },
+  30_000,
+)
 
 it.instance("a turn a one-turn delivery opened keeps its model after it reads a plain delivery on the session's", () =>
   Effect.gen(function* () {

@@ -242,7 +242,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const queue = (input.claim?.(pending, false) ?? pending).filter(isRequeueable)
     const prompts = queue.filter(isExplicitInput)
     const explicit = prompts[0]
-    const taker = takerOf(input.rule, prompts.map((msg) => msg.info), boundary.kind === "canceled" ? boundary.running : boundary.turn)
+    const taker = takerOf(input.rule, prompts.map((msg) => msg.info), boundary.kind === "canceled" ? boundary.running ?? input.source : boundary.turn)
     if (boundary.kind === "canceled" &&
       (!taker || (boundary.running && !readsMidTurn(input.rule, taker, boundary.running)))) return "idle" as const
     const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
