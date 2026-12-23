@@ -12367,6 +12367,33 @@
                   "message": {
                     "type": "string"
                   },
+                  "parts": {
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "agent": {
+                              "type": "string",
+                              "description": "Exact agent name, drawn as the TUI is set to draw agent names"
+                            },
+                            "before": {
+                              "type": "string"
+                            },
+                            "after": {
+                              "type": "string"
+                            }
+                          },
+                          "required": ["agent"],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
                   "variant": {
                     "type": "string",
                     "enum": ["info", "success", "warning", "error"]
@@ -23713,6 +23740,33 @@
                       "message": {
                         "type": "string"
                       },
+                      "parts": {
+                        "type": "array",
+                        "items": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "agent": {
+                                  "type": "string",
+                                  "description": "Exact agent name, drawn as the TUI is set to draw agent names"
+                                },
+                                "before": {
+                                  "type": "string"
+                                },
+                                "after": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": ["agent"],
+                              "additionalProperties": false
+                            }
+                          ]
+                        }
+                      },
                       "variant": {
                         "type": "string",
                         "enum": ["info", "success", "warning", "error"]
@@ -28940,6 +28994,33 @@
               "message": {
                 "type": "string"
               },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "agent": {
+                          "type": "string",
+                          "description": "Exact agent name, drawn as the TUI is set to draw agent names"
+                        },
+                        "before": {
+                          "type": "string"
+                        },
+                        "after": {
+                          "type": "string"
+                        }
+                      },
+                      "required": ["agent"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
               "variant": {
                 "type": "string",
                 "enum": ["info", "success", "warning", "error"]
@@ -30012,6 +30093,33 @@
               },
               "message": {
                 "type": "string"
+              },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "agent": {
+                          "type": "string",
+                          "description": "Exact agent name, drawn as the TUI is set to draw agent names"
+                        },
+                        "before": {
+                          "type": "string"
+                        },
+                        "after": {
+                          "type": "string"
+                        }
+                      },
+                      "required": ["agent"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
               },
               "variant": {
                 "type": "string",
@@ -38520,6 +38628,33 @@
               },
               "message": {
                 "type": "string"
+              },
+              "parts": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "agent": {
+                          "type": "string",
+                          "description": "Exact agent name, drawn as the TUI is set to draw agent names"
+                        },
+                        "before": {
+                          "type": "string"
+                        },
+                        "after": {
+                          "type": "string"
+                        }
+                      },
+                      "required": ["agent"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
               },
               "variant": {
                 "type": "string",

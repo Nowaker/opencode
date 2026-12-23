@@ -5950,6 +5950,17 @@ export class Tui extends HeyApiClient {
       workspace?: string
       title?: string
       message?: string
+      parts?: Array<
+        | string
+        | {
+            /**
+             * Exact agent name, drawn as the TUI is set to draw agent names
+             */
+            agent: string
+            before?: string
+            after?: string
+          }
+      >
       variant?: "info" | "success" | "warning" | "error"
       duration?: number
     },
@@ -5964,6 +5975,7 @@ export class Tui extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "body", key: "title" },
             { in: "body", key: "message" },
+            { in: "body", key: "parts" },
             { in: "body", key: "variant" },
             { in: "body", key: "duration" },
           ],

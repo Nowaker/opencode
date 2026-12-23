@@ -34,6 +34,29 @@ describe("agent display", () => {
     expect(AgentDisplay.name("Sisyphus - ultraworker", "none", catalog)).toBeUndefined()
   })
 
+  test("a text in pieces draws its agents as set, and falls back to the whole message", () => {
+    const catalog = ["Sisyphus - ultraworker", "Foo - A", "Foo - B", "explore"]
+    const message = "[BG] scan (Sisyphus - ultraworker/quick) - 3s\n[BG] fix (Foo - A) - 1s"
+    const parts = [
+      "[BG] scan (",
+      { agent: "Sisyphus - ultraworker", after: "/" },
+      "quick) - 3s\n[BG] fix",
+      { agent: "Foo - A", before: " (", after: ")" },
+      " - 1s",
+    ]
+    expect(AgentDisplay.text(message, parts, "full", catalog)).toBe(message)
+    // Foo - A keeps its name, because Foo - B would look the same.
+    expect(AgentDisplay.text(message, parts, "shortened", catalog)).toBe(
+      "[BG] scan (Sisyphus/quick) - 3s\n[BG] fix (Foo - A) - 1s",
+    )
+    expect(AgentDisplay.text(message, parts, "none", catalog)).toBe("[BG] scan (quick) - 3s\n[BG] fix - 1s")
+    expect(AgentDisplay.text(message, undefined, "none", catalog)).toBe(message)
+    expect(AgentDisplay.text(message, [], "none", catalog)).toBe(message)
+    expect(AgentDisplay.text(message, [{ agent: "explore" }], "none", catalog)).toBe(message)
+    // No agent is known yet, so nothing says which short names would look alike.
+    expect(AgentDisplay.text(message, parts, "shortened", [])).toBe(message)
+  })
+
   test("an unset setting keeps the default look", () => {
     expect(AgentDisplay.resolve(undefined)).toEqual({
       prompt: { name: "full", square: false },
