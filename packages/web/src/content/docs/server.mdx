@@ -107,7 +107,7 @@ The opencode server exposes the following APIs.
 
 | Method | Path             | Description                    | Response                             |
 | ------ | ---------------- | ------------------------------ | ------------------------------------ |
-| `GET`  | `/global/health` | Get server health and version  | `{ healthy: true, version: string, sessionUnpauseSelection: true }` |
+| `GET`  | `/global/health` | Get server health and version  | `{ healthy: true, version: string, sessionUnpauseSelection: true, mcpTools?: 1 }` |
 | `GET`  | `/global/event`  | Get global events (SSE stream) | Event stream                         |
 
 When the owning engine's `GET /global/health` reports `"inbox.admission.unpaused-guard.v1": true`, trusted `chat.message` hooks can opt their inbox receipt into `metadata.vibetermInboxRouteGuard.expected: { kind: "unpaused" }`. The receipt must bind the session ID, message ID, and linked input parts. The guard admits only when `metadata.pause` is absent or `null`, checked in the same transaction as the message write. Otherwise `/session/:sessionID/prompt_async` returns HTTP 400 `PromptAdmissionError` with `data.message: "Session paused before admission"` and `data.possiblyAccepted: false`; it does not write the prompt, lift the pause, or start a turn. Request-supplied guard metadata is stripped before hooks run. Unguarded prompts retain their existing behavior.
@@ -331,12 +331,15 @@ Disposal errors may include `data.dispose` when known: `exit` for worker shutdow
 
 ### LSP, Formatters & MCP
 
-| Method | Path         | Description                | Response                                                 |
-| ------ | ------------ | -------------------------- | -------------------------------------------------------- |
-| `GET`  | `/lsp`       | Get LSP server status      | <a href={typesUrl}><code>LSPStatus[]</code></a>          |
-| `GET`  | `/formatter` | Get formatter status       | <a href={typesUrl}><code>FormatterStatus[]</code></a>    |
-| `GET`  | `/mcp`       | Get MCP server status      | `{ [name: string]: `<a href={typesUrl}>MCPStatus</a>` }` |
-| `POST` | `/mcp`       | Add MCP server dynamically | body: `{ name, config }`, returns MCP status object      |
+| Method | Path               | Description                 | Response                                                 |
+| ------ | ------------------ | --------------------------- | -------------------------------------------------------- |
+| `GET`  | `/lsp`             | Get LSP server status       | <a href={typesUrl}><code>LSPStatus[]</code></a>          |
+| `GET`  | `/formatter`       | Get formatter status        | <a href={typesUrl}><code>FormatterStatus[]</code></a>    |
+| `GET`  | `/mcp`             | Get MCP server status       | `{ [name: string]: `<a href={typesUrl}>MCPStatus</a>` }` |
+| `POST` | `/mcp`             | Add MCP server dynamically  | body: `{ name, config }`, returns MCP status object      |
+| `GET`  | `/mcp/:name/tools` | List one MCP server's tools | <a href={typesUrl}><code>McpToolList</code></a>          |
+
+`GET /mcp/:name/tools` reads the list this server already holds, so it includes tools that arrived with a sign-in, a reconnect or a tool-list change after start, without contacting the MCP server again. A connected server answers `{ status: "connected", tools: [{ name, description?, inputSchema }] }`, with an empty `tools` when it has none. Any other server answers only its status: `disabled`, `failed`, `needs_auth` or `needs_client_registration`. An unknown name is a `404`. The answer never carries credentials, headers or configuration. `mcpTools: 1` in `GET /global/health` says this route is served.
 
 ---
 

@@ -48,6 +48,7 @@ export const McpPaths = {
   authAuthenticate: "/mcp/:name/auth/authenticate",
   connect: "/mcp/:name/connect",
   disconnect: "/mcp/:name/disconnect",
+  tools: "/mcp/:name/tools",
 } as const
 
 export const McpApi = HttpApi.make("mcp")
@@ -147,6 +148,19 @@ export const McpApi = HttpApi.make("mcp")
           OpenApi.annotations({
             identifier: "mcp.disconnect",
             description: "Disconnect an MCP server.",
+          }),
+        ),
+        HttpApiEndpoint.get("tools", McpPaths.tools, {
+          params: { name: Schema.String },
+          query: WorkspaceRoutingQuery,
+          success: described(MCP.ToolList, "The server's tools, or why it has no list"),
+          error: McpServerNotFoundError,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "mcp.tools",
+            summary: "List an MCP server's tools",
+            description:
+              "List the tools this server holds for a Model Context Protocol (MCP) server, under the names the MCP server gave them. A server that is not connected answers its status without `tools`.",
           }),
         ),
       )

@@ -441,6 +441,21 @@
                       "type": "number",
                       "enum": [1]
                     },
+                    "messageCut": {
+                      "type": "number",
+                      "enum": [1],
+                      "description": "Serves `cut` on summarize and `exact` on revert. A server without it ignores both fields and compacts or reverts more than was asked"
+                    },
+                    "openQuestionList": {
+                      "type": "number",
+                      "enum": [1],
+                      "description": "The TUI draws a `vibeterm-questions` block that ends an answer as a list. An older one shows its comment markers"
+                    },
+                    "mcpTools": {
+                      "type": "number",
+                      "enum": [1],
+                      "description": "Serves `GET /mcp/{name}/tools`. A server without it answers that path with the web UI, or forwards it there"
+                    },
                     "inbox.admission.unpaused-guard.v1": {
                       "type": "boolean",
                       "enum": [true]
@@ -4392,6 +4407,78 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.mcp.disconnect({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/mcp/{name}/tools": {
+      "get": {
+        "tags": ["mcp"],
+        "operationId": "mcp.tools",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "name": "directory",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "required": false
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The server's tools, or why it has no list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPToolList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "McpServerNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpServerNotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "description": "List the tools this server holds for a Model Context Protocol (MCP) server, under the names the MCP server gave them. A server that is not connected answers its status without `tools`.",
+        "summary": "List an MCP server's tools",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.mcp.tools({\n  ...\n})"
           }
         ]
       }
@@ -8614,6 +8701,15 @@
               "enum": ["tui", "tui-revert", "api"]
             },
             "required": false
+          },
+          {
+            "name": "endsTurn",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"]
+            },
+            "required": false
           }
         ],
         "responses": {
@@ -9253,11 +9349,14 @@
             }
           },
           "409": {
-            "description": "OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
+            "description": "SessionBusyError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SessionBusyError"
+                    },
                     {
                       "$ref": "#/components/schemas/OwnerSealed"
                     },
@@ -9305,6 +9404,21 @@
                   },
                   "auto": {
                     "type": "boolean"
+                  },
+                  "cut": {
+                    "type": "object",
+                    "properties": {
+                      "messageID": {
+                        "type": "string",
+                        "pattern": "^msg"
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": ["before", "after"]
+                      }
+                    },
+                    "required": ["messageID", "side"],
+                    "additionalProperties": false
                   }
                 },
                 "required": ["providerID", "modelID"],
@@ -9984,6 +10098,9 @@
                   "partID": {
                     "type": "string",
                     "pattern": "^prt"
+                  },
+                  "exact": {
+                    "type": "boolean"
                   },
                   "files": {
                     "type": "boolean"
@@ -19712,6 +19829,18 @@
           },
           "finish": {
             "type": "string"
+          },
+          "ended": {
+            "type": "string",
+            "enum": ["cancel", "reject"],
+            "description": "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model."
+          },
+          "meridianRequestIDs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The x-request-id of each Meridian request behind this message, keying Meridian's telemetry. Display only; never sent to the model."
           }
         },
         "required": [
@@ -20494,6 +20623,10 @@
             "type": "string",
             "pattern": "^msg"
           },
+          "cut": {
+            "type": "string",
+            "pattern": "^msg"
+          },
           "continuation_message_id": {
             "type": "string",
             "pattern": "^msg"
@@ -20726,6 +20859,9 @@
           "stoppedAt": {
             "type": "integer",
             "minimum": 0
+          },
+          "cutTurn": {
+            "type": "boolean"
           },
           "root": {
             "type": "string"
@@ -25466,6 +25602,10 @@
             "type": "string",
             "enum": ["next_step", "turn_end"]
           },
+          "queued_prompts_match": {
+            "type": "string",
+            "enum": ["model", "profile"]
+          },
           "bash_background": {
             "type": "object",
             "properties": {
@@ -26838,6 +26978,60 @@
         "required": ["_tag", "name", "message"],
         "additionalProperties": false
       },
+      "MCPToolInfo": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "inputSchema": {
+            "type": "object"
+          }
+        },
+        "required": ["name", "inputSchema"],
+        "additionalProperties": false
+      },
+      "MCPToolListConnected": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["connected"]
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MCPToolInfo"
+            }
+          }
+        },
+        "required": ["status", "tools"],
+        "additionalProperties": false
+      },
+      "MCPToolListNotConnected": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["disabled", "failed", "needs_auth", "needs_client_registration"]
+          }
+        },
+        "required": ["status"],
+        "additionalProperties": false
+      },
+      "MCPToolList": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/MCPToolListConnected"
+          },
+          {
+            "$ref": "#/components/schemas/MCPToolListNotConnected"
+          }
+        ]
+      },
       "Project": {
         "type": "object",
         "properties": {
@@ -28137,6 +28331,23 @@
         "required": ["name", "data"],
         "additionalProperties": false
       },
+      "SessionBusyError": {
+        "type": "object",
+        "properties": {
+          "_tag": {
+            "type": "string",
+            "enum": ["SessionBusyError"]
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["_tag", "sessionID", "message"],
+        "additionalProperties": false
+      },
       "TextPartInput": {
         "type": "object",
         "properties": {
@@ -28305,23 +28516,6 @@
           }
         },
         "required": ["name", "data"],
-        "additionalProperties": false
-      },
-      "SessionBusyError": {
-        "type": "object",
-        "properties": {
-          "_tag": {
-            "type": "string",
-            "enum": ["SessionBusyError"]
-          },
-          "sessionID": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": ["_tag", "sessionID", "message"],
         "additionalProperties": false
       },
       "PromptNotQueuedError": {

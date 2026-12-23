@@ -189,7 +189,7 @@ import { isClick, onClick } from "../../ui/click"
 import { DialogModel } from "../../component/dialog-model"
 import { TranscriptFilter } from "./transcript-filter"
 import { toolOutputRowID, TranscriptDisclosure } from "./transcript-disclosure"
-import { deliveryBadge, inboxWake, promptDeliveries, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
+import { deliveryBadge, inboxWake, promptDeliveries, overruledProfile, transcriptOrder, type PromptDelivery } from "./prompt-delivery"
 import { DialogTranscriptFilter } from "./dialog-transcript-filter"
 import { ChatVisibilitySaveControls } from "./chat-visibility-save"
 import { ChatVisibilityStrip } from "./chat-visibility-strip"
@@ -2518,8 +2518,26 @@ function UserMessage(props: {
   const badge = createMemo(
     () => prompt() && props.delivery && deliveryBadge(props.delivery, (at) => Locale.time(at, ctx.tui.datetime_format)),
   )
-  const color = createMemo(() => local.agent.color(props.message.agent))
+  const read = createMemo(() => (prompt() && props.delivery && "step" in props.delivery ? props.delivery : undefined))
+  // The continuation after an automatic compaction shows with it; everything else by who sent it.
+  const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
+  const color = createMemo(() => local.agent.color(read()?.step.agent ?? props.message.agent))
   const badgeFg = createMemo(() => selectedForeground(theme, color()))
+  // A machine's stamp is seldom a choice, so only what a person sent says that it ran on something else.
+  const overruled = createMemo(() => {
+    const step = read()?.step
+    const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
+    if (!profiles) return
+    const name = (profile: typeof profiles.asked) =>
+      [
+        Locale.titlecase(profile.agent),
+        Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
+        profile.variant,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    return { asked: name(profiles.asked), ran: name(profiles.ran) }
+  })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))
   const machine = createMemo(() =>
@@ -2528,23 +2546,22 @@ function UserMessage(props: {
   // When it arrived, then when a step read it. Without times, only a read inside a running turn is worth a word.
   const details = createMemo(() => {
     const { created } = props.message.time
-    const read = prompt() && props.delivery && "readAt" in props.delivery ? props.delivery : undefined
-    const label = read && (read.state === "mid-turn" ? "read mid-turn" : "turn started")
+    const taken = read()
+    const label = taken && (taken.state === "mid-turn" ? "read mid-turn" : "turn started")
     return [
       time() && Locale.todayTimeOrDateFirst(created, ctx.tui.datetime_format),
-      read && time() && `${label} ${Locale.timeAfter(read.readAt, created, ctx.tui.datetime_format)}`,
-      read?.state === "mid-turn" && !time() && label,
+      taken && time() && `${label} ${Locale.timeAfter(taken.step.time.created, created, ctx.tui.datetime_format)}`,
+      taken?.state === "mid-turn" && !time() && label,
       machine() && `@${machine()}`,
       messageID() && props.message.id,
     ].flatMap((detail) => (detail ? [detail] : []))
   })
-  const metadataVisible = createMemo(() => badge() || details().length > 0)
+  const footerText = createMemo(() => details().length > 0 || overruled() !== undefined)
+  const metadataVisible = createMemo(() => badge() || footerText())
   // The continuation belongs to the compaction it follows, which has no menu of its own.
   const actions = () => kind() !== "compaction" && TuiConfig.promptActionsButton(ctx.tui.message_actions)
 
   const compaction = createMemo(() => props.parts.find((x) => x.type === "compaction"))
-  // The continuation after an automatic compaction shows with it; everything else by who sent it.
-  const filterKind = createMemo(() => TranscriptFilter.promptKind(props.parts, props.message))
   const compact = () => !ctx.filter()[filterKind()].shown || (kind() === "notices" && !ctx.filter().notices.shown)
   const filterLabel = {
     prompts: "Prompt",
@@ -2689,7 +2706,7 @@ function UserMessage(props: {
                           userFooterGap(
                             last()?.text ?? "",
                             0,
-                            actions() || details().length > 0,
+                            actions() || footerText(),
                           ))
                           ? 1
                           : 0
@@ -2698,6 +2715,16 @@ function UserMessage(props: {
                       <text ref={markOwnIds} flexGrow={1} flexShrink={1} fg={theme.textMuted}>
                         <Show when={badge()}>
                           <span style={{ bg: color(), fg: badgeFg(), bold: true }}> {badge()} </span>
+                        </Show>
+                        <Show when={overruled()}>
+                          {(profiles) => (
+                            <>
+                              <span style={{ fg: theme.textMuted, strikethrough: true }}>{profiles().asked}</span>
+                              {" → "}
+                              <span style={{ fg: theme.text }}>{profiles().ran}</span>
+                              {details().length ? " · " : ""}
+                            </>
+                          )}
                         </Show>
                         <span style={{ fg: theme.textMuted }}>
                           {badge() && details().length ? " " : ""}

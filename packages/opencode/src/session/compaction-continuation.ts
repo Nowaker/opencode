@@ -10,7 +10,7 @@ import { LiveEvents } from "./live-events"
 import { MachineProvenance } from "./machine-provenance"
 import { MessageV2 } from "./message-v2"
 import { SessionPause } from "./pause"
-import { compareMessageTime, isMachineInput, sameProfile, type Profile } from "./prompt-profile"
+import { compareMessageTime, isMachineInput, readsMidTurn, sameProfile, takerOf, type Profile, type QueueRule } from "./prompt-profile"
 import { MessageID, PartID, type SessionID } from "./schema"
 import { Session } from "./session"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
@@ -26,7 +26,7 @@ export function isQueuedInput(msg: SessionV1.WithParts): msg is UserMessage {
 
 // An approved action's receipt names the message it is stored as, so a copy under another ID would not be found and the
 // outcome would be delivered twice. It stays where it is: one that came in before the summary is part of it.
-function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
+export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
   return msg.info.role === "user" && !MessageV2.isNotice(msg) && !continuationPart(msg) && !msg.parts.some((part) =>
     part.type === "compaction" || part.type === "subtask" || ApprovedActionReceiptPart.ownsPart(part),
   )
@@ -123,11 +123,14 @@ export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefi
     const part = compactionRequest(msg)
     if (!part) return []
     const before = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0)).assistant
+    const worked = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0 &&
+      !(item.info.role === "assistant" && item.info.summary && (item.info.error || !item.info.finish)))).assistant
     const owner = messages.find((item) => item.info.id === (part.continuation_message_id ?? before?.parentID))?.info
     return [{
       info,
       owner: owner?.role === "user" ? owner : undefined,
-      resume: part.auto || stamp === "resume" || (stamp === undefined && !last?.summary),
+      // Work a person rejected does not come back, whatever asked for the compaction.
+      resume: worked?.ended !== "reject" && (part.auto || stamp === "resume" || (stamp === undefined && !last?.summary)),
       stored: stamp !== undefined,
       waits: false,
       recovered: [],
@@ -162,6 +165,16 @@ function compactionRequest(msg: SessionV1.WithParts) {
     msg.parts.find((item): item is SessionV1.CompactionPart => item.type === "compaction")
 }
 
+/** The compactions still waiting to start after the last step: a cancel there finds no attempt to abort. */
+export function pendingCompactions(messages: SessionV1.WithParts[], canceledAt: number) {
+  const last = MessageV2.latest(messages).assistant
+  // One requested while an aborted step still ran is found by that step (`canceledBy`).
+  const covered = last && MessageV2.isCanceled(last) ? last.time.completed ?? last.time.created : -1
+  return messages.filter((msg) => msg.info.role === "user" && (!last || compareMessageTime(msg.info, last) > 0) &&
+    msg.info.time.created > covered && msg.info.time.created <= canceledAt &&
+    compactionRequest(msg) !== undefined && canceledStamp(msg) === undefined)
+}
+
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
   return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
 }
@@ -172,12 +185,19 @@ export function withoutOwed(messages: SessionV1.WithParts[], owed: Owed) {
 }
 
 type Boundary =
-  | { readonly kind: "canceled"; readonly owed: Owed; readonly ready?: (prompt: SessionV1.User) => boolean }
+  | {
+      readonly kind: "canceled"
+      readonly owed: Owed
+      /** What a machine's turn in progress runs on. A person's prompt it does not read waits for its end. */
+      readonly running?: Profile
+    }
   | {
       readonly kind: "summarized"
       readonly after: MessageID
       readonly queued: readonly SessionV1.WithParts[]
       readonly resume: boolean
+      /** What the turn it cut into ran on. */
+      readonly turn?: Profile
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
       readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
@@ -188,6 +208,7 @@ type Boundary =
 type Input = {
   readonly sessionID: SessionID
   readonly source: SessionV1.User
+  readonly rule: QueueRule
   readonly origin?: SessionV1.PromptOrigin
   /** What the interrupted turn asked for beyond its profile; it goes with the continuation while that profile does. */
   readonly promptOptions?: SessionV1.User["promptOptions"]
@@ -232,11 +253,13 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const pending = [...new Map([...initial.filter((msg) => msg !== undefined), ...late].map((msg) => [msg.info.id, msg])).values()]
       .sort((left, right) => compareMessageTime(left.info, right.info))
     const queue = (input.claim?.(pending, false) ?? pending).filter(isRequeueable)
-    const explicit = queue.find(isExplicitInput)
-    if (boundary.kind === "canceled" && (!explicit || boundary.ready?.(explicit.info) === false)) return "idle" as const
+    const prompts = queue.filter(isExplicitInput)
+    const explicit = prompts[0]
+    const taker = takerOf(input.rule, prompts.map((msg) => msg.info), boundary.kind === "canceled" ? boundary.running ?? input.source : boundary.turn)
+    if (boundary.kind === "canceled" &&
+      (!taker || (boundary.running && !readsMidTurn(input.rule, taker, boundary.running)))) return "idle" as const
     const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
-    const replacement = explicit && (boundary.kind === "canceled" || !sameProfile(explicit.info, input.source))
-      ? explicit.info : undefined
+    const replacement = taker && (boundary.kind === "canceled" || !sameProfile(taker, input.source)) ? taker : undefined
     const profile = replacement ?? input.source
     const promptOptions = replacement ? replacement.promptOptions : input.promptOptions
     const resumed = boundary.kind === "summarized" && boundary.resume

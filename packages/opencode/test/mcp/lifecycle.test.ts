@@ -236,6 +236,56 @@ it.instance("tools() reuses cached definitions until a protocol notification", (
   }),
 )
 
+it.instance("toolList() follows the held list through a change, a disconnect and a reconnect", () =>
+  Effect.gen(function* () {
+    const server = yield* lifecycleServer({ capabilities: { tools: { listChanged: true } } })
+    const mcp = yield* MCP.Service
+    yield* mcp.add("listed.server", remote(server.url))
+    expect(yield* mcp.toolList("listed.server")).toEqual({
+      status: "connected",
+      tools: [{ name: "test_tool", description: "A test tool", inputSchema: { type: "object", properties: {} } }],
+    })
+
+    const inputSchema = { type: "object" as const, properties: { query: { type: "string" } }, required: ["query"] }
+    server.state.tools = [
+      { name: "next.tool", inputSchema, outputSchema: { type: "object" }, annotations: { title: "Next" }, _meta: { a: 1 } },
+    ]
+    yield* Effect.promise(server.sendToolListChanged)
+    const changed = yield* pollWithTimeout(
+      Effect.gen(function* () {
+        const list = yield* mcp.toolList("listed.server")
+        return list.status === "connected" && list.tools[0]?.name === "next.tool" ? list : undefined
+      }),
+      "tool list did not refresh",
+    )
+    expect(changed).toEqual({ status: "connected", tools: [{ name: "next.tool", inputSchema }] })
+
+    yield* mcp.disconnect("listed.server")
+    expect(yield* mcp.toolList("listed.server")).toEqual({ status: "disabled" })
+    yield* Effect.promise(server.restart)
+    yield* mcp.connect("listed.server")
+    expect((yield* mcp.toolList("listed.server")).status).toBe("connected")
+  }),
+)
+
+it.instance("toolList() tells a connected server without tools from one that is not connected or not known", () =>
+  Effect.gen(function* () {
+    const empty = yield* lifecycleServer({ capabilities: { prompts: {} } })
+    const failing = yield* lifecycleServer()
+    failing.state.listToolsError = "synthetic-private-details"
+    const mcp = yield* MCP.Service
+    yield* mcp.add("empty", remote(empty.url))
+    yield* mcp.add("failing", remote(failing.url))
+
+    expect(yield* mcp.toolList("empty")).toEqual({ status: "connected", tools: [] })
+    expect(yield* mcp.toolList("failing")).toEqual({ status: "failed" })
+    expect(yield* mcp.toolList("missing").pipe(Effect.flip)).toMatchObject({
+      _tag: "MCP.NotFoundError",
+      name: "missing",
+    })
+  }),
+)
+
 it.instance("instructions() returns non-empty connected server instructions with tool names", () =>
   Effect.gen(function* () {
     const guide = yield* lifecycleServer({ instructions: "Use lookup before mutate." })

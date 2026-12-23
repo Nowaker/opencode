@@ -87,6 +87,10 @@ export const AbortQuery = Schema.Struct({
     description:
       "Who asked for the cancel, recorded as error.data.requester on the aborted assistant message: 'tui' (prompt interrupt), 'tui-revert' (undo/revert) or 'api' (default when omitted)",
   }),
+  endsTurn: Schema.optional(QueryBoolean).annotate({
+    description:
+      "A person asked for this turn to end, so nothing automatic takes its work up again. Implied by requester 'tui' and 'tui-revert'. Omit it for an abort whose caller goes on with the turn, such as a restart or a recovery.",
+  }),
 })
 const ExactAbortTarget = Schema.Struct({
   ownerGeneration: Schema.NonEmptyString,

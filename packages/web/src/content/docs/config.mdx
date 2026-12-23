@@ -423,10 +423,17 @@ A prompt sent while a turn is running is stored at once. The `queued_prompts` op
 }
 ```
 
-- `"next_step"` (default) - The turn reads a prompt on the same agent, model and variant before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A prompt with a different selection waits for its own turn, including when the running turn is paused and resumed.
+- `"next_step"` (default) - The turn reads a prompt that matches it before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A prompt that does not match waits for its own turn, including when the running turn is paused and resumed.
 - `"turn_end"` - The turn finishes without it, then answers it as a turn of its own.
 
-The option covers everything stored while a turn runs: prompts typed in the TUI, prompts and `noReply` notes sent over the server API or the SDK, and messages a plugin sends that way. Two prompts are read in the order they were sent. A `noReply` note never starts a turn, so on an idle session it waits for the next one. A prompt that arrives while the turn [compacts](#compaction) is kept as it is, after the summary, under either setting.
+With `"next_step"`, `queued_prompts_match` sets which prompts match the running turn:
+
+- `"model"` (default) - Prompts on the turn's provider and model, whatever their agent or variant. The turn goes on with the agent and variant of the newest one it read. A prompt on another model waits for the turn to end, then starts a turn on the agent and model it asked for. If you send another prompt on the turn's model after it, you went back to that model: the turn reads both, and both run on its model.
+- `"profile"` - Prompts on the same agent, model and variant. Each run of prompts on another selection gets a turn of its own, in the order they were sent.
+
+Notes a machine sends, such as a background task's update, take the turn's agent and model unless their sender chose one, and never bring a waiting prompt back to the turn's model.
+
+The option covers everything stored while a turn runs: prompts typed in the TUI, prompts and `noReply` notes sent over the server API or the SDK, and messages a plugin sends that way. Two prompts are read in the order they were sent. A `noReply` note never starts a turn, so on an idle session it waits for the next one. A prompt still waiting when the turn [compacts](#compaction) is kept as it is, after the summary, under either setting. The interrupted work then goes on with the agent and model that the oldest waiting prompt asked for, or, when prompts match by model and one of them is on the turn's model, with those of the newest such prompt.
 
 ---
 

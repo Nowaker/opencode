@@ -165,6 +165,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     structured: d.structured,
     variant: d.variant,
     finish: d.finish,
+    ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,

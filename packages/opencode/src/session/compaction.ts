@@ -28,7 +28,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { buildPrompt } from "@opencode-ai/core/session/compaction"
 import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { canceledPart, isQueuedInput, settleContinuation } from "./compaction-continuation"
-import { compareMessageTime, isMachineInput } from "./prompt-profile"
+import { compareMessageTime, isMachineInput, queueRule, type Profile } from "./prompt-profile"
 import { LiveEvents } from "./live-events"
 import { SessionPause } from "./pause"
 import { SessionAbort } from "./abort"
@@ -156,19 +156,16 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
 /*
  * A /compact sent while a turn is running lands between two steps of that turn, and prompts the user typed
  * meanwhile sit around it - before the compaction message when they were sent first, after it otherwise.
- * Neither is history: each is the next thing the user wants answered. They are the user messages nobody has
- * replied to yet that arrived after the newest assistant message, and carry something the user wrote (a
- * synthetic-only message is a plugin's note, which no turn was ever meant to answer).
+ * Neither is history: each is the next thing the user wants answered. They are the user messages newer than the
+ * input the newest step answered, which carry something the user wrote (a synthetic-only message is a plugin's
+ * note, which no turn was ever meant to answer). One can be older than that step: it waited through it for a
+ * turn of its own.
  */
 function queuedPrompts(messages: SessionV1.WithParts[], parentID: MessageID) {
-  const replied = new Set(messages.flatMap((msg) => (msg.info.role === "assistant" ? [msg.info.parentID] : [])))
-  const newestAssistant = MessageV2.latest(messages).assistant
+  const step = MessageV2.latest(MessageV2.withoutFailedCompactions(messages)).assistant
+  const answered = step && (messages.find((msg) => msg.info.id === step.parentID)?.info ?? step)
   return messages.filter(
-    (msg) =>
-      isQueuedInput(msg) &&
-      msg.info.id !== parentID &&
-      (!newestAssistant || compareMessageTime(msg.info, newestAssistant) > 0) &&
-      !replied.has(msg.info.id),
+    (msg) => isQueuedInput(msg) && msg.info.id !== parentID && (!answered || compareMessageTime(msg.info, answered) > 0),
   )
 }
 
@@ -240,6 +237,10 @@ type ProcessInput = {
   readonly sessionID: SessionID
   /** The loop was already running a turn: prompts queued behind it are answered after the summary. */
   readonly deferQueued?: boolean
+  /** What that turn ran on. */
+  readonly turn?: Profile
+  /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
+  readonly ended?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
@@ -661,19 +662,19 @@ const layer = Layer.effect(
         })
       }
 
-      const resume = auto || input.resume === true
+      const resume = !input.ended && (auto || input.resume === true)
       const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? { part: compactionPart, id: selected.tail_start_id } : undefined
       let committed = false
       const writeBoundary = (waits: "canceled" | "owed" | undefined) =>
         settleContinuation({
-          sessionID: input.sessionID, source: continueAs, origin: continuationOrigin,
+          sessionID: input.sessionID, source: continueAs, rule: queueRule(cfg), origin: continuationOrigin,
           promptOptions: continued?.promptOptions,
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           onCommit: () => { committed = true },
           boundary: {
-            kind: "summarized", after: msg.id, queued, resume, replay,
+            kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
             overflow, waits, tailStart,
           },
         }).pipe(

@@ -111,6 +111,18 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
       return true
     })
 
+    const tools = Effect.fn("McpHttpApi.tools")(function* (ctx: { params: { name: string } }) {
+      return yield* mcp
+        .toolList(ctx.params.name)
+        .pipe(
+          Effect.catchTag("MCP.NotFoundError", (error) =>
+            Effect.fail(
+              new McpServerNotFoundError({ name: error.name, message: `MCP server not found: ${error.name}` }),
+            ),
+          ),
+        )
+    })
+
     return handlers
       .handle("status", status)
       .handle("add", add)
@@ -120,5 +132,6 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
       .handle("authRemove", authRemove)
       .handle("connect", connect)
       .handle("disconnect", disconnect)
+      .handle("tools", tools)
   }),
 )
