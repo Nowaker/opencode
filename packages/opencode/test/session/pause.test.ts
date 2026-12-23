@@ -8,7 +8,7 @@ import { eq, sql } from "drizzle-orm"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import path from "path"
 import os from "os"
@@ -39,6 +39,7 @@ import { Snapshot } from "@/snapshot"
 import { LiveEvents } from "../../src/session/live-events"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionPause } from "../../src/session/pause"
+import { SessionAbort } from "../../src/session/abort"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -206,6 +207,34 @@ const gatedSnapshot = LayerNode.make({
   deps: [FSUtil.node, AppProcess.node, Config.node],
 })
 
+// Holds the next read of a session's pause while `current` is set, once: the loop reads it right after its history.
+const pauseReadGate: {
+  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+} = {}
+const gatedPause = LayerNode.make({
+  service: SessionPause.Service,
+  layer: Layer.effect(
+    SessionPause.Service,
+    Effect.gen(function* () {
+      const real = yield* SessionPause.Service
+      return SessionPause.Service.of({
+        ...real,
+        get: (sessionID) =>
+          Effect.gen(function* () {
+            const gate = pauseReadGate.current
+            if (gate) {
+              pauseReadGate.current = undefined
+              yield* Deferred.succeed(gate.reached, undefined)
+              yield* Deferred.await(gate.release)
+            }
+            return yield* real.get(sessionID)
+          }),
+      })
+    }),
+  ).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
+  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+})
+
 /*
  * A chat.message hook that throws while the unpause notice is created: on desktop on 2026-11-17 a Vibeterm plugin's
  * hook failed there with "database is locked" after the pause record was already cleared.
@@ -332,6 +361,7 @@ const replacements = [
   [Snapshot.node, gatedSnapshot],
   [Plugin.node, flakyPlugin],
   [Session.node, heldTouch],
+  [SessionPause.node, gatedPause],
 ] as const
 const it = testEffect(LayerNode.compile(root, replacements))
 const fileBacked = testEffect(LayerNode.compile(root, [
@@ -1031,6 +1061,106 @@ it.instance(
           }),
         ),
       )
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance(
+  "a prompt held and released after an ended turn read its history for the last time is answered",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const events = yield* EventV2Bridge.Service
+      const llmGate = yield* Deferred.make<void>()
+      const gate = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(llmGate))).text("the final answer").stop())
+      yield* ctx.llm.text("the held prompt answered")
+      // The loop reads the pause right after its history, and the first read after its second step begins is that one.
+      const off = yield* events.listen((event) => {
+        if (event.type !== SessionStatus.Event.Status.type) return Effect.void
+        const { status } = event.data as { status: SessionStatus.Info }
+        if (status.type === "busy" && status.stage?.path.at(-1)?.detail === "2") pauseReadGate.current ??= gate
+        return Effect.void
+      })
+      yield* Effect.gen(function* () {
+        const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work")).pipe(Effect.forkChild)
+        yield* ctx.llm.wait(1)
+        expect((yield* ctx.prompt.pause({ sessionID: ctx.chat.id })).pause.state).toBe("pending")
+        yield* Deferred.succeed(llmGate, undefined)
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the ended turn never read its pause", "10 seconds")
+        yield* off
+        yield* ctx.prompt.prompt(text(ctx.chat.id, "the held prompt"))
+        yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+        yield* Deferred.succeed(gate.release, undefined)
+        yield* Fiber.join(turn)
+        yield* awaitWithTimeout(ctx.llm.wait(2), "the held prompt was never sent", "10 seconds")
+        yield* idle(ctx.chat.id)
+        expect(yield* ctx.llm.calls).toBe(2)
+      }).pipe(Effect.ensuring(Effect.suspend(() => {
+        pauseReadGate.current = undefined
+        return Deferred.succeed(gate.release, undefined)
+      })))
+    }),
+  { git: true },
+  60_000,
+)
+
+it.instance(
+  "a machine wake is answered alone while the turn canceled before it still saves its snapshots",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const compaction = yield* SessionCompaction.Service
+      const events = yield* EventV2Bridge.Service
+      const gate = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+      const llmGate = yield* Deferred.make<void>()
+      const between = yield* Deferred.make<void>()
+      const go = yield* Deferred.make<void>()
+      let seen = false
+      const off = yield* events.listen((event) => {
+        if (seen || event.type !== SessionStatus.Event.Status.type) return Effect.void
+        const { status } = event.data as { status: SessionStatus.Info }
+        if (status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "2") return Effect.void
+        seen = true
+        return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(go)))
+      })
+      yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(llmGate)))
+        .tool("bash", { command: "printf done", description: "done" }))
+      for (const words of ["the wake answered", "unexpected"]) yield* ctx.llm.text(words)
+      yield* Effect.gen(function* () {
+        const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "canceled work")).pipe(Effect.forkChild)
+        yield* ctx.llm.wait(1)
+        yield* compaction.create({ sessionID: ctx.chat.id, agent: "build", model: ref, auto: true })
+        snapshotGate.current = gate
+        yield* Deferred.succeed(llmGate, undefined)
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "10 seconds")
+        snapshotGate.current = undefined
+        yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "10 seconds")
+        const marked = yield* Effect.acquireRelease(
+          Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+        const cancel = yield* ctx.prompt.cancel(ctx.chat.id, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+        yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+        yield* Deferred.succeed(go, undefined)
+        const wake = yield* ctx.prompt
+          .prompt(text(ctx.chat.id, "machine wake <!-- OMO_INTERNAL_INITIATOR -->"))
+          .pipe(Effect.forkChild)
+        yield* ctx.llm.wait(2)
+        const sent = JSON.stringify((yield* ctx.llm.inputs)[1])
+        yield* Deferred.succeed(gate.release, undefined)
+        yield* Effect.all([Fiber.join(cancel), Fiber.await(turn), Fiber.await(wake)])
+        expect(sent).toContain("machine wake")
+        expect(sent).toContain("canceled work")
+        expect(sent).not.toContain("Here is the conversation so far")
+        expect(yield* ctx.llm.calls).toBe(2)
+      }).pipe(Effect.ensuring(Effect.gen(function* () {
+        snapshotGate.current = undefined
+        yield* off
+        yield* Deferred.succeed(go, undefined)
+        yield* Deferred.succeed(gate.release, undefined)
+      })))
     }),
   { git: true },
   60_000,

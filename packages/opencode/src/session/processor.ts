@@ -748,6 +748,8 @@ const layer = Layer.effect(
         })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
+          // A shutdown fails an open permission or question the same way, and nobody rejected anything.
+          if (ctx.blocked && (yield* SessionAbort.Current)?.metadata?.cause !== "dispose") ctx.assistantMessage.ended = "reject"
         }
         yield* settleToolCall(toolCallID)
         return true

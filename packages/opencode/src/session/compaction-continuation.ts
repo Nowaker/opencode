@@ -26,7 +26,7 @@ export function isQueuedInput(msg: SessionV1.WithParts): msg is UserMessage {
 
 // An approved action's receipt names the message it is stored as, so a copy under another ID would not be found and the
 // outcome would be delivered twice. It stays where it is: one that came in before the summary is part of it.
-function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
+export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
   return msg.info.role === "user" && !MessageV2.isNotice(msg) && !continuationPart(msg) && !msg.parts.some((part) =>
     part.type === "compaction" || part.type === "subtask" || ApprovedActionReceiptPart.ownsPart(part),
   )
@@ -123,11 +123,14 @@ export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefi
     const part = compactionRequest(msg)
     if (!part) return []
     const before = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0)).assistant
+    const worked = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0 &&
+      !(item.info.role === "assistant" && item.info.summary && (item.info.error || !item.info.finish)))).assistant
     const owner = messages.find((item) => item.info.id === (part.continuation_message_id ?? before?.parentID))?.info
     return [{
       info,
       owner: owner?.role === "user" ? owner : undefined,
-      resume: part.auto || stamp === "resume" || (stamp === undefined && !last?.summary),
+      // Work a person rejected does not come back, whatever asked for the compaction.
+      resume: worked?.ended !== "reject" && (part.auto || stamp === "resume" || (stamp === undefined && !last?.summary)),
       stored: stamp !== undefined,
       waits: false,
       recovered: [],
