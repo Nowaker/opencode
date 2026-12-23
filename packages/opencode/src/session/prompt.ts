@@ -2910,8 +2910,9 @@ const layer = Layer.effect(
       const sessionID = input.session.id
       yield* processor.settle(sessionID)
       // Inspect the unprojected transcript before deleting the refused row. An earlier assistant for this input
-      // can survive a loop restart, and unresolved tools can be outside the current model's projected history.
-      const conflicts = input.firstStepWithoutEffects && !input.preserveAttempt
+      // can survive a loop restart, and unresolved tools can be outside the current model's projected history. The proof
+      // only serves a resubmission, which only a child can have, so a root session's history is not scanned for it.
+      const conflicts = input.session.parentID && input.firstStepWithoutEffects && !input.preserveAttempt
         ? yield* sessions.findMessage(sessionID, ({ info, parts }) =>
             (info.role === "assistant" && info.id !== input.messageID && info.parentID === input.parentID) ||
             parts.some((part) => part.type === "tool" && (part.state.status === "pending" || part.state.status === "running")),
