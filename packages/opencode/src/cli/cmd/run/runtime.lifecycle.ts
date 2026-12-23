@@ -47,7 +47,6 @@ type CycleResult = {
 }
 
 type FooterLabels = {
-  agent: string
   modelLabel: string
 }
 
@@ -121,18 +120,14 @@ function splashInfo(title: string | undefined, history: RunPrompt[]) {
   }
 }
 
-function footerLabels(input: Pick<RunInput, "agent" | "model" | "variant">): FooterLabels {
-  const agent = input.agent ?? "build"
-
+function footerLabels(input: Pick<RunInput, "model" | "variant">): FooterLabels {
   if (!input.model) {
     return {
-      agent,
       modelLabel: "Model default",
     }
   }
 
   return {
-    agent,
     modelLabel: formatModelLabel(input.model, input.variant),
   }
 }
@@ -221,7 +216,6 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       session_id: input.sessionID,
     })
     const labels = footerLabels({
-      agent: input.agent,
       model: input.model,
       variant: input.variant,
     })
@@ -250,6 +244,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
       resources: input.resources,
       sessionID: input.getSessionID ?? (() => input.sessionID),
       ...labels,
+      agent: input.agent,
       model: input.model,
       variant: input.variant,
       first: input.first,
