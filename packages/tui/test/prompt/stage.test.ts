@@ -18,6 +18,11 @@ describe("formatStage", () => {
     )
   })
 
+  test("says which part of a long conversation is being summarized", () => {
+    const path = [{ name: "compaction.run", since: now }, { name: "compaction.part", detail: "2 of 3", since: now - 5_000 }]
+    expect(formatStage({ path }, now, 200)).toBe("compaction › part 2 of 3 5s")
+  })
+
   test("drops the outermost text first when the line is narrow", () => {
     const text = formatStage(stage, now, 40)
     expect(text).toHaveLength(40)

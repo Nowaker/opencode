@@ -34,6 +34,7 @@ const LABELS: Record<string, (detail: string | undefined) => string | undefined>
   "snapshot.patch": () => "snapshot patch",
   "snapshot.git": (detail) => `git ${detail ?? ""}`.trim(),
   "compaction.run": () => "compaction",
+  "compaction.part": (detail) => `part ${detail ?? ""}`.trim(),
   "compaction.select": (detail) => `selecting ${detail ?? ""}`.trim(),
   "retry.wait": (detail) => `retry wait ${detail ?? ""}`.trim(),
   "permission.wait": (detail) => `waiting for permission ${detail ?? ""}`.trim(),

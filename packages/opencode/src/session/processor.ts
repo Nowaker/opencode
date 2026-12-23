@@ -73,6 +73,11 @@ type SnapshotSkip = {
   readonly unmark: Effect.Effect<void>
 }
 
+export interface ProcessOptions {
+  readonly draft?: boolean
+  readonly dropped?: Effect.Effect<boolean>
+}
+
 export interface Handle {
   readonly message: SessionV1.Assistant
   /**
@@ -114,7 +119,14 @@ export interface Handle {
     readonly stage: (output: ToolOutput) => void
     readonly completeUnclaimed: (output: ToolOutput) => Effect.Effect<void>
   }
-  readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+  /** What the provider said when it refused the request for its size, which `process` answers with `compact`. */
+  readonly overflow?: string | undefined
+  /**
+   * A `draft` leaves the message unfinished and its text to the caller: one part of a summary that others follow. Plugins
+   * get to complete only the text that stays. Once `dropped` holds, an interruption is the caller's own doing, which then
+   * says on the message why it ended. A cancel still counts as one.
+   */
+  readonly process: (streamInput: LLM.StreamInput, options?: ProcessOptions) => Effect.Effect<Result>
   /**
    * Waits for every file snapshot this session has started so far. Tools that may modify the worktree call
    * this before executing, so their changes always land after the step's "before" snapshot and after the
@@ -261,6 +273,8 @@ const layer = Layer.effect(
       let stopped: number | undefined
       let acceptedNarrative = false
       let completingText = false
+      let draft = false
+      let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
@@ -872,8 +886,8 @@ const layer = Layer.effect(
             throw new Error("Compaction produced no accepted narrative")
           }
         }
-        completingText = true
-        const text = (
+        completingText = !draft
+        const text = draft ? ctx.currentText.text : (
           yield* plugin.trigger(
             "experimental.text.complete",
             {
@@ -911,7 +925,7 @@ const layer = Layer.effect(
           ...localStop,
         })
         yield* finishText()
-        ctx.assistantMessage.finish = "stop"
+        if (!draft) ctx.assistantMessage.finish = "stop"
       })
 
       const toolResultOutput = (
@@ -1210,7 +1224,7 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
-            ctx.assistantMessage.finish = value.reason
+            if (!draft) ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             const finish = {
@@ -1417,7 +1431,10 @@ const layer = Layer.effect(
             return
           }
           ctx.needsCompaction = true
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          overflow = [error.data.message, error.data.responseBody].filter(Boolean).join("\n")
+          // A summary is asked for again in a smaller request. If that fails too, the compaction says so.
+          if (!ctx.assistantMessage.summary)
+            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
@@ -1454,11 +1471,16 @@ const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
-      const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
+      const process = Effect.fn("SessionProcessor.process")(function* (
+        streamInput: LLM.StreamInput,
+        options?: ProcessOptions,
+      ) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
           messageID: input.assistantMessage.id,
         })
+        draft = options?.draft === true
+        overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
         ctx.retry = undefined
@@ -1605,7 +1627,8 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 aborted = true
                 abort = yield* SessionAbort.metadata
-                if (!ctx.assistantMessage.error) {
+                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+                if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
                 }
               }),
@@ -1634,6 +1657,9 @@ const layer = Layer.effect(
       }))))
 
       return {
+        get overflow() {
+          return overflow
+        },
         get message() {
           return ctx.assistantMessage
         },

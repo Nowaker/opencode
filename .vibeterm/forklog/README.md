@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
 - [Stored session events count the excluded todo texts instead of repeating them](./features/2026-12-23-counted-todo-exclusions.md)
 - [Closing a tab ends its file watchers before the worker](./features/2026-12-23-watchers-end-first.md)
@@ -237,6 +238,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
 - [2026-12-23 closing a tab ends its file watchers first](./sessions/2026-12-23-watchers-end-first.md) - `ec175003dd` ends every `@parcel/watcher` subscription before the worker is terminated; a script that aborted in 26 of 60 runs no longer does.
 - [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
