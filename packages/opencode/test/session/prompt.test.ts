@@ -7221,6 +7221,38 @@ it.instance("a structured answer ends the turn though the stream broke after it"
   30_000,
 )
 
+for (const [name, behind] of [["a second cut-off step", "step"], ["a notice", "notice"]] as const) {
+  it.instance(`a request does not end on the text of a cut-off step though ${name} follows it`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const { user: asked, assistant } = yield* seed(sessionID)
+      const part = { messageID: assistant.id, sessionID }
+      yield* sessions.updatePart({
+        ...part, id: PartID.ascending(), type: "tool", callID: "call_done", tool: "bash",
+        state: { status: "completed", input: { command: "send" }, output: "sent once", title: "", metadata: {}, time: { start: 1, end: 2 } },
+      })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "step-start" })
+      yield* sessions.updatePart({ ...part, id: PartID.ascending(), type: "text", text: "half an answer" })
+      const later = { id: MessageID.ascending(), sessionID, time: { created: Date.now() + 1 } }
+      yield* sessions.updateMessage(behind === "step"
+        ? { ...assistant, ...later }
+        : { ...asked, ...later })
+      yield* sessions.updatePart(behind === "step"
+        ? { id: PartID.ascending(), messageID: later.id, sessionID, type: "step-start" }
+        : { id: PartID.ascending(), messageID: later.id, sessionID, type: "text", text: "a notice", ignored: true })
+
+      yield* llm.text("the answer")
+      yield* prompt.loop({ sessionID })
+      const messages = requestMessages(JSON.stringify((yield* llm.inputs)[0]))
+      expect(messages.at(-1)).toMatchObject({ role: "tool" })
+      expect(JSON.stringify(messages)).toContain("sent once")
+    }),
+  )
+}
+
 it.instance("a /compact canceled before it starts does not bring rejected work back", () =>
   Effect.gen(function* () {
     const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn()

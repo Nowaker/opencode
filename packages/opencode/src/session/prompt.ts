@@ -3766,13 +3766,14 @@ const layer = Layer.effect(
               // reject as an unsupported prefill (HTTP 400). Drop that tail so
               // the request ends on the preceding user/tool content. What ends
               // on the results of its tools stays: the model must know what is
-              // already done.
-              const lastMsg = requestMessages[requestMessages.length - 1]
-              const cutOff = !!lastMsg && MessageV2.brokeOff(lastMsg)
+              // already done. Several such steps can follow each other, and so
+              // can notices, which are never sent.
+              const settled = requestMessages.findLastIndex((message) =>
+                message.info.role === "user" ? !MessageV2.isNotice(message) : !MessageV2.brokeOff(message)) + 1
               const convert = Effect.gen(function* () {
                 const converted = yield* MessageV2.toModelMessagesEffect(requestMessages, model)
-                if (!cutOff || converted.at(-1)?.role !== "assistant") return converted
-                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, -1), model)
+                if (settled === requestMessages.length || converted.at(-1)?.role !== "assistant") return converted
+                const before = yield* MessageV2.toModelMessagesEffect(requestMessages.slice(0, settled), model)
                 const end = converted.findLastIndex((message) => message.role !== "assistant") + 1
                 return converted.slice(0, Math.max(before.length, end))
               })
