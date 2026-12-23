@@ -22,6 +22,9 @@ function holdTheThread(ms: number) {
   return spins
 }
 
+// How long a statement runs depends on the host: 3 s of SQLite has taken 76 s on a loaded one.
+const LOADED_HOST = { timeout: 180_000 }
+
 const nextBlock = (before: number) =>
   pollWithTimeout(
     Effect.sync(() => Busy.snapshot().blocks.slice(before).at(-1)),
@@ -72,6 +75,7 @@ describe("blocking attribution", () => {
       Busy.exit(wait)
       Busy.exit(turn)
     }),
+    LOADED_HOST,
   )
 
   it.live("blames a plugin hook whose synchronous part held the thread, with certainty", () =>
@@ -94,11 +98,15 @@ describe("blocking attribution", () => {
       const turn = Busy.enter("session.turn", { session: session(), root: true })
       const before = Busy.snapshot().blocks.length
       // Other code holds the thread past the writer's due time (where a block begins), a status poll's statement runs
-      // past the slow threshold inside the block, and the other code holds it again for most of the block.
-      yield* Effect.sync(() => holdTheThread(1_200)).pipe(
-        Effect.andThen(db.get(slow(3_000_000))),
+      // past the slow threshold inside the block, and the other code holds it again for most of the block, however
+      // long this host took over the statement.
+      yield* Effect.gen(function* () {
+        holdTheThread(1_200)
+        const started = Date.now()
+        yield* db.get(slow(3_000_000))
+        holdTheThread(Math.max(1_500, (Date.now() - started) * 3))
+      }).pipe(
         Effect.orDie,
-        Effect.tap(() => Effect.sync(() => holdTheThread(1_500))),
         Busy.track("http.request", { detail: "GET /session/status · omo", root: true }),
       )
 
@@ -108,6 +116,7 @@ describe("blocking attribution", () => {
       expect(block.by).toMatch(/ · also sqlite\.query with n · 1 rows [0-9.]+ MB < http\.request GET \/session\/status · omo for \d+ ms$/)
       Busy.exit(turn)
     }),
+    LOADED_HOST,
   )
 
   it.live("names the code that held the thread from sampled stacks, not the event hooks that waited through it", () =>

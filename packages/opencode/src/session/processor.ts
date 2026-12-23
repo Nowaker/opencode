@@ -258,9 +258,33 @@ const layer = Layer.effect(
       let phase: Busy.Span | undefined
       let retryWait: Busy.Span | undefined
       // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
-      let meridian: { sent: number; ms?: number } | undefined
+      let meridian: { sent: number; ms?: number; batches: { at: number; timing: MeridianTiming.Timing }[] } | undefined
+      // Server-Timing carries durations only, and a batch ended when it arrived, unless it arrived together with the
+      // next one (a proxy holding the headers back until the first body chunk): then it ended where the next began.
+      // So the batches are laid out backward from the last, once the wait is over.
+      const layMeridian = (wait: Busy.Span | undefined) => {
+        if (!meridian?.batches.length || !wait || wait.closed) return
+        const ends: number[] = []
+        meridian.batches.reduceRight((limit, batch, index) => {
+          ends[index] = Math.min(batch.at, limit)
+          return ends[index] - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
+        }, Infinity)
+        // Recorded in the order Meridian sent them, so the log reads header first.
+        meridian.batches.forEach((batch, index) => {
+          const end = ends[index]
+          batch.timing.stages.reduce((start, stage) => {
+            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
+            return start + stage.ms
+          }, end - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0))
+          for (const info of batch.timing.info)
+            if (info.ms !== undefined)
+              Busy.record(info.name, { parent: wait, start: Math.round(end - info.ms), end: Math.round(end), detail: info.desc })
+        })
+        meridian.batches = []
+      }
       const setPhase = (name: string | undefined, detail?: string) => {
         if (!request || request.closed) return
+        if (phase?.name === "llm.wait") layMeridian(phase)
         if (phase?.name === "llm.wait" && !phase.closed && meridian?.ms !== undefined) {
           // From the request leaving to its first content, what Meridian's stages do not cover was the network's and
           // the model's: opencode's own derivation, not a Meridian stage.
@@ -299,10 +323,9 @@ const layer = Layer.effect(
         reasoningMap: {},
         refusal: undefined,
       }
-      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in a body comment
-      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait,
-      // each batch laid end to end up to its arrival (Server-Timing carries durations only). Once Meridian has said
-      // all it will, the rest of the wait after a 2xx is the model's.
+      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
+      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
+      // (laid out by `layMeridian`). Once Meridian has said all it will, the rest of the wait after a 2xx is the model's.
       const observeMeridian = (
         span: Busy.Span | undefined,
         wait: Busy.Span | undefined,
@@ -314,16 +337,9 @@ const layer = Layer.effect(
         let ok = false
         const take = (timing: MeridianTiming.Timing) => {
           ignored.push(...timing.ignored)
-          if (!wait || wait.closed) return false
-          const end = Date.now()
-          const total = timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
-          timing.stages.reduce((start, stage) => {
-            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
-            return start + stage.ms
-          }, end - total)
-          for (const info of timing.info)
-            if (info.ms !== undefined) Busy.record(info.name, { parent: wait, start: end - Math.round(info.ms), end, detail: info.desc })
-          if (timing.stages.length && meridian) meridian.ms = (meridian.ms ?? 0) + total
+          if (!wait || wait.closed || !meridian) return false
+          meridian.batches.push({ at: Date.now(), timing })
+          if (timing.stages.length) meridian.ms = (meridian.ms ?? 0) + timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
           notes.push(...timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : [])))
           return true
         }
@@ -334,7 +350,7 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
-            meridian = { sent: Date.now() }
+            meridian = { sent: Date.now(), batches: [] }
             if (span) span.requestID = requestID
             Busy.describe(wait, "meridian")
           },
@@ -1417,8 +1433,11 @@ const layer = Layer.effect(
             const requestID = crypto.randomUUID()
             const ignored: string[] = []
             yield* Effect.acquireRelease(
-              Effect.sync(() => MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored))),
-              (unwatch) => Effect.sync(unwatch).pipe(
+              Effect.sync(() => ({ wait: phase, unwatch: MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored)) })),
+              (watched) => Effect.sync(() => {
+                watched.unwatch()
+                layMeridian(watched.wait)
+              }).pipe(
                 Effect.andThen(() => ignored.length
                   ? Effect.logWarning("ignored Server-Timing entries", { requestID, entries: ignored.join(", ") })
                   : Effect.void),

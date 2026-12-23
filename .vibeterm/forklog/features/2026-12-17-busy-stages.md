@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `turn-stages` (worktree off `dev-nowaker`)
 - First local commit: `806dec6687`
-- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`, `bed8cd9b85`, `9c6fe1d903`, `7d9d696ef8`, `f61f85b6e4`, `e7697f15d5`, `96860eaf7e`
+- Current local commit(s): `806dec6687`, `36e200a8e3`, `b3eddebf90`, `1f483f87e2`, `645b30883a`, `bed8cd9b85`, `9c6fe1d903`, `7d9d696ef8`, `f61f85b6e4`, `e7697f15d5`, `96860eaf7e`, `d40ccedef6`, `47db412ca7`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50`
 - Upstream: none yet. Fork-only.
@@ -61,6 +61,8 @@ Damian, relayed verbatim by coordinator `ses_d797831efffeXjbIxgnRvQ39Nn`:
 | `7d9d696ef8` | 2026-12-18 | a slow statement or `js.sync` span is blamed only for a block it filled at least half of; otherwise the sampled stacks name the block, followed by `· also <chain> for N ms` | `blame` in `busy/index.ts`; test `does not blame a short slow statement ...` in `test/busy/blocked.test.ts` |
 | `f61f85b6e4` | 2026-12-19 | every Meridian request carries `x-request-id` (recorded as `requestID` on `llm.request` and in the assistant's `meridianRequestIDs`); Meridian's `Server-Timing` becomes `meridian.<stage>` and `meridian-info.<name>` spans under `llm.wait`, plus `llm.model` and `llm.upstream.derived`; TUI `waiting for meridian` / `waiting for model` | `Span.requestID`, `ALWAYS_RECENT` in `busy/index.ts`; `packages/opencode/src/provider/meridian-timing.ts` (`parse`, `watch`, `observe`); `MeridianTiming.observe` around the fetch in `provider/provider.ts` `timeoutFetch` and `session/llm/native-runtime.ts`; the id rule in `wrapFetch` of `provider/meridian-routing.ts`; `StreamInput.requestID` and the header in `session/llm.ts`; `observeMeridian` and `setPhase` in `session/processor.ts`; `meridianRequestIDs` in `packages/schema/src/v1/session.ts` and `buildAssistantInfo`; `llm.wait`/`llm.model` labels in `packages/tui/src/prompt/stage.ts` |
 | `e7697f15d5` | 2026-12-19 | a Claude stream's `: meridian-server-timing` SSE comment is read as the body passes, bytes unchanged; after a `before-upstream` flush the wait stays Meridian's until it arrives | `comments` in `provider/meridian-timing.ts`; `take`/`answered` in `observeMeridian` |
+| `d40ccedef6` | 2026-12-22 | Meridian's timing batches are laid out once the wait ends, backward from the last, so a header that arrives together with the first comment (a proxy holding headers until the first body chunk) no longer overlaps it; sums, `llm.model` and labels unchanged | `layMeridian` in `session/processor.ts`; test `lays out header and comment stages without overlap ...` in `test/session/processor-meridian.test.ts` |
+| `47db412ca7` | 2026-12-22 | the blocking-attribution tests no longer depend on how fast the host runs SQLite | `LOADED_HOST` and the scaled hold in `test/busy/blocked.test.ts` |
 
 The Vibeterm consumer is opencode-tools `64cef96`: `_lib/vibeterm-status/busy-stage.ts` reads the state files and `computeHybridStatusEvidence` returns `busyStage`, shown in the title bar's `[info]`. Later opencode-tools commits: `b2a5aee`/`8924e04` (stage on vibeterm-api statuses), `aac1da7` (`vibeterm-busy now|history`), `ce34cf7` (blocked culprit in `vibeterm-busy now`, `[info]` and vibeterm-api), `6082699` (collector step `busy logs`: `busy_span`, `busy_span_10m`, `busy_span_1h`), `2c6dc93`/`bcb6739`/`4932a11` (dashboard stage 20 "Busy", `GET /api/busy`).
 
@@ -78,6 +80,7 @@ Reported by `ses_d796085acffep5eLopLOaiGt75`; see its [session record](../sessio
 - 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md) - block window and four sampled frames; the vt-863 sampled blame named `observe@index.ts` (opencode-tools' write-hold wrapper) and the `update session` boot write.
 - 2026-12-18 [`ses_d776daa89ffeZOpD6q3Pw5bKdg`](../sessions/2026-12-18-write-on-read.md#follow-up-statement-blame-share) - statement blame only for a block it mostly filled (on vt-876/878, 271 of 310 statement-blamed blocks had it run under a fifth of the block).
 - 2026-12-19 [`ses_d6f263205ffesodGf9EpIPBqXf`](../sessions/2026-12-19-meridian-timing.md) - the wait for a Meridian answer split into Meridian's stages (`meridian.*` from `Server-Timing` and the Claude stream comment) and the model's (`llm.model`), joined to Meridian's telemetry by `requestID`.
+- 2026-12-22 [`ses_d6f263205ffesodGf9EpIPBqXf`](../sessions/2026-12-19-meridian-timing.md#follow-up-2026-12-22) - live check of 1,593 turns, then the batch layout fix and the host-speed fix for the blocking tests.
 
 ## Current maintenance notes
 
