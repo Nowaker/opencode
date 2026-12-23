@@ -5364,6 +5364,33 @@ noLLMServer.instance(
 )
 
 noLLMServer.instance(
+  "a mentioned image keeps the label it was mentioned by",
+  () =>
+    Effect.gen(function* () {
+      const { directory: dir } = yield* TestInstance
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Mention" })
+      const shot = path.join(dir, "shot.png")
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      yield* Effect.promise(() => Bun.write(shot, Buffer.from(png, "base64")))
+      const source = { type: "file" as const, path: "shot.png", text: { start: 8, end: 17, value: "@shot.png" } }
+      // The composer mentions every file as text; the server finds out that this one is a picture.
+      const message = yield* prompt.prompt({
+        sessionID: chat.id, agent: "build", noReply: true,
+        parts: [
+          { type: "text", text: "look at @shot.png" },
+          { type: "file", mime: "text/plain", filename: "shot.png", url: pathToFileURL(shot).href, source },
+        ],
+      })
+      const files = message.parts.filter((part) => part.type === "file")
+      expect(files).toMatchObject([{ mime: "image/png", filename: "shot.png", source }])
+    }),
+  { config: cfg },
+  30_000,
+)
+
+noLLMServer.instance(
   "interrupt propagates abort signal to read tool via file part (directory)",
   () =>
     Effect.gen(function* () {
