@@ -277,6 +277,32 @@ test("a call that failed several steps back does not block a later prompt", () =
   expect(result.messages[2]?.content).toMatchObject([{ output: { type: "error-text", value: "File not found" } }])
 })
 
+const failure = (name: string) => ({ name, data: { message: "boom", isRetryable: false } }) as SessionV1.Assistant["error"]
+const afterFailure = (error: SessionV1.Assistant["error"], parts: SessionV1.Part[]) =>
+  AutoSwitchTranscript.project({
+    messages: [question, { info: { ...assistant, error }, parts }, { info: nextUser, parts: [nextPrompt] }], model: target,
+  })
+const partial = { ...base(assistant.id, "partial"), type: "text", text: "Partial answer." } as const
+const cutReasoning = {
+  ...base(assistant.id, "cut"), type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 },
+} as const
+
+test.each([
+  ["with its tools, but not its last reasoning, after an error", "APIError", [partial, call, cutReasoning], ["user", "assistant", "tool", "user"]],
+  ["without anything when no tool of it ran", "APIError", [partial, cutReasoning], ["user", "user"]],
+  ["with its text when it was aborted", "MessageAbortedError", [partial, cutReasoning], ["user", "assistant", "user"]],
+] satisfies [string, string, SessionV1.Part[], ("user" | "assistant" | "tool")[]][])("carries a failed step over %s", (_, name, parts, roles) => {
+  const result = afterFailure(failure(name), parts)
+  if (result.kind !== "projected") throw new Error(`blocked: ${result.reason}`)
+  expect(result.messages.map((message) => message.role)).toEqual(roles)
+  expect(JSON.stringify(result.messages)).not.toContain("cut off")
+})
+
+test("blocks a failed step that still has a running call", () => {
+  const running = { ...call, ...base(assistant.id, "running"), callID: "source_running", state: { status: "running", input: {}, time: { start: 2 } } } as const
+  expect(afterFailure(failure("APIError"), [call, running])).toEqual({ kind: "blocked", reason: "incomplete-tool" })
+})
+
 test.each([target, claudeTarget])(
   "blocks open tool continuations requiring unsupported reasoning replay on $providerID",
   (model) => {

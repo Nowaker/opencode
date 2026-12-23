@@ -4,6 +4,7 @@ import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MessageV2 } from "./message-v2"
 
 export type BlockReason =
   | "context-budget"
@@ -61,7 +62,7 @@ export function project(
     const info = message.info
     const assistant = info.role === "assistant" ? info : undefined
     const origin = assistant && MeridianRouting.routeProvider(assistant.providerID)
-    const settled = assistant && !assistant.error && assistant.time.completed !== undefined
+    const settled = assistant?.time.completed !== undefined
     if (info.role === "user" && info.format?.type === "json_schema") return blocked("unsupported-output")
     if (assistant?.structured !== undefined) return blocked("unsupported-output")
     if (assistant?.summary) return blocked("unsafe-history")
@@ -74,7 +75,7 @@ export function project(
       if (content.length) messages.push({ role: "assistant", content: content.splice(0) })
       if (results.length) messages.push({ role: "tool", content: results.splice(0) })
     }
-    for (const part of message.parts) {
+    for (const part of MessageV2.replayable(message)) {
       switch (part.type) {
         case "text":
           if ((!assistant && part.ignored) || part.text === "") continue
