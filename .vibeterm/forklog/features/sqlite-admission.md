@@ -31,7 +31,7 @@ contention without replaying tools, model calls, or non-idempotent callbacks.
 |---|---|
 | `core/database/sqlite-error.ts`, `SqliteFailure.parse` | Bounded reason/code vocabulary, contradictory/unknown codes fail closed |
 | `core/database/transaction.ts`, `DatabaseTransaction.immediate` | Retry only typed BUSY/RECOVERY/TIMEOUT before callback entry, outside nested transactions |
-| `core/database/transaction.ts`, `DatabaseTransaction.withoutBusyWait`, `RetriesBusyBegin`; its call in `run`/`runValues` of `sqlite.bun.ts`/`sqlite.node.ts` | A non-nested immediate transaction's BEGIN runs with `busy_timeout = 0` and a refused one is retried in Effect (10 ms doubling to 100 ms, same 60 s budget), so the event loop never waits out busy_timeout in BEGIN (`e3dd449ef6`); every other statement keeps 5 s |
+| `core/database/transaction.ts`, `DatabaseTransaction.withoutBusyWait`, `RetriesBusyBegin`; its call in `run`/`runValues` of `sqlite.bun.ts`/`sqlite.node.ts` | A non-nested immediate transaction's BEGIN runs with `busy_timeout = 0` and a refused one is retried in Effect (after a random 2-8 ms since `2b8910c7bb`, before that 10 ms doubling to 100 ms; same 60 s budget), so the event loop never waits out busy_timeout in BEGIN (`e3dd449ef6`); every other statement keeps 5 s |
 | `core/event.ts`, durable commit/remove/claim | IMMEDIATE admission recovery; durable wake remains protected and post-commit |
 | `opencode/session/sql-error.ts`, `SqlErrorMessage.message` | Known SQL/Drizzle cause becomes fixed safe diagnosis, never query/params/native free text |
 | `MessageV2.fromError` | Preserve `UnknownError` wire shape and provider classification |
@@ -56,10 +56,35 @@ contention without replaying tools, model calls, or non-idempotent callbacks.
   because A recovered it; diagnosis evidence remains source tests and actual
   adapter/serializer drivers.
 
+## 2026-12-22: short gaps are caught
+
+Turns on mini died after 60 s although nobody was seen holding the writer for
+as long as a second: a starting engine's plugin wrote back to back, held the
+lock 68-97% of the time and left it free for a few milliseconds. With a sleep of
+up to 100 ms, waiters kept missing those gaps. `2b8910c7bb`
+(`ses_d6360f8c4ffeX1UrLr16ngUAVF`) retries after a random 2-8 ms, in a loop
+instead of nested attempts. The 60 s budget and what may be retried are
+unchanged.
+
+Scratch database, 15 engines waiting on a writer with 0.6 s holds, 60 s per run,
+load about 60:
+
+| Gaps | Median wait | Longest wait | Writes that died |
+|---|---|---|---|
+| 2 ms | 6.3 s -> 2.3 s | 60.0 s -> 14.0 s | 1 -> 0 |
+| 15 ms | 3.6 s -> 0.5 s | 28.7 s -> 6.3 s | not reported |
+
+A turn can still die at 60 s if it never catches a gap. A longer wait for turns is
+separate work, not landed. Reviewed before landing; `database-acquisition.test.ts`
+hit Bun's 5 s test limit once on a cold start at load about 100 and passed
+otherwise.
+
 ## Limits and maintenance
 
 - 60 seconds is elapsed admission budget, not a hard request timeout.
-- Retry sleep is asynchronous, 50ms doubling to 1s; `busy_timeout=5000` stays.
+- Retry sleep is asynchronous, a random 2-8 ms; `busy_timeout=5000` stays.
+- A waiting write costs about 4% of a core (0.7% with the 100 ms sleep), per
+  waiting write: ten in one process used up to about 14%.
 - Cancellation is checked before attempts/backoff, not promptly during an
   already-running native BEGIN/reservation.
 - LOCKED, BUSY_SNAPSHOT, unknown/conflicting codes and failures after callback
