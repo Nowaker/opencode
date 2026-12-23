@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `errored-step-tool-history` (on `9a2637208f`)
 - First local commit: `39c5b990ef`
-- Current local commit(s): `39c5b990ef`
+- Current local commit(s): `39c5b990ef`, `bec8a068e7`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked. The old rule comes from upstream.
 
@@ -23,8 +23,9 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` reported that complete
 - An errored step stays in the request when a tool of it may have run: completed, failed, interrupted or still marked as running. Its text and all its calls go with it. A call that never finished gets an error result, as in an aborted step.
 - A step without such a tool stays out, so that a request the provider refused cannot fail every later one.
 - A call whose input never arrived in full is stored like an interrupted one, but with the same start and end time. That is how it is told apart. If a tool that really ran was interrupted within the same millisecond, and no other tool of the step ran, the step stays out.
-- Reasoning after the last call or text is dropped, in aborted steps too.
-- A last step that failed or was cut off is dropped only when the converted request would end on an assistant message.
+- A tool that may write notes `metadata.engine.phase: "running"` in its part when it starts. That counts as having run, also when the stream broke before its call event was handled. The model then sees the call with empty input. Read-only tools leave no such note.
+- Reasoning after the last call or text is dropped, also in aborted steps and in steps a killed engine left without an error.
+- When the last step failed or was cut off and the request would end on an assistant message, only what follows its last tool results is dropped.
 - Failed compaction summaries stay out. Compaction already summarized errored steps; its token estimate uses the same conversion and now counts them too.
 
 ## Changes
@@ -32,12 +33,13 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` reported that complete
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `39c5b990ef` | 2026-12-23 | Keep errored steps whose tools may have run | `replayable`, `mayHaveRun` in `packages/opencode/src/session/message-v2.ts`; `cutOff`, `convert` in `runLoop` in `packages/opencode/src/session/prompt.ts` |
+| `bec8a068e7` | 2026-12-23 | A lost call event, text after the tool in the last step, reasoning of a killed step | the same |
 
 ## Verification
 
 - `message-v2.test.ts`: kept calls in every state, calls that never started, a failed compaction, trailing reasoning of Claude and OpenAI. `prompt.test.ts`: a tool completes, the stream then fails, and the next prompt, the same turn run again and the run after a killed engine all send the call and its result once.
-- Taking out a rule makes a test for it fail: calls that never started, trailing reasoning, the last step.
-- On m4max: `prompt` 252 pass, `message-v2` 60, `compaction` and `processor-effect` 93; `bun typecheck` clean in `packages/opencode`. Not tried against a real provider.
+- Taking out a rule makes a test for it fail: calls that never started, trailing reasoning, a lost call event, reasoning of a killed step, text after the tool in the last step.
+- On m4max: `prompt` and `message-v2` 319 pass, `compaction` and `processor-effect` 93; `bun typecheck` clean in `packages/opencode`. Not tried against a real provider.
 - Sessions it changes, m4max only: of 286 root sessions used in the last three days, 6 had such a step within seven days, and 4 have no finished compaction since. Each of them loses its prompt cache once.
 
 ## Timeline
