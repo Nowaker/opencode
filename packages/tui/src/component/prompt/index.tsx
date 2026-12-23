@@ -127,6 +127,8 @@ import { isClick } from "../../ui/click"
 
 registerOpencodeSpinner()
 
+const OPTIONS_READ_DELAY_MS = 150
+
 export type PromptProps = {
   sessionID?: string
   visible?: boolean
@@ -463,8 +465,22 @@ export function Prompt(props: PromptProps) {
     const result = optionsResult()
     return result?.target === optionsTarget() ? result.catalog : undefined
   }
+  // The prompt line keeps the last glyphs while the same prompt's options are read again, so the label beside them
+  // does not move on every agent or model change.
+  const indicatorOptions = () => {
+    const result = optionsResult()
+    const target = optionsTarget()
+    return result?.target.source === target.source && result?.target.scope.sessionID === target.scope.sessionID
+      ? result?.catalog
+      : undefined
+  }
   let optionsEpoch = 0
-  onCleanup(() => optionsEpoch++)
+  let optionsReadSource: OptionsTarget["source"]
+  let optionsTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => {
+    optionsEpoch++
+    clearTimeout(optionsTimer)
+  })
   function readSessionOptions() {
     const target = optionsTarget()
     const epoch = ++optionsEpoch
@@ -480,7 +496,18 @@ export function Prompt(props: PromptProps) {
       },
     )
   }
-  createEffect(on(optionsTarget, readSessionOptions))
+  createEffect(
+    on(optionsTarget, (target) => {
+      clearTimeout(optionsTimer)
+      if (props.sessionID || target.source !== optionsReadSource) {
+        optionsReadSource = target.source
+        return readSessionOptions()
+      }
+      // The home prompt's target changes with every agent, model or variant step, and each read starts a worker.
+      optionsEpoch++
+      optionsTimer = setTimeout(readSessionOptions, OPTIONS_READ_DELAY_MS)
+    }),
+  )
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
   type ModelDefaults = NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]
   const [modelDefaultsResult, setModelDefaultsResult] = createSignal<{ target: OptionsTarget; value: ModelDefaults }>()
@@ -559,7 +586,7 @@ export function Prompt(props: PromptProps) {
   })
   const indicators = createMemo(() => {
     if (tuiConfig.prompt?.options_summary === "never") return {}
-    const catalog = sessionOptions()?.advanced
+    const catalog = indicatorOptions()?.advanced
     const status = autoSwitch.state.status
     const current = status?.sessionID === props.sessionID ? status : undefined
     const confirmed = current?.availability === "available" ? current : undefined
@@ -586,7 +613,8 @@ export function Prompt(props: PromptProps) {
       nextTurn: nextTurnRow()?.changed,
     })
   })
-  const [identityWidth, setIdentityWidth] = createSignal(0)
+  // Unknown until the first layout; the terminal's width stands in, so the first frame already has the control.
+  const [identityWidth, setIdentityWidth] = createSignal<number>()
   const [rightIdentityWidth, setRightIdentityWidth] = createSignal(0)
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
     const sessionID = props.sessionID
@@ -3253,7 +3281,7 @@ export function Prompt(props: PromptProps) {
   const moveLabelWidth = createMemo(() => Math.max(12, Math.min(44, dimensions().width - 48)))
   const advanced = createMemo(() => {
     const extras = archived() || hasRightContent() ? rightIdentityWidth() + 2 : 0
-    return advancedControl(indicators(), Math.max(0, identityWidth() - extras - 2), Bun.stringWidth)
+    return advancedControl(indicators(), Math.max(0, (identityWidth() ?? dimensions().width) - extras - 2), Bun.stringWidth)
   })
 
   return (
