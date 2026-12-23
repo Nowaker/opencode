@@ -123,11 +123,14 @@ export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefi
     const part = compactionRequest(msg)
     if (!part) return []
     const before = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0)).assistant
+    const worked = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0 &&
+      !(item.info.role === "assistant" && item.info.summary && (item.info.error || !item.info.finish)))).assistant
     const owner = messages.find((item) => item.info.id === (part.continuation_message_id ?? before?.parentID))?.info
     return [{
       info,
       owner: owner?.role === "user" ? owner : undefined,
-      resume: part.auto || stamp === "resume" || (stamp === undefined && !last?.summary),
+      // Work a person rejected does not come back, whatever asked for the compaction.
+      resume: worked?.ended !== "reject" && (part.auto || stamp === "resume" || (stamp === undefined && !last?.summary)),
       stored: stamp !== undefined,
       waits: false,
       recovered: [],

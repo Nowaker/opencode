@@ -6539,10 +6539,13 @@ const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: P
   const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
   const between = yield* Deferred.make<void>()
   const release = yield* Deferred.make<void>()
+  let seen = false
   const off = yield* events.listen((event) => {
     if (event.type !== SessionStatus.Event.Status.type) return Effect.void
     const { status } = event.data as { status: SessionStatus.Info }
-    if (status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "2") return Effect.void
+    // Only the first turn's: a test can start another one while this is held.
+    if (seen || status.type !== "busy" || status.stage?.path.at(-1)?.detail !== "2") return Effect.void
+    seen = true
     return Deferred.succeed(between, undefined).pipe(Effect.andThen(Deferred.await(release)))
   })
   yield* Effect.addFinalizer(() => off)
@@ -6557,7 +6560,7 @@ const heldBetweenSteps = Effect.fn("test.heldBetweenSteps")(function* (config: P
     })
   const lastStep = sessions.messages({ sessionID }).pipe(
     Effect.map((messages) => messages.findLast((msg) => msg.info.role === "assistant")?.info as SessionV1.Assistant))
-  return { llm, compaction, prompt, sessions, sessionID, cancel, lastStep }
+  return { llm, compaction, prompt, sessions, sessionID, cancel, lastStep, release, turn }
 })
 
 for (const [name, options, ended] of [
@@ -6581,6 +6584,44 @@ for (const [name, options, ended] of [
     30_000,
   )
 }
+
+it.instance("a cancel that is still ending its run leaves the turn started since alone", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
+    const reading = yield* Deferred.make<void>()
+    const read = yield* Deferred.make<void>()
+    // The held run's next read is the one its cancel makes.
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const cancel = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+    yield* Deferred.succeed(release, undefined)
+    yield* awaitWithTimeout(Deferred.await(reading), "the canceled run never read its history", "10 seconds")
+
+    const gate = yield* Deferred.make<void>()
+    yield* llm.push(reply().tool("first", { value: "b" }))
+    yield* llm.push(reply().text("the answer").wait(deferredAsPromise(gate)).stop())
+    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
+    yield* llm.wait(3)
+    yield* Deferred.succeed(read, undefined)
+    yield* Fiber.join(cancel)
+    yield* Fiber.await(turn)
+    yield* Deferred.succeed(gate, undefined)
+    yield* Fiber.join(next)
+
+    const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined]])
+  }),
+  30_000,
+)
 
 it.instance("a turn that ended by itself is not marked by a cancel that comes too late", () =>
   Effect.gen(function* () {
@@ -6737,6 +6778,61 @@ it.instance("a /compact canceled before it starts does not bring rejected work b
   }),
   30_000,
 )
+
+/** Cancels the summary `llm` is about to write, once it is asked for. */
+const cancelSummary = Effect.fn("test.cancelSummary")(function* (
+  sessionID: SessionID,
+  run: Effect.Effect<unknown, unknown, never>,
+) {
+  const llm = yield* TestLLMServer
+  const prompt = yield* SessionPrompt.Service
+  const calls = yield* llm.calls
+  yield* llm.push(reply().hang())
+  const fiber = yield* run.pipe(Effect.forkChild)
+  yield* llm.wait(calls + 1)
+  yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+  yield* Fiber.await(fiber)
+})
+
+for (const next of ["a machine wake", "a person's prompt"] as const) {
+  it.instance(`${next} after a rejection and a canceled /compact is answered alone in a full conversation`, () =>
+    Effect.gen(function* () {
+      const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn(95_000)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* cancelSummary(sessionID, prompt.loop({ sessionID }))
+      for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, next === "a machine wake" ? "the next input <!-- OMO_INTERNAL_INITIATOR -->" : "the next input"))
+
+      const sent = (yield* requests).slice(1)
+      expect(sent).toHaveLength(2)
+      expect(sent[1]!.text).toContain("the next input")
+      expect(sent[1]!.text).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
+
+for (const cancels of [1, 2]) {
+  it.instance(`prompts after a rejection whose compaction was canceled ${cancels === 1 ? "once" : "twice"} are answered without the rejected work`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, sessionID, requests } = yield* rejectedTurn(95_000)
+      for (let index = 1; index <= cancels; index++)
+        yield* cancelSummary(sessionID, prompt.prompt(typedInput(sessionID, `prompt ${index}`)))
+      for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "the last prompt"))
+
+      const sent = (yield* requests).slice(cancels)
+      expect(sent).toHaveLength(2)
+      const texts = [...Array.from({ length: cancels }, (_, index) => `prompt ${index + 1}`), "the last prompt"]
+      for (const text of texts) expect(sent[0]!.text).not.toContain(text)
+      const at = texts.map((text) => sent[1]!.text.indexOf(text))
+      expect(at[0]).toBeGreaterThan(0)
+      expect(at).toEqual(at.toSorted((left, right) => left - right))
+      expect(sent[1]!.text).not.toContain(goOn)
+    }),
+    30_000,
+  )
+}
 
 for (const failed of [false, true]) {
   it.instance(`a turn that /compact and a pause cut together goes on after the unpause${failed ? ", also when the summary fails" : ""}`, () =>

@@ -1906,7 +1906,9 @@ const layer = Layer.effect(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
-            const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+            const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
+            // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
+            const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
             // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
             const last = latestWork(history).assistant
             if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
@@ -1924,6 +1926,10 @@ const layer = Layer.effect(
               yield* sessions.updatePart(waitForPrompt(stored))
             }))
           })),
+          // The session stays busy until its background snapshots are recorded, including after an abort or a failure, so
+          // revert and the next turn never see a finished step without its snapshot hashes. That can take seconds, and
+          // machine input that comes in then must find the marks above.
+          Effect.ensuring(processor.settle(sessionID)),
           Effect.ensuring(
             Effect.sync(() => {
               if (runs.get(sessionID) === run) runs.delete(sessionID)
@@ -2910,7 +2916,8 @@ const layer = Layer.effect(
         if (!denied || !stopOnDeny) continue
         for (const rest of input.parts.slice(index + 1))
           yield* fail(rest.callID, "not run: an earlier deferred tool call was rejected")
-        yield* sessions.updateMessage({ ...assistant, ended: "reject" })
+        if ((yield* SessionAbort.Current)?.metadata?.cause !== "dispose")
+          yield* sessions.updateMessage({ ...assistant, ended: "reject" })
         return "stop" as const
       }
       return "continue" as const
@@ -3390,7 +3397,8 @@ const layer = Layer.effect(
             const cut = takesUp?.cutTurn === true && !!lastAssistantMsg && hasOutstandingTurn(lastAssistantMsg) &&
               !lastAssistant?.error
             // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
-            const behind = pendingContinuation(history, latestWork(history).assistant)
+            const last = latestWork(history).assistant
+            const behind = pendingContinuation(history, last)
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
               : cut || !!behind || (task.cut !== undefined && leftUnfinished(msgs))
@@ -3418,9 +3426,8 @@ const layer = Layer.effect(
               .find((msg) => !sameProfile(msg.info, interrupted)) : undefined
             // What came in since a person ended the turn is answered behind the summary, without a continuation that would
             // take the ended work up again. Input that cannot move behind the summary still needs one to be answered.
-            const last = latestWork(history).assistant
             const unread = last?.ended ? unreadAfter(history, last) : []
-            const ended = !!last?.ended && !owed && !behind && unread.every(isRequeueable)
+            const ended = !!last?.ended && !owed?.resume && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -4238,13 +4245,11 @@ const layer = Layer.effect(
       again?: () => boolean,
       executionRecorded = false,
     ) {
-      // The session stays busy until its background snapshots are recorded, including after an abort or a
-      // failure, so revert and the next turn never see a finished step without its snapshot hashes.
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
         tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
-          Effect.provideService(AutoSwitch.Providers, provider), Effect.ensuring(processor.settle(sessionID)),
+          Effect.provideService(AutoSwitch.Providers, provider),
           Busy.track("session.turn", { session: sessionID, root: true }),
         )),
         again ?? (messageID ? unread(sessionID, messageID) : undefined),
