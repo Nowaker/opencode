@@ -10,7 +10,6 @@ export type Reply = string | boolean | {
   readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
   readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
-  readonly inputTokens?: number
   readonly omitResponseMarker?: boolean
   readonly available?: boolean
   readonly routableAllotment?: number

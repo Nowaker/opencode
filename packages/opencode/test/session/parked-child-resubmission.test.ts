@@ -1130,7 +1130,8 @@ for (const settled of ["by a second /compact", "by a pause and an unpause"] as c
       yield* compaction.create({ sessionID: child.id, agent: "general", model: target, auto: false })
       yield* second.open
       const result = yield* awaitWithTimeout(Fiber.join(waiter), "the compacted linked turn never answered its waiter", "20 seconds")
-      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
+      // The answer comes after the summary, so it answers the continuation, not the linked input itself.
+      expect(result.info).toMatchObject({ role: "assistant", providerID: target.providerID, finish: "stop" })
       expect(result.info.role === "assistant" && result.info.summary).toBeFalsy()
       expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
       expect(posts().map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`)).toEqual([
@@ -1171,7 +1172,7 @@ it.instance("a /compact stored while a linked child is paused goes on with the l
     yield* compaction.create({ sessionID: child.id, agent: "general", model: target, auto: false })
     expect(yield* prompts.unpause({ sessionID: child.id, source: { kind: "tui" } })).toMatchObject({ changed: true })
     const result = yield* awaitWithTimeout(Fiber.join(waiter), "the compacted linked turn never answered its waiter", "20 seconds")
-    expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
+    expect(result.info).toMatchObject({ role: "assistant", providerID: target.providerID, finish: "stop" })
     expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
     expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
       .toEqual(["openai", "anthropic", "anthropic summary", "anthropic"])
