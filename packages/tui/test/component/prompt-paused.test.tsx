@@ -1,34 +1,185 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../fixture/tui-sdk"
-import { withPrompt } from "../fixture/prompt-app"
+import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
 setDefaultTimeout(30_000)
 
-const reason = "Meridian restart (vibeterm-meridian@dev); unpauses when done"
-const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason }
+const sessionID = "ses_prompt_app"
+const model = { providerID: "test", modelID: "model" }
+const reason = "Vibeterm paused this session to restart its tab; it is unpaused once the new opencode process is up."
+const button = " /unpause "
+
+const created = 1_700_000_000_000
+const asked = {
+  info: {
+    id: "msg_0000",
+    sessionID,
+    role: "user",
+    agent: "build",
+    model,
+    time: { created },
+  },
+  parts: [{ id: "prt_0000", sessionID, messageID: "msg_0000", type: "text", text: "list the files" }],
+}
+const deferredCall = {
+  info: {
+    id: "msg_0001",
+    sessionID,
+    role: "assistant",
+    agent: "build",
+    mode: "build",
+    ...model,
+    parentID: "msg_0000",
+    path: { cwd: "/", root: "/" },
+    cost: 314.04,
+    tokens: { input: 327_100, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created, completed: created + 1 },
+    finish: "tool-calls",
+  },
+  parts: [
+    {
+      id: "prt_0001",
+      sessionID,
+      messageID: "msg_0001",
+      type: "tool",
+      tool: "bash",
+      callID: "call_deferred",
+      state: { status: "pending", input: { command: "ls" }, raw: "", metadata: { deferred: true } },
+    },
+  ],
+}
+
+function whilePaused(
+  body: (rig: PromptRig) => Promise<void>,
+  options: { width: number; height?: number; reason?: string; deferred?: boolean; copied?: string[] },
+) {
+  const paused = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: options.reason ?? reason }
+  return withPrompt(body, {
+    width: options.width,
+    height: options.height,
+    clipboard: { write: async (text) => void options.copied?.push(text) },
+    fetch: async (url) => {
+      if (url.pathname === "/session/status") return json({ [sessionID]: { type: "idle", paused } })
+      if (url.pathname === `/session/${sessionID}/unpause`) return json({ sessionID, changed: true, deferred: 0 })
+      if (options.deferred && url.pathname === `/session/${sessionID}/message` && url.searchParams.has("limit"))
+        return json([asked, deferredCall])
+      // The usage beside the message needs the model's context limit.
+      if (url.pathname === "/config/providers") {
+        const known = { id: model.modelID, name: "Model", providerID: model.providerID, limit: { context: 1_000_000 } }
+        const provider = { id: model.providerID, name: "Test", source: "config", env: [], options: {} }
+        return json({
+          providers: [{ ...provider, models: { [model.modelID]: known } }],
+          default: { [model.providerID]: model.modelID },
+        })
+      }
+    },
+  })
+}
+
+const rowOf = (frame: string) => frame.split("\n").findIndex((line) => line.includes("paused") && line.includes(button))
+const footer = (frame: string) => frame.split("\n")[rowOf(frame)] ?? ""
+const clickOn = (rig: PromptRig, text: string) => {
+  const x = footer(rig.frame()).indexOf(text)
+  if (x < 0) throw new Error(`"${text}" is not in the status row: ${footer(rig.frame())}`)
+  return rig.click(x + 1, rowOf(rig.frame()))
+}
+const unpauses = (rig: PromptRig) => rig.paths.filter((path) => path.endsWith("/unpause")).length
 
 /*
- * 2026-11-25: the paused footer was three boxes in a row, each wrapping on its own, so at a narrow width
- * "paused - /unpause to continue", the reason and the deferred-call hint spilled into misaligned columns.
+ * 2026-12-23: Damian clicked the reason of a paused session to read it, and the click unpaused the session: the whole
+ * line was the control, and nothing about it said so.
  */
-test("the paused footer is one line that truncates instead of wrapping", async () => {
-  await withPrompt(
+test("only the /unpause button unpauses, once", async () => {
+  await whilePaused(
     async (rig) => {
-      const frame = await rig.settle()
-      const lines = frame.split("\n")
-      const row = lines.findIndex((line) => line.includes("paused · /unpause"))
-      expect(row).toBeGreaterThan(-1)
-      expect(lines[row]).toContain("· Meridian restart")
-      // The reason does not fit at this width, and its tail must not wrap onto the next line.
-      expect(frame).not.toContain("unpauses when done")
-      expect(lines[row + 1] ?? "").not.toContain("vibeterm-meridian")
-      // The truncated reason keeps a gap before the right-hand hints instead of running into them.
-      expect(lines[row]).toMatch(/[^ ] {2,}[^ ]/)
+      expect(footer(await rig.settle())).toContain(reason)
+      await clickOn(rig, "paused")
+      await clickOn(rig, "1 deferred, /discard")
+      await clickOn(rig, reason)
+      await rig.click(footer(rig.frame()).indexOf(reason) + reason.length, rowOf(rig.frame()))
+      // Shown whole, the reason opens nothing either.
+      expect(rig.frame()).not.toContain("Session paused")
+      await clickOn(rig, button)
+      await wait(() => unpauses(rig) > 0)
+      // The clicks before it would have sent theirs first.
+      expect(unpauses(rig)).toBe(1)
+      expect(rig.paths.some((path) => path.endsWith("/discard"))).toBe(false)
     },
-    {
-      width: 80,
-      fetch: async (url) =>
-        url.pathname === "/session/status" ? json({ ses_prompt_app: { type: "idle", paused } }) : undefined,
+    { width: 240, deferred: true },
+  )
+})
+
+test("a cut-off reason opens whole in a dialog that copies it", async () => {
+  const copied: string[] = []
+  await whilePaused(
+    async (rig) => {
+      expect(footer(await rig.settle())).not.toContain(reason)
+      await clickOn(rig, "Vibeterm")
+      const open = await rig.settle()
+      expect(open).toContain("Session paused")
+      expect(open.replace(/\s+/g, " ")).toContain(reason)
+
+      const row = open.split("\n").findIndex((line) => line.includes(" Copy "))
+      await rig.click(open.split("\n")[row].indexOf(" Copy ") + 1, row)
+      await wait(() => copied.length > 0)
+      expect(copied).toEqual([reason])
+      expect(await rig.settle()).not.toContain("Session paused")
+      expect(unpauses(rig)).toBe(0)
+
+      await clickOn(rig, "Vibeterm")
+      await rig.press("\r")
+      expect(copied).toEqual([reason, reason])
     },
+    { width: 100, copied },
+  )
+})
+
+test("a reason longer than the screen scrolls in its dialog and copies whole", async () => {
+  const copied: string[] = []
+  const long = Array.from({ length: 60 }, (_, index) => `line ${index + 1} of the reason`).join("\n")
+  await whilePaused(
+    async (rig) => {
+      await rig.settle()
+      await clickOn(rig, "line 1")
+      const top = await rig.settle()
+      expect(top).toContain("line 2 of the reason")
+      expect(top).not.toContain("line 60 of the reason")
+      expect(top).toContain(" Copy ")
+      await rig.press("\x1b[F")
+      expect(await rig.settle()).toContain("line 60 of the reason")
+      await rig.press("\r")
+      expect(copied).toEqual([long])
+    },
+    { width: 100, height: 24, reason: long, copied },
+  )
+})
+
+/*
+ * 2026-11-25: the paused footer was three boxes in a row, each wrapping on its own, so at a narrow width its parts
+ * spilled into misaligned columns. 2026-12-23: at a width a cell or two short of the reason it ran into the usage.
+ */
+test("the reason gives way first, ends in an ellipsis and keeps its gap at every width", async () => {
+  await whilePaused(
+    async (rig) => {
+      expect(footer(await rig.settle())).toContain(reason)
+      const seen = { whole: 0, cut: 0 }
+      // Every width around the one the reason stops fitting at, then down to 50 columns and back up.
+      const around = Array.from({ length: 14 }, (_, index) => 229 - index)
+      for (const width of [...around, 200, 160, 121, 120, 100, 90, 80, 70, 60, 50, 240]) {
+        rig.renderer.resize(width, 24)
+        const frame = await rig.settle()
+        const line = footer(frame)
+        expect(`${width}: ${line}`).toContain(`   paused  ${button}`)
+        const message = line.slice(line.indexOf(button) + button.length)
+        const whole = message.includes(reason)
+        if (around.includes(width)) seen[whole ? "whole" : "cut"]++
+        expect(`${width}: ${message}`).toMatch(whole ? /is up\. {2,}327\.1K/ : /… {2,}327\.1K/)
+        // Nothing wrapped onto the next row.
+        expect(frame.split("\n")[rowOf(frame) + 1]?.trim() ?? "").toBe("")
+      }
+      expect(footer(rig.frame())).toContain(reason)
+      expect(Math.min(seen.whole, seen.cut)).toBeGreaterThan(2)
+    },
+    { width: 240, deferred: true },
   )
 })

@@ -34,7 +34,7 @@ When the terminal reports that OpenCode has lost focus, spinner updates and cont
 The prompt clears as soon as you press Enter. In the transcript, a **SUBMITTING** preview stands in for the prompt until its stored message and text are available. If submission takes longer than a moment, the status line below the prompt shows **Submitting prompt**.
 
 - **The server rejects it.** The TUI shows **Failed to send prompt** and puts your text and attachments back in the prompt, ready to send again. If you have typed something new in the meantime, the rejected prompt goes above it, separated by a `--` line, and the cursor stays where it was in your new text. If your new text already contains the rejected prompt, nothing changes. The status line keeps a note of what happened until you send another prompt.
-- **The outcome is unknown.** When the connection drops or a proxy answers with a gateway error, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click the status line, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
+- **The outcome is unknown.** When the connection drops or a proxy answers with a gateway error, the server may still have received the prompt. The TUI checks by looking the message up, and keeps checking every 5 seconds for two minutes. Until it is found, the transcript marks it **UNCONFIRMED** and the status line shows **Prompt may not have been received**. Click **Resend** beside it, or run **Resend unconfirmed prompt** from the command palette, to send it again. To edit it before sending, run **Restore unconfirmed prompt** instead.
 - **The server accepted it, but the transcript has not caught up.** If live updates were missed, the preview reads **ACCEPTED** and the status line shows **Prompt accepted · syncing transcript**. OpenCode retries only the read, up to 24 attempts, with five seconds between attempts. The preview gives way to the stored row when its message and text are available. If the stored row is already in hidden history, load that history to see it. If readback runs out of attempts, the preview reads **ACCEPTED · TRANSCRIPT NOT LOADED** and automatic reads stop. Reopen the session in a fresh TUI to read it again; don't resend an accepted prompt. Deleting the session clears any remaining preview.
 
 A resend looks the message up first and reuses the same message ID, so a prompt that did arrive is never stored or answered twice. The server treats a prompt whose message ID it already has as the same prompt: it waits for the first send if that is still in progress, and otherwise returns the reply it already has instead of starting another turn, even when that turn failed or was interrupted.
@@ -149,6 +149,9 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | `tab agents` | Below the prompt | Switches to the next agent, like `tab` |
 | `ctrl+p commands` | Below the prompt | Opens the command palette |
 | `esc interrupt` | Below the prompt, while the agent works | Like pressing `esc`: the first click asks for a second, and a second click within 5 seconds interrupts the agent |
+| A status message cut off with `…` | Below the prompt: why the session is paused, a retry error, what happened to a prompt you sent | Opens the whole message to read, select or copy (<kbd>enter</kbd> or **Copy**). A message shown whole takes no clicks |
+| **/unpause** button | Below the prompt, while the session is paused | Unpauses the session (`/unpause`). The rest of the line never does |
+| **Resend** button | Below the prompt, while it is unknown whether a prompt was received | Sends the prompt again |
 | Token, context and cost usage | Below the prompt, and the Context section of the session sidebar | Opens the status dialog (`/status`) |
 | Directory | Below the prompt, the session sidebar footer, the home screen footer | Copies the directory's path. On the home screen footer, a plugin can take the click instead (see below) |
 | Model in a message footer | After `▣` and the agent below an answer | Opens the model picker with the model that turn ran on highlighted |
@@ -165,7 +168,7 @@ These parts of the screen act when you click them. Where a keybind or slash comm
 | MCP count and `/status` | Home screen footer | Opens the status dialog (`/status`) |
 | Connect provider | "Getting started" box in the session sidebar | Opens the provider list (`/connect`) |
 
-A click counts only when the mouse is pressed and released on the same cell. Dragging across any of these selects and copies its text instead, as it does elsewhere, and nothing happens on hover. A click on an ID inside a message, tool call or footer acts on the ID, not on the message or tool around it.
+A click counts only when the mouse is pressed and released on the same cell. Dragging across any of these selects and copies its text instead, as it does elsewhere, and no action runs on hover. A click on an ID inside a message, tool call or footer acts on the ID, not on the message or tool around it.
 
 A TUI plugin can take clicks on IDs in the transcript with `api.click.on(handler)`, for example to open the session the ID names. The handler gets `{ target: { kind: "session" | "message" | "id" | "commit", value, before }, context: { sessionID } }` and returns `true` to take the click; otherwise the ID is copied. `id` is any other prefixed ID whose body starts with a hex timestamp, as every ID opencode mints does, or a tool call ID after a `callID:` label; `before` is the text left of it on its row. `commit` is a run of 7 to 40 lowercase hex holding both a digit and a letter, which may be a git commit hash; whether it names one is the handler's question, and one no handler takes is left alone rather than copied. IDs in message footers and the sidebar always copy.
 
@@ -359,7 +362,7 @@ Start a new session. _Alias_: `/clear`
 
 ### pause
 
-Pause the session after its current step. A tool that is running finishes and the model's response streams to its end; tool calls the model asks for after the pause are kept with their input and shown as **waiting for /unpause**, and the session stops before calling the model again. While the step drains the footer shows **pausing…** and what it waits for, then **paused**. A paused session stays paused across a restart, and a message from another session, a schedule or a background task is stored but starts no turn until you unpause. Pausing again changes nothing; use [`/abort`](#commands) to stop the step itself. Subagent sessions of the session pause too.
+Pause the session after its current step. A tool that is running finishes and the model's response streams to its end; tool calls the model asks for after the pause are kept with their input and shown as **waiting for /unpause**, and the session stops before calling the model again. While the step drains the footer shows **pausing…** and what it waits for, then **paused**, the **/unpause** button, how many tool calls are kept and why the session was paused. When the row is too narrow for that text, it ends in `…` and a click on it opens the whole text to read or copy. A paused session stays paused across a restart, and a message from another session, a schedule or a background task is stored but starts no turn until you unpause. Pausing again changes nothing; use [`/abort`](#commands) to stop the step itself. Subagent sessions of the session pause too.
 
 ```bash frame="none"
 /pause
@@ -510,6 +513,8 @@ Undo last message and keep every file as it is. Nothing is snapshotted, so a lat
 
 Unpause the session: the tool calls the pause kept run in order, asking for permission as usual, and the session carries on as if it had never stopped. Messages that arrived while it was paused are answered after them. Sending a message from the prompt also unpauses: the kept calls run first, then your message.
 
+With the mouse, click the **/unpause** button below the prompt. Clicking anything else on that line does not unpause.
+
 ```bash frame="none"
 /unpause
 ```
@@ -518,7 +523,7 @@ Unpause the session: the tool calls the pause kept run in order, asking for perm
 
 ### discard
 
-Drop the tool calls a pause kept: each gets the result "not run: discarded by /discard", so the model sees they did not run. The session stays paused until `/unpause` or a new message.
+Drop the tool calls a pause kept: each gets the result "not run: discarded by /discard", so the model sees they did not run. The session stays paused until `/unpause` or a new message. The line below the prompt names `/discard`, but no click runs it.
 
 ```bash frame="none"
 /discard

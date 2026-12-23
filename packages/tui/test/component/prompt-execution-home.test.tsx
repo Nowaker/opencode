@@ -21,7 +21,9 @@ async function type(rig: PromptRig, text: string) {
   for (const char of text) await rig.press(char)
 }
 
-const flat = (rig: PromptRig) => rig.frame().replace(/\s+/g, " ")
+// Whether the text is on screen, however the toast or dialog it is in wraps it: they break lines after a hyphen too.
+const shows = (rig: PromptRig, text: string) =>
+  rig.frame().replace(/[\s┃]+/g, "").includes(text.replace(/\s+/g, ""))
 
 // Records each refusal event with what the composer held and showed at that moment.
 function listen(rig: PromptRig) {
@@ -74,12 +76,12 @@ test("a typed prompt refused for a foreign home comes back whole and names the h
       stale.stop()
       const seen = listen(rig)
       await rig.press("\r")
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(sends).toHaveLength(1)
       expect(rig.text()).toBe(draft.text)
       expect(rig.parts()).toEqual(draft.parts)
       expect(rig.api.prompt.read().draftID).toBe(draft.draftID)
-      expect(flat(rig)).toContain("execution home is m4max (nwkr-m4max)")
+      expect(shows(rig, "execution home is m4max (nwkr-m4max)")).toBe(true)
       expect(rig.api.prompt.read().caret?.offset).toBe(draft.text.length)
 
       expect(stale.events).toEqual([])
@@ -108,6 +110,16 @@ test("a typed prompt refused for a foreign home comes back whole and names the h
       expect(late.events).toEqual([])
       expect(seen.events).toHaveLength(1)
       late.stop()
+
+      // The status row keeps the notice after its toast is gone: cut off there, whole on a click.
+      const lines = rig.frame().split("\n")
+      const row = lines.findLastIndex((line) => line.includes("Not sent - "))
+      expect(lines[row]).toMatch(/Not sent - .*… {2,}\S/)
+      await rig.click(lines[row].indexOf("Not sent"), row)
+      const open = await rig.settle()
+      expect(open).toContain("Prompt delivery")
+      const dialog = open.slice(open.indexOf("Prompt delivery")).replace(/\s+/g, "")
+      expect(dialog).toContain(transfer.replace(/\s+/g, ""))
     },
     { height: 30, fetch: refuseSends(elsewhere({ machine: "m4max", hostname: "nwkr-m4max" }), sends) },
   )
@@ -260,9 +272,9 @@ test("text typed while the refused prompt was pending stays, below the returned 
       await wait(() => sends.length === 1 && rig.text() === "")
       await type(rig, "second")
       release.resolve()
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(rig.text()).toBe("first\n\n--\n\nsecond")
-      expect(flat(rig)).toContain("execution home is nwkr-m4max")
+      expect(shows(rig, "execution home is nwkr-m4max")).toBe(true)
       expect(seen.events.map((heard) => [heard.event.restored, heard.event.draft.input, heard.text])).toEqual([
         ["merged", "first", "first\n\n--\n\nsecond"],
       ])
@@ -280,10 +292,10 @@ test("a typed shell command refused for a foreign home comes back in shell mode"
       await type(rig, "!printf saved")
       expect(rig.api.prompt.read().mode).toBe("shell")
       await rig.press("\r")
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(rig.text()).toBe("printf saved")
       expect(rig.api.prompt.read().mode).toBe("shell")
-      expect(flat(rig)).toContain("execution home is machine-m4max")
+      expect(shows(rig, "execution home is machine-m4max")).toBe(true)
       expect(seen.events).toHaveLength(1)
       expect(seen.events[0].event).toMatchObject({
         kind: "shell",
@@ -304,9 +316,9 @@ test("a typed refusal with no known home still offers the transfer, without nami
       const seen = listen(rig)
       await type(rig, "unsure")
       await rig.press("\r")
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(rig.text()).toBe("unsure")
-      expect(flat(rig)).toContain("execution home could not be confirmed")
+      expect(shows(rig, "execution home could not be confirmed")).toBe(true)
       expect(seen.events.map((heard) => heard.event.refusal)).toEqual([
         { code: "ambiguous-session-authority", sessionId: sessionID, message: "Execution home unknown" },
       ])
@@ -325,10 +337,10 @@ test("a plugin submit refused for a foreign home reports the engine's refusal wi
       const seen = listen(rig)
       expect(rig.api.prompt.replace({ ...rig.api.prompt.snapshot(), correlationId: "plugin", text: "from plugin" }).status).toBe("accepted")
       expect(rig.api.prompt.submit({ ...rig.api.prompt.snapshot(), correlationId: "plugin-send" }).status).toBe("submitted")
-      await wait(() => flat(rig).includes("Refused by the execution-home guard"))
+      await wait(() => shows(rig, "Refused by the execution-home guard"))
       expect(rig.text()).toBe("from plugin")
-      expect(flat(rig)).not.toContain("vt-transfer-session")
-      expect(flat(rig)).not.toContain("execution home is")
+      expect(shows(rig, "vt-transfer-session")).toBe(false)
+      expect(shows(rig, "execution home is")).toBe(false)
       expect(seen.events).toEqual([])
       seen.stop()
     },
@@ -343,10 +355,10 @@ test("programmatic dispatch of the submit key command does not publish a typed r
       const seen = listen(rig)
       await type(rig, "from a dispatched command")
       expect(rig.api.keymap.dispatchCommand("prompt.submit").ok).toBe(true)
-      await wait(() => flat(rig).includes("Refused by the execution-home guard"))
+      await wait(() => shows(rig, "Refused by the execution-home guard"))
       expect(sends).toHaveLength(1)
       expect(rig.text()).toBe("from a dispatched command")
-      expect(flat(rig)).not.toContain("vt-transfer-session")
+      expect(shows(rig, "vt-transfer-session")).toBe(false)
       expect(seen.events).toEqual([])
       seen.stop()
     },
@@ -364,8 +376,8 @@ test("a delivery refused for a foreign home is never given to the composer or sh
       await wait(() => sends.length === 1)
       await wait(() => rig.api.prompt.snapshot().busy === false)
       expect(rig.text()).toBe("mine")
-      expect(flat(rig)).not.toContain("vt-transfer-session")
-      expect(flat(rig)).not.toContain("delivered")
+      expect(shows(rig, "vt-transfer-session")).toBe(false)
+      expect(shows(rig, "delivered")).toBe(false)
       expect(seen.events).toEqual([])
       seen.stop()
     },
@@ -381,7 +393,7 @@ test("a typed slash command refused for a foreign home is reported as a command,
       const seen = listen(rig)
       await type(rig, "/work saved")
       await rig.press("\r")
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(rig.text()).toBe("/work saved")
       expect(sends).toMatchObject([{ command: "work", arguments: "saved" }])
       expect(seen.events).toHaveLength(1)
@@ -422,7 +434,7 @@ test("a typed prompt with an attachment reports the attachment exactly as sent",
       expect(parts).toMatchObject([{ type: "file", filename: "a.png" }])
       const seen = listen(rig)
       await rig.press("\r")
-      await wait(() => flat(rig).includes(transfer))
+      await wait(() => shows(rig, transfer))
       expect(rig.text()).toBe(`${text}here`)
       expect(rig.parts()).toEqual(parts)
       expect(seen.events).toHaveLength(1)
