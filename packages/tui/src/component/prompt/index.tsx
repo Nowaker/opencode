@@ -2803,7 +2803,8 @@ export function Prompt(props: PromptProps) {
     lastText = value
     if (importingStartup) return false
     setEdits((revision) => revision + 1)
-    if (startupNotice()) setStartupNotice(undefined)
+    // A refused choice stays announced until the prompt is sent: between two keys the notice could go unseen.
+    if (startupNotice()?.type !== "unavailable") setStartupNotice(undefined)
     return true
   }
 

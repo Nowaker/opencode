@@ -203,7 +203,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
-  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; commands?: () => Response | Promise<Response> },
+  input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response> },
   body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
@@ -217,7 +217,7 @@ async function handedOver(
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? state : undefined))
   try {
-    await whileRunning({ commands: input.commands, hydrate: input.hydrate, secondAgent: input.secondAgent }, async (rig) => {
+    await whileRunning({ commands: input.commands, hydrate: input.hydrate, secondAgent: input.secondAgent, session: input.session }, async (rig) => {
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
@@ -721,10 +721,13 @@ test.each([
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
     expect((await rig.show()).includes(TuiLayout.StartupNotice.unavailable)).toBe(refused)
     expect(rig.prompts).toHaveLength(0)
+    // Typing on leaves the notice, or it could come and go between two keys. Sending ends it.
     rig.input.pressKey("x")
-    await hides(rig, TuiLayout.StartupNotice.unavailable)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect((await rig.show()).includes(TuiLayout.StartupNotice.unavailable)).toBe(refused)
     rig.input.pressEnter()
     expect((await rig.post()).sent).toMatchObject({ agent: refused ? "build" : "deep" })
+    await hides(rig, TuiLayout.StartupNotice.unavailable)
   })
 })
 
@@ -812,5 +815,39 @@ test("with --continue, text that expired before the latest session was known is 
     const history = await rig.history()
     await shows(rig, TuiLayout.StartupNotice.interrupted)
     await history.answer(Response.json([]))
+  })
+})
+
+test("a refused choice stays announced while the person types through the end of loading", async () => {
+  await handedOver({ draft: { ...drafted("typing"), profile: { agent: "gone" } }, hydrate: true }, async (rig) => {
+    const history = await rig.history()
+    rig.input.pressKey("a")
+    await history.answer(Response.json([]))
+    await shows(rig, TuiLayout.StartupNotice.unavailable)
+    rig.input.pressKey("b")
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.api.prompt.read().input).toBe("typingab")
+    expect(await rig.show()).toContain(TuiLayout.StartupNotice.unavailable)
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test.each([true, false])("a permission after a handed-over agent was applied leaves it on, with an Enter waiting: %p", async (waiting) => {
+  const commands = Promise.withResolvers<Response>()
+  const draft = { ...drafted(waiting ? "/tmp/foo is full" : "on deep"), profile: { agent: "deep" } }
+  const session = async () => (await recorded()).clone()
+  await handedOver({ draft, hydrate: true, secondAgent: true, session, commands: () => commands.promise }, async (rig) => {
+    const history = await rig.history()
+    if (waiting) rig.input.pressEnter()
+    await history.answer(Response.json([]))
+    await shows(rig, "Deep · Other")
+    if (waiting) await shows(rig, TuiLayout.StartupNotice.queued)
+    await answerPermission(rig)
+    if (waiting) await shows(rig, TuiLayout.StartupNotice.interrupted)
+    commands.resolve(Response.json([]))
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(await rig.show()).toContain("Deep · Other")
+    rig.input.pressEnter()
+    expect((await rig.post()).sent).toMatchObject({ agent: "deep", model: { modelID: "other" } })
   })
 })
