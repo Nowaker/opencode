@@ -180,6 +180,7 @@ function buildUserInfo(row: typeof MessageTable.$inferSelect): Info {
     promptOrigin,
     ...(d.promptOptions === undefined ? {} : { promptOptions: d.promptOptions }),
     resubmittedFrom: d.resubmittedFrom,
+    ...(d.noReply && { noReply: d.noReply }),
     time: d.time,
     format: d.format,
     summary: d.summary,

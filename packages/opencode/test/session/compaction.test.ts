@@ -1326,6 +1326,7 @@ describe("session.compaction.process", () => {
         const note = yield* createMessageAt(session.id, 3_500, { text: "plugin note", synthetic: true })
         const compact = yield* createMessageAt(session.id, 4_000, { compaction: true })
         const after = yield* createMessageAt(session.id, 5_000, { text: "queued after compact" })
+        yield* ssn.updateMessage({ ...after, noReply: true })
 
         const result = yield* SessionCompaction.use.process({
           parentID: compact.id,
@@ -1351,6 +1352,7 @@ describe("session.compaction.process", () => {
         expect(ids).not.toContain(after.id)
         expect(ids).toContain(note.id)
         expect(all.slice(-2).map(texts)).toEqual([["queued before compact"], ["queued after compact"]])
+        expect(all.slice(-2).map(({ info }) => info.role === "user" && info.noReply)).toEqual([undefined, true])
         expect(all.slice(-2).every((msg) => msg.info.id > summary!.info.id)).toBe(true)
         expect(all.some((msg) => texts(msg)?.some((text) => text.includes("Continue if you have next steps")))).toBe(
           false,
@@ -1476,7 +1478,7 @@ describe("session.compaction.process", () => {
       const session = yield* ssn.create({})
       yield* createUserMessage(session.id, "root")
       const replay = yield* createUserMessage(session.id, "image", origin)
-      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" } })
+      yield* ssn.updateMessage({ ...replay, promptOptions: { autoReturn: "on" }, noReply: true })
       yield* ssn.updatePart({
         id: PartID.ascending(),
         messageID: replay.id,
@@ -1503,6 +1505,7 @@ describe("session.compaction.process", () => {
       expect(last?.info.role).toBe("user")
       expect(last?.info.role === "user" ? last.info.promptOrigin : undefined).toEqual(origin)
       expect(last?.info.role === "user" ? last.info.promptOptions : undefined).toEqual({ autoReturn: "on" })
+      expect(last?.info).not.toHaveProperty("noReply")
       expect(last?.parts.some((part) => part.type === "file")).toBe(false)
       expect(
         last?.parts.some((part) => part.type === "text" && part.text.includes("Attached image/png: cat.png")),

@@ -294,6 +294,7 @@ export type UserMessage = {
   promptOrigin?: PromptOrigin
   promptOptions?: PromptOptions
   resubmittedFrom?: string
+  noReply?: true
   time: {
     created: number
   }
