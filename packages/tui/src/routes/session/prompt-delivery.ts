@@ -193,7 +193,8 @@ export function overruledProfile(
   message: UserMessage,
   step: AssistantMessage,
 ): { asked: Profile; ran: Profile } | undefined {
-  const variant = (value: string | undefined) => (value === "default" ? undefined : value)
+  // An unset variant arrives as null.
+  const variant = (value: string | null | undefined) => (!value || value === "default" ? undefined : value)
   const { providerID, modelID } = message.model
   const asked = { agent: message.agent, providerID, modelID, variant: variant(message.model.variant) }
   const ran = {
