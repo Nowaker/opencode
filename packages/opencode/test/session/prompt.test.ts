@@ -6153,6 +6153,34 @@ for (const [name, usage] of [["/compact sent during", 100], ["an automatic compa
   )
 }
 
+for (const auto of [true, false]) {
+  it.instance(`a prompt queued before ${auto ? "an automatic compaction" : "/compact"} is answered when a pause left both to the next run`, () =>
+    Effect.gen(function* () {
+      const compaction = yield* SessionCompaction.Service
+      const prompt = yield* SessionPrompt.Service
+      const { llm, sessionID } = yield* sendDuringStep({
+        first: reply().tool("first", { value: "a" }),
+        send: (sessionID) => queueInputs([typedInput(sessionID, "the queued prompt")]).pipe(
+          Effect.tap(() => compaction.create({ sessionID, agent: "build", model: ref, auto })),
+          Effect.tap(() => prompt.pause({ sessionID })),
+        ),
+        then: [reply().text("the summary").stop(), reply().text("answered").stop()],
+      })
+      expect(yield* llm.calls).toBe(1)
+      yield* prompt.unpause({ sessionID })
+      yield* prompt.loop({ sessionID })
+
+      const inputs = (yield* llm.inputs).map((body) => JSON.stringify(body))
+      expect(inputs).toHaveLength(3)
+      expect(inputs[1]).not.toContain("the queued prompt")
+      expect(inputs[2]).toContain("the summary")
+      expect(inputs[2]).toContain("the queued prompt")
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 for (const waited of [false, true]) {
   it.instance(
     `a compaction keeps both prompts of a person who went back to the turn's model on it${waited ? ", also when the first waited through a step" : ""}`,
