@@ -36,6 +36,9 @@ const backoffCap = Duration.toMillis(Duration.days(1))
 const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number })
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
+const contextLines = 3
+/** The patches of one diffFull result take at most this many bytes. A user message stores them, and so does its event. */
+export const maxPatchBytes = 1024 * 1024
 const topLimit = 10
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
@@ -1178,8 +1181,19 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               }
 
               const step = 100
-              const patch = (file: string, before: string, after: string) =>
-                formatPatch(structuredPatch(file, file, before, after, "", "", { context: Number.MAX_SAFE_INTEGER }))
+              let left = maxPatchBytes
+              const patch = (row: Row, before: string, after: string) => {
+                // An empty header writes a tab after the file name. The web app takes a patch with it for the whole
+                // file, which only an added or deleted file's patch is.
+                const header = row.status === "modified" ? undefined : ""
+                const text = formatPatch(
+                  structuredPatch(row.file, row.file, before, after, header, header, { context: contextLines }),
+                )
+                const bytes = Buffer.byteLength(text)
+                if (bytes > left) return ""
+                left -= bytes
+                return text
+              }
 
               for (let i = 0; i < rows.length; i += step) {
                 const run = rows.slice(i, i + step)
@@ -1190,7 +1204,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   const [before, after] = row.binary ? ["", ""] : text ? [hit.before, hit.after] : yield* show(row)
                   result.push({
                     file: row.file,
-                    patch: row.binary ? "" : patch(row.file, before, after),
+                    patch: row.binary ? "" : patch(row, before, after),
                     additions: row.additions,
                     deletions: row.deletions,
                     status: row.status,

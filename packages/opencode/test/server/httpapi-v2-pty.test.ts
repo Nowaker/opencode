@@ -100,6 +100,22 @@ describe("v2 pty HttpApi", () => {
     expect(await missing.json()).toMatchObject({ _tag: "PtyNotFoundError", ptyID: body.data.id })
   })
 
+  testPty("shares one set of location services with the v1 PTY routes", async () => {
+    await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
+    const created = await request("/pty", tmp.path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command: "/usr/bin/env", args: ["cat"], title: "v1" }),
+    })
+    expect(created.status).toBe(200)
+    const info = Schema.decodeUnknownSync(Pty.Info)(await created.json())
+
+    const listed = await request("/api/pty", tmp.path)
+    expect(listed.status).toBe(200)
+    const sessions = Schema.decodeUnknownSync(Location.response(Schema.Array(Pty.Info)))(await listed.json()).data
+    expect(sessions.map((session) => session.id)).toEqual([info.id])
+  })
+
   testPty("rejects connect tokens without the CSRF header and connects with a valid ticket", async () => {
     await using tmp = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
     const created = await request("/api/pty", tmp.path, {

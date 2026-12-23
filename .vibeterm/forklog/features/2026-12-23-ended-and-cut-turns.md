@@ -1,0 +1,60 @@
+# Work a person ended stays ended, and work a pause cut goes on
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `canceled-work-followups` (on `cb94103d0c`)
+- First local commit: `b55280164c`
+- Current local commit(s): `b55280164c`, `86d9b45a15`, `4718fa03c9`, `ecb22fd9d4`, `70dfbfce59`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: `f5019b302d`
+
+## Original request
+
+TBD - no request of the user names this. It came out of the reviews of [the match rule](./2026-12-22-queued-prompt-match.md), [the takeover](./2026-12-22-compaction-prompt-takeover.md) and [canceled and held turns](./2026-12-23-canceled-and-held-turns.md); the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) approved the two stored fields.
+
+## Release note
+
+- After you reject a permission, a prompt for another model goes there at once. Before, the old model first got a request to go on with the rejected work, without your prompt.
+- Work you rejected or interrupted no longer comes back by itself through a compaction that a later message needs.
+- A turn that `/compact` and a pause cut together goes on after the unpause.
+- A prompt waiting for an automatic compaction is still answered when opencode is killed during the summary.
+- API: `POST /session/{id}/abort?endsTurn=true` says that a person wants the turn to end.
+
+## Rationale and constraints
+
+- A finished step of tool calls without an error is what a running turn, a rejected one, a canceled one and a killed one all leave behind. So each fact is stored where it happens, and a missing field means "not known" and changes nothing: sessions stored before this behave as before.
+- `ended` on the assistant message: "reject" from the processor and from a deferred call rejected after an unpause, "cancel" from the end of a canceled run whose last step has no error. On the message it survives forks and compactions.
+- `ended: "cancel"` needs proof that somebody wanted the turn to end. A shutdown, a tab restart that ends the process and a moved session have the cause `dispose`; a pause interrupts nothing. The interrupts of the TUI, `opencode run` and an ACP client count, and the TUI's revert. An API abort counts only with `endsTurn=true`, as a forced restart and the stuck-session recovery use the same route to go on with the turn. The exact-abort route refuses unknown fields on older engines, so it never marks. An ESC that Vibeterm types into a pane cannot be told from a person's; a wrong mark there costs only the automatic "Continue".
+- The marks of a canceled run are written before it waits for its snapshots, and only from what was stored when the cancel came: the session is free for a new turn from then on.
+- A shutdown fails an open permission or question with the same error as a rejection. With the abort cause `dispose` nothing is written.
+- `cutTurn` on the pause: `stoppedAt` is also set by a run that only found the pause, as `/compact` on a paused idle session does.
+- Input that cannot move behind a summary, an approved action's outcome, still gets a continuation: nothing else would have it answered.
+- Neither field is sent to the model, so no cached prefix changes.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `b55280164c` | 2026-12-23 | `ended` and `cutTurn` | `Assistant` in `packages/schema/src/v1/session.ts`; `Info` in `packages/schema/src/session-pause-event.ts`; `hasOutstandingTurn`, `turnAt`, `stopForPause` in `packages/opencode/src/session/prompt.ts` |
+| `86d9b45a15` | 2026-12-23 | An unpause's mark ends with a canceled run | `dropTakingUp` in `prompt.ts` |
+| `4718fa03c9` | 2026-12-23 | A cancel marks only its own turn, before the snapshot wait; rejected work stays away after a canceled compaction | `tracked` in `prompt.ts`; `owedContinuation` in `compaction-continuation.ts` |
+| `ecb22fd9d4` | 2026-12-23 | A prompt waiting for a killed automatic compaction, or held at the very end of a turn, is answered | `unreadAfter`, `unpause` in `prompt.ts` |
+| `70dfbfce59` | 2026-12-23 | OpenAPI snapshot | `packages/sdk/openapi.json` |
+
+## Verification
+
+- On m4max, on `ecb22fd9d4`: `prompt.test.ts` 249 pass; compaction and message-v2 127; pause and approved-action 99; pause-refusal and async-snapshot 14; processor-effect and live-events-processor 23; run-state and exact-owner-fence 47; ACP service-session and event 59; `run` queue and transport 46; httpapi-session and httpapi-exact-abort 84. `bun typecheck` clean in `packages/opencode`.
+- Seven rules of `b55280164c`, and seven changes of the two fixes after it, were taken out one at a time; each made a test for it fail. No test covers the `dispose` guard or that `opencode run` and ACP send `endsTurn`.
+- Older readers, run: the installed `1.19.6-vt-1066` opened a database with both fields, listed the messages, kept the session paused, held a prompt and answered it after the unpause. Vibeterm's `_lib/session-pause/record.ts` reads such a pause as paused.
+- Manual surface: not yet tried in a real tab.
+
+## Timeline
+
+- 2026-12-23 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - built, one review.
+
+## Current maintenance notes
+
+- Portal's stop button and `vibeterm_abort_turn` should send `endsTurn=true` when a person asked. Until then their aborts between two steps stay unmarked.
+- Known gaps: a process killed between a finished summary and its continuation still hides queued prompts. An approved action's outcome that arrives after a rejection still brings "Continue if you have next steps", as nothing else would have it answered. Rejecting one tool while a pause deferred another in the same step leaves the deferred one to run with the next prompt.

@@ -333,9 +333,12 @@ export function make(input: {
     }
   })
 
-  const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (current: ACPSession.Info) {
+  const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (current: ACPSession.Info, endsTurn: boolean) {
     yield* request(
-      () => input.sdk.session.abort({ directory: current.cwd, sessionID: current.id }, { throwOnError: true }),
+      () => input.sdk.session.abort(
+        { directory: current.cwd, sessionID: current.id, ...(endsTurn && { endsTurn: "true" as const }) },
+        { throwOnError: true },
+      ),
       "session",
     ).pipe(
       Effect.catch((error) =>
@@ -350,13 +353,13 @@ export function make(input: {
     sessionSnapshots.delete(params.sessionId)
     if (!removed) return {}
 
-    yield* abortBackingSession(removed)
+    yield* abortBackingSession(removed, false)
     return {}
   })
 
   const cancel = Effect.fn("ACP.cancel")(function* (params: CancelNotification) {
     const current = yield* session.get(params.sessionId)
-    yield* abortBackingSession(current)
+    yield* abortBackingSession(current, true)
   })
 
   const forkSession = Effect.fn("ACP.forkSession")(function* (params: ForkSessionRequest) {

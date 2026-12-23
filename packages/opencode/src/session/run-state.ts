@@ -130,7 +130,7 @@ const layer = Layer.effect(
           [
             existing
               ? existing.runner.cancelWith(() => {
-                  existing.abort.metadata ??= { cause: "cancel", ...options }
+                  SessionAbort.markCanceled(existing.abort, options)
                 })
               : Effect.void,
             cancelBackgroundJobs(background, sessionID),
@@ -160,7 +160,7 @@ const layer = Layer.effect(
               if (!entry) return { kind: "claimed", value: null } as const
               const abort = entry.abort
               const result = entry.runner.claimExact(target, checkDeadline, () => {
-                abort.metadata ??= { cause: "cancel", requester: "api" }
+                SessionAbort.markCanceled(abort, { requester: "api" })
               })
               if (result.kind === "claimed") reserved = result.value
               return result

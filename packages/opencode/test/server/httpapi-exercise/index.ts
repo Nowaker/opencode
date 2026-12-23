@@ -431,6 +431,10 @@ const scenarios: Scenario[] = [
     .mutating()
     .at((ctx) => ({ path: route("/mcp/{name}/disconnect", { name: "httpapi-missing" }), headers: ctx.headers() }))
     .json(404, object, "status"),
+  http.protected
+    .get("/mcp/{name}/tools", "mcp.tools")
+    .at((ctx) => ({ path: route("/mcp/{name}/tools", { name: "httpapi-missing" }), headers: ctx.headers() }))
+    .json(404, object, "status"),
   http.protected.get("/pty/shells", "pty.shells").json(200, array),
   http.protected.get("/pty", "pty.list").json(200, array),
   http.protected

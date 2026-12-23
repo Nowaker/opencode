@@ -12,6 +12,8 @@ import {
   type Rig,
 } from "../../fixture/apply-revert"
 
+const promptPath = `/session/${sessionID}/message`
+
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
 
@@ -136,3 +138,22 @@ for (const width of [80, 40])
         await rig.evidence(`card-${width}-${mode}`)
       })
     })
+
+test("Enter right after /undo does not send the undone prompt again until another key is pressed", async () => {
+  await withApp({ width: 100, turns: true }, async (rig: Rig) => {
+    await rig.ready("second answer")
+    await rig.press("/undo")
+    await rig.until("the command menu", () => rig.frame().includes("Undo previous message"))
+    await rig.press(ENTER + ENTER)
+    await rig.until("the undone prompt in the composer", () => rig.draft().input === "second question")
+    await rig.press(ENTER)
+    await rig.until("the reason nothing was sent", () => rig.frame().includes("Not sent: undo put this prompt back"))
+    expect(rig.draft().input).toBe("second question")
+    expect(rig.posts(promptPath)).toBe(0)
+
+    // Ctrl+E at the end of the text changes nothing, and is a key all the same.
+    await rig.press("\x05")
+    await rig.press(ENTER)
+    await rig.until("the prompt to be sent", () => rig.posts(promptPath) === 1)
+  })
+})

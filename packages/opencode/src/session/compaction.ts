@@ -135,6 +135,17 @@ function summaryText(message: SessionV1.WithParts) {
   return text || undefined
 }
 
+/** Whether media make up most of what was sent, going by the length of their data. One behind a link has no known size. */
+function mostlyMedia(messages: SessionV1.WithParts[]) {
+  const media = messages.flatMap((msg) => msg.parts).flatMap((part) => part.type === "file" ? [part]
+    : part.type === "tool" && part.state.status === "completed" ? part.state.attachments ?? [] : [])
+    .filter((file) => MessageV2.isMedia(file.mime))
+  if (media.length === 0) return false
+  if (media.some((file) => !file.url.startsWith("data:"))) return true
+  const size = media.reduce((sum, file) => sum + file.url.length, 0)
+  return size > JSON.stringify(messages.map((msg) => msg.parts)).length - size
+}
+
 function completedCompactions(messages: SessionV1.WithParts[]) {
   const users = new Map<MessageID, number>()
   for (let i = 0; i < messages.length; i++) {
@@ -239,6 +250,10 @@ type ProcessInput = {
   readonly deferQueued?: boolean
   /** What that turn ran on. */
   readonly turn?: Profile
+  /** The prompt that turn was answering. What it asked for beyond its text goes with the continuation. */
+  readonly asked?: SessionV1.User
+  /** A person ended the turn before this compaction: nothing goes on after the summary but what is queued. */
+  readonly ended?: boolean
   readonly profileDeferred?: ReadonlySet<MessageID>
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
@@ -437,8 +452,9 @@ const layer = Layer.effect(
         throw new Error(`Compaction parent must be a user message: ${parentID}`)
       }
       // An automatic compaction left pending keeps its request's stamp forever otherwise: msg_28dacada3001 (2026-12-19)
-      // retried a spent GPT route three times after ses_db3847fb5ffe had moved to Claude.
-      const userMessage = auto && input.route
+      // retried a spent GPT route three times after ses_db3847fb5ffe had moved to Claude. A one-turn prompt never was on
+      // the session's profile, so its work goes on on its own.
+      const userMessage = auto && input.route && !(input.asked && MessageV2.isOneTurn(input.asked))
         ? { ...parent.info, agent: input.route.agent, model: input.route.model }
         : parent.info
       const compactionPart = input.part ?? MessageV2.ownedCompactionPart(parent.parts) ??
@@ -452,14 +468,18 @@ const layer = Layer.effect(
           }
         | undefined
       if (overflow) {
-        const idx = input.messages.findIndex((m) => m.info.id === parentID)
-        for (let i = idx - 1; i >= 0; i--) {
-          const msg = input.messages[i]
-          if (msg.info.role === "user" && !msg.parts.some((p) => p.type === "compaction")) {
-            replay = { info: msg.info, parts: msg.parts }
-            messages = input.messages.slice(0, i)
-            break
-          }
+        const before = input.messages.slice(0, input.messages.findIndex((m) => m.info.id === parentID))
+        const prompts = before.filter((m) =>
+          m.info.role === "user" && !m.parts.some((p) => p.type === "compaction") && !MessageV2.isNotice(m))
+        // The one the refused step answered. Behind it, prompts can wait that the step has not read.
+        const answered = MessageV2.latest(before).assistant?.parentID
+        const refused = prompts.find((m) => m.info.id === answered) ?? prompts.at(-1)
+        const own = before.filter((m) => m.info.role === "assistant" && m.info.parentID === refused?.info.id)
+        // Asked again, the prompt starts over: what its tools did would be neither in the summary nor behind it, and the
+        // model would do it a second time. Then its turn is summarized with the rest and goes on instead.
+        if (refused?.info.role === "user" && !own.some((m) => m.parts.some(MessageV2.mayHaveRun))) {
+          replay = { info: refused.info, parts: refused.parts }
+          messages = before.filter((m) => m !== refused && !own.includes(m))
         }
         const hasContent =
           replay && messages.some((m) => m.info.role === "user" && !m.parts.some((p) => p.type === "compaction"))
@@ -487,8 +507,11 @@ const layer = Layer.effect(
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
       const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
       const cut = cutIndex > 0 ? compactionPart?.cut : undefined
+      // The tail reaches up to the compaction, so with one the prompt would be there twice, once with the media it was
+      // refused for.
       const selected = cut
         ? { head: visible.slice(0, cutIndex), tail_start_id: cut }
+        : replay ? { head: visible, tail_start_id: undefined }
         : yield* select({
             messages: visible,
             cfg,
@@ -666,21 +689,21 @@ const layer = Layer.effect(
         })
       }
 
-      const resume = auto || input.resume === true
+      const resume = !input.ended && (auto || input.resume === true)
       const tailStart = compactionPart && selected.tail_start_id && compactionPart.tail_start_id !== selected.tail_start_id
         ? { part: compactionPart, id: selected.tail_start_id } : undefined
       let committed = false
       const writeBoundary = (waits: "canceled" | "owed" | undefined) =>
         settleContinuation({
           sessionID: input.sessionID, source: continueAs, rule: queueRule(cfg), origin: continuationOrigin,
-          promptOptions: continued?.promptOptions,
+          asked: continued ?? input.asked,
           claim: input.claimQueued,
           onContinuation: input.onContinuation,
           linked: input.linked,
           onCommit: () => { committed = true },
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
-            overflow, waits, tailStart,
+            tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),

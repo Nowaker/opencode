@@ -273,6 +273,8 @@ function fake(
     routeRefusal: undefined,
     hasEffects: false,
     dispatchBlocked: false,
+    toolCalled: false,
+    retry: undefined,
     updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
     completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
     process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
@@ -1544,32 +1546,40 @@ describe("session.compaction.process", () => {
     }),
   )
 
-  it.instance(
-    "falls back to overflow guidance when no replayable turn exists",
-    Effect.gen(function* () {
-      const ssn = yield* SessionNs.Service
-      const session = yield* ssn.create({})
-      yield* createUserMessage(session.id, "earlier")
-      const msg = yield* createUserMessage(session.id, "current")
-      const msgs = yield* ssn.messages({ sessionID: session.id })
+  for (const [name, image, text, media] of [
+    ["explains the missing media", 3_000, "earlier", true],
+    ["does not blame media", 0, "earlier", false],
+    ["does not blame a small image among much text", 300, "earlier ".repeat(1_000), false],
+  ] as const) {
+    it.instance(
+      `an overflow without a replayable turn ${name}`,
+      Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const earlier = yield* createUserMessage(session.id, text)
+        if (image) yield* ssn.updatePart({
+          id: PartID.ascending(), messageID: earlier.id, sessionID: session.id,
+          type: "file", mime: "image/png", filename: "cat.png", url: `data:image/png;base64,${"A".repeat(image)}`,
+        })
+        const msg = yield* createUserMessage(session.id, "current")
 
-      const result = yield* SessionCompaction.use.process({
-        parentID: msg.id,
-        messages: msgs,
-        sessionID: session.id,
-        auto: true,
-        overflow: true,
-      })
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: true,
+          overflow: true,
+        })
 
-      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
-
-      expect(result).toBe("continue")
-      expect(last?.info.role).toBe("user")
-      if (last?.parts[0]?.type === "text") {
-        expect(last.parts[0].text).toContain("previous request exceeded the provider's size limit")
-      }
-    }),
-  )
+        const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+        const continuation = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+        expect(result).toBe("continue")
+        expect(last?.info.role).toBe("user")
+        expect(continuation).toContain("Continue if you have next steps")
+        expect(continuation.includes("previous request exceeded the provider's size limit")).toBe(media)
+      }),
+    )
+  }
 
   itCompaction.instance(
     "stops quickly when aborted during retry backoff",

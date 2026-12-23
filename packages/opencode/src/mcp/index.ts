@@ -109,6 +109,24 @@ export const Status = Schema.Union([
 ]).annotate({ identifier: "MCPStatus", discriminator: "status" })
 export type Status = Schema.Schema.Type<typeof Status>
 
+/** One server's tools as this process holds them. `tools` exists only while connected, so an empty list means none. */
+export const ToolList = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("connected"),
+    tools: Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        description: Schema.optional(Schema.String),
+        inputSchema: Schema.Record(Schema.String, Schema.Unknown),
+      }).annotate({ identifier: "MCPToolInfo" }),
+    ),
+  }).annotate({ identifier: "MCPToolListConnected" }),
+  Schema.Struct({
+    status: Schema.Literals(["disabled", "failed", "needs_auth", "needs_client_registration"]),
+  }).annotate({ identifier: "MCPToolListNotConnected" }),
+]).annotate({ identifier: "MCPToolList" })
+export type ToolList = Schema.Schema.Type<typeof ToolList>
+
 // Store transports for OAuth servers to allow finishing auth
 type TransportWithAuth = StreamableHTTPClientTransport | SSEClientTransport
 const pendingOAuthTransports = new Map<
@@ -187,6 +205,7 @@ export interface Interface {
   readonly clients: () => Effect.Effect<Record<string, MCPClient>>
   readonly instructions: () => Effect.Effect<ServerInstructions[]>
   readonly tools: () => Effect.Effect<Record<string, McpTool>>
+  readonly toolList: (name: string) => Effect.Effect<ToolList, NotFoundError>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: (clientName?: string) => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
   readonly resourceTemplates: (
@@ -738,6 +757,26 @@ const layer = Layer.effect(
       return result
     })
 
+    const toolList = Effect.fn("MCP.toolList")(function* (name: string) {
+      yield* requireMcpConfig(name)
+      const s = yield* InstanceState.get(state)
+      const status = s.status[name]?.status ?? "disabled"
+      // Status errors stay out: they can quote the server's configuration.
+      if (status !== "connected") return { status } satisfies ToolList
+      const listed = s.defs[name]
+      // A disconnect drops the list before it has closed the client and changed the status.
+      if (!listed) return { status: "disabled" } satisfies ToolList
+      return {
+        status,
+        tools: listed.map((def) => ({
+          name: def.name,
+          // An absent description must stay absent: the response encoder writes undefined as null.
+          ...(def.description === undefined ? {} : { description: def.description }),
+          inputSchema: def.inputSchema,
+        })),
+      } satisfies ToolList
+    })
+
     function collectFromConnected<T extends { name: string }>(
       s: State,
       listFn: (c: Client, timeout?: number) => Promise<T[]>,
@@ -1185,6 +1224,7 @@ const layer = Layer.effect(
       clients: () => InstanceActivity.activity(clients()),
       instructions: () => InstanceActivity.activity(instructions()),
       tools: () => InstanceActivity.activity(tools()),
+      toolList: (...args) => InstanceActivity.activity(toolList(...args)),
       prompts: () => InstanceActivity.activity(prompts()),
       resources: (...args) => InstanceActivity.activity(resources(...args)),
       resourceTemplates: (...args) => InstanceActivity.activity(resourceTemplates(...args)),

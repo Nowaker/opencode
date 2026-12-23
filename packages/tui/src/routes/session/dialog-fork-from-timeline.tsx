@@ -6,7 +6,7 @@ import { useTuiConfig } from "../../config"
 import { useSDK } from "../../context/sdk"
 import { useRoute } from "../../context/route"
 import { useDialog, type DialogContext } from "../../ui/dialog"
-import { holdsPrompt, messagePrompt } from "./revert"
+import { holdsPrompt, messagePrompt, promptTitle } from "./revert"
 
 export function DialogForkFromTimeline(props: { sessionID: string; onMove: (messageID?: string) => void }) {
   const sync = useSync()
@@ -40,7 +40,7 @@ export function DialogForkFromTimeline(props: { sessionID: string; onMove: (mess
       const parts = sync.data.part[message.id] ?? []
       if (!holdsPrompt(parts)) continue
       result.push({
-        title: messagePrompt(parts).input.replace(/\n/g, " "),
+        title: promptTitle(parts),
         value: message.id,
         footer: Locale.time(message.time.created, tuiConfig.datetime_format),
         onSelect: async (dialog) => {

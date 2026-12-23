@@ -8,13 +8,13 @@ import { location } from "./location"
 export const searchLayer = (
   directory: string,
   vcs?: Location.Interface["vcs"],
-  backend: "default" | "watched" = "default",
+  backend: "default" | "fff" = "default",
 ) => {
   const bound = Layer.succeed(
     Location.Service,
     Location.Service.of(location({ directory: AbsolutePath.make(directory) }, { vcs })),
   )
-  return backend === "watched"
+  return backend === "fff"
     ? LayerNode.compile(FileSystemSearch.node, [[FileSystemSearch.node, Layer.provide(FileSystemSearch.fffLayer, bound)]])
     : LayerNode.compile(FileSystemSearch.node, [[Location.node, bound]])
 }

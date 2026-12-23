@@ -346,6 +346,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       void ctx.sdk.session
         .abort({
           sessionID: state.sessionID,
+          endsTurn: "true",
         })
         .catch(() => {})
         .finally(() => {

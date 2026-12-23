@@ -4,6 +4,9 @@ export type Reply = string | boolean | {
   readonly text?: string
   readonly reasoning?: string | { readonly text: string; readonly signature?: string; readonly encryptedContent?: string }
   readonly tool?: ToolReply
+  readonly inputTokens?: number
+  /** Refuse the request as too large for the model. */
+  readonly tooLarge?: boolean
   readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
   readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
@@ -108,7 +111,7 @@ function openai(reply: StreamReply, id: number) {
       { type: "response.output_item.done", output_index: index, item: { type: "message", id: itemID, phase: "final_answer", content: [{ type: "output_text", text: reply.text, annotations: [] }] } },
     )
   }
-  events.push({ type: "response.completed", response: { usage: { input_tokens: 3, output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 } } } })
+  events.push({ type: "response.completed", response: { usage: { input_tokens: reply.inputTokens ?? 3, output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 } } } })
   return events
 }
 
@@ -188,6 +191,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
           }, { status: 429 })
         }
 
+        if (reply.tooLarge) return Response.json({ error: { type: "invalid_request_error", message: "request entity too large" } }, { status: 413 })
         if (reply.refusal) {
           const requestID = request.headers.get("x-request-id")
           if (!requestID || !uuid.test(requestID)) return Response.json({ error: "Refusal requires the exact request UUID" }, { status: 409 })

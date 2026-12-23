@@ -72,3 +72,5 @@ User, in [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.now
 ## Current maintenance notes
 
 - `queued_prompts_match` needs an entry in opencode-tools' `_lib/opencode-v2-config/derive.ts` (`droppedServer`), then `_lib/opencode-config-knobs/regenerate.ts`.
+
+Later: `9be0e49c02` keeps the footer from naming a change when only an unset variant differs (the server sends it as null). `8d6b89b7a8` makes that footer follow `agent_display.notices`, with full names when both sides would otherwise read the same.

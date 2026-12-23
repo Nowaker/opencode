@@ -26,7 +26,7 @@ export function isQueuedInput(msg: SessionV1.WithParts): msg is UserMessage {
 
 // An approved action's receipt names the message it is stored as, so a copy under another ID would not be found and the
 // outcome would be delivered twice. It stays where it is: one that came in before the summary is part of it.
-function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
+export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
   return msg.info.role === "user" && !MessageV2.isNotice(msg) && !continuationPart(msg) && !msg.parts.some((part) =>
     part.type === "compaction" || part.type === "subtask" || ApprovedActionReceiptPart.ownsPart(part),
   )
@@ -130,11 +130,14 @@ export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefi
     const part = compactionRequest(msg)
     if (!part) return []
     const before = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0)).assistant
+    const worked = MessageV2.latest(messages.filter((item) => compareMessageTime(item.info, info) < 0 &&
+      !(item.info.role === "assistant" && item.info.summary && (item.info.error || !item.info.finish)))).assistant
     const owner = messages.find((item) => item.info.id === (part.continuation_message_id ?? before?.parentID))?.info
     return [{
       info,
       owner: owner?.role === "user" ? owner : undefined,
-      resume: part.auto || stamp === "resume" || (stamp === undefined && !last?.summary),
+      // Work a person rejected does not come back, whatever asked for the compaction.
+      resume: worked?.ended !== "reject" && (part.auto || stamp === "resume" || (stamp === undefined && !last?.summary)),
       stored: stamp !== undefined,
       waits: false,
       recovered: [],
@@ -169,6 +172,16 @@ function compactionRequest(msg: SessionV1.WithParts) {
     msg.parts.find((item): item is SessionV1.CompactionPart => item.type === "compaction")
 }
 
+/** The compactions still waiting to start after the last step: a cancel there finds no attempt to abort. */
+export function pendingCompactions(messages: SessionV1.WithParts[], canceledAt: number) {
+  const last = MessageV2.latest(messages).assistant
+  // One requested while an aborted step still ran is found by that step (`canceledBy`).
+  const covered = last && MessageV2.isCanceled(last) ? last.time.completed ?? last.time.created : -1
+  return messages.filter((msg) => msg.info.role === "user" && (!last || compareMessageTime(msg.info, last) > 0) &&
+    msg.info.time.created > covered && msg.info.time.created <= canceledAt &&
+    compactionRequest(msg) !== undefined && canceledStamp(msg) === undefined)
+}
+
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
   return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
 }
@@ -195,9 +208,12 @@ type Boundary =
       /** The continuation waits for a person's prompt: always after a cancel, for a debt only while none is queued. */
       readonly waits?: "canceled" | "owed"
       readonly replay?: UserMessage
-      readonly overflow?: boolean
+      /** The provider refused the request it cut into as too large. Media count for that, and are gone afterwards. */
+      readonly tooLarge?: false | "media" | "tokens"
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
     }
+
+type Asked = Pick<SessionV1.User, "promptOptions" | "format" | "system">
 
 type Input = {
   readonly sessionID: SessionID
@@ -205,7 +221,7 @@ type Input = {
   readonly rule: QueueRule
   readonly origin?: SessionV1.PromptOrigin
   /** What the interrupted turn asked for beyond its profile; it goes with the continuation while that profile does. */
-  readonly promptOptions?: SessionV1.User["promptOptions"]
+  readonly asked?: Asked
   readonly claim?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onCommit?: () => void
@@ -261,7 +277,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const aborted = (yield* SessionAbort.Current)?.metadata?.cause === "cancel"
     const replacement = taker && (boundary.kind === "canceled" || !sameProfile(taker, input.source)) ? taker : undefined
     const profile = replacement ?? input.source
-    const promptOptions = replacement ? replacement.promptOptions : input.promptOptions
+    const asked = replacement ?? input.asked
     const resumed = boundary.kind === "summarized" && boundary.resume
     const replay = boundary.kind === "summarized" && boundary.resume ? boundary.replay : undefined
     const waiting = boundary.kind === "summarized" &&
@@ -293,12 +309,12 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       // A linked turn goes on before anything that waited, a delivery that chose its own model included.
       const next = input.linked ? requeue[0] : explicit
       for (const msg of requeue) {
-        if (carry && msg.info.id === next?.info.id) continuation = yield* writeContinuation(input, { ...profile, promptOptions }, waiting)
+        if (carry && msg.info.id === next?.info.id) continuation = yield* writeContinuation(input, profile, asked, waiting)
         const movedID = yield* copyPrompt(msg)
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
-      if (carry && !next) continuation = yield* writeContinuation(input, { ...profile, promptOptions }, waiting)
+      if (carry && !next) continuation = yield* writeContinuation(input, profile, asked, waiting)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))
         const end = tail && copies.get(tail.info.id)
@@ -332,7 +348,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     sessionID, model, agent: prepared.restore.agent,
     message: { ...input.source, ...prepared.restore },
     provider: { source: info.source, info, options: info.options },
-    overflow: boundary.kind === "summarized" && boundary.overflow === true,
+    overflow: boundary.kind === "summarized" && !!boundary.tooLarge,
   }, { enabled: true })
   return (yield* write(output.enabled)) === "written"
 })
@@ -373,16 +389,18 @@ function rebindReceipt(part: SessionV1.Part, ids: ReadonlyMap<string, PartID>): 
   } } }
 }
 
-const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, waits: boolean) {
+const writeContinuation = Effect.fnUntraced(function* (input: Input, profile: Profile, asked: Asked | undefined, waits: boolean) {
   const session = yield* Session.Service
   const now = Date.now()
   const { sessionID, boundary } = input
   const message = yield* session.createMessage({
     id: MessageID.ascending(), role: "user", sessionID, time: { created: now },
     agent: profile.agent, model: profile.model, promptOrigin: input.origin,
-    ...(profile.promptOptions !== undefined && { promptOptions: profile.promptOptions }),
+    ...(asked?.promptOptions !== undefined && { promptOptions: asked.promptOptions }),
+    ...(asked?.format !== undefined && { format: asked.format }),
+    ...(asked?.system !== undefined && { system: asked.system }),
   })
-  const overflow = boundary.kind === "summarized" && boundary.overflow
+  const overflow = boundary.kind === "summarized" && boundary.tooLarge === "media"
     ? "The previous request exceeded the provider's size limit due to large media attachments. The conversation was compacted and media files were removed from context. If the user was asking about attached images or files, explain that the attachments were too large to process and suggest they try again with smaller or fewer files.\n\n"
     : ""
   return yield* session.updatePart({

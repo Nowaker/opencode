@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { normalize, resolveFileDiff, text } from "./session-diff"
+import { normalize, resolveFileDiff, selectionText, text } from "./session-diff"
 
 describe("session diff", () => {
   test("renders whole-file unified patches as complete diffs", () => {
@@ -88,6 +88,40 @@ describe("session diff", () => {
 
     expect(resolveFileDiff({ file: "a.ts", patch }).name).toBe("a.ts")
     expect(resolveFileDiff({ file: "b.ts", patch }).name).toBe("b.ts")
+  })
+
+  test("numbers the lines of a partial patch as the file does", () => {
+    const view = normalize({
+      file: "a.ts",
+      patch:
+        "Index: a.ts\n===================================================================\n--- a.ts\n+++ a.ts\n@@ -2,2 +2,3 @@\n two\n+added\n three\n@@ -8,2 +9,2 @@\n eight\n-nine\n+changed\n",
+      additions: 2,
+      deletions: 1,
+    })
+    const additions = selectionText(view, "additions").split("\n")
+    const deletions = selectionText(view, "deletions").split("\n")
+
+    expect([additions[1], additions[2], additions[3], additions[8], additions[9]]).toEqual([
+      "two",
+      "added",
+      "three",
+      "eight",
+      "changed",
+    ])
+    expect([deletions[1], deletions[2], deletions[7], deletions[8]]).toEqual(["two", "three", "eight", "nine"])
+  })
+
+  test("reports a changed file whose patch was left out", () => {
+    const diff = { file: "a.ts", additions: 3, deletions: 0, status: "added" as const }
+    const header =
+      "Index: a.ts\n===================================================================\n--- a.ts\t\n+++ a.ts\t\n"
+
+    expect(normalize({ ...diff, patch: "" }).omitted).toBe(true)
+    expect(normalize({ ...diff, patch: header }).omitted).toBe(true)
+    expect(normalize({ ...diff, patch: header + "@@ -0,0 +1,1 @@\n+one\n" }).omitted).toBe(false)
+    // A binary file changes no lines, and a list entry without a patch is still loading.
+    expect(normalize({ ...diff, additions: 0, patch: "" }).omitted).toBe(false)
+    expect(normalize(diff).omitted).toBe(false)
   })
 
   test("keeps capped header-only patches partial", () => {

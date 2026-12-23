@@ -34,6 +34,7 @@ type PrepareInput = {
   readonly plugin: Plugin.Interface
   readonly flags: RuntimeFlags.Info
   readonly isWorkflow: boolean
+  readonly withoutManualThinking?: boolean
 }
 
 export type Prepared = {
@@ -120,6 +121,12 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       options,
     },
   )
+
+  // Left out, not disabled: models that always think refuse "disabled".
+  if (input.withoutManualThinking && params.options.thinking?.type === "enabled") {
+    const { thinking: _, ...options } = params.options
+    params.options = options
+  }
 
   const { headers } = yield* input.plugin.trigger(
     "chat.headers",

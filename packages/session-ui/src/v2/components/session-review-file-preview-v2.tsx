@@ -11,7 +11,7 @@ import type { FileDiffInfo } from "@opencode-ai/client/promise"
 import { createEffect, createMemo, onCleanup, Show, untrack } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Dynamic } from "solid-js/web"
-import { normalize, text, type ViewDiff } from "../../components/session-diff"
+import { normalize, selectionText, type ViewDiff } from "../../components/session-diff"
 import type {
   SessionReviewComment,
   SessionReviewCommentActions,
@@ -63,7 +63,7 @@ function selectionSide(range: SelectedLineRange) {
 
 function selectionPreview(diff: ViewDiff, range: SelectedLineRange) {
   const side = selectionSide(range)
-  const contents = text(diff, side)
+  const contents = selectionText(diff, side)
   if (contents.length === 0) return undefined
   return previewSelectedLines(contents, range)
 }
@@ -275,10 +275,12 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         data-slot="session-review-v2-diff-scroll"
       >
         <Show
-          when={diffCanRender() || mediaKind()}
+          when={(diffCanRender() && !view().omitted) || mediaKind()}
           fallback={
             <div data-slot="session-review-v2-empty">
-              <span class="text-12-regular text-text-weak">{i18n.t("ui.fileMedia.binary.title")}</span>
+              <span class="text-12-regular text-text-weak">
+                {i18n.t(view().omitted ? "ui.sessionReview.largeDiff.title" : "ui.fileMedia.binary.title")}
+              </span>
             </div>
           }
         >

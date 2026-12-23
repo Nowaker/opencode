@@ -463,6 +463,8 @@ This command only controls whether thinking blocks are **displayed** - it does n
 
 Undo last message in the conversation. Removes the most recent user message and all subsequent responses. Files stay as they are unless [`revert.files`](#options) is `true`, which also reverts the file changes those messages made.
 
+The undone prompt goes back into the prompt box. So that one Enter too many does not send it again, Enter does nothing there until you press another key or change the text.
+
 :::tip
 `/undo-messages` always keeps the files and `/undo-files` always reverts them, whatever `revert.files` says.
 :::
@@ -867,7 +869,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
 | `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
 | `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
-| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
 
 ```json title="tui.json"
 {
@@ -881,7 +883,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
-With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`.
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 
@@ -1351,7 +1353,7 @@ OpenCode paints its home screen, with a working prompt, as soon as you run `open
 
 Opening an existing session with `--session` or `--continue` shows the session screen the same way: the prompt at the bottom, a loading line in the transcript, and the sidebar (when the terminal is wide enough) with the session's last known title, or its ID until it has one. With `--continue` the session is not known until OpenCode loads, so the title appears then.
 
-The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it. Escape takes back an Enter that is still waiting.
+The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it. Escape takes back an Enter that is still waiting. If a permission or question takes the place of the prompt while an Enter is waiting, the text comes back afterwards and the line reads "Not submitted: press Enter to send it". Text that ends up in another prompt than the one it was typed for, for example because the session could not be loaded, is not sent either: the line reads "Typed for another session, not submitted", and Enter sends it where it is now. If Vibeterm hands over a draft with an agent, model or variant that is not available, the line reads "Agent/model you chose is not available here", and the prompt stays on the agent and model it shows. That line stays while you type, until the prompt is sent.
 
 A slash command typed before OpenCode has loaded runs once it has, without opening the command list. If the project's commands do not arrive, the line reads "Not submitted: commands did not load", and Enter tries again. A name that is no command there is not sent either: the line reads "Not run: no such command here" until you edit it. A draft that carries its own prompt options, such as a priority, does not run a command: the line reads "Not run: commands can't take prompt options" and the draft stays as it was.
 

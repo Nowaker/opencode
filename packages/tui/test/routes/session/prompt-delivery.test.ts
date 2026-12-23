@@ -328,6 +328,9 @@ describe("overruledProfile", () => {
   test("a step on the profile the prompt asked for overruled nothing", () => {
     expect(overruledProfile(prompt, step)).toBeUndefined()
     expect(overruledProfile(prompt, { ...step, variant: "default" })).toBeUndefined()
+    // The server sends an unset variant as null.
+    const sent = JSON.parse(JSON.stringify({ ...step, variant: null })) as AssistantMessage
+    expect(overruledProfile(prompt, sent)).toBeUndefined()
   })
 
   test("a step on another agent, model or variant names both", () => {

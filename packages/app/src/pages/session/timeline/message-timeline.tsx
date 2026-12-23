@@ -265,12 +265,20 @@ function TimelineTurnDiffView(props: { diff: SummaryDiff; sessionID: string; use
 
 function TimelineDiffView(props: { diff: SummaryDiff }) {
   const fileComponent = useFileComponent()
+  const language = useLanguage()
   const view = createMemo(() => normalize(props.diff))
 
   return (
-    <div data-slot="session-turn-diff-view" data-scrollable>
-      <Dynamic component={fileComponent} mode="diff" virtualize={false} fileDiff={view().fileDiff} />
-    </div>
+    <Show
+      when={!view().omitted}
+      fallback={
+        <div class="px-2 py-2 text-12-regular text-text-weak">{language.t("ui.sessionReview.largeDiff.title")}</div>
+      }
+    >
+      <div data-slot="session-turn-diff-view" data-scrollable>
+        <Dynamic component={fileComponent} mode="diff" virtualize={false} fileDiff={view().fileDiff} />
+      </div>
+    </Show>
   )
 }
 

@@ -45,7 +45,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import type { SessionAbort } from "./abort"
-import { createPartCache } from "./message-part-cache"
+import { createPartCache, type Admission } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -132,6 +132,14 @@ export function forgetPart(id: PartID) {
   partCache.forget(id)
 }
 
+export function forgetMessageParts(messageID: MessageID) {
+  partCache.forgetWhere((part) => part.messageID === messageID)
+}
+
+export function forgetSessionParts(sessionIDs: ReadonlySet<SessionID>) {
+  partCache.forgetWhere((part) => sessionIDs.has(part.sessionID))
+}
+
 export function forgetInfo(id: MessageID) {
   infoCache.delete(id)
 }
@@ -165,6 +173,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     structured: d.structured,
     variant: d.variant,
     finish: d.finish,
+    ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,
@@ -447,6 +456,7 @@ function hydrate(
   keys: (MessageKey | MessageRow)[],
   includeDiffBodies = false,
   cost?: ReadCost,
+  admission: Admission = "evict",
 ) {
   const partByMessage = new Map<string, Part[]>()
   return Effect.gen(function* () {
@@ -502,7 +512,7 @@ function hydrate(
           .all()
           .pipe(Effect.orDie)
         if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
-        for (const row of fetchedParts) partFetched.push(partCache.read(row))
+        for (const row of fetchedParts) partFetched.push(partCache.read(row, admission))
       }
       const partByID = new Map(partFetched.map((part) => [part.id, part]))
       if (cost) {
@@ -529,6 +539,55 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   if (!metadata) return undefined
   const { providerExecuted: _, ...rest } = metadata
   return Object.keys(rest).length > 0 ? rest : undefined
+}
+
+/** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
+export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
+
+/** What an interrupted call had put out so far, which alone would look like its whole result. */
+export function interruptedOutput(state: SessionV1.ToolStateError) {
+  const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
+  if (typeof output !== "string") return
+  return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
+}
+
+/** Whether the step ended before the model had finished it. */
+export function brokeOff({ info, parts }: WithParts) {
+  return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }))
+}
+
+/** Whether the step's stream broke after a tool was called, so that a new step went on instead of a second request. */
+export function isRetried({ parts }: WithParts) {
+  return parts.some((part) => part.type === "retry")
+}
+
+/*
+ * What the model still gets of a step that ended with an error. A tool that ran has done its work, whatever became of
+ * the step: without its call the model did not know and nearly sent two prompts to other sessions a second time
+ * (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-23). A step without one stays out, so that a request the provider refused
+ * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left or
+ * whose stream broke after its tools were called.
+ *
+ * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
+ * OpenAI refuses it without the item that followed.
+ */
+export function replayable({ info, parts }: WithParts) {
+  if (info.role !== "assistant" || !brokeOff({ info, parts })) return parts
+  const refused = info.error && !AbortedError.isInstance(info.error)
+  if (refused && !parts.some(mayHaveRun)) return []
+  const end = parts.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
+  return parts.slice(0, end + 1)
+}
+
+// The processor settles a call whose input never arrived in full like one it interrupted, with no time between start
+// and end. One that was running had at least the grace period to finish in. A tool that may write notes when it starts,
+// which tells even when the stream broke before the processor got to its call.
+export function mayHaveRun(part: Part) {
+  if (part.type !== "tool") return false
+  if (part.state.status !== "completed" && part.state.metadata?.engine?.phase === "running") return true
+  if (part.state.status === "pending") return false
+  return !(part.state.status === "error" && part.state.metadata?.interrupted === true &&
+    part.state.time.start === part.state.time.end)
 }
 
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
@@ -682,15 +741,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
-      if (
-        msg.info.error &&
-        !(
-          AbortedError.isInstance(msg.info.error) &&
-          msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
-        )
-      ) {
-        continue
-      }
+      const parts = replayable(msg)
+      if (parts.length === 0) continue
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -707,11 +759,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       // here is the only safe replay point we have.
       // Use a single space so the separator survives replay without changing
       // the neighboring signed reasoning blocks.
-      const hasSignedReasoning = msg.parts.some((part) => {
+      const hasSignedReasoning = parts.some((part) => {
         if (part.type !== "reasoning") return false
         return part.metadata?.anthropic?.signature != null
       })
-      for (const part of msg.parts) {
+      for (const part of parts) {
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({
@@ -776,8 +828,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
-            const output = part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
-            if (typeof output === "string") {
+            const output = interruptedOutput(part.state)
+            if (output !== undefined) {
               assistantMessage.parts.push({
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",
@@ -978,7 +1030,7 @@ export const page = Effect.fn("MessageV2.page")(function* (input: {
   const more = rows.length > input.limit
   const slice = more ? rows.slice(0, input.limit) : rows
   const cost = readCost()
-  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost)
+  const items = yield* hydrate(db, slice, input.includeDiffBodies, cost, anchor ? "fill" : "evict")
   Busy.describe(yield* Busy.Current, describeRead(cost))
   if (!ascending) items.reverse()
   const tail = slice.at(-1)
@@ -1038,7 +1090,7 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
       .pipe(Effect.orDie)
     const tail = rows.at(-1)
     if (!tail) return result
-    const page = yield* hydrate(db, rows, false, cost)
+    const page = yield* hydrate(db, rows, false, cost, before ? "fill" : "evict")
     Busy.describe(span, describeRead(cost))
     for (const msg of page) {
       result.push(msg)
@@ -1060,7 +1112,7 @@ export function parts(messageID: MessageID) {
       .orderBy(PartTable.id)
       .all()
       .pipe(Effect.orDie)
-    return rows.map(partCache.read)
+    return rows.map((row) => partCache.read(row))
   })
 }
 

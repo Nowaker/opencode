@@ -4,6 +4,7 @@ import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
 import { MeridianRouting } from "@/provider/meridian-routing"
+import { MessageV2 } from "./message-v2"
 
 export type BlockReason =
   | "context-budget"
@@ -41,8 +42,34 @@ type BudgetInput = {
 const blocked = (reason: BlockReason): Blocked => ({ kind: "blocked", reason })
 const toolName = /^[A-Za-z0-9_-]{1,64}$/
 
-// Keep this projection independent of destination identity. A mixed history
-// uses the same portable representation on sticky GPT steps and manual return.
+/** What a session that has switched before sends on its own route: all it holds but what the other provider thought. */
+export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
+  const destination = MeridianRouting.routeProvider(model.providerID)
+  if (!destination) return messages
+  return messages.map((message) => {
+    const origin = message.info.role === "assistant" && MeridianRouting.routeProvider(message.info.providerID)
+    if (!origin || origin === destination) return message
+    return { ...message, parts: message.parts.filter((part) => part.type !== "reasoning") }
+  })
+}
+
+/**
+ * Whether the turn goes on from tool calls that the other provider began and that no reasoning has followed since. A
+ * model with manual thinking refuses to think on from there.
+ */
+export function continuesForeignCalls(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
+  const destination = MeridianRouting.routeProvider(model.providerID)
+  for (const { info, parts } of messages.toReversed()) {
+    if (info.role !== "assistant") continue
+    if (!parts.some((part) => part.type === "tool")) return false
+    const origin = MeridianRouting.routeProvider(info.providerID)
+    if (origin && origin !== destination) return true
+    if (parts.some((part) => part.type === "reasoning")) return false
+  }
+  return false
+}
+
+// What a session sends while the other provider serves it. Keep this independent of destination identity.
 export function project(
   input: ProjectionInput,
 ): Blocked | { readonly kind: "projected"; readonly messages: ModelMessage[] } {
@@ -61,7 +88,7 @@ export function project(
     const info = message.info
     const assistant = info.role === "assistant" ? info : undefined
     const origin = assistant && MeridianRouting.routeProvider(assistant.providerID)
-    const settled = assistant && !assistant.error && assistant.time.completed !== undefined
+    const settled = assistant?.time.completed !== undefined
     if (info.role === "user" && info.format?.type === "json_schema") return blocked("unsupported-output")
     if (assistant?.structured !== undefined) return blocked("unsupported-output")
     if (assistant?.summary) return blocked("unsafe-history")
@@ -74,7 +101,7 @@ export function project(
       if (content.length) messages.push({ role: "assistant", content: content.splice(0) })
       if (results.length) messages.push({ role: "tool", content: results.splice(0) })
     }
-    for (const part of message.parts) {
+    for (const part of MessageV2.replayable(message)) {
       switch (part.type) {
         case "text":
           if ((!assistant && part.ignored) || part.text === "") continue
@@ -87,7 +114,7 @@ export function project(
           if (!assistant) userContent.push(text)
           continue
         case "reasoning":
-          if (!settled || part.time.end === undefined) return blocked("unsafe-history")
+          if (!settled) return blocked("unsafe-history")
           if (origin && origin === destination) nativeReasoning = true
           continue
         case "tool": {
@@ -105,17 +132,12 @@ export function project(
           }
           if (typeof part.callID !== "string" || !part.callID || seen.has(part.callID))
             return blocked("incomplete-tool")
-          if (
-            part.state.status !== "completed" ||
-            part.state.time.compacted !== undefined ||
-            part.state.metadata?.truncated
-          ) {
-            return blocked("incomplete-tool")
-          }
-          if (part.state.attachments?.length) return blocked("unsupported-media")
+          const output = toolOutput(part.state)
+          if (!output) return blocked("incomplete-tool")
+          if (part.state.status === "completed" && part.state.attachments?.length) return blocked("unsupported-media")
           if (
             !settled ||
-            typeof part.state.output !== "string" ||
+            typeof output.value !== "string" ||
             !isRecord(part.state.input) ||
             !isPortableJson(part.state.input)
           ) {
@@ -129,7 +151,7 @@ export function project(
             type: "tool-result",
             toolName: part.tool,
             toolCallId,
-            output: { type: "text", value: part.state.output },
+            output,
           })
           continue
         }
@@ -244,6 +266,19 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
     if (error instanceof Error) return blocked("context-budget")
     throw error
   }
+}
+
+// A call that failed or was interrupted is over and stays so, as it does on its own provider: with it blocked, no later
+// prompt could go on from this history. One that is pending or running has no outcome yet.
+function toolOutput(state: SessionV1.ToolPart["state"]) {
+  if (state.status === "error") {
+    const partial = MessageV2.interruptedOutput(state)
+    return partial !== undefined
+      ? { type: "text" as const, value: partial }
+      : { type: "error-text" as const, value: state.error }
+  }
+  if (state.status !== "completed" || state.time.compacted !== undefined || state.metadata?.truncated) return
+  return { type: "text" as const, value: state.output }
 }
 
 function unknownPart(_part: never): Blocked {

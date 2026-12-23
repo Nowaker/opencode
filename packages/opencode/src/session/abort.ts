@@ -4,6 +4,11 @@ import type { DisposeReason } from "@/effect/instance-registry"
 
 export interface CancelOptions {
   readonly requester?: typeof SessionV1.AbortRequester.Type
+  /**
+   * A person wants the turn to end. An abort alone does not say so: a forced restart or a recovery aborts a turn to go
+   * on with it.
+   */
+  readonly endsTurn?: boolean
 }
 
 export type Metadata =
@@ -12,6 +17,16 @@ export type Metadata =
 
 export interface State {
   metadata?: Metadata
+  /** The cancel behind `metadata`, which is copied into the stored error and so keeps only what belongs there. */
+  canceled?: { readonly at: number; readonly endsTurn: boolean }
+}
+
+/** Records a cancel, unless something stopped the run before it. */
+export function markCanceled(state: State, options: CancelOptions = {}) {
+  if (state.metadata) return
+  const { endsTurn = false, ...asked } = options
+  state.metadata = { cause: "cancel", ...asked }
+  state.canceled = { at: Date.now(), endsTurn }
 }
 
 export const Current = Context.Reference<State | undefined>("~opencode/SessionAbort", { defaultValue: () => undefined })

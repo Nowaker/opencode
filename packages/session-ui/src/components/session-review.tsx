@@ -24,7 +24,7 @@ import { mediaKindFromPath } from "../pierre/media"
 import { cloneSelectedLineRange, previewSelectedLines } from "../pierre/selection-bridge"
 import { createLineCommentController } from "./line-comment-annotations"
 import type { LineCommentEditorProps } from "./line-comment"
-import { normalize, text, type ViewDiff } from "./session-diff"
+import { normalize, selectionText, text, type ViewDiff } from "./session-diff"
 
 const MAX_DIFF_CHANGED_LINES = 500
 const REVIEW_MOUNT_MARGIN = 300
@@ -278,7 +278,7 @@ export const SessionReview = (props: SessionReviewProps) => {
 
   const selectionPreview = (diff: ViewDiff, range: SelectedLineRange) => {
     const side = selectionSide(range)
-    const contents = text(diff, side)
+    const contents = selectionText(diff, side)
     if (contents.length === 0) return undefined
 
     return previewSelectedLines(contents, range)
@@ -412,6 +412,7 @@ export const SessionReview = (props: SessionReviewProps) => {
                       if (!expanded()) return false
                       if (force()) return false
                       if (mediaKind()) return false
+                      if (diff().omitted) return false
                       return changedLines() > MAX_DIFF_CHANGED_LINES
                     })
 
@@ -607,6 +608,13 @@ export const SessionReview = (props: SessionReviewProps) => {
                                       >
                                         {i18n.t("ui.sessionReview.largeDiff.renderAnyway")}
                                       </Button>
+                                    </div>
+                                  </div>
+                                </Match>
+                                <Match when={diff().omitted && !mediaKind()}>
+                                  <div data-slot="session-review-large-diff">
+                                    <div data-slot="session-review-large-diff-title">
+                                      {i18n.t("ui.sessionReview.largeDiff.title")}
                                     </div>
                                   </div>
                                 </Match>

@@ -106,6 +106,8 @@ export const {
       provider_auth: Record<string, ProviderAuthMethod[]>
       agent: Agent[]
       command: Command[]
+      /** "failed": the server did not answer with its commands, so an empty `command` does not mean it has none. */
+      command_status: "loading" | "ready" | "failed"
       permission: {
         [sessionID: string]: PermissionRequest[]
       }
@@ -162,6 +164,7 @@ export const {
       permission: {},
       question: {},
       command: [],
+      command_status: "loading",
       provider: [],
       provider_default: {},
       session: [],
@@ -685,6 +688,21 @@ export const {
     const exit = useExit()
     const args = useArgs()
 
+    // Only the latest request counts. A failed one keeps the list already loaded for the same workspace.
+    const commandReads = { latest: 0, loaded: undefined as { workspace: string | undefined } | undefined }
+    async function loadCommands(workspace = project.workspace.current()) {
+      const read = ++commandReads.latest
+      setStore("command_status", "loading")
+      const commands = await sdk.client.command.list({ workspace }).then((x) => x.data, () => undefined)
+      if (read !== commandReads.latest) return
+      const known = !!commands || (commandReads.loaded !== undefined && commandReads.loaded.workspace === workspace)
+      commandReads.loaded = known ? { workspace } : undefined
+      batch(() => {
+        if (commands || !known) setStore("command", reconcile(commands ?? []))
+        setStore("command_status", known ? "ready" : "failed")
+      })
+    }
+
     async function bootstrap(input: { fatal?: boolean; initial?: boolean } = {}) {
       const finish = input.initial ? startup.progress?.start("Load terminal data") : undefined
       const fatal = input.fatal ?? true
@@ -760,7 +778,7 @@ export const {
               .then((x) => setStore("provider_next", reconcile(x.data!))),
             ...(args.continue ? [] : [sessionListPromise.then((sessions) => setStore("session", reconcile(sessions)))]),
             consoleStatePromise.then((consoleState) => setStore("console_state", reconcile(consoleState))),
-            sdk.client.command.list({ workspace }).then((x) => setStore("command", reconcile(x.data ?? []))),
+            loadCommands(workspace),
             sdk.client.lsp.status({ workspace }).then((x) => setStore("lsp", reconcile(x.data ?? []))),
             sdk.client.mcp.status({ workspace }).then((x) => setStore("mcp", reconcile(x.data ?? {}))),
             sdk.client.experimental.resource
@@ -1150,6 +1168,7 @@ export const {
         },
       },
       bootstrap,
+      loadCommands,
     }
     return result
   },

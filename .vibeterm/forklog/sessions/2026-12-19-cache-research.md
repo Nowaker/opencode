@@ -76,4 +76,26 @@ Redis or any shared store: no. If a cross-process memo is ever needed (for examp
 
 ## Build and install
 
-- Not run; no source changed.
+- Phase 1: not run; no source changed.
+
+## Phase 2
+
+The fork coordinator approved (a)-(d) on 2026-12-19 and deferred (e). Tests, typechecks and installs ran on mini and hania-arch through their heavy-run queues, never on m4max.
+
+- (b) part cache: `a5b7f34568` on review branch `part-cache-review` (from `5db68a95e0`). See [A history read fetches message and part JSON only for rows the caches lack](../features/2026-12-17-history-read-cost.md).
+- (d) opencode-tools `16b2c0c`: vibeterm-spawn reads fleet settings only for the bash tool in `tool.definition`. The agents-local-md discovery numbers went to `ses_d7036ac83ffePlAskIEMB8gLpr`.
+- (a) OMO `861894420c` (cross-client parent-wake reuse) landed and was rebuilt on hania-arch, mini and m1pro; a post-hoc review found stale-prefix reuse, fixed forward by `58fc7c8afd` + `ebb6a2c2af` (every wake decision reads fresh).
+- (c) snapshot sharing while writers run: review rejected; held as a separate lane.
+- Correction to rank 1: a no-op snapshot scan is about 100 ms of git on the `opencode-tools` worktree; the cost is the queue.
+- mini busy logs, 2026-12-20: OMO 512-row history pages rose from 38-252 per hour (00-07Z) to 4,187-5,993 (09-11Z, after the 08:29Z rebuild) and 6,319-7,191 (14-17Z, fresh reads), 22-24.5 GB of part JSON per hour, 28,002 of them for `ses_ef8235798ffejGr4sa22eXmVNv` since 13:33Z. Cause not yet located.
+- Not measured after rollout yet: nothing of (b) is installed.
+
+## Review fix, 2026-12-22
+
+- Session: [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) on hania-arch, spawned by the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu). Review: [`ses_d5fd2621fffec0jbEqWCw25Sfz`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d5fd2621fffec0jbEqWCw25Sfz).
+- Branch `part-cache-idle`, from `dev-nowaker` `51bdd23f73`. (b) is carried over as `085fa79008` (was `a5b7f34568`) and its forklog commit as `e1fac4e694` (was `0642ea6151`); the fix is `3cf06f1f4a`. Not landed and not installed.
+- Blocker: with the cache full of one session's parts, older pages of every other session were refused for good. The review's sequence (50 parts of 800 KB, then `filterCompactedEffect` of 150 messages of 40 KB) re-read 92 parts per scan. An older page now evicts parts nobody has read for five minutes, least recently read first.
+- Also in the fix: a hit needs the stored size to match as well as `time_updated`, and `removePart`, `removeMessage` and session deletion forget the removed parts after the removal commits.
+- Red first: the 7 new tests fail on `e1fac4e694` and pass on the fix. A scratch run of the review's sequence with the clock moved past the window: 92 parts re-read before, 0 after; the same after deleting the first session.
+- On hania-arch, one file at a time with a 60 s test limit: `message-v2-part-cache` 12 pass, `history-read-bound` 4 pass, `message-v2-hydration` 11 pass. Under load 30 the part-cache file's oldest test had exceeded the default 5 s limit before any change. The typecheck of every package is the pre-push hook's, so a pushed branch has passed it.
+- Not measured: the effect on a real workload, and memory with the cache kept full.

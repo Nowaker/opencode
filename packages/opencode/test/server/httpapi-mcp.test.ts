@@ -66,6 +66,10 @@ describe("mcp HttpApi", () => {
 
         expect(response.status).toBe(200)
         expect(yield* json(response)).toEqual({ demo: { status: "disabled" } })
+
+        const tools = yield* request(handler, "/mcp/demo/tools", tmp.directory)
+        expect(tools.status).toBe(200)
+        expect(yield* json(tools)).toEqual({ status: "disabled" })
       }),
     {
       config: {
@@ -203,6 +207,7 @@ describe("mcp HttpApi", () => {
           { method: "DELETE", route: "/mcp/missing/auth" },
           { method: "POST", route: "/mcp/missing/connect" },
           { method: "POST", route: "/mcp/missing/disconnect" },
+          { method: "GET", route: "/mcp/missing/tools" },
         ]) {
           const response = yield* request(handler, input.route, tmp.directory, {
             method: input.method,

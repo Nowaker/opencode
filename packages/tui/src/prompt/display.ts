@@ -13,7 +13,8 @@ function plainPrefixLength(value: string) {
 }
 
 function graphemeWidth(segment: string) {
-  // Textarea offsets count newlines as one position; Bun.stringWidth counts them as zero.
+  // Textarea offsets count a newline as one position and a tab as two; Bun.stringWidth counts both as zero.
+  if (segment === "\t") return 2
   return segment === "\n" ? 1 : Bun.stringWidth(segment)
 }
 

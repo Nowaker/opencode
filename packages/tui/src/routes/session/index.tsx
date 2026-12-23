@@ -752,7 +752,7 @@ export function Session(props: {
     void revertSession({ sync, sdk, toast, sessionID: route.sessionID, messageID: message.id, files }).then(() =>
       toBottom(),
     )
-    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []))
+    prompt?.set(messagePrompt(sync.data.part[message.id] ?? []), { holdEnter: true })
     dialog.clear()
   }
 
@@ -816,7 +816,7 @@ export function Session(props: {
   // return to. Any other navigation command or wheel scroll drops it.
   let scrollReturn: ScrollReturn<Renderable> | undefined
   const observeTranscriptScroll = (view: ScrollBoxRenderable, move: () => void) => {
-    if (!activity.observed || view.isDestroyed || !view.parent || !view.visible || find.olderView() || dialog.stack.length) {
+    if (!activity.observed || view.isDestroyed || !view.parent || !view.visible || find.olderView()) {
       move()
       return
     }
@@ -826,13 +826,18 @@ export function Session(props: {
     if (route.sessionID === sessionID && view.scrollTop !== top) activity.emit("transcript-scroll", sessionID)
   }
 
-  const scrollTranscript = (distance: () => number) => (ctx: CommandContext<Renderable, KeyEvent>) => {
-    scrollReturn = undefined
-    const move = () => scroll.scrollBy(distance())
+  // Runs a command that moves the transcript. Only a key press counts as the person's own move; a dispatched command
+  // has no raw input.
+  const moveTranscript = (move: () => void) => (ctx: CommandContext<Renderable, KeyEvent>) => {
     if (ctx.event.name !== "command" && ctx.event.raw) observeTranscriptScroll(scroll, move)
     else move()
-    dialog.clear()
   }
+  const scrollTranscript = (distance: () => number) =>
+    moveTranscript(() => {
+      scrollReturn = undefined
+      scroll.scrollBy(distance())
+      dialog.clear()
+    })
   const viewAtBottom = () => scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height - 1
   const viewTop = () => {
     const child = scroll.getChildren().find((child) => child.y + child.height > scroll.viewport.y)
@@ -842,7 +847,7 @@ export function Session(props: {
   // Brings the next or previous block to the top of the viewport, one row
   // below its edge. Past the last block the view returns to the bottom and
   // follows new output again; before the first it goes to the top.
-  const scrollToBlock = (scope: NavigationScope, direction: "next" | "prev") => {
+  const scrollToBlock = (scope: NavigationScope, direction: "next" | "prev") => moveTranscript(() => {
     dialog.clear()
     scrollReturn = undefined
     const targets = navigationTargets(transcript(), (messageID) => sync.data.part[messageID] ?? [], scope)
@@ -854,7 +859,7 @@ export function Session(props: {
     )
     if (target) return scroll.scrollBy(target.y - anchor)
     scroll.scrollTo(direction === "next" ? scroll.scrollHeight : 0)
-  }
+  })
 
   const historyError = () => sync.data.history_error[route.sessionID]
   const [retryingHistory, setRetryingHistory] = createSignal(false)
@@ -1016,7 +1021,7 @@ export function Session(props: {
             onMove={moveToMessage}
             onOriginal={jumpToOriginal}
             sessionID={boundHistory ? sessionID : route.sessionID}
-            setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+            setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
           />
         ))
       },
@@ -1406,21 +1411,21 @@ export function Session(props: {
       value: "session.first",
       category: "Session",
       hidden: true,
-      run: () => {
+      run: moveTranscript(() => {
         dialog.clear()
         const mark = recallScroll(scrollReturn, { sessionID: route.sessionID, atBottom: viewAtBottom() })
         scrollReturn = undefined
         if (mark && !mark.anchor.isDestroyed && mark.anchor.parent === scroll.content)
           return scroll.scrollBy(mark.anchor.y - scroll.viewport.y - mark.offset)
         scroll.scrollTo(0)
-      },
+      }),
     },
     {
       title: "Last message",
       value: "session.last",
       category: "Session",
       hidden: true,
-      run: () => {
+      run: moveTranscript(() => {
         scrollReturn = rememberScroll(scrollReturn, {
           sessionID: route.sessionID,
           atBottom: viewAtBottom(),
@@ -1428,14 +1433,14 @@ export function Session(props: {
         })
         scroll.scrollTo(scroll.scrollHeight)
         dialog.clear()
-      },
+      }),
     },
     {
       title: "Jump to last user message",
       value: "session.messages_last_user",
       category: "Session",
       hidden: true,
-      run: () => {
+      run: moveTranscript(() => {
         scrollReturn = undefined
         const messages = sync.data.message[route.sessionID]
         if (!messages || !messages.length) return
@@ -1460,7 +1465,7 @@ export function Session(props: {
             break
           }
         }
-      },
+      }),
     },
     {
       title: "Load 50 hidden messages above the divider",
@@ -1512,42 +1517,42 @@ export function Session(props: {
       value: "session.message.next",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("prompt", "next"),
+      run: scrollToBlock("prompt", "next"),
     },
     {
       title: "Previous message",
       value: "session.message.previous",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("prompt", "prev"),
+      run: scrollToBlock("prompt", "prev"),
     },
     {
       title: "Next block",
       value: "session.block.next",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("block", "next"),
+      run: scrollToBlock("block", "next"),
     },
     {
       title: "Previous block",
       value: "session.block.previous",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("block", "prev"),
+      run: scrollToBlock("block", "prev"),
     },
     {
       title: "Next landmark",
       value: "session.landmark.next",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("landmark", "next"),
+      run: scrollToBlock("landmark", "next"),
     },
     {
       title: "Previous landmark",
       value: "session.landmark.previous",
       category: "Session",
       hidden: true,
-      run: () => scrollToBlock("landmark", "prev"),
+      run: scrollToBlock("landmark", "prev"),
     },
     {
       title: "Copy last assistant message",
@@ -2062,7 +2067,7 @@ export function Session(props: {
           messages().findLastIndex((x) => x.role === "assistant") < messages().findIndex((x) => x.id === messageID) &&
           humanPrompt()
         }
-        setPrompt={(promptInfo) => prompt?.set(promptInfo)}
+        setPrompt={(promptInfo) => prompt?.set(promptInfo, { holdEnter: true })}
         restorePrompt={restorePrompt}
       />
     ))
@@ -2130,7 +2135,12 @@ export function Session(props: {
                   const processMouseEvent = r.processMouseEvent.bind(r)
                   r.processMouseEvent = (event) => {
                     const direction = event.scroll?.direction
-                    if (event.type !== "scroll" || event.modifiers.shift || (direction !== "up" && direction !== "down")) {
+                    if (
+                      event.type !== "scroll" ||
+                      event.modifiers.shift ||
+                      (direction !== "up" && direction !== "down") ||
+                      dialog.stack.length
+                    ) {
                       return processMouseEvent(event)
                     }
                     observeTranscriptScroll(r, () => processMouseEvent(event))
@@ -2600,15 +2610,22 @@ function UserMessage(props: {
     const step = read()?.step
     const profiles = step && filterKind() !== "machine_prompts" && overruledProfile(props.message, step)
     if (!profiles) return
-    const name = (profile: typeof profiles.asked) =>
+    const name = (profile: typeof profiles.asked, agent: string | undefined) =>
       [
-        Locale.titlecase(profile.agent),
+        agent,
         Model.label(ctx.providers(), profile.providerID, profile.modelID, ctx.tui.model_label),
         profile.variant,
       ]
         .filter(Boolean)
         .join(" · ")
-    return { asked: name(profiles.asked), ran: name(profiles.ran) }
+    const asked = name(profiles.asked, local.agent.label(profiles.asked.agent, "notices"))
+    const ran = name(profiles.ran, local.agent.label(profiles.ran.agent, "notices"))
+    if (asked !== ran) return { asked, ran }
+    // Shortened or hidden agent names can leave no visible difference; the full ones are it.
+    return {
+      asked: name(profiles.asked, Locale.titlecase(profiles.asked.agent)),
+      ran: name(profiles.ran, Locale.titlecase(profiles.ran.agent)),
+    }
   })
   const time = createMemo(() => ctx.footer("time", "user", props.message.id))
   const messageID = createMemo(() => ctx.footer("message_id", "user", props.message.id))

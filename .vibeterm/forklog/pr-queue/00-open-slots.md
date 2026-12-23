@@ -41,9 +41,10 @@ Filed by [`ses_d7046bb4effeSIdgY28SGOMxWs`](https://portal.vibeterm.m4max.ts.now
 | [16](16-automatic-title-race.md) rename during title generation | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
 | [17](17-snapshot-diff-deadline.md) snapshot diff deadline | never filed | clean | reproduced on stock `v1` 2026-12-19; PR body in the template with `Fixes #ISSUE`; open the drafted issue first |
 | [18](18-plugin-args-decode.md) plugin tool args decode | never filed | clean (rebased onto `v1` as `2e2e8968f7`) | reproduced on stock `v1` 2026-12-19; cites existing [#49279](https://github.com/anomalyco/opencode/issues/49279); **ready to file as-is** |
+| [19](19-shared-location-services.md) location services started twice | never filed | clean (cut from `v1` `c618499abc`) | added and reproduced on stock `v1` 2026-12-22; PR body in the template with `Fixes #ISSUE`; open the drafted issue first, after the fork fix has had a clean day live |
 | 90-99 | never filed | not checked | holding records, not admitted to the queue |
 
-Next to file when a slot frees, in queue order: 04, 07, 12, 13 (v2, base `dev`), 14, 16, 17 each need their drafted issue opened first (the draft is in the entry); 18 can be filed directly. 06 (#63897) can be reopened instead of filing a new PR. Issues are opened only when an entry is next and a slot is free, so the issue and PR land together.
+Next to file when a slot frees, in queue order: 04, 07, 12, 13 (v2, base `dev`), 14, 16, 17, 19 each need their drafted issue opened first (the draft is in the entry); 18 can be filed directly. 06 (#63897) can be reopened instead of filing a new PR. Issues are opened only when an entry is next and a slot is free, so the issue and PR land together.
 
 None of the applying entries is already in upstream `v1`: each head still adds changes (`git cherry` and `git merge-tree` against `c618499abc`). The two earlier PRs without entries, #63062 (`snapshot-gc-repair` `c67b4f3a07`) and #63063 (`serverurl-honest` `c333ffb3cc`), were closed unmerged on 2026-12-10 by the same cleanup and still merge cleanly onto `v1`; nobody asked for a reopen.
 

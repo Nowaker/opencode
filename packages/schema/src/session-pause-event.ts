@@ -64,6 +64,8 @@ export const Info = Schema.Struct({
   source: Source,
   reason: optional(Schema.String),
   stoppedAt: optional(NonNegativeInt),
+  /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
+  cutTurn: optional(Schema.Boolean),
   /** The ancestor session whose pause this one inherited. */
   root: optional(Schema.String),
   held: optional(Schema.Array(Held)),

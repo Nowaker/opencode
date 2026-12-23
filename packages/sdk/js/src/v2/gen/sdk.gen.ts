@@ -125,6 +125,8 @@ import type {
   McpRemoteConfig,
   McpStatusErrors,
   McpStatusResponses,
+  McpToolsErrors,
+  McpToolsResponses,
   ModelRef,
   MoveSessionDestination,
   NextTurnUpdate,
@@ -2711,6 +2713,38 @@ export class Mcp extends HeyApiClient {
     })
   }
 
+  /**
+   * List an MCP server's tools
+   *
+   * List the tools this server holds for a Model Context Protocol (MCP) server, under the names the MCP server gave them. A server that is not connected answers its status without `tools`.
+   */
+  public tools<ThrowOnError extends boolean = false>(
+    parameters: {
+      name: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "name" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<McpToolsResponses, McpToolsErrors, ThrowOnError>({
+      url: "/mcp/{name}/tools",
+      ...options,
+      ...params,
+    })
+  }
+
   private _auth?: Auth2
   get auth(): Auth2 {
     return (this._auth ??= new Auth2({ client: this.client }))
@@ -4498,6 +4532,7 @@ export class Session2 extends HeyApiClient {
       directory?: string
       workspace?: string
       requester?: "tui" | "tui-revert" | "api"
+      endsTurn?: "true" | "false"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -4510,6 +4545,7 @@ export class Session2 extends HeyApiClient {
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
             { in: "query", key: "requester" },
+            { in: "query", key: "endsTurn" },
           ],
         },
       ],

@@ -84,3 +84,13 @@ git log --format='%H %(trailers:key=AI-Session-ID,valueonly)' -- \
 
 - For a Claude stream Meridian's `meridian.upstream.headers` is CLI init to `message_start`, which is mostly Anthropic's own wait (7911 ms in the live sample), yet it is a summable `meridian.*` stage, so the live row says `waiting for meridian` through it and `llm.model` is only the few ms after `message_start`. The jsonl names the stage, so the split is readable after the fact; the live label follows the agreed contract.
 - `meridian-info.upstream.ttft`, sent just before the first content delta, can arrive after `llm.wait` has closed and is then missing from the jsonl (it was present in the live sample); it stays in Meridian's telemetry under the same id.
+
+## Follow-up 2026-12-22
+
+- Meridian `feeba507` sends an `upstream-start` comment at CLI init, so the live row says `waiting for model` during Anthropic's wait. This settles the first item under Unknowns for Claude streams; opencode needed no change. ChatGPT headers still go out at first output, so that row stays `waiting for meridian`.
+- Live check on mini, turns since 06:43Z that carried an `upstream-start` flush: 1,593. Stage sums match `meridian-info.total` in 1,592; the other is 14 ms short (entries under 1 ms are not logged). In 1,442 the headers reached opencode within 5 ms of that comment: Vibeterm's Meridian proxy (`_lib/meridian-proxy/dispatch.ts` in opencode-tools) returns a stream body from `Bun.serve`, which holds headers until the first chunk. The proxy fix belongs to `ses_d634c916cffelCGNLEEpEU1WH9`.
+- `d40ccedef6` - each batch used to end at its arrival, so those two overlapped in the log. Batches are now laid out when the wait ends, each ending at its arrival or where the next one began, whichever is earlier.
+- `47db412ca7` - the gate failed twice in `test/busy/blocked.test.ts` on a starved mini: a statement meant to take 3 s ran past the 30 s limit (76 s), and a "short" one filled most of its block. With a 10x statement the old test fails the same way and the new one passes.
+- Verification on the rebased commits: Meridian files 56 pass, `test/busy` 12 pass, `processor-effect` 20 pass; `packages/opencode` typecheck: pass, on `3cbc45c7cf`; landing then rebased both commits over eight commits that touch only TUI and `opencode run` display code, without another run.
+- Known limit: on a retried attempt the second attempt's Meridian stages fall inside `llm.model`, because Meridian sends nothing when the retry starts.
+- Not built or installed by this session.

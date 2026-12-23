@@ -102,6 +102,102 @@ describe("SessionProjector", () => {
     )
   }
 
+  describe("a session's excluded todo texts", () => {
+    const keys = ["write the report", "send the report"]
+    const marker = { omitted: "todo texts, kept on the session row", count: 2 }
+    const metadata = (excludedTodoKeys: unknown) => ({
+      other: true,
+      vibeterm: { purpose: "test", continuationAuthority: { version: 1, state: "active", excludedTodoKeys } },
+    })
+    const info = (value?: Record<string, unknown>) => ({
+      id: sessionID,
+      projectID: Project.ID.global,
+      slug: "excluded",
+      directory: "/project",
+      title: "excluded",
+      version: "test",
+      time: { created: 0, updated: 0 },
+      metadata: value,
+    })
+    const type = EventV2.versionedType(SessionV1.Event.Updated.type, 1)
+    const setup = Effect.fnUntraced(function* (value?: Record<string, unknown>) {
+      const { db } = yield* Database.Service
+      const events = yield* EventV2.Service
+      yield* db.insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] }).run()
+      yield* events.publish(SessionV1.Event.Created, { sessionID, info: info(value) })
+      return {
+        db,
+        events,
+        row: db.select({ metadata: SessionTable.metadata }).from(SessionTable).where(eq(SessionTable.id, sessionID)).get(),
+        stored: db.select({ data: EventTable.data }).from(EventTable).where(eq(EventTable.type, type)).get(),
+      }
+    })
+
+    it.effect("stay complete for subscribers and on the row, and are only counted in the stored event", () =>
+      Effect.gen(function* () {
+        const { events, row, stored } = yield* setup()
+        const received: unknown[] = []
+        yield* events.listen((event) => Effect.sync(() => void received.push(event.data)))
+        const data = { sessionID, info: info(metadata(keys)) }
+        const published = yield* events.publish(SessionV1.Event.Updated, data)
+
+        expect(published.data).toEqual(data)
+        expect(received).toEqual([data])
+        expect(yield* row).toEqual({ metadata: metadata(keys) })
+        expect(yield* stored).toEqual({ data: { sessionID, info: info(metadata(marker)) } })
+      }),
+    )
+
+    it.effect("keep the row's texts when the stored event is replayed", () =>
+      Effect.gen(function* () {
+        const { events, row } = yield* setup(metadata(keys))
+        yield* events.replay({
+          id: EventV2.ID.create(),
+          aggregateID: sessionID,
+          seq: 1,
+          type,
+          data: { sessionID, info: info(metadata(marker)) },
+        })
+
+        expect(yield* row).toEqual({ metadata: metadata(keys) })
+      }),
+    )
+
+    it.effect("leave the marker, which grants no work, when the replaying row has none", () =>
+      Effect.gen(function* () {
+        const { events, row } = yield* setup()
+        yield* events.replay({
+          id: EventV2.ID.create(),
+          aggregateID: sessionID,
+          seq: 1,
+          type,
+          data: { sessionID, info: info(metadata(marker)) },
+        })
+
+        expect(yield* row).toEqual({ metadata: metadata(marker) })
+      }),
+    )
+
+    for (const before of ["full", "counted"] as const) {
+      it.effect(`accept a repeated event whose stored row is ${before}`, () =>
+        Effect.gen(function* () {
+          const { db, events, stored } = yield* setup()
+          const event = { id: EventV2.ID.create(), aggregateID: sessionID, seq: 1, type }
+          const full = { sessionID, info: info(metadata(keys)) }
+          const counted = { sessionID, info: info(metadata(marker)) }
+          yield* events.replay({ ...event, data: full })
+          const data = before === "full" ? full : counted
+          yield* db.update(EventTable).set({ data }).where(eq(EventTable.id, event.id)).run()
+          yield* events.replay({ ...event, data: full })
+          yield* events.replay({ ...event, data: counted })
+
+          expect(yield* stored).toEqual({ data })
+        }),
+      )
+    }
+  })
+
   it.effect("projects moved sessions without the transitional context epoch table", () =>
     Effect.gen(function* () {
       const { db } = yield* Database.Service

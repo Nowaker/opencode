@@ -1,6 +1,7 @@
 import { expect } from "bun:test"
 import { Effect, Exit } from "effect"
 import { and, eq, sql } from "drizzle-orm"
+import { formatPatch, structuredPatch } from "diff"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventTable } from "@opencode-ai/core/event/sql"
@@ -40,6 +41,49 @@ const user = Effect.fn("test.user")(function* (sessionID: SessionID) {
     agent: "build",
     model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") },
     time: { created: 1 },
+  })
+})
+
+const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+
+// Answers the prompt with one step between two snapshots, and returns the part that ends it.
+const reply = Effect.fn("test.reply")(function* (
+  dir: string,
+  message: Effect.Success<ReturnType<typeof user>>,
+  before: string | undefined,
+  after: string | undefined,
+) {
+  const sessions = yield* Session.Service
+  const assistant = yield* sessions.updateMessage({
+    id: MessageID.ascending(),
+    sessionID: message.sessionID,
+    parentID: message.id,
+    role: "assistant",
+    agent: "build",
+    mode: "build",
+    path: { cwd: dir, root: dir },
+    modelID: message.model.modelID,
+    providerID: message.model.providerID,
+    time: { created: 2 },
+    tokens,
+    cost: 0,
+  })
+  yield* sessions.updatePart({
+    id: PartID.ascending(),
+    sessionID: message.sessionID,
+    messageID: assistant.id,
+    type: "step-start",
+    snapshot: before,
+  })
+  return yield* sessions.updatePart({
+    id: PartID.ascending(),
+    sessionID: message.sessionID,
+    messageID: assistant.id,
+    type: "step-finish",
+    snapshot: after,
+    reason: "stop",
+    tokens,
+    cost: 0,
   })
 })
 
@@ -157,49 +201,18 @@ it.live("suppresses repeated oversized summaries but publishes content changes a
         const session = yield* sessions.create({})
         const message = yield* user(session.id)
         const input = { sessionID: session.id, messageID: message.id }
-        const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-        const assistant = yield* sessions.updateMessage({
-          id: MessageID.ascending(),
-          sessionID: session.id,
-          parentID: message.id,
-          role: "assistant",
-          agent: "build",
-          mode: "build",
-          path: { cwd: dir, root: dir },
-          modelID: message.model.modelID,
-          providerID: message.model.providerID,
-          time: { created: 2 },
-          tokens,
-          cost: 0,
-        })
-        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "a".repeat(600_000) + "\n"))
+        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "a".repeat(500_000) + "\n"))
         const before = yield* snapshot.track()
-        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "b".repeat(600_000) + "\n"))
+        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "b".repeat(500_000) + "\n"))
         const after = yield* snapshot.track()
         expect(before).toBeTruthy()
         expect(after).toBeTruthy()
-        yield* sessions.updatePart({
-          id: PartID.ascending(),
-          sessionID: session.id,
-          messageID: assistant.id,
-          type: "step-start",
-          snapshot: before,
-        })
-        const finish = yield* sessions.updatePart({
-          id: PartID.ascending(),
-          sessionID: session.id,
-          messageID: assistant.id,
-          type: "step-finish",
-          snapshot: after,
-          reason: "stop",
-          tokens,
-          cost: 0,
-        })
+        const finish = yield* reply(dir, message, before, after)
         yield* summary.summarize(input)
         const first = yield* updates(session.id, message.id)
         const initial = yield* summary.diff(input)
         expect(initial).toHaveLength(1)
-        expect(JSON.stringify(first.at(-1)?.data).length).toBeGreaterThan(1_048_576)
+        expect(JSON.stringify(first.at(-1)?.data).length).toBeGreaterThan(1_000_000)
 
         for (let index = 0; index < 8; index++) yield* summary.summarize(input)
         yield* Effect.all(
@@ -209,7 +222,7 @@ it.live("suppresses repeated oversized summaries but publishes content changes a
         expect((yield* updates(session.id, message.id)).map((row) => row.id)).toEqual(first.map((row) => row.id))
         expect(yield* summary.diff(input)).toEqual(initial)
 
-        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "c".repeat(600_000) + "\n"))
+        yield* Effect.promise(() => Bun.write(`${dir}/large.txt`, "c".repeat(500_000) + "\n"))
         const changed = yield* snapshot.track()
         yield* sessions.updatePart({ ...finish, snapshot: changed })
         yield* summary.summarize(input)
@@ -235,6 +248,69 @@ it.live("suppresses repeated oversized summaries but publishes content changes a
           (item) => item.info.id === message.id,
         )
         expect(projected?.info).toEqual({ ...message, summary: { diffs: [] } })
+      }),
+    { git: true },
+  ),
+)
+
+it.live("keeps diffs stored with whole files until their content changes", () =>
+  provideTmpdirInstance(
+    (dir) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const summary = yield* SessionSummary.Service
+        const snapshot = yield* Snapshot.Service
+        const session = yield* sessions.create({})
+        const message = yield* user(session.id)
+        const input = { sessionID: session.id, messageID: message.id }
+        const lines = Array.from({ length: 100 }, (_, index) => `line ${index + 1}`)
+        const added = "0123456789\n".repeat(Math.ceil(Snapshot.maxPatchBytes / 11))
+        const save = (file: string, content: string) => Effect.promise(() => Bun.write(`${dir}/${file}`, content))
+        yield* save("edited.txt", lines.join("\n"))
+        const before = yield* snapshot.track()
+        yield* save("edited.txt", lines.with(9, "changed").with(99, "last").join("\n"))
+        yield* save("new.txt", added)
+        yield* save("empty.txt", "")
+        const after = yield* snapshot.track()
+        const finish = yield* reply(dir, message, before, after)
+        // What a version that stored whole files left on the message.
+        const whole = [
+          { file: "empty.txt", before: [], after: [] },
+          { file: "edited.txt", before: lines, after: lines.with(9, "changed").with(99, "last") },
+          { file: "new.txt", before: [], after: added.split("\n") },
+        ].map((item) =>
+          formatPatch(
+            structuredPatch(item.file, item.file, item.before.join("\n"), item.after.join("\n"), "", "", {
+              context: Number.MAX_SAFE_INTEGER,
+            }),
+          ),
+        )
+        const stored = [
+          { file: "edited.txt", patch: whole[1], additions: 2, deletions: 2, status: "modified" as const },
+          { file: "empty.txt", patch: whole[0], additions: 0, deletions: 0, status: "added" as const },
+          {
+            file: "new.txt",
+            patch: whole[2],
+            additions: added.split("\n").length - 1,
+            deletions: 0,
+            status: "added" as const,
+          },
+        ]
+        yield* sessions.updateMessage({ ...message, summary: { diffs: stored } })
+        const written = yield* updates(session.id, message.id)
+
+        yield* summary.summarize(input)
+        expect(yield* updates(session.id, message.id)).toHaveLength(written.length)
+        expect(yield* summary.diff(input)).toEqual(stored)
+
+        yield* save("edited.txt", lines.with(9, "changed").with(99, "other").join("\n"))
+        yield* sessions.updatePart({ ...finish, snapshot: yield* snapshot.track() })
+        yield* summary.summarize(input)
+        expect(yield* updates(session.id, message.id)).toHaveLength(written.length + 1)
+        const [edited, , large] = yield* summary.diff(input)
+        expect(edited?.patch).toContain("+other")
+        expect(edited?.patch).not.toContain(" line 50\n")
+        expect(large).toEqual({ ...stored[2], patch: "" })
       }),
     { git: true },
   ),

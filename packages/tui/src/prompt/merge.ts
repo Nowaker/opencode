@@ -9,8 +9,8 @@ export const FAILED_PROMPT_SEPARATOR = "\n\n--\n\n"
  * Puts a prompt that failed to send above what was typed in the composer since, separated by a `--` line,
  * unless the composer already contains it. Pasted and attached parts of both keep their places: part offsets
  * are display cells, so the current prompt's parts move by the width of everything put before them. A file of
- * the current prompt whose placeholder the failed one has too gets a free number. `shift` is the distance of the
- * current prompt in characters, for moving the caret.
+ * the current prompt whose placeholder the failed one has too gets a free number. `caret` gives the place in the
+ * merged text of a character offset in the current one.
  */
 export function mergeFailedPrompt(failed: PromptInfo, current: PromptInfo) {
   const text = failed.input.trimEnd()
@@ -22,7 +22,7 @@ export function mergeFailedPrompt(failed: PromptInfo, current: PromptInfo) {
   const kept = promptOffsetWidth(text)
   const below = renumbered(current, text)
   return {
-    shift: prefix.length,
+    caret: (offset: number) => prefix.length + below.caret(offset),
     prompt: {
       ...current,
       input: prefix + below.input,
@@ -56,6 +56,7 @@ function moved(part: Part, by: number) {
 function renumbered(prompt: PromptInfo, above: string) {
   const parts = structuredClone(unwrap(prompt.parts))
   let input = prompt.input
+  const grown: { end: number; by: number }[] = []
   for (const part of parts) {
     const span = part.type === "file" ? part.source?.text : undefined
     if (part.type !== "file" || !span || !above.includes(span.value)) continue
@@ -65,10 +66,14 @@ function renumbered(prompt: PromptInfo, above: string) {
     if (!NUMBERED.test(span.value) || displaySlice(input, start, end) !== span.value) continue
     const value = freePlaceholder(above + input, part.mime)
     const by = promptOffsetWidth(value) - (end - start)
-    input = displaySlice(input, 0, start) + value + displaySlice(input, end)
+    const before = displaySlice(input, 0, start)
+    grown.push({ end: before.length + span.value.length, by: value.length - span.value.length })
+    input = before + value + displaySlice(input, end)
     for (const other of parts) if (other !== part && (range(other)?.start ?? 0) >= end) moved(other, by)
     span.value = value
     span.end = end + by
   }
-  return { input, parts }
+  // Each label grew in the text the ones before it had left, so an offset goes through them in the same order.
+  const caret = (offset: number) => grown.reduce((at, label) => (at >= label.end ? at + label.by : at), offset)
+  return { input, parts, caret }
 }

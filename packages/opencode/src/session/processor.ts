@@ -76,12 +76,20 @@ export interface Handle {
   readonly message: SessionV1.Assistant
   /**
    * Meridian's no-routable-account refusal that ended the step, which `process` answers with `stop`. The step is
-   * not failed: the caller drops it and pauses the session, so unpause runs it again.
+   * not failed: the caller pauses the session and unpause runs the step again. A step without `toolCalled` is dropped
+   * for that; one with it ended like one that asked for its tools, and a new step goes on from it.
    */
   readonly refusal: SessionPause.Refusal | undefined
   readonly routeRefusal: MeridianRouting.Refusal | undefined
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
+  readonly toolCalled: boolean
+  /**
+   * The stream broke after a tool of the step was called. Sending the request again would run the tool again, so the
+   * step ended there like one that asked for its tools, and the caller goes on with a new step after the wait.
+   */
+  readonly retry: SessionRetry.Retry | undefined
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -124,6 +132,8 @@ type Input = {
   sessionID: SessionID
   model: Provider.Model
   stopSequences?: readonly string[]
+  /** Failures in a row that ended the steps before this one. They count towards its retries. */
+  failures?: number
 }
 
 export interface Interface {
@@ -166,6 +176,7 @@ interface ProcessorContext extends Input {
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   refusal: SessionPause.Refusal | undefined
+  retry: SessionRetry.Retry | undefined
 }
 
 type StreamEvent = LLMEvent
@@ -244,6 +255,7 @@ const layer = Layer.effect(
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       const stopSequences = input.stopSequences?.length ? input.stopSequences : undefined
+      const failures = input.failures ?? 0
       let boundary = stopSequences && textStop(stopSequences)
       let stopped: number | undefined
       let acceptedNarrative = false
@@ -252,15 +264,41 @@ const layer = Layer.effect(
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
       let attempts = 0
+      let singleDispatch = false
+      let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
       let phase: Busy.Span | undefined
       let retryWait: Busy.Span | undefined
       // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
-      let meridian: { sent: number; ms?: number } | undefined
+      let meridian: { sent: number; ms?: number; batches: { at: number; timing: MeridianTiming.Timing }[] } | undefined
+      // Server-Timing carries durations only, and a batch ended when it arrived, unless it arrived together with the
+      // next one (a proxy holding the headers back until the first body chunk): then it ended where the next began.
+      // So the batches are laid out backward from the last, once the wait is over.
+      const layMeridian = (wait: Busy.Span | undefined) => {
+        if (!meridian?.batches.length || !wait || wait.closed) return
+        const ends: number[] = []
+        meridian.batches.reduceRight((limit, batch, index) => {
+          ends[index] = Math.min(batch.at, limit)
+          return ends[index] - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
+        }, Infinity)
+        // Recorded in the order Meridian sent them, so the log reads header first.
+        meridian.batches.forEach((batch, index) => {
+          const end = ends[index]
+          batch.timing.stages.reduce((start, stage) => {
+            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
+            return start + stage.ms
+          }, end - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0))
+          for (const info of batch.timing.info)
+            if (info.ms !== undefined)
+              Busy.record(info.name, { parent: wait, start: Math.round(end - info.ms), end: Math.round(end), detail: info.desc })
+        })
+        meridian.batches = []
+      }
       const setPhase = (name: string | undefined, detail?: string) => {
         if (!request || request.closed) return
+        if (phase?.name === "llm.wait") layMeridian(phase)
         if (phase?.name === "llm.wait" && !phase.closed && meridian?.ms !== undefined) {
           // From the request leaving to its first content, what Meridian's stages do not cover was the network's and
           // the model's: opencode's own derivation, not a Meridian stage.
@@ -298,11 +336,11 @@ const layer = Layer.effect(
         currentText: undefined,
         reasoningMap: {},
         refusal: undefined,
+        retry: undefined,
       }
-      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in a body comment
-      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait,
-      // each batch laid end to end up to its arrival (Server-Timing carries durations only). Once Meridian has said
-      // all it will, the rest of the wait after a 2xx is the model's.
+      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
+      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
+      // (laid out by `layMeridian`). Once Meridian has said all it will, the rest of the wait after a 2xx is the model's.
       const observeMeridian = (
         span: Busy.Span | undefined,
         wait: Busy.Span | undefined,
@@ -314,16 +352,9 @@ const layer = Layer.effect(
         let ok = false
         const take = (timing: MeridianTiming.Timing) => {
           ignored.push(...timing.ignored)
-          if (!wait || wait.closed) return false
-          const end = Date.now()
-          const total = timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
-          timing.stages.reduce((start, stage) => {
-            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
-            return start + stage.ms
-          }, end - total)
-          for (const info of timing.info)
-            if (info.ms !== undefined) Busy.record(info.name, { parent: wait, start: end - Math.round(info.ms), end, detail: info.desc })
-          if (timing.stages.length && meridian) meridian.ms = (meridian.ms ?? 0) + total
+          if (!wait || wait.closed || !meridian) return false
+          meridian.batches.push({ at: Date.now(), timing })
+          if (timing.stages.length) meridian.ms = (meridian.ms ?? 0) + timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
           notes.push(...timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : [])))
           return true
         }
@@ -334,7 +365,7 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
-            meridian = { sent: Date.now() }
+            meridian = { sent: Date.now(), batches: [] }
             if (span) span.requestID = requestID
             Busy.describe(wait, "meridian")
           },
@@ -732,6 +763,8 @@ const layer = Layer.effect(
         })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
+          // A shutdown fails an open permission or question the same way, and nobody rejected anything.
+          if (ctx.blocked && (yield* SessionAbort.Current)?.metadata?.cause !== "dispose") ctx.assistantMessage.ended = "reject"
         }
         yield* settleToolCall(toolCallID)
         return true
@@ -1309,13 +1342,16 @@ const layer = Layer.effect(
                 if (part.state.status !== "pending" && part.state.status !== "running") return
                 const end = Date.now()
                 const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
+                const started = part.state.status === "running" ||
+                  (isRecord(metadata.engine) && metadata.engine.phase === "running")
                 yield* session.updatePart({
                   ...part,
                   state: {
                     ...part.state,
                     status: "error",
-                    // OMO matches this text exactly to spot a stop by the user (its prompt-message-state.ts); change both together.
-                    error: "Tool execution aborted",
+                    // OMO tells a stop by the user from `interrupted: true` below, not from this text (its
+                    // prompt-message-state.ts); keep that mark on every call stopped this way.
+                    error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
@@ -1366,9 +1402,29 @@ const layer = Layer.effect(
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
         const refusal = ctx.assistantMessage.summary ? undefined : SessionPause.refusal(error)
+        const attempt = failures + attempts
+        const retry = toolCalled && !singleDispatch && !refusal
+          ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
+          : undefined
+        if (toolCalled && (retry || refusal)) {
+          ctx.assistantMessage.finish = "tool-calls"
+          // A rejected permission ends the turn, whatever became of the stream.
+          if (ctx.blocked) return
+          yield* session.updatePart({
+            ...SessionRetry.stored({ attempt, error, message: errorMessage(e) }),
+            id: PartID.ascending(),
+            messageID: ctx.assistantMessage.id,
+            sessionID: ctx.sessionID,
+            time: { created: Date.now() },
+          })
+        }
         if (refusal) {
           ctx.refusal = refusal
           if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
+          return
+        }
+        if (retry) {
+          ctx.retry = retry
           return
         }
         ctx.assistantMessage.error = error
@@ -1385,11 +1441,13 @@ const layer = Layer.effect(
         })
         ctx.needsCompaction = false
         ctx.refusal = undefined
+        ctx.retry = undefined
         routeRefusal = undefined
         hasEffects = false
+        toolCalled = false
         dispatchBlocked = false
         attempts = 0
-        const singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
+        singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {
@@ -1397,6 +1455,7 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              toolCalled = true
               return Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
@@ -1418,8 +1477,11 @@ const layer = Layer.effect(
             const requestID = crypto.randomUUID()
             const ignored: string[] = []
             yield* Effect.acquireRelease(
-              Effect.sync(() => MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored))),
-              (unwatch) => Effect.sync(unwatch).pipe(
+              Effect.sync(() => ({ wait: phase, unwatch: MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored)) })),
+              (watched) => Effect.sync(() => {
+                watched.unwatch()
+                layMeridian(watched.wait)
+              }).pipe(
                 Effect.andThen(() => ignored.length
                   ? Effect.logWarning("ignored Server-Timing entries", { requestID, entries: ignored.join(", ") })
                   : Effect.void),
@@ -1486,6 +1548,13 @@ const layer = Layer.effect(
             Effect.retry({
               schedule: SessionRetry.policy({
                 provider: input.model.providerID,
+                failures,
+                // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
+                while: (error) =>
+                  !singleDispatch &&
+                  !toolCalled &&
+                  !(error instanceof MeridianRouting.DispatchBlocked) &&
+                  !SessionPause.refusal(parse(error)),
                 parse,
                 set: (info) => {
                   retryWait = Busy.swap(retryWait, "retry.wait", {
@@ -1502,11 +1571,6 @@ const layer = Layer.effect(
                   })
                 },
               }),
-              // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
-              while: (error) =>
-                !singleDispatch &&
-                !(error instanceof MeridianRouting.DispatchBlocked) &&
-                !SessionPause.refusal(parse(error)),
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {
@@ -1538,8 +1602,10 @@ const layer = Layer.effect(
           )
 
           if (ctx.refusal || dispatchBlocked) return "stop"
+          // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
+          if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
-          if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+          if (ctx.assistantMessage.error) return "stop"
           return "continue"
         })
       }, (work) => work.pipe(Effect.ensuring(Effect.sync(() => {
@@ -1562,6 +1628,12 @@ const layer = Layer.effect(
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get toolCalled() {
+          return toolCalled
+        },
+        get retry() {
+          return ctx.retry
         },
         updateToolCall,
         completeToolCall,

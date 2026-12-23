@@ -813,3 +813,56 @@ projected.live("keeps a Claude stream flushed before the model on Meridian until
     )
   }),
 )
+
+projected.live("lays out header and comment stages without overlap when the headers arrive with the first comment", () =>
+  Effect.gen(function* () {
+    const started = Promise.withResolvers<void>()
+    const content = Promise.withResolvers<void>()
+    const ids: string[] = []
+    const header = [["meridian.lock.session-xproc", 17.5], ["meridian.account", 1], ["meridian.proxy", 203.6]] as const
+    const early = [["meridian.lock.transcript", 108.2], ["meridian.lock.process-gate", 58.1], ["meridian.sdk.spawn", 40]] as const
+    const timing = (entries: readonly (readonly [string, number])[]) => entries.map(([name, ms]) => `${name};dur=${ms}`).join(", ")
+    const server = yield* serve((request) => {
+      const id = request.headers.get("x-request-id") ?? ""
+      ids.push(id)
+      const events = reply("held").split("\n\n").filter(Boolean).map((event) => `${event}\n\n`)
+      // Bun sends a stream's headers with its first chunk, as Vibeterm's Meridian proxy does: they reach opencode
+      // together with the upstream-start comment.
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const send = (text: string) => controller.enqueue(new TextEncoder().encode(text))
+          await started.promise
+          send(`: meridian-server-timing ${timing(early)}, meridian-info.flush;desc="upstream-start"\n\n`)
+          await content.promise
+          send(`: meridian-server-timing meridian.upstream.headers;dur=5, meridian-info.flush;desc="message-start"\n\n`)
+          for (const event of events) send(event)
+          controller.close()
+        },
+      })
+      return new Response(body, {
+        headers: {
+          "content-type": "text/event-stream",
+          "server-timing": `${timing(header)}, meridian-info.flush;desc="before-upstream"`,
+          "x-request-id": id,
+        },
+      })
+    })
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const fiber = yield* attempt(dir, claude).pipe(Effect.forkChild)
+      const id = yield* pollWithTimeout(Effect.sync(() => ids[0]), "the request never reached the server")
+      started.resolve()
+      yield* pollWithTimeout(Effect.sync(() => (liveStage(id)?.path.at(-1)?.name === "llm.model" ? true : undefined)),
+        "the upstream-start comment never handed the wait to the model")
+      content.resolve()
+      expect((yield* Fiber.join(fiber)).result).toBe("continue")
+      const { under } = waitOf(yield* logged(id), id)
+      const laid = under.filter((record) => record.name.startsWith("meridian.")).toSorted((a, b) => a.start - b.start)
+      expect(laid.map((record) => record.name)).toEqual([...header, ...early, ["meridian.upstream.headers"]].map(([name]) => name))
+      // Stages never overlap; the header's batch ends exactly where the comment's begins, though both arrived together.
+      laid.slice(1).forEach((record, index) => expect(record.start).toBeGreaterThanOrEqual(laid[index].end))
+      laid.slice(1, -1).forEach((record, index) => expect(record.start).toBe(laid[index].end))
+    }), fixture(server.url, claude)).pipe(
+      Effect.provideService(MeridianRouting.Trust, { claudeInferenceURL: new URL("/v1/messages", server.url).href }),
+    )
+  }),
+)

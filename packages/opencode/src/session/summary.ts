@@ -72,6 +72,52 @@ function unquoteGitPath(input: string) {
   return Buffer.from(bytes).toString()
 }
 
+/** The added and removed lines of a patch with their line numbers, whatever context surrounds them. */
+function changedLines(patch: string) {
+  const result: string[] = []
+  const start = patch.search(/^@@ /m)
+  if (start === -1) return result
+  let before = 0
+  let after = 0
+  let changed = false
+  for (const line of patch.slice(start).split("\n")) {
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line)
+    if (hunk) {
+      before = Number(hunk[1])
+      after = Number(hunk[2])
+      continue
+    }
+    // "\ No newline at end of file" belongs to the line above it.
+    if (line.startsWith("\\")) {
+      if (changed) result.push(line)
+      continue
+    }
+    changed = line.startsWith("-") || line.startsWith("+")
+    if (changed) result.push(`${before} ${after} ${line}`)
+    if (!line.startsWith("+")) before++
+    if (!line.startsWith("-")) after++
+  }
+  return result
+}
+
+/**
+ * Whether a message's stored diffs describe the same changes as new ones. Older versions stored whole files as context
+ * and no bound, and such a message must not be written again, with one more copy in its event, only for its form.
+ */
+function sameChanges(stored: readonly Snapshot.FileDiff[] | undefined, next: readonly Snapshot.FileDiff[]) {
+  if (isDeepStrictEqual(stored, next)) return true
+  if (stored?.length !== next.length) return false
+  const unbounded = stored.reduce((sum, item) => sum + Buffer.byteLength(item.patch ?? ""), 0) > Snapshot.maxPatchBytes
+  return stored.every((item, index) => {
+    const other = next[index]
+    if (!isDeepStrictEqual({ ...item, patch: undefined }, { ...other, patch: undefined })) return false
+    if (item.patch === other?.patch) return true
+    if (item.patch === undefined || other?.patch === undefined) return false
+    if (other.patch === "") return unbounded
+    return isDeepStrictEqual(changedLines(item.patch), changedLines(other.patch))
+  })
+}
+
 export interface Interface {
   readonly summarize: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<void>
   readonly diff: (input: { sessionID: SessionID; messageID?: MessageID }) => Effect.Effect<Snapshot.FileDiff[]>
@@ -183,7 +229,7 @@ const layer = Layer.effect(
           )
       if (msgDiffs === undefined) return
       yield* resetSessionDiff
-      if (isDeepStrictEqual(target.diffs, msgDiffs)) return
+      if (sameChanges(target.diffs, msgDiffs)) return
       yield* live.guard(
         input.sessionID,
         DatabaseTransaction.batch(
@@ -196,7 +242,7 @@ const layer = Layer.effect(
             )
             if (Option.isNone(current) || current.value.info.role !== "user") return
             const info = current.value.info
-            if (isDeepStrictEqual(info.summary?.diffs, msgDiffs)) return
+            if (sameChanges(info.summary?.diffs, msgDiffs)) return
             yield* sessions.updateMessage({
               ...info,
               promptOrigin: MessageV2.storedPromptOrigin(info),
