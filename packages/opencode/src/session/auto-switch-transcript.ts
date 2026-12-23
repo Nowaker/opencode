@@ -33,6 +33,7 @@ type BudgetInput = {
   readonly system: readonly string[]
   readonly tools: Readonly<Record<string, Tool>>
   readonly model: Pick<Provider.Model, "limit"> & {
+    readonly api: Pick<Provider.Model["api"], "npm">
     readonly capabilities: Pick<Provider.Model["capabilities"], "toolcall">
   }
   readonly maxOutputTokens: number | undefined
@@ -190,9 +191,12 @@ export function project(
   return { kind: "projected", messages }
 }
 
-// Budget the prepared request, not the old provider's recorded tokens or just
-// the new transcript. Count serialized UTF-8 bytes (one byte per token), with
-// extra allowance for provider framing and separate tool-call JSON escaping.
+// How many bytes of a request make one token, at least. In 95% of about a thousand real sessions, Claude counted one
+// for 1.7 bytes or more, GPT for 3.4 or more (2026-12-23). An estimate too low costs one refused request, one too high
+// keeps the session from switching.
+const bytesPerToken = { claude: 1.7, gpt: 3 }
+
+// Budget the prepared request, not the old provider's recorded tokens: the two count the same text differently.
 export async function checkBudget(input: BudgetInput): Promise<Blocked | { readonly kind: "fits" }> {
   const limit = input.model.limit
   const output = input.maxOutputTokens
@@ -224,17 +228,13 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
   }
 
   try {
-    let remaining = capacity - 1024
-    remaining -= Buffer.byteLength(JSON.stringify(input.system))
-    remaining -= Buffer.byteLength(JSON.stringify(options ?? {}))
+    const density = input.model.api.npm === "@ai-sdk/anthropic" ? bytesPerToken.claude : bytesPerToken.gpt
+    const tokens = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) / density
+    let remaining = capacity - 1024 - tokens(input.system) - tokens(options ?? {})
     for (const message of input.messages) {
-      remaining -= 32 + Buffer.byteLength(JSON.stringify(message))
-      if (typeof message.content !== "string") {
-        for (const part of message.content) {
-          remaining -= 32
-          if (part.type === "image") remaining -= inlineImageTokenReserve
-          if (part.type === "tool-call") remaining -= Buffer.byteLength(JSON.stringify(JSON.stringify(part.input)))
-        }
+      const parts = typeof message.content === "string" ? [message.content] : message.content
+      for (const part of parts) {
+        remaining -= typeof part !== "string" && part.type === "image" ? inlineImageTokenReserve : tokens(part)
       }
       if (remaining < 0) return blocked("context-budget")
     }
@@ -244,11 +244,7 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
       }
       if (!input.model.capabilities.toolcall || !toolName.test(name)) return blocked("unsupported-tool")
       const schema = await asSchema(tool.inputSchema).jsonSchema
-      remaining -=
-        64 +
-        Buffer.byteLength(
-          JSON.stringify({ name, description: tool.description, schema, options: tool.providerOptions }),
-        )
+      remaining -= tokens({ name, description: tool.description, schema, options: tool.providerOptions })
       if (remaining < 0) return blocked("context-budget")
     }
     return remaining >= 0 ? { kind: "fits" } : blocked("context-budget")

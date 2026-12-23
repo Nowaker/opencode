@@ -734,6 +734,21 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
   }),
 )
 
+for (const [source, target] of [[gpt, claude], [claude, gpt]] as const) {
+  it.instance(`takes a long history along to ${target.providerID}`, () => Effect.gen(function* () {
+    const ctx = yield* setup()
+    const long = "A long answer. ".repeat(22_000)
+    const [from, to] = source === gpt ? ["openai", "anthropic"] as const : ["anthropic", "openai"] as const
+    ctx.fixture.enqueue(from, long, refusal)
+    ctx.fixture.enqueue(to, "Went on from it")
+    yield* ctx.submit(submission(ctx.sessionID, source, "Write a long answer."))
+    const next = submission(ctx.sessionID, source, "Go on.")
+
+    expectAnswer(yield* ctx.submit(next), target, next.messageID, "Went on from it")
+    expect(JSON.stringify(ctx.fixture.captured.at(-1)?.body)).toContain(long)
+  }))
+}
+
 for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin"] as const) {
   it.instance(`parks for ${cause} without sending an alternate request`, () =>
     Effect.gen(function* () {
