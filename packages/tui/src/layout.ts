@@ -104,6 +104,7 @@ export const StartupNotice = {
   loading: "Loading…",
   queued: "OpenCode still loading, will submit shortly",
   changed: "Not submitted: agent/model/variant changed",
+  unseen: "Not submitted: check the agent and model",
   options: "Not run: commands can't take prompt options",
   commands: "Not submitted: commands did not load",
   interrupted: "Not submitted: press Enter to send it",

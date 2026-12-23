@@ -277,7 +277,7 @@ type StashedStartup = {
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -1300,12 +1300,14 @@ export function Prompt(props: PromptProps) {
   createEffect(on(() => props.sessionID, () => setPromptOptions({}), { defer: true }))
   const ref: PromptRef = {
     get handoff() {
+      const loaded = !!input && !input.isDestroyed && sync.ready && local.model.ready
+        && !workspace.creating() && !move.creating()
       return {
         revision: untrack(handoffRevision),
         visible: props.visible !== false,
         disabled: disabled(),
-        ready: !!input && !input.isDestroyed && sync.ready && local.model.ready
-          && !workspace.creating() && !move.creating() && !auto()?.visible,
+        ready: loaded && !auto()?.visible,
+        popup: loaded && !!auto()?.visible,
         busy:
           composerSeal?.busy() === true ||
           submitting ||
@@ -1314,7 +1316,14 @@ export function Prompt(props: PromptProps) {
           move.creating() ||
           admission.entries().some((entry) => entry.state !== "readback-exhausted") ||
           startupNotice()?.type === "queued",
-        submit(expected: ExpectedPrompt) { void submit({ expected, skipDuplicateGuard: true }) },
+        submit(expected: ExpectedPrompt) {
+          auto()?.close()
+          // A command runs as if picked in the popup, once the server's commands are known, and a name nothing has is
+          // not sent to the model: the same as for an Enter pressed while OpenCode loaded.
+          if (store.mode === "normal" && expected.input.startsWith("/"))
+            return queueMountedEnter(startupSelection())
+          void submit({ expected, skipDuplicateGuard: true })
+        },
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
         presetPromptOptions(take: TakePromptOptions) {
           const preset = take()
@@ -3032,7 +3041,8 @@ export function Prompt(props: PromptProps) {
       (!startupPickUnknown() && profileReady && (!request?.profile || (!!appliedProfile && matches(appliedProfile)))))
     if (!same || !optionsReady) {
       refusalShown = true
-      return setStartupNotice({ type: "changed" })
+      // The first start in a directory has no agent or model to show while it loads, so none can have changed.
+      return setStartupNotice({ type: !request && !cached ? "unseen" : "changed" })
     }
     const revision = edits()
     const draftID = typing.draftID

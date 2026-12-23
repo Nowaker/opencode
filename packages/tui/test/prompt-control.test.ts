@@ -9,7 +9,7 @@ function fixture() {
   let takeOptions: (() => unknown) | undefined
   const submittedOptions: unknown[] = []
   const flags: { dialog: boolean; ready: boolean; sessionID: string | null; held?: { disabled: boolean } } = { dialog: false, ready: true, sessionID: null }
-  const handoff = { visible: true, disabled: false, ready: true }
+  const handoff: { visible: boolean; disabled: boolean; ready: boolean; popup?: boolean } = { visible: true, disabled: false, ready: true }
   const ref: TuiPromptRef = {
     focused: true,
     get current() { return current },
@@ -136,6 +136,25 @@ describe("prompt compare and set", () => {
     const before = f.control.snapshot()
     expect(before.reason).toBe(reason)
     expect(f.control.replace({ ...before, correlationId: "one", text: "incoming" }).status).toBe("not-ready")
+  })
+
+  test("submits past an open completion popup, but not past anything else in the way", () => {
+    const submit = (change: (f: ReturnType<typeof fixture>) => void) => {
+      const f = fixture()
+      f.edit("see @foo")
+      Object.assign(f.handoff, { ready: false, popup: true })
+      change(f)
+      const before = f.control.snapshot()
+      expect(before.ready).toBe(false)
+      expect(f.control.replace({ ...before, correlationId: "replace", text: "other" }).status).toBe("not-ready")
+      return [f.control.submit({ ...before, correlationId: "submit" }).status, f.submits()]
+    }
+    expect(submit(() => {})).toEqual(["submitted", 1])
+    expect(submit((f) => { f.handoff.popup = false })).toEqual(["not-ready", 0])
+    expect(submit((f) => { f.flags.ready = false })).toEqual(["not-ready", 0])
+    expect(submit((f) => { f.flags.dialog = true })).toEqual(["not-ready", 0])
+    expect(submit((f) => { f.handoff.disabled = true })).toEqual(["not-ready", 0])
+    expect(submit((f) => { f.ref.set({ input: "see @foo", parts: [], mode: "shell" }) })).toEqual(["not-ready", 0])
   })
 
   test("reports syncing rather than a dialog or shell mode that would hide it", () => {

@@ -217,7 +217,10 @@ export function createPromptControl(
       const current = snapshot()
       if (submission) return { status: "conflict", snapshot: current }
       if (!matches(request, current)) return { status: "conflict", snapshot: current }
-      if (!current.ready || !active?.handoff?.submit) return { status: "not-ready", snapshot: current }
+      // A completion popup is the person's to pick from, but it does not change what the caller asks to send.
+      const popup = current.reason === "syncing" && state().ready && active?.handoff?.popup === true &&
+        !current.dialog && current.mode === "normal"
+      if ((!current.ready && !popup) || !active?.handoff?.submit) return { status: "not-ready", snapshot: current }
       const receipt: TuiComposerResult = { status: "submitted", snapshot: current }
       submissions.set(request.correlationId, { key: requestKey, receipt })
       active.handoff.submit({ input: active.current.input, parts: active.current.parts.length })

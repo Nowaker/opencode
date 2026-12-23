@@ -60,6 +60,8 @@ function extractLineRange(input: string) {
 
 export type AutocompleteRef = {
   onInput: (value: string) => void
+  /** Closes the popup and leaves the text as it is. */
+  close: () => void
   visible: false | "@" | "/"
 }
 
@@ -674,6 +676,9 @@ export function Autocomplete(props: {
     props.ref({
       get visible() {
         return store.visible
+      },
+      close() {
+        setStore("visible", false)
       },
       onInput(value) {
         if (store.visible) {
