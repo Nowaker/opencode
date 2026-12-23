@@ -2535,6 +2535,53 @@ it.instance("a prompt on another profile takes over a pending automatic compacti
   30_000,
 )
 
+for (const promptOrigin of [undefined, takeoverOrigin]) {
+  it.instance(`a prompt sent after the summary of a paused turn takes over its continuation${promptOrigin ? ", which keeps its origin" : ""}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "turn_end"))
+      const sessions = yield* Session.Service
+      const prompt = yield* SessionPrompt.Service
+      const compaction = yield* SessionCompaction.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const step = yield* Deferred.make<void>()
+      const summary = yield* Deferred.make<void>()
+      yield* llm.push(reply().tool("first", { value: "first" }).wait(deferredAsPromise(step)))
+      yield* llm.hold("summary of the work", deferredAsPromise(summary))
+      yield* llm.text("answer to the chosen prompt")
+      yield* llm.text("answer to the later prompt")
+      const turn = yield* prompt.prompt({
+        sessionID, agent: "build", model: ref, promptOrigin, parts: [{ type: "text", text: "original work" }],
+      }).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: false })
+      yield* Deferred.succeed(step, undefined)
+      yield* llm.wait(2)
+      yield* prompt.pause({ sessionID })
+      yield* Deferred.succeed(summary, undefined)
+      yield* Fiber.join(turn)
+      yield* prompt.prompt({
+        sessionID, agent: "plan", model: takeover, variant: "high", noReply: true,
+        parts: [{ type: "text", text: "go on with this instead" }],
+      })
+      yield* prompt.prompt({ sessionID, agent: "build", model: ref, noReply: true, parts: [{ type: "text", text: "and then this" }] })
+      yield* prompt.unpause({ sessionID })
+      yield* prompt.loop({ sessionID })
+
+      const hits = yield* llm.hits
+      expect(hits.map((hit) => hit.body.model)).toEqual([ref.modelID, ref.modelID, takeover.modelID, ref.modelID])
+      const wire = JSON.stringify(hits[2]?.body)
+      expect(wire.indexOf(goOn)).toBeGreaterThan(0)
+      expect(wire.indexOf(goOn)).toBeLessThan(wire.indexOf("go on with this instead"))
+      expect(wire).not.toContain("and then this")
+      const continuation = (yield* sessions.messages({ sessionID })).find((msg) =>
+        msg.parts.some((part) => part.type === "text" && part.metadata?.compaction_continue))
+      expect(continuation?.info).toMatchObject({ role: "user", agent: "plan", model: { ...takeover, variant: "high" } })
+      expect(continuation?.info.role === "user" && continuation.info.promptOrigin).toEqual(promptOrigin)
+    }),
+    30_000,
+  )
+}
+
 for (const phase of ["pending", "streaming"] as const) {
   it.instance(`after the user cancels a ${phase} compaction, machine input is answered and their next prompt continues the work`, () =>
     Effect.gen(function* () {
