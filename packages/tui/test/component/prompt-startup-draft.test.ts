@@ -566,11 +566,32 @@ test("a session that fails to load leaves the text of a waiting Enter on the hom
   })
 })
 
-test.each(["/init", "/init with arguments"])("slash text says so when the server fails to list its commands: %s", async (text) => {
-  const commands = async () => Response.json({ message: "no commands" }, { status: 500 })
-  await takenOver({ text, commands }, async (rig) => {
+test.each(["/init", "/init with arguments"])(
+  "slash text says so when the server fails to list its commands, and Enter asks for them again: %s",
+  async (text) => {
+    const ran: string[] = []
+    const answers = [Response.json({ message: "no commands" }, { status: 500 })]
+    const commands = async () => answers.shift() ?? Response.json([{ name: "init", template: "", hints: [] }])
+    await takenOver({ text, commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+      await shows(rig, TuiLayout.StartupNotice.commands)
+      expect(rig.api.prompt.read().input).toBe(text)
+      rig.input.pressEnter()
+      for (let turns = 0; turns < 1_000 && ran.length === 0; turns++) await rig.advance(0)
+      expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
+      expect(rig.prompts).toHaveLength(0)
+    })
+  },
+)
+
+test("an edited draft starting with a slash is sent once the server lists its commands again", async () => {
+  const answers = [Response.json({ message: "no commands" }, { status: 500 })]
+  const commands = () => answers.shift() ?? Response.json([])
+  await handedOver({ draft: drafted("/tmp/foo is full"), commands }, async (rig, commit) => {
+    expect(await commit(true)).toBe("accepted")
     await shows(rig, TuiLayout.StartupNotice.commands)
-    expect(rig.api.prompt.read().input).toBe(text)
-    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressKey("x")
+    await rig.advance(0)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("/tmp/foo is fullx")
   })
 })

@@ -2784,14 +2784,21 @@ export function Prompt(props: PromptProps) {
     if (!request && startupTaken && edits() === 0 && store.mode === "normal" &&
       (input.plainText.startsWith("/") || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
-        setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() ?? startupTaken.selection })
+        queueMountedEnter(startupSelection() ?? startupTaken.selection)
       return true
     }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
       return false
     if (startupSubmission() === edits()) return true
-    setStartupNotice({ type: "queued", mountedEnter: true, selection: startupSelection() })
+    queueMountedEnter(startupSelection())
     return true
+  }
+
+  function queueMountedEnter(selection: InstantCache.Selection | undefined) {
+    // Asks for the commands again when the last answer was a failure or never came.
+    if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
+      void sync.loadCommands()
+    setStartupNotice({ type: "queued", mountedEnter: true, selection })
   }
 
   // An undone prompt lands in the box right where the Enter that ran /undo was pressed, so one Enter too many would send
@@ -2837,8 +2844,8 @@ export function Prompt(props: PromptProps) {
   }
   const startupNeedsCommands = createMemo(() => startupNotice()?.type === "queued" && startupReady() &&
     store.prompt.input.startsWith("/") && !slashes().some((item) => item.display === store.prompt.input.trim()))
-  const startupCommandsPending = createMemo(() => startupNeedsCommands() && !sync.data.command_failed &&
-    !sync.data.command.length && sync.status !== "complete")
+  const startupCommandsPending = createMemo(() => startupNeedsCommands() && !sync.data.command.length &&
+    sync.data.command_status === "loading")
   createEffect(() => {
     if (!startupCommandsPending()) return
     const timer = setTimeout(() => setStartupNotice({ type: "commands" }), STARTUP_COMMANDS_MS)
@@ -2900,7 +2907,7 @@ export function Prompt(props: PromptProps) {
     const profileReady = !request || resolveStartupProfile(request)
     if (notice?.type !== "queued" || startupSubmission() !== undefined) return
     if (startupCommandsPending()) return
-    if (startupNeedsCommands() && sync.data.command_failed) return setStartupNotice({ type: "commands" })
+    if (startupNeedsCommands() && sync.data.command_status === "failed") return setStartupNotice({ type: "commands" })
     const current = startupSelection()
     if (!current) return
     const matches = (selection: InstantCache.Selection) => sameStartupSelection(selection, current)
