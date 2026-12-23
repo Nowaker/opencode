@@ -3565,7 +3565,8 @@ const layer = Layer.effect(
       // An ESC that stopped it stopped this prompt too.
       if ((cleared || !runs.has(input.sessionID)) && (yield* storedLinkedTurn(input.sessionID))) {
         const linked = yield* drive(input.sessionID).pipe(Effect.onExit(dropUnlessLeft), Effect.exit)
-        if (Exit.isSuccess(linked) && linked.value.info.role === "assistant" && MessageV2.isCanceled(linked.value.info) &&
+        if (Exit.isSuccess(linked) && linked.value.info.role === "assistant" &&
+          (MessageV2.isCanceled(linked.value.info) || linked.value.info.ended === "cancel") &&
           compareMessageTime(linked.value.info, message.info) > 0) return linked.value
       }
       return yield* drive(input.sessionID, message.info.id).pipe(

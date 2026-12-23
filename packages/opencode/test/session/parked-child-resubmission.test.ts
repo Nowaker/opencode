@@ -1495,40 +1495,43 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
   )
 }
 
-it.instance("an ESC while a person's prompt brings a linked turn back stops both, and neither goes on", () =>
-  withFixture((fixture) => Effect.gen(function* () {
-    const sessions = yield* Session.Service
-    const prompts = yield* SessionPrompt.Service
-    const parent = yield* sessions.create({ title: "Parent" })
-    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
-    const originalID = MessageID.ascending()
-    const held = yield* Latch.make()
-    const again = yield* Latch.make()
-    yield* Effect.addFinalizer(() => Effect.all([held.open, again.open]))
-    fixture.enqueue("openai", { refusal: "quota_exhausted" })
-    fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000 }, { text: "Never stored", wait: Effect.runPromise(held.await) },
-      { text: "Never stored either", wait: Effect.runPromise(again.await) }, "Linked answer")
-    fixture.enqueue("openai", "Answer to the person")
-    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
-      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
-    const handoff = yield* request(child.id, originalID, { model: target, operationID: "esc-after-bring-back", waiter })
-    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
-    const summaries = () => fixture.captured.filter(isSummary)
-    yield* pollWithTimeout(Effect.sync(() => summaries().length === 1 ? true : undefined), "the linked turn never compacted", "10 seconds")
-    yield* prompts.cancel(child.id)
-    yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
-    const asked = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
-      parts: [{ type: "text", text: "What did the person ask?" }] }).pipe(Effect.forkChild)
-    yield* pollWithTimeout(Effect.sync(() => summaries().length === 2 ? true : undefined), "the prompt never brought the linked turn back", "10 seconds")
-    yield* prompts.cancel(child.id)
-    const answer = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt never returned", "10 seconds")
-    expect(answer.parts).not.toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
-    expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
-      .toEqual(["openai", "anthropic", "anthropic summary", "anthropic summary"])
-    expect((yield* sessions.messages({ sessionID: child.id })).some(({ parts }) =>
-      parts.some((part) => part.type === "text" && ["Linked answer", "Answer to the person"].includes(part.text)))).toBe(false)
-  }), autoCompact),
-)
+// With a person's ESC (endsTurn) the second cancel may leave only `ended: "cancel"` on the step it stopped, no error.
+for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
+  it.instance(`an ESC while a person's prompt brings a linked turn back stops both, and neither goes on${"endsTurn" in cancel ? " (a person's ESC)" : ""}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const held = yield* Latch.make()
+      const again = yield* Latch.make()
+      yield* Effect.addFinalizer(() => Effect.all([held.open, again.open]))
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000 }, { text: "Never stored", wait: Effect.runPromise(held.await) },
+        { text: "Never stored either", wait: Effect.runPromise(again.await) }, "Linked answer")
+      fixture.enqueue("openai", "Answer to the person")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: "esc-after-bring-back", waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const summaries = () => fixture.captured.filter(isSummary)
+      yield* pollWithTimeout(Effect.sync(() => summaries().length === 1 ? true : undefined), "the linked turn never compacted", "10 seconds")
+      yield* prompts.cancel(child.id, cancel)
+      yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
+      const asked = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "What did the person ask?" }] }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => summaries().length === 2 ? true : undefined), "the prompt never brought the linked turn back", "10 seconds")
+      yield* prompts.cancel(child.id, cancel)
+      const answer = yield* awaitWithTimeout(Fiber.join(asked), "the person's prompt never returned", "10 seconds")
+      expect(answer.parts).not.toContainEqual(expect.objectContaining({ type: "text", text: "Answer to the person" }))
+      expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(["openai", "anthropic", "anthropic summary", "anthropic summary"])
+      expect((yield* sessions.messages({ sessionID: child.id })).some(({ parts }) =>
+        parts.some((part) => part.type === "text" && ["Linked answer", "Answer to the person"].includes(part.text)))).toBe(false)
+    }), autoCompact),
+  )
+}
 
 // A note asked for no turn: stored behind a linked turn, it is read by nothing and answered by nothing. A row from before
 // the noReply mark could be either, so only the mark says so.
