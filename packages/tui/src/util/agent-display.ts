@@ -24,7 +24,7 @@ export function resolve(value: Partial<{ [Key in keyof Settings]: Partial<Settin
 }
 
 // `Sisyphus - ultraworker` -> `Sisyphus`; a name without " - " is unchanged. The short form is used only
-// when no other name in `catalog` shortens to the same text, ignoring case, so two agents never look alike.
+// when no other name in `catalog` shortens to the same text, ignoring case.
 // Pass exact names, never titlecased ones: `Foo - A` and `foo - a` are two agents.
 export function shortenAgentName(name: string, catalog: readonly string[]) {
   const short = shortForm(name)
