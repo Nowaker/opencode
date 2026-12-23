@@ -3,7 +3,7 @@ import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
 import { tmpdir } from "../fixture/fixture"
 
-async function claims(scenario: { args: string[]; expire: boolean; targets: { sessionID: string | null; occupied?: boolean }[] }) {
+async function claims(scenario: { args: string[]; expire: boolean; targets: { sessionID: string | null; occupied?: boolean; latest?: string }[] }) {
   await using tmp = await tmpdir()
   const result = path.join(tmp.path, "claims.json")
   const output: string[] = []
@@ -54,10 +54,22 @@ test("text typed for a session stays queued in that session", async () => {
   expect(result.claims[0].expired).toBeUndefined()
 }, 30_000)
 
-test("with --continue the text waits past the placeholder and the home screen for the latest session", async () => {
-  const targets = [{ sessionID: InstantPrompt.ContinuePlaceholder }, { sessionID: null }, { sessionID: "ses_latest" }]
+test("with --continue the text waits past every other prompt for the latest session", async () => {
+  const targets = [
+    { sessionID: InstantPrompt.ContinuePlaceholder },
+    { sessionID: null },
+    { sessionID: "ses_opened_from_outside" },
+    { sessionID: "ses_latest", latest: "ses_latest" },
+  ]
   const result = await claims({ args: ["-c"], expire: false, targets })
-  expect(result.claims.slice(0, 2)).toEqual([null, null])
-  expect(result.claims[2]).toMatchObject({ text, queued: {} })
-  expect(result.claims[2].expired).toBeUndefined()
+  expect(result.claims.slice(0, 3)).toEqual([null, null, null])
+  expect(result.claims[3]).toMatchObject({ text, queued: {} })
+  expect(result.claims[3].expired).toBeUndefined()
+}, 30_000)
+
+test("with --continue the Enter is not carried out in a session that replaces the latest one", async () => {
+  const targets = [{ sessionID: InstantPrompt.ContinuePlaceholder }, { sessionID: "ses_other", latest: "ses_latest" }]
+  const result = await claims({ args: ["-c"], expire: false, targets })
+  expect(result.claims[0]).toBeNull()
+  expect(result.claims[1]).toMatchObject({ text, expired: { sessionID: "ses_latest" } })
 }, 30_000)

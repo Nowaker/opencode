@@ -2759,7 +2759,7 @@ export function Prompt(props: PromptProps) {
 
   // What to say about text that comes from a prompt that is gone: first of all, that it was typed for another session.
   function landedNotice(target: string | null, notice?: StartupNotice): StartupNotice | undefined {
-    if (startupFrom === undefined ? target === null : startupFrom !== target) return { type: "elsewhere" }
+    if ((startupFrom === undefined ? InstantPrompt.continuedSession() : startupFrom) !== target) return { type: "elsewhere" }
     return notice?.type === "elsewhere" ? { type: "interrupted" } : notice
   }
 

@@ -50,7 +50,8 @@ export type Handoff = {
   entry?: InstantCache.Directory
   homeBottomRows: number
   // No prompt claimed it in time, or it lands elsewhere than where it was typed for; an Enter queued on it is no longer
-  // carried out. The session it was typed for: null is the home screen, undefined the latest session (--continue).
+  // carried out. The session it was typed for: null is the home screen, undefined the latest session
+  // (--continue) while that is not known; see continuedSession().
   expired?: { sessionID: string | null | undefined }
 }
 
@@ -86,6 +87,7 @@ type Session = {
 let session: Session | undefined
 let startupDraft: Transfer | undefined
 let unclaimed: Handoff | undefined
+let continued: string | undefined
 const unclaimedListeners = new Set<() => void>()
 let startupProgress: boolean | undefined
 
@@ -532,8 +534,9 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
   }
   if (target && startupDraft && target.sessionID !== startupDraft.sessionID) return
   const from = typedFor(self)
-  // --continue shows its placeholder first, and home once that fails; the text waits for the latest session.
-  if (from === undefined && (target?.sessionID === null || target?.sessionID === ContinuePlaceholder)) return
+  // --continue shows its placeholder first, and home once that fails. Until the latest session is known the text waits,
+  // also when something else opens another session meanwhile.
+  if (target && (from === undefined || target.sessionID === ContinuePlaceholder)) return
   const elsewhere = target !== undefined && from !== undefined && target.sessionID !== from
   if (self.phase !== "gap") {
     startupDraft = undefined
@@ -560,7 +563,16 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
   }
 }
 
-const typedFor = (self: Session) => (self.init.session ? self.init.session.id : null)
+const typedFor = (self: Session) => (self.init.session ? (self.init.session.id ?? continued) : null)
+
+// The latest session, once --continue opens it: the only one an Enter typed on the startup screen is meant for.
+export function continueIn(sessionID: string) {
+  continued = sessionID
+}
+
+export function continuedSession() {
+  return continued
+}
 
 // Ends the instant prompt when no prompt mounted in time, as while a permission is pending. Text typed on it waits for
 // the first empty prompt that does mount, or goes to one that already has.

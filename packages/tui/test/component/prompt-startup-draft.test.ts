@@ -102,7 +102,7 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; agent?: string; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
   const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
@@ -804,5 +804,13 @@ test("a permission keeps the notice that a choice is not available", async () =>
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
     expect(await rig.show()).toContain(TuiLayout.StartupNotice.unavailable)
     expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("with --continue, text that expired before the latest session was known is at home there", async () => {
+  await takenOver({ text: "for the latest", sessionID, expired: { sessionID: undefined } }, async (rig) => {
+    const history = await rig.history()
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    await history.answer(Response.json([]))
   })
 })

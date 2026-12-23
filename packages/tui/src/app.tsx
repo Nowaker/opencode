@@ -667,6 +667,7 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
       await (progress ? progress.track("Bind startup session", task) : task()).catch(toast.error)
     }
     setStartupTarget(sessionID)
+    InstantPrompt.continueIn(sessionID)
     route.navigate({ type: "session", sessionID })
   }
 
