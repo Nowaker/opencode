@@ -23,9 +23,9 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` reported that complete
 - An errored step stays in the request when a tool of it may have run: completed, failed, interrupted or still marked as running. Its text and all its calls go with it. A call that never finished gets an error result, as in an aborted step.
 - A step without such a tool stays out, so that a request the provider refused cannot fail every later one.
 - A call whose input never arrived in full is stored like an interrupted one, but with the same start and end time. That is how it is told apart. If a tool that really ran was interrupted within the same millisecond, and no other tool of the step ran, the step stays out.
-- A tool that may write notes `metadata.engine.phase: "running"` in its part when it starts. That counts as having run, also when the stream broke before its call event was handled. The model then sees the call with empty input. Read-only tools leave no such note.
+- A tool that may write notes `metadata.engine.phase: "running"` in its part when it starts. That counts as having run, also when the stream broke before its call event was handled. The model then sees the call with empty input. The tools that do not change the worktree leave no such note: `question`, `read`, `glob`, `grep`, `webfetch`, `todowrite`, `websearch`, `skill`, `lsp`, `plan_exit`, `invalid` and `StructuredOutput`, and neither do tools the provider runs. So after a lost call event a person can be asked the same question twice, or a todo list can be written again.
 - Reasoning after the last call or text is dropped, also in aborted steps and in steps a killed engine left without an error.
-- When the last step failed or was cut off and the request would end on an assistant message, only what follows its last tool results is dropped.
+- When the last step failed or was cut off and the request would end on an assistant message, only what follows its last tool results is dropped. The same goes for several such steps in a row and for notices behind them.
 - Failed compaction summaries stay out. Compaction already summarized errored steps; its token estimate uses the same conversion and now counts them too.
 
 ## Changes
@@ -34,6 +34,7 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` reported that complete
 |---|---|---|---|
 | `39c5b990ef` | 2026-12-23 | Keep errored steps whose tools may have run | `replayable`, `mayHaveRun` in `packages/opencode/src/session/message-v2.ts`; `cutOff`, `convert` in `runLoop` in `packages/opencode/src/session/prompt.ts` |
 | `bec8a068e7` | 2026-12-23 | A lost call event, text after the tool in the last step, reasoning of a killed step | the same |
+| `0d6dfda54e` | 2026-12-23 | Several cut-off steps in a row, or a notice behind one (branch `retry-after-tool-ran`) | `settled` in `runLoop` |
 
 ## Verification
 
@@ -48,5 +49,5 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` reported that complete
 
 ## Current maintenance notes
 
-- Known gap, older than this change: when the stream of a step fails with an error that is retried automatically, the step's request is sent again without the calls that already completed. The model can ask for the same tool again, and it runs twice. Seen in a probe on `9a2637208f` plus this change: one `bash` call ran twice. The first call's result reached no request.
+- A stream that breaks after a tool ran is not such an error while it can be retried: see [the retry in a new step](./2026-12-23-retry-after-tool-ran.md).
 - The projection for an automatic switch to another provider still refuses a history with an errored step, as before.
