@@ -2614,6 +2614,20 @@ const layer = Layer.effect(
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
     }, Effect.uninterruptible)
 
+    const neverRun = Effect.fnUntraced(function* (parts: DeferredToolPart[], reason: string, at: number) {
+      for (const part of parts)
+        yield* sessions.updatePart({
+          ...part,
+          state: {
+            status: "error",
+            input: part.state.input,
+            error: `not run: ${reason}`,
+            metadata: { ...part.state.metadata, discarded: true },
+            time: { start: at, end: at },
+          },
+        } satisfies SessionV1.ToolPart)
+    })
+
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
       const { count, at } = yield* pauses.mutate(input, (current) =>
@@ -2623,18 +2637,7 @@ const layer = Layer.effect(
             msg.parts.filter(isDeferredToolPart),
           )
           const at = Date.now()
-          for (const part of parts) {
-            yield* sessions.updatePart({
-              ...part,
-              state: {
-                status: "error",
-                input: part.state.input,
-                error: "not run: discarded by /discard",
-                metadata: { ...part.state.metadata, discarded: true },
-                time: { start: at, end: at },
-              },
-            } satisfies SessionV1.ToolPart)
-          }
+          yield* neverRun(parts, "discarded by /discard", at)
           return { count: parts.length, at }
         }),
       )
@@ -3926,7 +3929,17 @@ const layer = Layer.effect(
                 }
               }
 
-              if (result === "stop") return "break" as const
+              if (result === "stop") {
+                // The rejection ended the turn, so what a pause held back of the same step has nothing to go on with.
+                if (handle.message.ended === "reject") {
+                  const { parts } = yield* MessageV2.get({ sessionID, messageID: handle.message.id }).pipe(
+                    Effect.provideService(Database.Service, database),
+                    Effect.orDie,
+                  )
+                  yield* neverRun(parts.filter(isDeferredToolPart), "another tool call of its step was rejected", Date.now())
+                }
+                return "break" as const
+              }
               if (result === "compact") {
                 if (input.projectHistory) return "break" as const
                 if (handle.message.finish && !mayCompact(handle.message.tokens, handle.message)) return "continue" as const

@@ -6750,6 +6750,55 @@ for (const held of [false, true]) {
   )
 }
 
+it.instance("a tool a pause held back never runs when another one of its step is rejected", () =>
+  Effect.gen(function* () {
+    const { llm, dir } = yield* useServerConfig(twoModelCfg)
+    const permission = yield* Permission.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({
+      title: "Pinned",
+      permission: [...allowAll, { permission: "glob", pattern: "*", action: "ask" }],
+    })
+    const paused = yield* Deferred.make<void>()
+    const marker = path.join(dir, "ran-after-rejection")
+    const step = reply()
+      .tool("glob", { pattern: "**/*.txt" })
+      .tool("bash", { command: `touch '${marker}'`, description: "mark" })
+      .wait(deferredAsPromise(paused))
+      .item()
+    if (step.type !== "sse") throw new Error("expected a streamed step")
+    // The first tool call arrives before the pause, the second after it.
+    yield* llm.push({ ...step, head: [...step.head, ...step.tail.slice(0, 2)], tail: step.tail.slice(2) })
+    const turn = yield* prompt.prompt(typedInput(sessionID, "rejected work")).pipe(Effect.forkChild)
+    const request = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))),
+      "permission was never asked",
+    )
+    yield* prompt.pause({ sessionID })
+    yield* Deferred.succeed(paused, undefined)
+    const held = Effect.map(sessions.messages({ sessionID }), (msgs) =>
+      msgs.flatMap((msg) => msg.parts).find((part) => part.type === "tool" && part.tool === "bash"))
+    yield* pollWithTimeout(
+      held.pipe(Effect.map((part) => (part && SessionPause.isDeferred(part as SessionV1.ToolPart) ? true : undefined))),
+      "the pause never held the second tool back",
+    )
+    yield* permission.reply({ requestID: request.id, reply: "reject" })
+    yield* Fiber.await(turn)
+    expect(yield* held).toMatchObject({
+      state: { status: "error", error: "not run: another tool call of its step was rejected" },
+    })
+
+    expect((yield* prompt.unpause({ sessionID })).deferred).toBe(0)
+    yield* llm.text("the answer")
+    yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+    expect(yield* llm.calls).toBe(2)
+    expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+  }),
+  { git: true },
+  30_000,
+)
+
 it.instance("a /compact canceled before it starts does not bring rejected work back", () =>
   Effect.gen(function* () {
     const { llm, compaction, prompt, sessionID, requests } = yield* rejectedTurn()
