@@ -208,6 +208,9 @@ export class CutUnavailable extends Schema.TaggedErrorClass<CutUnavailable>()("C
   message: Schema.String,
 }) {}
 
+/** Stored on a summary that nobody waited for any more. */
+export const PUT_OFF = "Compaction was put off because you sent a message. It is tried again once the conversation has grown."
+
 type ProcessInput = {
   readonly messages: SessionV1.WithParts[]
   readonly sessionID: SessionID
@@ -718,9 +721,7 @@ const layer = Layer.effect(
 
       if (summarized.kind === "put-off") {
         // Not an error to tell the person about: the turn goes on, now with what they wrote.
-        processor.message.error = new NamedError.Unknown({
-          message: "Compaction was put off because you sent a message. It is tried again once the conversation has grown.",
-        }).toObject()
+        processor.message.error = new NamedError.Unknown({ message: PUT_OFF }).toObject()
         processor.message.finish = "error"
         processor.message.time.completed ??= Date.now()
         yield* session.updateMessage(processor.message)

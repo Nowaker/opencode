@@ -3705,6 +3705,23 @@ it.instance("the next prompt does not try a compaction again that failed before 
   30_000,
 )
 
+it.instance("the next prompt tries a compaction again that failed for another reason than its size", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("summary of the work")
+    yield* llm.text("the second answer")
+    yield* ask("and this")
+
+    const attempts = (yield* messages).flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))
+    expect(attempts).toEqual([true, false])
+  }),
+  30_000,
+)
+
 it.instance("a failed automatic compaction is tried again once the conversation has grown", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()

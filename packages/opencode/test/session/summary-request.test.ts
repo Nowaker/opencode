@@ -108,7 +108,7 @@ test("shortens an agent's message last, names it, and never a person's", () => {
 })
 
 const comment = `Comment: don't deploy it. ${"c".repeat(700)}`
-const marker = "<!-- OMO_INTERNAL_INITIATOR -->"
+const notice = `<system-reminder>\n${comment}\n</system-reminder>\n<!-- OMO_INTERNAL_INITIATOR -->`
 const stale = (part: Part): Part => ({ ...part, text: `${part.text} edited` })
 test.each<[string, Part, boolean]>([
   ["an answer", delivery(longBlock("vibeterm_async_question"), comment), false],
@@ -123,9 +123,16 @@ test.each<[string, Part, boolean]>([
   ["a text its record no longer fits", stale(delivery("call: vibeterm_bash_exit", comment)), false],
   ["a quoted delivery", { type: "text", text: delivery("call: vibeterm_bash_exit", comment).text }, false],
   ["a bash notice", delivery("call: vibeterm_bash_exit", comment), true],
+  ["a note sent from a shell", delivery("call: vibeterm_notify_session\nfrom_session: unavailable (empty)", comment), false],
+  ["a prompt that Meridian lost", delivery("call: vibeterm_meridian_redelivery", comment), false],
   ["a watched session's notice", delivery("call: vibeterm_prompt_session\nreason: finished", comment), true],
   ["a schedule the session set", delivery("call: vibeterm_schedule_prompt\nset_by: you, in this session", comment), true],
-  ["an OMO notice", { type: "text", text: `${comment}\n${marker}` }, true],
+  ["another session's note", delivery("call: vibeterm_notify_session\nfrom_session: ses_sender", comment), true],
+  ["a monitor's event", delivery("call: vibeterm_monitor_event", comment), true],
+  ["an OMO notice", { type: "text", text: notice }, true],
+  ["an OMO notice that asks for no reply", { type: "text", text: `${notice}\n<!-- OMO_INTERNAL_NOREPLY -->` }, true],
+  ["a question about a pasted OMO notice", { type: "text", text: `why this? ${notice}` }, false],
+  ["a pasted OMO notice with a question behind it", { type: "text", text: `${notice}\nwhy this?` }, false],
 ])("decides by its sender whether to shorten %s", (_, part, shortened) => {
   const [piece] = SummaryRequest.segments([message("user", [part])])
   expect(piece.kind).toBe(shortened ? "message" : "kept")
