@@ -516,8 +516,12 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
+  return stoppedAtTools(msgs) || promptWaits(msgs)
+}
+
+function stoppedAtTools(msgs: SessionV1.WithParts[]) {
   const { assistant } = latestWork(msgs)
-  return (!!assistant && !assistant.error && assistant.finish === "tool-calls") || promptWaits(msgs)
+  return !!assistant && !assistant.error && assistant.finish === "tool-calls"
 }
 
 function promptWaits(msgs: SessionV1.WithParts[]) {
@@ -3363,7 +3367,8 @@ const layer = Layer.effect(
               onContinuation: (part) => { run.continuation = part },
               part: task,
               sessionID,
-              deferQueued: inflight,
+              // A pause or a restart can leave the compaction to a new run, with the turn it cut into just as unfinished.
+              deferQueued: inflight || stoppedAtTools(msgs),
               turn: inflight ? interrupted : undefined,
               resume: resume || meanwhile !== undefined,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
