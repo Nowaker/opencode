@@ -218,14 +218,7 @@ test.each([
 test.each([
   ["hosted", { ...call, metadata: { providerExecuted: true } }, "hosted-tool"],
   ["running", { ...call, state: { status: "running", input: {}, time: { start: 2 } } }, "incomplete-tool"],
-  [
-    "interrupted",
-    {
-      ...call,
-      state: { ...call.state, status: "error", error: "Tool execution aborted", metadata: { interrupted: true } },
-    },
-    "incomplete-tool",
-  ],
+  ["pending", { ...call, state: { status: "pending", input: {}, raw: "" } }, "incomplete-tool"],
   ["cleared", { ...call, state: { ...call.state, time: { ...call.state.time, compacted: 4 } } }, "incomplete-tool"],
   ["attached media", { ...call, state: { ...call.state, attachments: [file] } }, "unsupported-media"],
   ["lost input", { ...call, state: { ...call.state, input: { filePath: undefined } } }, "incomplete-tool"],
@@ -233,6 +226,38 @@ test.each([
   const messages = [question, { info: assistant, parts: [part] }]
   expect(AutoSwitchTranscript.project({ messages, model: target })).toMatchObject({ kind: "blocked", reason })
 })
+
+const failedState = { status: "error", input: call.state.input, time: call.state.time } as const
+const aborted = { ...failedState, error: "Tool execution aborted" }
+
+for (const model of [target, claudeTarget]) {
+  test.each([
+    ["was interrupted", { ...aborted, metadata: { interrupted: true } }, "Tool execution aborted"],
+    ["was interrupted after some output", { ...aborted, metadata: { interrupted: true, output: "half of it" } }, "half of it"],
+    ["lost its input with the stream", { ...aborted, input: {}, metadata: { interrupted: true } }, "Tool execution aborted"],
+    ["failed", { ...failedState, error: "File not found" }, "File not found"],
+  ] satisfies [string, SessionV1.ToolStateError, string][])(
+    `carries a call that ${"%s"} over to ${model.providerID} with what is known of it`,
+    (_, state, value) => {
+      const messages = [
+        question,
+        { info: assistant, parts: [call, { ...call, ...base(assistant.id, "failed"), callID: "source_failed", state }] },
+        { info: nextUser, parts: [nextPrompt] },
+      ]
+      const result = AutoSwitchTranscript.project({ messages, model })
+      if (result.kind !== "projected") throw new Error(`blocked: ${result.reason}`)
+      expect(result.messages.map((message) => message.role)).toEqual(["user", "assistant", "tool", "user"])
+      expect(result.messages[1]?.content).toMatchObject([
+        { type: "tool-call", toolCallId: "call_portable_1" },
+        { type: "tool-call", toolCallId: "call_portable_2", input: state.input },
+      ])
+      expect(result.messages[2]?.content).toMatchObject([
+        { toolCallId: "call_portable_1", output: { type: "text", value: call.state.output } },
+        { toolCallId: "call_portable_2", output: { type: value === "half of it" ? "text" : "error-text", value } },
+      ])
+    },
+  )
+}
 
 test.each([target, claudeTarget])(
   "blocks open tool continuations requiring unsupported reasoning replay on $providerID",
