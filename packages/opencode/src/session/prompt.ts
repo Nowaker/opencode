@@ -3567,6 +3567,14 @@ const layer = Layer.effect(
         let carriesLinked = false
         // Whether this run got to work: a recovery pause that turns final under it ends it with an answer for its caller.
         let started = false
+        // A finished step of the handoff's input proves that input was sent; before one, its receipt stays claimed.
+        const sentStep = (receipt: ParkedChildResubmission.Receipt, history: SessionV1.WithParts[]) => handoffSent &&
+          history.some(({ info }) => info.role === "assistant" && info.parentID === receipt.messageID && !!info.finish && !info.error)
+        const settleSent = Effect.fnUntraced(function* (receipt: ParkedChildResubmission.Receipt) {
+          if (!(yield* settleHandoff(sessionID, receipt, run)))
+            return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff changed while its step ran" }))
+          childHandoff = undefined
+        })
         const behind = new Set<MessageID>()
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
@@ -3712,6 +3720,12 @@ const layer = Layer.effect(
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !reply.error && reply.finish === "tool-calls"
+          // A /compact or subtask command stored behind a linked step that ran goes on through linkedTurn, as the turn's
+          // own compaction does.
+          if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {
+            yield* settleSent(handoff)
+            continue
+          }
           if (handoff && handoff.messageID !== lastUser.id)
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
           if (!paused && !handoff && lastUser.resubmittedFrom && !turn.finished && !delivered) {
@@ -3743,7 +3757,12 @@ const layer = Layer.effect(
           }
 
           if (paused) {
-            if (!paused.root || !session.parentID) {
+            // A child's linked turn, paused itself once its input was sent, waits like an inherited pause: the turn
+            // goes on after the unpause and answers the parent's waiter then, not with the step it stopped at.
+            const own = !paused.root || !session.parentID
+            const keepsCaller = own && !!session.parentID && carriesLinked && (!handoff || sentStep(handoff, history))
+            if (keepsCaller && handoff) yield* settleSent(handoff)
+            if (own && !keepsCaller) {
               if (!(yield* stopForPause(sessionID, paused))) continue
               yield* Effect.logInfo("loop paused at step boundary", { "session.id": sessionID })
               break
@@ -3792,7 +3811,15 @@ const layer = Layer.effect(
             ranDeferredTools = true
             if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
             const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
-            if (outcome === "stop") break
+            if (outcome === "stop") {
+              // A rejected tool ends the turn after its step ran: the receipt settles and the caller gets that step.
+              if (handoff && sentStep(handoff, history)) {
+                yield* settleSent(handoff)
+                handoffResult = yield* MessageV2.get({ sessionID, messageID: lastAssistantMsg.info.id }).pipe(
+                  Effect.provideService(Database.Service, database), Effect.orDie)
+              }
+              break
+            }
             continue
           }
 
