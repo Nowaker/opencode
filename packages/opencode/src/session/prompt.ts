@@ -202,9 +202,14 @@ function modelNotFound(err: Provider.ModelNotFoundError) {
   return new NamedError.Unknown({ message: `Model not found: ${err.providerID}/${err.modelID}.${hint}` }).toObject()
 }
 
+// A step that finished its turn though it stopped at a tool call: a person ended it there, or the call was the answer.
+function endsTurn(step: SessionV1.Assistant) {
+  return !!step.ended || step.structured !== undefined
+}
+
 function hasOutstandingTurn(msg: SessionV1.WithParts) {
   return (
-    msg.info.role === "assistant" && !msg.info.ended &&
+    msg.info.role === "assistant" && !endsTurn(msg.info) &&
     (!msg.info.finish || ["tool-calls", "unknown"].includes(msg.info.finish) || msg.parts.some(
       (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
     ))
@@ -521,7 +526,7 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 // has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
   const { assistant } = latestWork(msgs)
-  return (!!assistant && !assistant.error && !assistant.ended && assistant.finish === "tool-calls") || promptWaits(msgs)
+  return (!!assistant && !assistant.error && !endsTurn(assistant) && assistant.finish === "tool-calls") || promptWaits(msgs)
 }
 
 /** The input that came in after what `step` answered. */
@@ -581,7 +586,7 @@ function turnAt(msgs: SessionV1.WithParts[]) {
     ) ?? false
   const finished =
     !!latest.assistant?.finish &&
-    (!!latest.assistant.ended || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls)) &&
+    (endsTurn(latest.assistant) || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls)) &&
     latest.assistant.parentID === latest.user?.id
   return { latest, assistantMessage, hasToolCalls, finished }
 }
@@ -3564,7 +3569,8 @@ const layer = Layer.effect(
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
-              asked: behind ?? (last && userOf(history, last)),
+              asked: behind ?? (last && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
+                ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
               ended,
               // A command or an approved action's outcome cannot move behind the summary. A turn that has one to answer
@@ -3603,9 +3609,12 @@ const layer = Layer.effect(
               // The provider refused the step itself, so there is nothing left to go on with.
               const refused = latestWork(msgs).assistant
               if (!refused) break
+              const toolsRan = history.some((msg) => msg.info.role === "assistant" && msg.info.parentID === refused.parentID &&
+                msg.parts.some(MessageV2.mayHaveRun))
               const error = new SessionV1.ContextOverflowError({
                 message:
                   "This prompt was not answered: the conversation no longer fits the model, and compacting it failed. " +
+                  (toolsRan ? "What its tools did is kept in the conversation. " : "") +
                   "Compact before an earlier message or switch to a model with a larger context, then send it again.",
               }).toObject()
               yield* events.publish(Session.Event.Error, { sessionID, error })

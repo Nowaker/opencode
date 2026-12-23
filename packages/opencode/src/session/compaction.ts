@@ -135,10 +135,15 @@ function summaryText(message: SessionV1.WithParts) {
   return text || undefined
 }
 
-function hasMedia(msg: SessionV1.WithParts) {
-  return msg.parts.some((part) => (part.type === "file" && MessageV2.isMedia(part.mime)) ||
-    (part.type === "tool" && part.state.status === "completed" &&
-      part.state.attachments?.some((attachment) => MessageV2.isMedia(attachment.mime))))
+/** Whether media make up most of what was sent, going by the length of their data. One behind a link has no known size. */
+function mostlyMedia(messages: SessionV1.WithParts[]) {
+  const media = messages.flatMap((msg) => msg.parts).flatMap((part) => part.type === "file" ? [part]
+    : part.type === "tool" && part.state.status === "completed" ? part.state.attachments ?? [] : [])
+    .filter((file) => MessageV2.isMedia(file.mime))
+  if (media.length === 0) return false
+  if (media.some((file) => !file.url.startsWith("data:"))) return true
+  const size = media.reduce((sum, file) => sum + file.url.length, 0)
+  return size > JSON.stringify(messages.map((msg) => msg.parts)).length - size
 }
 
 function completedCompactions(messages: SessionV1.WithParts[]) {
@@ -691,7 +696,7 @@ const layer = Layer.effect(
           onCommit: () => { committed = true },
           boundary: {
             kind: "summarized", after: msg.id, queued, resume, replay, turn: input.turn,
-            tooLarge: overflow && (history.some(hasMedia) ? "media" : "tokens"), waits, tailStart,
+            tooLarge: overflow && (mostlyMedia(history) ? "media" : "tokens"), waits, tailStart,
           },
         }).pipe(
           Effect.provideService(Database.Service, database),

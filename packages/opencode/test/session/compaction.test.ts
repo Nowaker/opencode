@@ -1513,16 +1513,20 @@ describe("session.compaction.process", () => {
     }),
   )
 
-  for (const media of [true, false]) {
+  for (const [name, image, text, media] of [
+    ["explains the missing media", 3_000, "earlier", true],
+    ["does not blame media", 0, "earlier", false],
+    ["does not blame a small image among much text", 300, "earlier ".repeat(1_000), false],
+  ] as const) {
     it.instance(
-      `an overflow without a replayable turn ${media ? "explains the missing media" : "does not blame media"}`,
+      `an overflow without a replayable turn ${name}`,
       Effect.gen(function* () {
         const ssn = yield* SessionNs.Service
         const session = yield* ssn.create({})
-        const earlier = yield* createUserMessage(session.id, "earlier")
-        if (media) yield* ssn.updatePart({
+        const earlier = yield* createUserMessage(session.id, text)
+        if (image) yield* ssn.updatePart({
           id: PartID.ascending(), messageID: earlier.id, sessionID: session.id,
-          type: "file", mime: "image/png", filename: "cat.png", url: "https://example.com/cat.png",
+          type: "file", mime: "image/png", filename: "cat.png", url: `data:image/png;base64,${"A".repeat(image)}`,
         })
         const msg = yield* createUserMessage(session.id, "current")
 
@@ -1535,11 +1539,11 @@ describe("session.compaction.process", () => {
         })
 
         const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
-        const text = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+        const continuation = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
         expect(result).toBe("continue")
         expect(last?.info.role).toBe("user")
-        expect(text).toContain("Continue if you have next steps")
-        expect(text.includes("previous request exceeded the provider's size limit")).toBe(media)
+        expect(continuation).toContain("Continue if you have next steps")
+        expect(continuation.includes("previous request exceeded the provider's size limit")).toBe(media)
       }),
     )
   }
