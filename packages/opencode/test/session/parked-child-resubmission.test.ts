@@ -1097,7 +1097,7 @@ for (const unpause of ["a plain unpause", "an unpause naming another model"] as 
         const update = status(event.data)
         if (update.sessionID !== child.id || update.status.type !== "busy") return
         armed = false
-        yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+        yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } }).pipe(Effect.orDie)
       }))
       yield* Effect.addFinalizer(() => off)
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
@@ -1164,8 +1164,9 @@ for (const during of ["a pause of the child", "a /compact"] as const) {
       const posts = fixture.captured.filter(({ method }) => method === "POST")
       expect(posts.map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
         .toEqual(["openai", "anthropic", ...(during === "a /compact" ? ["anthropic summary"] : [])])
-      const answers = (yield* sessions.messages({ sessionID: child.id })).filter(({ info }) => info.role === "assistant" && !info.summary && info.finish === "stop")
-      expect(answers.map(({ info }) => info.parentID)).toEqual([handoff.messageID])
+      const answers = (yield* sessions.messages({ sessionID: child.id })).flatMap(({ info }) =>
+        info.role === "assistant" && !info.summary && info.finish === "stop" ? [info.parentID] : [])
+      expect(answers).toEqual([handoff.messageID])
     })),
   )
 }

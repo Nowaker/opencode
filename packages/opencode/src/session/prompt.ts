@@ -3434,7 +3434,7 @@ const layer = Layer.effect(
 
       if (input.noReply === true || held) return message
       // A caller that went away leaves its run going, which takes the entry itself.
-      const dropUnlessLeft = (exit: Exit.Exit<unknown, unknown>) =>
+      const dropUnlessLeft = <A, E>(exit: Exit.Exit<A, E>) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)
       // A linked turn this prompt unpaused, or found at rest behind a cancelled compaction, goes first; the prompt's caller
       // waits for its own answer.
