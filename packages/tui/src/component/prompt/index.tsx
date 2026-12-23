@@ -704,7 +704,14 @@ export function Prompt(props: PromptProps) {
           })
         : action === "unpause"
           ? sdk.client.session.unpause({ ...body, selection }, { throwOnError: true }).then((result) => {
-              if (!result.data.changed) toast.show({ message: "Session is not paused", variant: "info", duration: 2000 })
+              // The notice an unpause leaves names them too, but a session that was not paused itself gets none.
+              if (result.data.skipped)
+                toast.show({
+                  message: `${result.data.skipped} subagent${result.data.skipped === 1 ? "" : "s"} could not be released: /unpause once more`,
+                  variant: "warning",
+                })
+              else if (!result.data.changed)
+                toast.show({ message: "Session is not paused", variant: "info", duration: 2000 })
             })
           : sdk.client.session.discard(body, { throwOnError: true }).then((result) => {
               toast.show({

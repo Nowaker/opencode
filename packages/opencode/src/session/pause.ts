@@ -246,7 +246,10 @@ export interface Interface {
   ) => Effect.Effect<A, E | ChangedError, R>
   /** Every paused session of this project, read from the database. */
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
-  /** The sessions below this one that hold a pause inherited from it, or only those as old as `pause`, in one indexed query. */
+  /**
+   * The sessions below this one that hold a pause inherited from it, newest pause first, or only those as old as
+   * `pause`. One indexed query.
+   */
   readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
 }
 
@@ -355,7 +358,8 @@ const layer = Layer.effect(
           )
           select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
           where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}
-            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}`)
+            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}
+          order by json_extract(row.metadata, '$.pause.at') desc, tree.id`)
         .pipe(Effect.orDie)
       return rows.map((row) => SessionID.make(row.id))
     })

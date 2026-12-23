@@ -665,8 +665,10 @@ class SupersededPauseNotice extends AdmissionRejected {}
 // The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
 class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 3
-// One wait for the write lock takes up to a minute. The subagents of one unpause share this much between them.
-const RELEASE_LIMIT_MS = 60_000
+// One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
+// without releasing any, and how long at all.
+const RELEASE_STALL_MS = 60_000
+const RELEASE_LIMIT_MS = 5 * 60_000
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
 
 type FencedRunError = MessageHistoryState.Error | MachineProvenance.ExecutionError
@@ -2303,8 +2305,9 @@ const layer = Layer.effect(
      * the root's committed, as pause() wrote them. One transaction for the whole tree held the machine's write lock
      * across a coordinator's every subagent (m4max, 2026-12-18). Only those holding the lifted pause go: 79 subagents a
      * restart had paused a day earlier still named their coordinator, and any later pause of it would have released
-     * them all (2026-12-23). A root whose own pause went away without an unpause (mirrored in by session sync, taken
-     * off by a move) has none to compare, so its unpause releases every one.
+     * them all (2026-12-23). A root that is not paused has none to compare: its pause went away without an unpause
+     * (mirrored in by session sync, taken off by a move) or an unpause of it left some behind. The newest pause they
+     * hold is that one, and older leftovers stay.
      *
      * A root paused again since skipped the subagents still holding the lifted pause, so they are handed to the new
      * one, and its unpause releases them.
@@ -2315,13 +2318,15 @@ const layer = Layer.effect(
       guarded: boolean,
     ) {
       const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
+      const newest = lifted ? undefined : (yield* pauses.inherited(sessionID))[0]
+      const own = lifted ?? (newest && (yield* pauses.get(newest)))
+      if (!own) return { released, skipped: 0 }
       // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
             if (current?.root !== sessionID) return undefined
-            if (lifted && (current.at !== lifted.at || !SessionPause.sameSource(current.source, lifted.source)))
-              return undefined
+            if (current.at !== own.at || !SessionPause.sameSource(current.source, own.source)) return undefined
             if (!(yield* canInheritPauseChange(id, guarded))) return undefined
             const again = yield* pauses.get(sessionID)
             if (again) {
@@ -2354,15 +2359,20 @@ const layer = Layer.effect(
             )),
         )
       })
-      // Each waits its turn for the write lock, and the caller for all of them: past the limit no other one is started.
+      // Each waits its turn for the write lock, and the caller for all of them. A slow release goes on as long as it
+      // gets somewhere: no other one is started once none succeeded for a while, or the whole took too long.
       const started = yield* Clock.currentTimeMillis
+      let progress = started
       const pass = (ids: readonly SessionID[]) =>
         Effect.filter(ids, (id) =>
           Effect.gen(function* () {
-            if ((yield* Clock.currentTimeMillis) - started >= RELEASE_LIMIT_MS) return true
-            return !(yield* attempt(id))
+            const now = yield* Clock.currentTimeMillis
+            if (now - progress >= RELEASE_STALL_MS || now - started >= RELEASE_LIMIT_MS) return true
+            if (!(yield* attempt(id))) return true
+            progress = yield* Clock.currentTimeMillis
+            return false
           }))
-      const skipped = yield* pass(yield* pass(yield* pauses.inherited(sessionID, lifted)))
+      const skipped = yield* pass(yield* pass(yield* pauses.inherited(sessionID, own)))
       if (skipped.length)
         yield* Effect.logWarning("subagents left paused", { "session.id": sessionID, skipped: skipped.join(", ") })
       return { released, skipped: skipped.length }
