@@ -1,5 +1,6 @@
 import { afterEach, expect } from "bun:test"
 import { $ } from "bun"
+import { applyPatch, parsePatch } from "diff"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -2783,6 +2784,65 @@ it.instance(
       ["new-2.txt", "added", Math.ceil(Snapshot.maxPatchBytes / 11), true],
       ["new-3.txt", "added", 1, false],
     ])
+  }),
+  { git: true },
+)
+
+it.instance(
+  "diffFull bounds patches by their size in stored JSON",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    // JSON writes each tab as two bytes, so this fits the bound as text only.
+    yield* write(`${tmp.path}/tabs.txt`, ("\t".repeat(99) + "\n").repeat(Math.ceil((Snapshot.maxPatchBytes * 0.6) / 100)))
+    const after = yield* snapshot.track()
+
+    expect((yield* snapshot.diffFull(before!, after!)).map((item) => [item.file, item.patch])).toEqual([["tabs.txt", ""]])
+  }),
+  { git: true },
+)
+
+it.instance(
+  "diffFull patches a file with thousands of changed lines",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const lines = Array.from({ length: 6_000 }, (_, index) => `line ${index + 1}`)
+    const next = lines.map((line, index) => (index >= 1_000 && index < 5_000 ? `changed ${index + 1}` : line))
+    yield* write(`${tmp.path}/large.txt`, lines.join("\n"))
+    const before = yield* snapshot.track()
+    yield* write(`${tmp.path}/large.txt`, next.with(-1, "last").join("\n"))
+    const after = yield* snapshot.track()
+
+    const [large] = yield* snapshot.diffFull(before!, after!)
+    expect(large).toMatchObject({ file: "large.txt", additions: 4_001, deletions: 4_001, status: "modified" })
+    expect(large?.patch).toStartWith("Index: large.txt\n")
+    expect(large?.patch).toContain("\n--- large.txt\n+++ large.txt\n@@ -998,4006 +998,4006 @@")
+    expect(applyPatch(lines.join("\n"), large?.patch ?? "")).toBe(next.with(-1, "last").join("\n"))
+  }),
+  { git: true },
+)
+
+nonWindowsInstance(
+  "diffFull patches files whose names git would quote",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const names = ['quote".txt', "tab\tname.txt", "two\nlines.txt"]
+    yield* Effect.forEach(names, (name) => write(`${tmp.path}/${name}`, "one\n"))
+    const before = yield* snapshot.track()
+    yield* Effect.forEach(names, (name) => write(`${tmp.path}/${name}`, "two\n"))
+    const after = yield* snapshot.track()
+
+    const diffs = yield* snapshot.diffFull(before!, after!)
+    expect(diffs.map((item) => [item.file, item.additions, item.status])).toEqual(
+      names.map((name) => [name, 1, "modified"]),
+    )
+    for (const item of diffs) {
+      expect(parsePatch(item.patch ?? "")).toHaveLength(1)
+      expect(applyPatch("one\n", item.patch ?? "")).toBe("two\n")
+    }
   }),
   { git: true },
 )
