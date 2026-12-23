@@ -70,7 +70,7 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string, seed
   }
   yield* Effect.promise(() => Promise.all([
     Bun.write(config, JSON.stringify({ plugin })),
-    Bun.write(tmuxConfig, "set -g default-terminal tmux-256color\nset -g status off\nset -g remain-on-exit on\n"),
+    Bun.write(tmuxConfig, "set -g default-terminal tmux-256color\nset -g status off\nset -g remain-on-exit on\nset -g mouse on\nset -g destroy-unattached on\n"),
     Bun.write(launcher, `${Object.entries(env).map(([key, value]) => `export ${key}=${quote(value)}`).join("\n")}\ncd ${quote(root)}\nexec ${argv.map(quote).join(" ")}\n`),
   ]))
   const invoke = (...args: string[]) => Bun.spawnSync(["tmux", "-S", socket, "-f", tmuxConfig, ...args], {
@@ -81,9 +81,26 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string, seed
     if (result.exitCode !== 0) throw new Error(`scratch tmux ${args[0]}: ${result.stderr.toString()}`)
     return result.stdout.toString()
   }
-  yield* Effect.acquireRelease(
-    Effect.sync(() => tmux("new-session", "-d", "-s", "activity", "-x", "120", "-y", "40", "/bin/sh", launcher)),
-    () => Effect.sync(() => invoke("kill-server")),
+  // The person's terminal. It starts the server, which ends with it: a killed test run closes this terminal, and
+  // destroy-unattached then takes the session, its OpenCode and the server along.
+  const person = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      Bun.spawn(["tmux", "-S", socket, "-f", tmuxConfig, "new-session", "-s", "activity", "/bin/sh", launcher], {
+        env: { HOME: home, PATH: env.PATH, LANG: env.LANG, TERM: "xterm-256color" },
+        terminal: { cols: 120, rows: 40 },
+      }),
+    ),
+    (client) =>
+      Effect.sync(() => {
+        invoke("kill-server")
+        client.terminal?.close()
+        client.kill()
+      }),
+  )
+  yield* pollWithTimeout(
+    Effect.sync(() => (invoke("has-session", "-t", "activity").exitCode === 0 ? true : undefined)),
+    "Expected the scratch tmux session",
+    "25 seconds",
   )
   const screen = () => tmux("capture-pane", "-pt", "activity")
   const until = <A>(probe: () => A | undefined, what: string, deadline: "25 seconds" | "60 seconds" = "25 seconds") =>
@@ -105,8 +122,8 @@ const launch = Effect.fnUntraced(function* (home: string, provider: string, seed
       const text = screen()
       return match(text) ? text : undefined
     }, what),
-    key: (key: string) => tmux("send-keys", "-t", "activity", key),
-    input: (text: string) => tmux("send-keys", "-lt", "activity", text),
+    /** Keys and mouse reports as the terminal sends them. tmux send-keys would skip the terminal, so nobody pressed them. */
+    press: (bytes: string) => person.terminal?.write(bytes),
     paste: (text: string) => {
       tmux("set-buffer", "-b", "activity", text)
       tmux("paste-buffer", "-p", "-d", "-b", "activity", "-t", "activity")
@@ -137,7 +154,7 @@ if (process.platform !== "win32") {
       yield* tui.visible("APPENDCONTROL")
       yield* tui.command("replace")
       yield* tui.visible("REPLACECONTROL", (screen) => screen.includes("REPLACECONTROL") && !screen.includes("APPENDCONTROL"))
-      tui.key("End")
+      tui.press("\x1b[F")
       tui.paste("PASTECONTROL")
       yield* tui.visible("REPLACECONTROLPASTECONTROL")
       if (session) {
@@ -152,10 +169,10 @@ if (process.platform !== "win32") {
       if (session && !sessionID) throw new Error("Missing session route")
       const kind = session ? "transcript-scroll" : "prompt-draft"
       if (session) {
-        tui.key("PPage")
+        tui.press("\x1b[5~")
         yield* tui.visible("keyboard scroll", (screen) => screen.includes("INITIALROW") && !screen.includes("INITIALROW99"))
       } else {
-        tui.input("Z")
+        tui.press("Z")
         yield* tui.visible("REPLACECONTROLPASTECONTROLZ")
       }
       expect(tui.events()).toEqual([{ kind, sessionID, atMs: expect.any(Number), keys: ["atMs", "kind", "sessionID"] }])
@@ -167,10 +184,7 @@ if (process.platform !== "win32") {
           if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code ?? "")) return undefined
           throw error
         }
-      }, `first ${mode} collector row`).pipe(Effect.ensuring(Effect.gen(function* () {
-        yield* tui.command("collector-stats")
-        console.error(`Scratch writer diagnostics (${mode}): ${tui.read("collector-stats")}`)
-      }).pipe(Effect.orDie)))
+      }, `first ${mode} collector row`)
       using db = new Database(path.join(directory, "opencode.db"), { readonly: true })
       const stored = sessionID ? db.query<{ directory: string; projectId: string }, [string]>(
         "SELECT directory, project_id AS projectId FROM session WHERE id = ?",
@@ -205,7 +219,7 @@ if (process.platform !== "win32") {
       })
       silent("startup --prompt, session sync and sticky initial follow")
 
-      tui.key("Up")
+      tui.press("\x1b[A")
       yield* tui.visible("startup prompt restored to the composer", (text) => text.includes(startup) && text.includes("INITIALROW99"))
       silent("prompt history recall")
       yield* tui.command("append")
@@ -221,7 +235,7 @@ if (process.platform !== "win32") {
       yield* tui.visible("REPLACECONTROL")
       silent("prompt stash restore")
 
-      tui.input("Z")
+      tui.press("Z")
       yield* tui.visible("REPLACECONTROLZ")
       yield* observe("prompt-draft", sessionID ?? null)
 
@@ -229,7 +243,7 @@ if (process.platform !== "win32") {
       yield* tui.visible("REPLACECONTROLZPASTECONTROL")
       silent("legacy tmux paste-buffer -p")
       yield* llm.text(transcript("GROWTHROW"))
-      tui.key("Enter")
+      tui.press("\r")
       yield* tui.visible("sticky growth moved beyond the old tail", (text) => text.includes("GROWTHROW99") && !text.includes("INITIALROW99"))
       silent("Enter, sync and sticky follow of later response")
 
@@ -241,7 +255,7 @@ if (process.platform !== "win32") {
       yield* tui.visible("GROWTHROW99")
       silent("programmatic return to tail")
 
-      tui.key("PPage")
+      tui.press("\x1b[5~")
       yield* away()
       yield* observe("transcript-scroll", sessionID ?? null)
       yield* tui.command("last")
@@ -249,14 +263,33 @@ if (process.platform !== "win32") {
       silent("programmatic return after keyboard scroll")
 
       const row = bottom.split("\n").findIndex((line) => line.includes("GROWTHROW99"))
-      tui.input(`\x1b[<64;20;${row + 1}M`)
+      tui.press(`\x1b[<64;20;${row + 1}M`)
       yield* away()
       yield* observe("transcript-scroll", sessionID ?? null)
+
+      yield* tui.command("last")
+      yield* tui.visible("GROWTHROW99")
+      yield* tui.command("previous-message")
+      yield* away()
+      silent("programmatic message navigation")
+      yield* tui.command("last")
+      yield* tui.visible("GROWTHROW99")
+      const tail = () => tui.visible("GROWTHROW99")
+      for (const [bytes, arrived] of [
+        ["\x07", away], // ctrl+g: back to where the last jump started
+        ["\x1b\x07", tail], // ctrl+alt+g: last message
+        ["\x1b[1;5A", away], // ctrl+up: previous message
+        ["\x1b[1;5B", tail], // ctrl+down: next message
+      ] as const) {
+        tui.press(bytes)
+        yield* arrived()
+        yield* observe("transcript-scroll", sessionID ?? null)
+      }
 
       yield* tui.command("home")
       yield* tui.visible("home composer", (text) => !text.includes("GROWTHROW"))
       silent("route change to home")
-      tui.input("Q")
+      tui.press("Q")
       yield* tui.visible("unsent home draft", (text) => /^\s*[┃│▌▎]?\s*Q\s*$/m.test(text))
       yield* observe("prompt-draft", null)
       const readRows = tui.collectorRows
@@ -267,29 +300,27 @@ if (process.platform !== "win32") {
       ).get(sessionID ?? "")
       expect(stored?.directory).toBe(directory)
       expect(stored?.projectId).toEqual(expect.any(String))
+      const native = tui.events()
       const rows = yield* tui.until(() => {
         try {
           const current = readRows()
-          return current.some(({ gesture }) => gesture.context.kind === "global") ? current : undefined
+          return current.length === native.length ? current : undefined
         } catch (error) {
           if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code ?? "")) return undefined
           throw error
         }
-      }, "normalized Home gesture in scratch collector")
-      const native = tui.events()
-      yield* tui.command("collector-stats")
-      console.error(`Scratch writer diagnostics (full): ${tui.read("collector-stats")}`)
-      expect(rows, `Emitter counters: ${tui.read("collector-stats")}`).toEqual(["prompt-draft", "transcript-scroll", "transcript-scroll", "prompt-draft"].map((kind, i) => ({
+      }, `${native.length} gestures in the scratch collector`)
+      expect(rows).toEqual(native.map((event) => ({
         origin: tui.machineID,
         gesture: {
           id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
           version: 1,
           surface: "tui",
-          kind,
-          atMs: Reflect.get(Object(native[i]), "atMs"),
-          context: i === 3 ? { kind: "global" } : { kind: "session", sessionId: sessionID, ...stored },
+          kind: Reflect.get(Object(event), "kind"),
+          atMs: Reflect.get(Object(event), "atMs"),
+          context: Reflect.get(Object(event), "sessionID") === null ? { kind: "global" } : { kind: "session", sessionId: sessionID, ...stored },
         },
       })))
-      expect(new Set(rows.map(({ gesture }) => gesture.id)).size).toBe(4)
+      expect(new Set(rows.map(({ gesture }) => gesture.id)).size).toBe(native.length)
     }), 150_000)
 }
