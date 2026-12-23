@@ -239,6 +239,7 @@ Top-level API groups exposed to `tui(api, options, meta)`:
 - `api.theme.current`, `selected`, `has`, `set`, `install`, `mode`, `ready`
 - `api.client`
 - `api.event.on(type, handler)`
+- `api.activity?.observe(listener)`
 - `api.renderer`
 - `api.slots.register(plugin)`
 - `api.plugins.list()`, `activate(id)`, `deactivate(id)`, `add(spec)`, `install(spec, options?)`
@@ -393,6 +394,19 @@ Mode pushes are automatically tracked by the plugin runtime. If a plugin is disa
 - With `transcript.bound_offscreen_history` enabled, `api.state.session.messages(sessionID)` and `api.state.part(messageID)` are synchronous views of resident history. They return exact data while it is retained, but may omit settled offscreen history that is no longer resident. An absent entry does not mean it was deleted. Use the existing asynchronous session message APIs on `api.client` to read cold history.
 - `api.event.on(type, handler)` subscribes to the TUI event stream and returns an unsubscribe function.
 - `api.renderer` exposes the raw `CliRenderer`.
+
+### Activity
+
+`api.activity?.observe(listener)` reports what the person at the keyboard does in this TUI and returns a disposer. It is absent on older hosts, so check for it.
+
+- An event is `{ kind, sessionID, atMs }`. It never carries content. `sessionID` is `null` on the home screen.
+- `prompt-draft`: a key press changed the unsent prompt's text.
+- `transcript-scroll`: a key press or the mouse wheel moved the transcript. This covers page, half-page and line scrolling and the jumps to the first or last message, the last user message, and the next or previous message, block or landmark.
+- A move that changes nothing, such as scrolling down at the bottom, is not reported.
+- Changes nobody made by hand are not reported: `api.keymap.dispatchCommand(...)`, restored, recalled or injected prompt text, streaming, Find and layout.
+- Not reported either: pasting, undo, deletions, shell mode and dialogs in the prompt, and dragging the scrollbar or a selection.
+- Listeners run synchronously on the TUI thread after the key took effect, without replay. Only queue work there; a slow listener blocks typing. A listener that throws is caught and does not affect the others.
+- Listeners are removed when the plugin deactivates.
 
 ### Theme
 
@@ -573,6 +587,7 @@ Metadata is persisted by plugin id.
   - command registrations
   - route registrations
   - event subscriptions
+  - activity observers
   - slot registrations
   - explicit `lifecycle.onDispose(...)` handlers
 - Cleanup runs in reverse order.
