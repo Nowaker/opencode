@@ -404,7 +404,7 @@ Mode pushes are automatically tracked by the plugin runtime. If a plugin is disa
 - `transcript-scroll`: a key press or the mouse wheel moved the transcript. This covers page, half-page and line scrolling and the jumps to the first or last message, the last user message, and the next or previous message, block or landmark.
 - A move that changes nothing, such as scrolling down at the bottom, is not reported.
 - Changes nobody made by hand are not reported: `api.keymap.dispatchCommand(...)`, restored, recalled or injected prompt text, streaming, Find and layout.
-- Not reported either: pasting, undo, deletions, shell mode and dialogs in the prompt, and dragging the scrollbar or a selection.
+- Not reported either: the transcript following the selection in the "Jump to message" and "Fork session" dialogs, because the selection also changes without a key press; pasting, undo, deletions, shell mode and dialogs in the prompt, and dragging the scrollbar or a selection.
 - Listeners run synchronously on the TUI thread after the key took effect, without replay. Only queue work there; a slow listener blocks typing. A listener that throws is caught and does not affect the others.
 - Listeners are removed when the plugin deactivates.
 

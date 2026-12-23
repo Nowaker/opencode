@@ -286,6 +286,13 @@ if (process.platform !== "win32") {
         yield* observe("transcript-scroll", sessionID ?? null)
       }
 
+      tui.press("\x10") // ctrl+p: command palette
+      yield* tui.visible("Commands")
+      silent("opening a dialog")
+      tui.press("\x1b\x02") // ctrl+alt+b: page up, which closes the dialog
+      yield* tui.visible("page up from a dialog", (text) => !text.includes("Commands") && !text.includes("GROWTHROW99"))
+      yield* observe("transcript-scroll", sessionID ?? null)
+
       yield* tui.command("home")
       yield* tui.visible("home composer", (text) => !text.includes("GROWTHROW"))
       silent("route change to home")

@@ -64,4 +64,4 @@ The first prompt that asked for it was not looked up. Reconstructed goal: scroll
 ## Current maintenance notes
 
 - A new command that moves the transcript must be wrapped in `moveTranscript`, or it is not counted.
-- Known gaps, all undercounting: scrollbar and selection drags, "Older chat", and backspace, delete, newline, undo, paste, shell mode and dialogs in the prompt.
+- Known gaps, all undercounting: the transcript following the selection in the "Jump to message" and "Fork session" dialogs (`DialogSelect` also calls `onMove` when its filter or current item changes), scrollbar and selection drags, "Older chat", and backspace, delete, newline, undo, paste, shell mode and dialogs in the prompt.
