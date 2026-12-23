@@ -39,6 +39,19 @@ export function name(agent: string, mode: Name, catalog: readonly string[]) {
   return mode === "shortened" ? shortenAgentName(agent, catalog) : agent
 }
 
+// A plugin's text in pieces, `before` and `after` going away with a name that is not drawn. `message` says the same in
+// full: it is what shows with full names, before any agent is known, and when the pieces come to nothing.
+export type TextPart = string | { agent: string; before?: string; after?: string }
+export function text(message: string, parts: readonly TextPart[] | undefined, mode: Name, catalog: readonly string[]) {
+  if (mode === "full" || !parts || catalog.length === 0) return message
+  const drawn = parts.map((part) => {
+    if (typeof part === "string") return part
+    const shown = name(part.agent, mode, catalog)
+    return shown === undefined ? "" : `${part.before ?? ""}${shown}${part.after ?? ""}`
+  })
+  return drawn.join("") || message
+}
+
 function shortForm(name: string) {
   const index = name.indexOf(" - ")
   if (index < 0) return name

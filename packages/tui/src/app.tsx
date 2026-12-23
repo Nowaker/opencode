@@ -72,6 +72,7 @@ import { PromptStashProvider } from "./component/prompt/stash"
 import { PromptAdmissionProvider, usePromptAdmission } from "./prompt/admission"
 import { createPromptSend } from "./prompt/deliver"
 import { ToastProvider, useToast } from "./ui/toast"
+import { AgentDisplay } from "./util/agent-display"
 import { isDefaultTitle } from "./util/session"
 import { KVProvider, useKV } from "./context/kv"
 import { UpdateNotificationProvider, useUpdateNotification, type UpdateSource } from "./context/update-notification"
@@ -1239,7 +1240,12 @@ function App(props: { instant: Accessor<boolean>; onSnapshot?: () => Promise<str
     if (workspace !== project.workspace.current()) return
     toast.show({
       title: evt.properties.title,
-      message: evt.properties.message,
+      message: AgentDisplay.text(
+        evt.properties.message,
+        evt.properties.parts,
+        local.agent.display("notices").name,
+        local.agent.names(),
+      ),
       variant: evt.properties.variant,
       duration: evt.properties.duration,
     })
