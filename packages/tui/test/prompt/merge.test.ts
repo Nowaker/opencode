@@ -46,7 +46,7 @@ describe("mergeFailedPrompt", () => {
   test("puts the failed prompt above the new text, trimmed, with a separator", () => {
     const merged = mergeFailedPrompt({ input: "fix the bug  \n\n", parts: [] }, { input: "new idea", parts: [] })
     expect(merged?.prompt.input).toBe("fix the bug\n\n--\n\nnew idea")
-    expect(merged?.shift).toBe("fix the bug\n\n--\n\n".length)
+    expect(merged?.caret(3)).toBe("fix the bug\n\n--\n\n".length + 3)
   })
 
   test("changes nothing when the new text already contains the failed prompt", () => {
@@ -104,6 +104,16 @@ describe("mergeFailedPrompt", () => {
     expect(current.input).toBe(text)
   })
 
+  test("keeps the caret on its character when a label before it gets longer", () => {
+    const text = "中 [Image 1] and [Image 2] tail"
+    const current = { input: text, parts: [image(text, "[Image 2]"), image(text, "[Image 1]")] }
+    const failedText = Array.from({ length: 9 }, (_, index) => `[Image ${index + 1}]`).join(" ")
+    const merged = mergeFailedPrompt({ input: failedText, parts: [] }, current)!
+    for (const at of ["中", " and", " tail"])
+      expect(merged.prompt.input.slice(merged.caret(text.indexOf(at)))).toStartWith(at)
+    expect(merged.caret(text.length)).toBe(merged.prompt.input.length)
+  })
+
   test("leaves a file mention as it was typed, also below a prompt that names the same file", () => {
     const text = "now fix @src/a.ts please"
     for (const above of ["read @src/a.ts", "read @src/a.tsx"]) {
@@ -125,7 +135,7 @@ describe("mergeFailedPrompt", () => {
     }
   })
 
-  test("measures the shift in display cells for wide characters", () => {
+  test("moves parts by display cells and the caret by characters", () => {
     const failedText = "修复这个错误"
     const currentText = "x [Pasted ~4 lines]"
     const merged = mergeFailedPrompt(
@@ -133,6 +143,6 @@ describe("mergeFailedPrompt", () => {
       { input: currentText, parts: [pasted(currentText, "[Pasted ~4 lines]")] },
     )
     expect(placeholders(merged!.prompt)).toEqual(["[Pasted ~4 lines]"])
-    expect(merged?.shift).toBe(failedText.length + 6)
+    expect(merged?.caret(0)).toBe(failedText.length + 6)
   })
 })

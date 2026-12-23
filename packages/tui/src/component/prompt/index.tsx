@@ -1563,9 +1563,9 @@ export function Prompt(props: PromptProps) {
     setStore("prompt", merged.prompt)
     restoreExtmarksFromParts(merged.prompt.parts)
     placeCaret({
-      offset: caret.offset + merged.shift,
+      offset: merged.caret(caret.offset),
       ...(caret.selection
-        ? { selection: { start: caret.selection.start + merged.shift, end: caret.selection.end + merged.shift } }
+        ? { selection: { start: merged.caret(caret.selection.start), end: merged.caret(caret.selection.end) } }
         : {}),
     })
     return "merged"

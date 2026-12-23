@@ -1581,6 +1581,8 @@ const layer = Layer.effect(
                         ...a,
                         synthetic: true,
                         filename: a.filename ?? part.filename,
+                        // Its `@file` label, which a client finds the file by when the prompt comes back to its composer.
+                        source: a.source ?? part.source,
                         messageID: info.id,
                         sessionID: input.sessionID,
                       })),

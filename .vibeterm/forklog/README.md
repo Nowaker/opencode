@@ -35,6 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
+- [A returned prompt keeps its files, their labels and the caret in place](./features/2026-12-23-returned-prompt-files.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
