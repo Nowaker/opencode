@@ -29,6 +29,7 @@ import { MessageID, PartID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
+import { TestInstance } from "../fixture/fixture"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
@@ -3274,7 +3275,8 @@ const postsOf = (fixture: ReturnType<typeof createProviderFixture>) =>
 
 // An input with no reply of its own, stored before the refused prompt, was in the refused step's history, and the linked
 // step reads that history again: it does not compete. A queued notice a later turn read under a newer input, and a note
-// stored while the child was idle, are the common ones.
+// stored while the child was idle, are the common ones. The note names the child's variant, as a stored delivery does: one
+// on another profile that is no machine's input is answered in a turn of its own first.
 for (const kind of ["a queued notice a later turn answered", "a note stored while the child was idle"] as const) {
   it.instance(`a resubmission after ${kind} is admitted, and its one linked step reads the notice`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -3283,7 +3285,7 @@ for (const kind of ["a queued notice a later turn answered", "a note stored whil
       const parent = yield* sessions.create({ title: "Parent" })
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const notice = kind === "a note stored while the child was idle"
-        ? (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+        ? (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, variant: source.variant, agent: "general",
           parts: [{ type: "text", text: NOTICE }] })).info
         : yield* storeInput(child.id, [{ type: "text", text: NOTICE }])
       if (kind === "a queued notice a later turn answered") {
@@ -3329,13 +3331,14 @@ for (const kind of ["a note stored while the child was idle", "a queued input a 
         const shifted = new Set<string>()
         let notice: SessionV1.Info
         if (kind === "a note stored while the child was idle") {
-          notice = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+          notice = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, variant: source.variant, agent: "general",
             parts: [{ type: "text", text: NOTICE }] })).info
         } else {
           notice = yield* storeInput(child.id, [{ type: "text", text: NOTICE }])
           fixture.enqueue("openai", "Earlier answer")
           const earlier = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
             parts: [{ type: "text", text: "Earlier work" }] })
+          if (earlier.info.role !== "assistant") return yield* Effect.die(new Error("the earlier prompt was not answered"))
           shifted.add(earlier.info.id).add(earlier.info.parentID)
         }
         shifted.add(notice.id)
@@ -3386,7 +3389,7 @@ for (const clock of clocks) {
       const first = yield* request(child.id, originalID, { model: target, operationID: `linked-retry-${clock}`, waiter })
       expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
       yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
-      const note = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, agent: "general",
+      const note = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: NOTICE }] })).info
       const linked = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === first.messageID)?.info
       if (clock === "a history an hour ahead") expect(linked && MessageV2.isAfter(linked, note)).toBe(true)
@@ -3452,7 +3455,7 @@ it.instance("a person's prompt the refused request read with the refused prompt 
     const prompts = yield* SessionPrompt.Service
     const parent = yield* sessions.create({ title: "Parent" })
     const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
-    const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }], { variant: source.variant })
+    const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }])
     fixture.enqueue("openai", { refusal: "quota_exhausted" })
     fixture.enqueue("anthropic", "Linked answer")
     const originalID = MessageID.ascending()
@@ -3479,7 +3482,7 @@ for (const clock of clocks) {
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const boundary = yield* Latch.make()
       yield* Effect.addFinalizer(() => boundary.open)
-      const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }], { variant: source.variant })
+      const person = yield* storeInput(child.id, [{ type: "text", text: "A person's question for the child" }])
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
       fixture.enqueue("anthropic", { wait: Effect.runPromise(boundary.await), refusal: "quota_exhausted", claudeFailure: "missing-proof" })
       const originalID = MessageID.ascending()
