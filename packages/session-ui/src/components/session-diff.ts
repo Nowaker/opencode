@@ -23,6 +23,8 @@ export type ViewDiff = {
   deletions: number
   status?: "added" | "deleted" | "modified"
   fileDiff: FileDiffMetadata
+  /** Lines changed, but the producer left the patch out because the diff was too large to keep. */
+  omitted: boolean
 }
 
 const diffCacheLimit = 16
@@ -44,12 +46,28 @@ export function normalize(diff: ReviewDiff): ViewDiff {
     deletions: diff.deletions,
     status: diff.status,
     fileDiff: resolveFileDiff(diff),
+    omitted: typeof diff.patch === "string" && (diff.additions > 0 || diff.deletions > 0) && !/^@@ /m.test(diff.patch),
   }
 }
 
 export function text(diff: ViewDiff, side: "deletions" | "additions") {
   if (side === "deletions") return diff.fileDiff.deletionLines.join("")
   return diff.fileDiff.additionLines.join("")
+}
+
+/** One side's text with every line at its line number in the file. Lines a partial patch leaves out are empty. */
+export function selectionText(diff: ViewDiff, side: "deletions" | "additions") {
+  if (!diff.fileDiff.isPartial) return text(diff, side)
+  const lines: string[] = []
+  for (const hunk of diff.fileDiff.hunks) {
+    const [start, count, index, source] =
+      side === "deletions"
+        ? [hunk.deletionStart, hunk.deletionCount, hunk.deletionLineIndex, diff.fileDiff.deletionLines]
+        : [hunk.additionStart, hunk.additionCount, hunk.additionLineIndex, diff.fileDiff.additionLines]
+    for (let offset = 0; offset < count; offset++)
+      lines[start - 1 + offset] = (source[index + offset] ?? "").replace(/\r?\n$/, "")
+  }
+  return Array.from(lines, (line) => line ?? "").join("\n")
 }
 
 function fileDiffFromPatch(file: string, patch: string) {

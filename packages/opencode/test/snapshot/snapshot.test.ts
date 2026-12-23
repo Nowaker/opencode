@@ -1498,6 +1498,71 @@ it.instance(
 )
 
 it.instance(
+  "diffFull keeps only the lines around a change",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const lines = Array.from({ length: 50_000 }, (_, index) => `line ${index + 1}`)
+    yield* write(`${tmp.path}/large.txt`, lines.join("\n") + "\n")
+    yield* write(`${tmp.path}/top.txt`, lines.slice(0, 100).join("\n") + "\n")
+    const before = yield* snapshot.track()
+    yield* write(`${tmp.path}/large.txt`, lines.with(24_999, "changed").join("\n") + "\n")
+    yield* write(`${tmp.path}/new.txt`, "one\ntwo\n")
+    yield* write(`${tmp.path}/top.txt`, lines.slice(0, 100).with(0, "changed").join("\n") + "\n")
+    const after = yield* snapshot.track()
+
+    const [large, added, top] = yield* snapshot.diffFull(before!, after!)
+    expect(large).toEqual({
+      file: "large.txt",
+      patch: [
+        "Index: large.txt",
+        "===================================================================",
+        "--- large.txt",
+        "+++ large.txt",
+        "@@ -24997,7 +24997,7 @@",
+        " line 24997",
+        " line 24998",
+        " line 24999",
+        "-line 25000",
+        "+changed",
+        " line 25001",
+        " line 25002",
+        " line 25003",
+        "",
+      ].join("\n"),
+      additions: 1,
+      deletions: 1,
+      status: "modified",
+    })
+    // The tab after the names tells the web app that a patch holds the whole file.
+    expect(added?.patch).toContain("--- new.txt\t\n+++ new.txt\t\n@@ -0,0 +1,2 @@")
+    expect(top?.patch).toContain("--- top.txt\n+++ top.txt\n@@ -1,4 +1,4 @@")
+  }),
+  { git: true },
+)
+
+it.instance(
+  "diffFull leaves out patches that do not fit the bound",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    yield* write(`${tmp.path}/new-1.txt`, "small\n")
+    yield* write(`${tmp.path}/new-2.txt`, "0123456789\n".repeat(Math.ceil(Snapshot.maxPatchBytes / 11)))
+    yield* write(`${tmp.path}/new-3.txt`, "small\n")
+    const after = yield* snapshot.track()
+
+    const diffs = yield* snapshot.diffFull(before!, after!)
+    expect(diffs.map((item) => [item.file, item.status, item.additions, item.patch === ""])).toEqual([
+      ["new-1.txt", "added", 1, false],
+      ["new-2.txt", "added", Math.ceil(Snapshot.maxPatchBytes / 11), true],
+      ["new-3.txt", "added", 1, false],
+    ])
+  }),
+  { git: true },
+)
+
+it.instance(
   "diffFull with file modifications",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {

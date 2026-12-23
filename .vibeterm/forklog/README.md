@@ -34,6 +34,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
 - [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
 - [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
 - [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
@@ -221,6 +222,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
+- [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
 - [2026-12-22 idle TUIs stop paying for fff's file watcher](./sessions/2026-12-22-file-finder-on-demand.md) - `41f825d4c2` turns fff's watcher off and rescans when a search finds the index over 2 s old; `45c170ae05` creates the finder on first search; `35c1e88150` starts each directory's location services once instead of twice. Idle CPU in opencode-tools on mini 5-10% of a core before, 3-6% after; pr-queue 19 not filed.
 - [2026-12-19 the wait for a Meridian answer split into Meridian's stages and the model's](./sessions/2026-12-19-meridian-timing.md) - `f61f85b6e4` sends `x-request-id` on every Meridian request, records it as `requestID` on `llm.request` and in `meridianRequestIDs`, and turns Meridian's `Server-Timing` into `meridian.*` spans under `llm.wait` with `llm.model` and `llm.upstream.derived`; `e7697f15d5` reads a Claude stream's `: meridian-server-timing` comment; the TUI says `waiting for meridian`, then `waiting for model`. With Nowaker/meridian `cd507fc4`; in vt-1025/1027 on mini, hania-arch and m4max. Follow-up 2026-12-22: `d40ccedef6` lays the header's and comments' stages end to end when they arrive together, `47db412ca7` makes the blocking-attribution tests independent of host speed.
 - [2026-12-21 opencode reports its own errors to GlitchTip](./sessions/2026-12-21-error-report-dsn.md) - `25903a3c70` reports opencode's uncaught exceptions and unhandled rejections to `OPENCODE_ERROR_REPORT_DSN` with the rules of Vibeterm's own reporter; `8926e29795` reports survived ones as errors; opencode-tools `88efae4` points managed tabs at the machine's GlitchTip. vt-1025 on mini, hania-arch and m4max; pr-queue 100 holding.
