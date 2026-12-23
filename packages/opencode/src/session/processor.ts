@@ -1537,8 +1537,10 @@ const layer = Layer.effect(
           )
 
           if (ctx.refusal || dispatchBlocked) return "stop"
+          // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
+          if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
-          if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+          if (ctx.assistantMessage.error) return "stop"
           return "continue"
         })
       }, (work) => work.pipe(Effect.ensuring(Effect.sync(() => {

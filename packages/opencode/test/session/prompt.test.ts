@@ -6366,6 +6366,36 @@ for (const stopped of ["a rejected permission", "a turn that was paused and unpa
   )
 }
 
+it.instance("a rejected permission ends the turn, also in a conversation that needs a compaction", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig((url) => takeoverConfig(url, "next_step"))
+    const permission = yield* Permission.Service
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { id: sessionID } = yield* sessions.create({
+      title: "Pinned",
+      permission: [...allowAll, { permission: "glob", pattern: "*", action: "ask" }],
+    })
+    yield* llm.push(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 95_000, output: 10 }))
+    for (const text of ["the summary", "the answer", "unexpected extra response"]) yield* llm.text(text)
+    const turn = yield* prompt.prompt(typedInput(sessionID, "rejected work")).pipe(Effect.forkChild)
+    const request = yield* pollWithTimeout(
+      permission.list().pipe(Effect.map((items) => items.find((item) => item.sessionID === sessionID))),
+      "permission was never asked",
+    )
+    yield* permission.reply({ requestID: request.id, reply: "reject" })
+    yield* Fiber.await(turn)
+    expect(yield* llm.calls).toBe(1)
+
+    yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+    const sent = (yield* llm.inputs).slice(1).map((body) => JSON.stringify(body))
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toContain("the summary")
+    expect(sent[1]).toContain("do this instead")
+  }),
+  30_000,
+)
+
 it.instance("/compact after a cancel between an unpause and its run starts no turn on a note", () =>
   Effect.gen(function* () {
     // Only a machine with an identity records what runs there.
