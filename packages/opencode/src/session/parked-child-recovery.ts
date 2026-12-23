@@ -41,6 +41,14 @@ export function isFinal(pause: SessionPause.Info | undefined) {
   return isRecovery(pause) && pause?.error?.resubmissionEvidence === undefined
 }
 
+/**
+ * Answers, inside the write that makes `pause` final, every prompt it would leave waiting for a run that never comes,
+ * and gives back the pause to write. `linkedID` is the linked input the pause stops.
+ */
+export type AnswerStranded = (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID) => Effect.Effect<SessionPause.Info>
+
+type Deps = { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface; readonly answerStranded: AnswerStranded }
+
 // `ps` reports elapsed time in whole seconds and the runtime starts a moment after exec.
 const START_TOLERANCE_MS = 10_000
 
@@ -152,8 +160,7 @@ export const reopen = Effect.fnUntraced(function* (db: Database.Interface["db"],
  * parent is then told to relaunch instead of being refused unpause after unpause. It runs before every unpause, prompt
  * and loop start, so it takes the write lock only for a pause it will replace, and checks again under it.
  */
-export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionID,
-  deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
+export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionID, deps: Deps) {
   const { db } = yield* Database.Service
   const unsendable = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info | undefined) {
     if (!pause || !reopensReceipt(session, pause)) return undefined
@@ -173,7 +180,7 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
     if (!journal || !receipt) return false
     yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) => entry.messageID === receipt.messageID
       ? { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const } : entry))
-    yield* deps.pauses.write(sessionID, outcomeUnknownPause(pause))
+    yield* deps.pauses.write(sessionID, yield* deps.answerStranded(session, outcomeUnknownPause(pause), receipt.messageID))
     return true
   })).pipe(Effect.orDie)
 })
@@ -210,7 +217,7 @@ export const reconcile = Effect.fnUntraced(function* (input: {
   readonly awaitsRun?: (receipt: ParkedChildResubmission.Receipt) => boolean
   readonly changedSource?: ParkedChildResubmission.Receipt
   readonly refused?: Refused
-}, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
+}, deps: Deps) {
   type Outcome = "reconciled" | "none" | "busy" | "owner-alive" | "wrong-home" | "expired"
   const database = yield* Database.Service
   const { db } = database
@@ -257,7 +264,7 @@ const settle = Effect.fnUntraced(function* (input: {
   readonly history: readonly SessionV1.WithParts[]
   readonly source: readonly ResubmittedText[] | undefined
   readonly deadline: () => boolean
-}, deps: { readonly sessions: Session.Interface; readonly pauses: SessionPause.Interface }) {
+}, deps: Deps) {
   type Outcome = "reconciled" | "none" | "busy" | "expired" | "changed"
   const { db } = yield* Database.Service
   const { candidate, moved, history, deadline } = input
@@ -322,7 +329,7 @@ const settle = Effect.fnUntraced(function* (input: {
   }
   yield* ParkedChildResubmission.write(deps.sessions, session, journal.map((entry) =>
     entry === receipt ? { ...entry, state: "settled", recovery, ...(refusedAssistantID && { refusedAssistantID }) } : entry))
-  yield* deps.pauses.write(input.sessionID, {
+  const next: SessionPause.Info = {
     at: now, mode: "soft", state: "paused", stoppedAt: now, source: { kind: "api", client }, reason, recovery,
     ...(existing?.held && { held: existing.held }),
     ...(resendable && { error: {
@@ -331,7 +338,8 @@ const settle = Effect.fnUntraced(function* (input: {
       retryMessageID: receipt.messageID, resubmissionEvidence: { kind: recovery, retryUserID: receipt.messageID,
         refusedAssistantID, sourceDigest: digest },
     } }),
-  })
+  }
+  yield* deps.pauses.write(input.sessionID, resendable ? next : yield* deps.answerStranded(session, next, receipt.messageID))
   return "reconciled" as Outcome
 })
 

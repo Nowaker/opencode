@@ -433,6 +433,12 @@ function isCompactionContinuation(msg: SessionV1.WithParts) {
   return msg.parts.some((part) => part.type === "text" && part.synthetic && part.metadata?.compaction_continue === true)
 }
 
+// A prompt that asked for a run of its own: not a note, the loop's own request, or one of the session's linked inputs.
+function asksForRun(msg: SessionV1.WithParts, linked: ReadonlySet<string>) {
+  return msg.info.role === "user" && msg.info.noReply !== true && !linked.has(msg.info.id) && !MessageV2.isNotice(msg) &&
+    !isLoopTask(msg) && !isCompactionContinuation(msg)
+}
+
 function turnAt(msgs: SessionV1.WithParts[]) {
   const latest = MessageV2.latest(msgs)
   const assistantMessage = msgs.findLast((msg) => msg.info.id === latest.assistant?.id)
@@ -1700,6 +1706,9 @@ const layer = Layer.effect(
           }
           yield* revert.cleanup(current)
           const pause = input.noReply === true ? undefined : yield* pauses.get(input.sessionID)
+          // Nothing lifts a final recovery pause, so a prompt held there would never run and its sender never hear.
+          if (pause && ParkedChildRecovery.isFinal(pause))
+            return yield* new AdmissionRejected({ message: pause.reason ?? "Relaunch the subagent." })
           const releaseInput = { sessionID: input.sessionID, source: { kind: "api", client: "prompt" } } as const
           const escape = pause && liftedByRoute(current, pause, admittedInfo)
           const cleared = pause && (!heldWhilePaused(input) || escape)
@@ -2017,7 +2026,7 @@ const layer = Layer.effect(
       ParkedChildRecovery.reconcile({ sessionID, fence,
         current: () => !runs.has(sessionID) && !waiting.has(sessionID),
         awaitsRun: (receipt) => reopening.get(sessionID)?.waiterID === receipt.waiterID },
-        { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+        { sessions, pauses, answerStranded }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
 
     /*
      * Ends the hand-over of a receipt an unpause reopened: a run has it now, the run the unpause started is over, or the
@@ -2270,7 +2279,7 @@ const layer = Layer.effect(
     })
 
     const retireUnsendable = (sessionID: SessionID) =>
-      ParkedChildRecovery.retireUnsendable(sessionID, { sessions, pauses }).pipe(Effect.provideService(Database.Service, database))
+      ParkedChildRecovery.retireUnsendable(sessionID, { sessions, pauses, answerStranded }).pipe(Effect.provideService(Database.Service, database))
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
     const clearPause = Effect.fnUntraced(function* (
@@ -2749,7 +2758,7 @@ const layer = Layer.effect(
       if (linked && resubmissionEvidence) {
         const outcome = yield* ParkedChildRecovery.reconcile({ sessionID, current: () => runs.has(sessionID),
           refused: { receipt: linked, refusal: input.refusal, model: route, refusedAssistantID: input.messageID } },
-          { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+          { sessions, pauses, answerStranded }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
         const reparked = yield* pauses.get(sessionID)
         if (outcome === "reconciled" && reparked && ParkedChildRecovery.isRecovery(reparked))
           return yield* waitForUnpause(sessionID, reparked)
@@ -2785,7 +2794,8 @@ const layer = Layer.effect(
             yield* ParkedChildResubmission.write(sessions, session, journal.map((entry) => !settles(entry) ? entry
               : earlier ? { ...entry, state: "settled" as const } : { ...entry, state: "settled" as const, recovery: "outcome-unknown" as const }))
             if (!earlier) {
-              const next = ParkedChildRecovery.outcomeUnknownPause(current, ParkedChildRecovery.REFUSED_UNPROVEN)
+              const next = yield* answerStranded(session, ParkedChildRecovery.outcomeUnknownPause(current, ParkedChildRecovery.REFUSED_UNPROVEN),
+                linked.messageID)
               yield* pauses.write(sessionID, next)
               return { pause: next, created: false }
             }
@@ -3267,6 +3277,62 @@ const layer = Layer.effect(
       })
     })
 
+    /*
+     * The prompts a final recovery pause leaves waiting for a run that never comes: the ones it holds, and the ones stored
+     * behind the linked input that no step read. A note, the loop's own requests, the linked inputs and a prompt that
+     * has a reply of its own are not among them. Reads only the rows stored since the linked input, through the
+     * session's time index, so it is cheap enough for the write lock.
+     */
+    const strandedPrompts = Effect.fnUntraced(function* (session: Session.Info, pause: SessionPause.Info, linkedID: MessageID) {
+      const sessionID = session.id
+      const linkedIDs = new Set<string>(ParkedChildResubmission.receipts(session)?.map(({ messageID }) => messageID))
+      linkedIDs.add(linkedID)
+      const linked = yield* MessageV2.get({ sessionID, messageID: linkedID }).pipe(Effect.option)
+      const msgs = Option.toArray(linked)
+      let after: string | undefined = Option.isSome(linked) ? linkedID : undefined
+      while (after !== undefined) {
+        const page = yield* MessageV2.page({ sessionID, limit: 100, after, order: "asc" }).pipe(Effect.orDie)
+        msgs.push(...page.items)
+        after = page.cursor
+      }
+      const heldIDs = new Set(pause.held?.map(({ messageID }) => messageID))
+      for (const messageID of heldIDs) {
+        if (msgs.some(({ info }) => info.id === messageID)) continue
+        const held = yield* MessageV2.get({ sessionID, messageID: MessageID.make(messageID) }).pipe(Effect.option)
+        if (Option.isSome(held)) msgs.push(held.value)
+      }
+      const replied = (id: MessageID) => msgs.some(({ info }) => info.role === "assistant" && info.parentID === id)
+      return msgs.filter((msg) => asksForRun(msg, linkedIDs) && !replied(msg.info.id) &&
+        (heldIDs.has(msg.info.id) || !MessageV2.answered(msgs, msg.info.id)))
+    }, (work) => work.pipe(Effect.provideService(Database.Service, database)))
+
+    /*
+     * Answers each stranded prompt once, with the final pause's reason, inside the write that makes the pause final:
+     * nothing lifts that pause, so without it their senders never hear. Gives back the pause without the prompts it
+     * answered, which it holds no longer.
+     */
+    const answerStranded: ParkedChildRecovery.AnswerStranded = (session, pause, linkedID) => Effect.gen(function* () {
+      const stranded = yield* strandedPrompts(session, pause, linkedID)
+      const error = new NamedError.Unknown({ message: pause.reason ?? "Relaunch the subagent." }).toObject()
+      for (const { info } of stranded) {
+        if (info.role !== "user") continue
+        yield* errorReply({ sessionID: session.id, parentID: info.id, agent: info.agent, model: info.model, error })
+      }
+      const answered = new Set<string>(stranded.map(({ info }) => info.id))
+      const { held, ...rest } = pause
+      const kept = held?.filter(({ messageID }) => !answered.has(messageID))
+      return kept?.length ? { ...rest, held: kept } : rest
+    }).pipe(Effect.orDie)
+
+    // Answers what a final pause strands that its own write could not see, such as a prompt stored under it since.
+    const answerStrandedSince = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, linkedID: MessageID) {
+      if ((yield* strandedPrompts(yield* sessions.get(sessionID).pipe(Effect.orDie), pause, linkedID)).length === 0) return
+      yield* pauses.mutate({ sessionID, expectedPauseAt: pause.at, expectedPauseSource: pause.source }, (current) => Effect.gen(function* () {
+        if (!current || !ParkedChildRecovery.isFinal(current)) return
+        yield* pauses.write(sessionID, yield* answerStranded(yield* sessions.get(sessionID).pipe(Effect.orDie), current, linkedID))
+      })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void), Effect.orDie)
+    })
+
     const runLoop = Effect.fn("SessionPrompt.run")(
       function* (sessionID: SessionID, run: Run) {
         const ctx = yield* InstanceState.context
@@ -3330,9 +3396,23 @@ const layer = Layer.effect(
           }
           if (!journal || (!paused && !handoff && journal.some((receipt) => receipt.state !== "settled")))
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff delivery is unconfirmed" }))
-          if (started && paused && ParkedChildRecovery.isFinal(paused)) {
+          if (paused && ParkedChildRecovery.isFinal(paused)) {
             const lost = journal.findLast((receipt) => receipt.recovery === paused.recovery)
             if (!lost) return yield* Effect.die(new AdmissionRejected({ message: "This child needs an explicit resubmission after owner loss" }))
+            if (!started) {
+              // Nothing is left to run. The prompts behind the linked input have their answers, and the newest is this
+              // run's result, so a caller queued behind the linked turn gets its own.
+              yield* answerStrandedSince(sessionID, paused, lost.messageID)
+              const answered = MessageV2.withoutSettledCompactions(yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+                Effect.provideService(Database.Service, database)))
+              pickUp(run, answered)
+              const behindLinked = answered.slice(answered.findIndex(({ info }) => info.id === lost.messageID) + 1)
+              const linkedIDs = new Set<string>(journal.map(({ messageID }) => messageID))
+              const newest = behindLinked.findLast((msg) => asksForRun(msg, linkedIDs))
+              const own = newest && behindLinked.findLast(({ info }) => info.role === "assistant" && info.parentID === newest.info.id)
+              if (own) handoffResult = own
+              break
+            }
             const error = new NamedError.Unknown({ message: paused.reason ?? "Relaunch the subagent." }).toObject()
             const { agent, model } = lost.selection
             yield* events.publish(Session.Event.Error, { sessionID, error })
@@ -3734,7 +3814,7 @@ const layer = Layer.effect(
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
           const waitAfterSourceDrift = (receipt: ParkedChildResubmission.Receipt) => Effect.gen(function* () {
             yield* ParkedChildRecovery.reconcile({ sessionID, changedSource: receipt, current: () => runs.get(sessionID) === run && !handoffSent },
-              { sessions, pauses }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
+              { sessions, pauses, answerStranded }).pipe(Effect.provideService(Database.Service, database), Effect.orDie)
             const paused = yield* pauses.get(sessionID)
             if (!ParkedChildRecovery.isRecovery(paused) || paused?.error?.retryMessageID !== receipt.messageID)
               return yield* Effect.die(new AdmissionRejected({ message: "Could not re-park a changed linked source" }))
