@@ -265,6 +265,7 @@ test("an older page evicts idle parts only up to the first one read within five 
   const older = sizedRows(4, 800 * 1024)
   older.forEach((row) => cache.read(row, "fill"))
 
+  expect(older.map((row) => cache.has(row.id))).toEqual([true, true, false, false])
   expect(older.map((row) => cache.cached(row) !== undefined)).toEqual([true, true, false, false])
   expect(parts.map((row) => cache.cached(row) !== undefined)).toEqual(parts.map((_, index) => index >= 2))
 })
