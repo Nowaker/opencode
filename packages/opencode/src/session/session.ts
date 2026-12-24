@@ -1372,11 +1372,18 @@ const layer: Layer.Layer<
       sessionID: SessionID
       messageID: MessageID
     }) {
+      // Looked up before the rows go: searching the whole part cache for each message blocks a long revert for up to a second.
+      const parts = yield* database.db
+        .select({ id: PartTable.id })
+        .from(PartTable)
+        .where(eq(PartTable.message_id, input.messageID))
+        .all()
+        .pipe(Effect.orDie)
       yield* events.publish(SessionV1.Event.MessageRemoved, {
         sessionID: input.sessionID,
         messageID: input.messageID,
       })
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => MessageV2.forgetMessageParts(input.messageID)))
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => parts.forEach((part) => MessageV2.forgetPart(part.id))))
       return input.messageID
     })
 

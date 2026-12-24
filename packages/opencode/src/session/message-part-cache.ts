@@ -3,7 +3,7 @@ import type { Part } from "@opencode-ai/core/v1/session"
 
 type PartRow = typeof PartTable.$inferSelect
 type Entry = { readonly time_updated: number; readonly part: Part; readonly weight: number; used: number }
-type PartKey = { readonly id: PartRow["id"]; readonly time_updated: number; readonly dataBytes: number }
+type PartKey = { readonly id: PartRow["id"]; readonly message_id: PartRow["message_id"]; readonly time_updated: number; readonly dataBytes: number }
 
 const MAX_WEIGHT = 32 * 1024 * 1024
 const ENTRY_OVERHEAD = 256
@@ -32,7 +32,7 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
   // The size catches a rewrite that kept time_updated, unless it also kept the size.
   function hit(row: PartKey) {
     const entry = entries.get(row.id)
-    if (!entry || entry.time_updated !== row.time_updated || entry.weight !== row.dataBytes + ENTRY_OVERHEAD) return
+    if (!entry || entry.part.messageID !== row.message_id || entry.time_updated !== row.time_updated || entry.weight !== row.dataBytes + ENTRY_OVERHEAD) return
     entry.used = now()
     entries.delete(row.id)
     entries.set(row.id, entry)

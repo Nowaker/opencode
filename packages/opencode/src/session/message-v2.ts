@@ -132,10 +132,6 @@ export function forgetPart(id: PartID) {
   partCache.forget(id)
 }
 
-export function forgetMessageParts(messageID: MessageID) {
-  partCache.forgetWhere((part) => part.messageID === messageID)
-}
-
 export function forgetSessionParts(sessionIDs: ReadonlySet<SessionID>) {
   partCache.forgetWhere((part) => sessionIDs.has(part.sessionID))
 }

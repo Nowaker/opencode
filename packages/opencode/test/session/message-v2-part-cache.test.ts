@@ -303,6 +303,16 @@ for (const [path, read] of [
     }),
   )
 
+test("re-reads a cached part that was moved to another message without a new time_updated", () => {
+  const { cache } = clockedCache()
+  const row = sizedRows(1, 1024)[0]!
+  cache.read(row)
+  const moved = { ...row, message_id: MessageID.ascending() }
+
+  expect(cache.cached(moved)).toBeUndefined()
+  expect(cache.read(moved).messageID).toBe(moved.message_id)
+})
+
 // Storing the removed rows again with other text of the same size and the same time_updated tells a forgotten part from
 // one still held: the cache would answer with the old text.
 for (const [name, remove] of [
