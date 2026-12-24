@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -72,6 +72,24 @@ Checks of `083ea97de1` on m4max, 2026-12-24:
 - Lookup of 300 files over the 12,300 steps of `ses_db3847fb5ffejnoEK26vSvBe4c`: 3.3 s, read-only on the real snapshot store.
 - Not run through a running opencode.
 
+Checks of `12652186af`, 2026-12-24:
+
+- `bun typecheck` in `packages/opencode`: clean on m4max.
+- `revert-compact.test.ts`: 57 pass. The undo and backslash cases of `snapshot.test.ts`: 63 pass. The same on mini.
+- The nested repository and submodule tests failed on `4108dcb3a3` first.
+- Case table on mini: two series of 410 runs, with and without renewed change times, no file lost.
+- Each guard of both rounds was switched off in turn. Two in the folder rule turned out to be redundant and were removed; for every other one at least one test failed.
+- Lookup times on synthetic snapshots, `4108dcb3a3` against this commit:
+
+| Files that look created | Older steps | Before | After |
+|---|---|---|---|
+| 300 | 12,000 | 6.0 s | 1.2 s |
+| 3,000 | 12,000 | 45 s | 2.1 s |
+| 3,000, each in its own folder | 12,000 | 52 s | 2.2 s |
+| 6,000, in a folder an older step deleted | 11 | 24 s | 1.3 s |
+
+- Not run through a running opencode.
+
 ## Build and install
 
 - Build command: not run
@@ -83,6 +101,7 @@ Checks of `083ea97de1` on m4max, 2026-12-24:
 - `e44fcbc0ae` - other spellings of the worktree, quoted names, folders that became links
 - `943c64ae7f` - decide for all files first; keep and report unclear ones
 - `083ea97de1` - look created files up in all earlier snapshots, the git index and the change time
+- `12652186af` - keep the files of a former nested repository; own change time; faster lookup
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification

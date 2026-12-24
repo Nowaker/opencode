@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -39,7 +39,10 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
   - Exception: an older step deleted it. That needs its start snapshot with the file, its end snapshot without it and its patch listing it. A patch alone lists changed files as well.
   - An older snapshot that is gone keeps a file only with a sign that ignore rules were hidden or changed: a `.gitignore` above the file that its snapshot lacks, or a change time of `.git/info/exclude` or `core.excludesFile` within or after the undone part. Otherwise no session older than the 7-day cleanup could undo a created file.
   - With such a sign, files that the project's own git index lists stay too. An index that cannot be read keeps all created files.
-- A file stays when its change time is not newer than the start of the undone part. Stored times are whole milliseconds, so the same millisecond counts as older. A folder that the step's snapshot lacks must be as old, because moving a folder does not renew the files in it.
+- A file stays when its own change time is not newer than the start of the undone part. Stored times are whole milliseconds, so the same millisecond counts as older.
+  - Exception: a folder that was moved within the worktree, whose files keep their times. The step's snapshot lacks the new folder, and exactly one folder that is gone from disk had all the older files at the same paths with the same content, not all of them empty. Then the originals come back and the copies go.
+  - If no snapshot had the folder of such an older file, its other files that look created stay too.
+- A snapshot has a nested repository or a submodule only as a link. A link on a folder above the file, in the snapshot from before the undone part or in an older one, keeps the file. Links in later snapshots do not count, or a repository that the undone part cloned and cleaned up would always stay.
 - A subagent command or a `!` command stores no snapshot. If one comes first in the undone part, the last older snapshot counts as part of it.
 - A step that ran a tool without a snapshot, because snapshots were off or failed, counts as a snapshot that cannot be read. One that ran no tool counts for nothing.
 
@@ -53,6 +56,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `24169c9510` | 2026-12-23 | Keep a file that one step hid and a later one showed again | `earlier` in `revertFiles` |
 | `6c5e40a399` | 2026-12-23 | Look created files up in the snapshot from the start of the first reverted step | `first` in `SessionRevert.revert` and `revertFiles` |
 | `083ea97de1` | 2026-12-23 | Look created files up in all earlier snapshots, the git index and the change time | `older` and `Earlier` in `packages/opencode/src/snapshot/revert.ts`; `starts`, `steps`, `outside` and `since` in `SessionRevert.revert` |
+| `12652186af` | 2026-12-24 | Keep the files of a former nested repository; own change time; lookups remembered per folder | `link` and `view` in `older`, and `movedFiles`, in `packages/opencode/src/snapshot/revert.ts` |
 
 ## Verification
 
@@ -60,7 +64,7 @@ See the [session record](../sessions/2026-12-23-undo-keeps-unclear-files.md).
 
 ### Case table
 
-A scratch test ran the combinations below on the code of `083ea97de1` (m4max, 2026-12-24 05:19Z): 410 runs, and no file from before the undone part was lost. Each run renewed the files' change time first, so the change-time check could not hide a gap in the others.
+A scratch test ran the combinations below on the code of `12652186af` (mini, 2026-12-24 06:45Z): 410 runs, and no file from before the undone part was lost. Each run renewed the files' change time first, so the change-time check could not hide a gap in the others. A second series of 410 runs without renewed times lost none either. `083ea97de1` had the same result on m4max with renewed times.
 
 - Who hid the files: a step, a subagent command, a `!` command or the person. The person's change belongs to no prompt, so only the repair can be undone there.
 - Who repaired: a step, or a subagent command for files from before the session when the repair or both are undone.
@@ -86,8 +90,11 @@ The cells count the runs. "New file left" means undo also kept a file the undone
 
 Undo can still delete a file the session did not make:
 
-- A file that no snapshot of the session has, because it was hidden since before the session, such as `.env` in `.git/info/exclude`, when an undone step shows it again. It stays while its change time and those of its folders are old, or when the git index lists it.
+- A file that no snapshot of the session has, because it was hidden since before the session, such as `.env` in `.git/info/exclude`, when an undone step shows it again. It stays while its change time is old, or when the git index lists it.
 - The same for a file that a `.gitignore` hid together with itself since before the session.
+- A file in a nested repository that never had a commit, when the undone part removed its `.git` and every file in that folder was touched since. Such a repository leaves no link in a snapshot.
+- The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files, but redo renews their change times, so another undo deletes those that the git index does not list.
+- A folder that no snapshot had, if it is an exact copy of the only matching folder that the undone part deleted. It looks like a moved one. The deleted folder comes back.
 - A file over 2 MiB is not in snapshots. If it was there before the session and later shrinks below the limit, it looks created.
 - A file the person makes between steps and hides before the next snapshot, when an undone step shows it again and the file was touched since.
 
@@ -95,6 +102,9 @@ Undo can keep a file the session made, and says so:
 
 - Created files, when the snapshot from before the first undone step is gone. That is the case for steps older than the 7-day cleanup.
 - A file that was there at the start, was removed between steps (by a person or a branch switch) and was then made again by the session. The reported reason is misleading there.
+- A folder moved in from outside the worktree, because undo could not bring it back.
+- A folder moved within the worktree, when the old one exists again or its files were mixed with other older ones.
+- Files that an undone prompt made in a folder where a nested repository had been before.
 - Files that an undone prompt made, when older snapshots are gone and a `.gitignore` was hidden or git's exclude file changed since. What was hidden is then unknown.
 
 Other:
