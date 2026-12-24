@@ -191,9 +191,8 @@ const layer = Layer.effect(
       }
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       const last: Step | undefined = steps.at(-1)
-      starts.push({ hash: first?.snapshot ?? "", step: 0 })
       if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
-      const kept = yield* snap.revert(patches, { starts, steps, since })
+      const kept = yield* snap.revert(patches, { first: first?.snapshot ?? "", starts, steps, since })
       if (kept.length) yield* reportKept(input.sessionID, kept)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)

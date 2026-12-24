@@ -1348,6 +1348,152 @@ describe("revert + compact workflow", () => {
     ),
   )
 
+  for (const start of ["after the step that hid them", "a second time", "after a redo"] as const)
+    it.live(
+      `a revert ${start} keeps files that were hidden before it`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            yield* userFiles(dir)
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, path.join(dir, ".gitignore"), { next: "*\n" })
+            const cut = start === "after the step that hid them"
+            const two = cut ? { u: one.u, a: yield* assistant(sid, one.u.id, dir) } : yield* prompt(sid, dir)
+            yield* fileStep(two.a, path.join(dir, ".gitignore"), { next: "dist/\n" })
+            const three = yield* prompt(sid, dir)
+            yield* fileStep(three.a, path.join(dir, "three.txt"), { next: "THREE" })
+
+            if (start === "a second time") yield* revert.revert({ sessionID: sid, messageID: three.u.id })
+            if (start === "after a redo") {
+              yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+              yield* revert.unrevert({ sessionID: sid })
+            }
+            yield* touchUserFiles(dir)
+            yield* revert.revert({ sessionID: sid, ...(cut ? { messageID: two.a.id, exact: true } : { messageID: two.u.id }) })
+
+            yield* expectUserFiles(dir)
+          }),
+        { git: true },
+      ),
+    )
+
+  const commit = (repo: string) =>
+    $`git init -q . && git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m first`
+      .cwd(repo)
+      .quiet()
+  for (const [name, committed, edited] of [
+    ["with a commit", true, false],
+    ["with a commit, one file edited since", true, true],
+    ["without a commit", false, false],
+    ["without a commit, another file edited since", false, true],
+  ] as const)
+    it.live(
+      `a revert of removing the .git of a nested repository ${name} keeps its files`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const app = path.join(dir, "app")
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, path.join(dir, "one.txt"), {
+              next: "ONE",
+              also: async () => {
+                await fs.mkdir(path.join(app, "lib"), { recursive: true })
+                await fs.writeFile(path.join(app, "a.ts"), "A")
+                await fs.writeFile(path.join(app, "lib", "b.ts"), "B")
+                await (committed ? commit(app) : $`git init -q .`.cwd(app).quiet())
+              },
+            })
+            const two = yield* prompt(sid, dir)
+            yield* fileStep(two.a, path.join(dir, "two.txt"), {
+              next: "TWO",
+              also: async () => {
+                await fs.rm(path.join(app, ".git"), { recursive: true })
+                if (edited) await fs.writeFile(path.join(app, "a.ts"), "EDITED")
+              },
+            })
+
+            yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+            expect(existsSync(path.join(app, "lib", "b.ts"))).toBe(true)
+            expect(existsSync(path.join(app, "a.ts"))).toBe(true)
+            expect(yield* read(path.join(app, "a.ts"))).toBe(edited ? "EDITED" : "A")
+            expect(existsSync(path.join(dir, "two.txt"))).toBe(false)
+          }),
+        { git: true },
+      ),
+    )
+
+  it.live(
+    "a revert of turning a submodule into plain files keeps them, the person's edits included",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const source = `${dir}-source`
+          yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(source, { recursive: true, force: true })))
+          yield* Effect.promise(async () => {
+            await fs.mkdir(source)
+            await fs.writeFile(path.join(source, "a.ts"), "A")
+            await commit(source)
+            await $`git -c protocol.file.allow=always submodule add -q ${source} app`.cwd(dir).quiet()
+          })
+          const file = path.join(dir, "app", "a.ts")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* write(file, "THE USER'S")
+          yield* fileStep(one.a, path.join(dir, "one.txt"), {
+            next: "ONE",
+            also: () => fs.rm(path.join(dir, "app", ".git")),
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          expect(existsSync(file)).toBe(true)
+          expect(yield* read(file)).toBe("THE USER'S")
+          expect(existsSync(path.join(dir, "one.txt"))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert deletes a repository that the reverted prompt made and turned into plain files",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const app = path.join(dir, "app")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), {
+            next: "ONE",
+            also: async () => {
+              await fs.mkdir(app)
+              await fs.writeFile(path.join(app, "a.ts"), "A")
+              await commit(app)
+            },
+          })
+          yield* fileStep(one.a, path.join(dir, "two.txt"), {
+            next: "TWO",
+            also: () => fs.rm(path.join(app, ".git"), { recursive: true }),
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          for (const name of ["one.txt", "two.txt", "app/a.ts"]) expect(existsSync(path.join(dir, name))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
   it.live(
     "a revert keeps files the project's git index lists when no snapshot from before they were hidden exists",
     provideTmpdirInstance(
