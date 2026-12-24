@@ -5314,7 +5314,7 @@ const layer = Layer.effect(
               toolCalled: handle.toolCalled,
               firstStepWithoutEffects:
                 step === 1 && !ranDeferredTools && !sourceRequestChanged &&
-                handle.message.parentID === lastUser.id && !!handle.routeRefusal,
+                handle.message.parentID === lastUser.id && (!!handle.routeRefusal || handle.tierRefusedBeforeInference),
               blockedReason: alternateProjectionReason,
               cutTurn: cutTurn || handle.toolCalled,
             })

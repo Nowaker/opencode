@@ -311,7 +311,7 @@ const settle = Effect.fnUntraced(function* (input: {
   // reopen, or a refusal of an input that can no longer be sent replaces it.
   const parked = existing && !input.changedSource && !input.refused && receipt?.state === "claimed" &&
     existing.error?.retryMessageID === receipt.messageID &&
-    ((existing.source.kind === "api" && existing.source.client === SessionPause.REFUSAL_CODE) ||
+    (SessionPause.isPark(existing) ||
       (moved && refusedUnsent(session, existing)?.messageID === receipt.messageID)) ? existing.error : undefined
   const another = existing !== undefined && !parked
   if (!journal || !receipt || JSON.stringify(receipt) !== JSON.stringify(candidate) ||
