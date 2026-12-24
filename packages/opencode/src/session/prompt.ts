@@ -2214,8 +2214,12 @@ const layer = Layer.effect(
         if (target?.info.role !== "user" || MessageV2.isNotice(target) || !!continuationPart(target)) continue
         if (!target.info.resubmittedFrom) return undefined
         // The request leads back to the linked input only while the input's step before it left the turn open: a step that
-        // ended the turn (a rejection, a person's ESC, a structured answer) has nothing to go on with.
-        const before = msgs.slice(0, index).findLast(({ info }) => info.role === "assistant" && !info.summary)
+        // ended the turn (a rejection, a person's ESC, a structured answer) has nothing to go on with. It is found by time,
+        // since a finished request stands ahead of the tail it kept, and in the session when a summary has cut it away.
+        const earlier = (step: SessionV1.WithParts) =>
+          step.info.role === "assistant" && !step.info.summary && compareMessageTime(step.info, msg.info) < 0
+        const before = msgs.filter(earlier).toSorted((left, right) => compareMessageTime(left.info, right.info)).at(-1) ??
+          Option.getOrUndefined(yield* sessions.findMessage(session.id, earlier).pipe(Effect.orDie))
         if (before?.info.role === "assistant" && compareMessageTime(before.info, target.info) > 0 &&
           (before.info.error || !hasOutstandingTurn(before))) return undefined
         return target.info
