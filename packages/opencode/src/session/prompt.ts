@@ -827,16 +827,18 @@ const layer = Layer.effect(
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     type Starting = { readonly sessionID: SessionID; stopped: boolean; idles: boolean }
     const starting = new Set<Starting>()
-    // When the last cancel came whose marks were stored, or at least tried, per session.
-    const marked = new Map<SessionID, number>()
     // Cancels whose marks may still be stored. A run that read the history before them would take the canceled work up.
-    const marking = new Set<{
+    // `tried`: marks that cover this cancel's were stored since it came, or at least tried.
+    type Marking = {
       readonly sessionID: SessionID
       readonly at: number
+      readonly endsTurn: boolean
       readonly run: Run | undefined
       readonly done: Deferred.Deferred<void>
-    }>()
-    const marksDone = (which: (entry: { readonly sessionID: SessionID; readonly at: number; readonly run: Run | undefined }) => boolean) =>
+      tried: boolean
+    }
+    const marking = new Set<Marking>()
+    const marksDone = (which: (entry: Marking) => boolean) =>
       Effect.suspend(() => {
         const ended = [...marking].filter(which)
         for (const entry of ended) marking.delete(entry)
@@ -873,9 +875,9 @@ const layer = Layer.effect(
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
       // Before the session is free. A run that is only finishing its snapshots stores no marks, and nobody waits for those.
-      const entry = { sessionID, at: canceled.at, run, done }
+      const entry: Marking = { sessionID, ...canceled, run, done, tried: false }
       if (!run?.closing) marking.add(entry)
-      yield* cancelAndMark(sessionID, options, { canceled, pause, run, starts: starts.length }).pipe(
+      yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
         Effect.ensuring(marksDone((open) => open === entry)),
       )
     }, Effect.uninterruptible)
@@ -887,21 +889,20 @@ const layer = Layer.effect(
     const cancelAndMark = Effect.fnUntraced(function* (
       sessionID: SessionID,
       options: SessionAbort.CancelOptions | undefined,
-      { canceled, pause, run, starts }: {
-        readonly canceled: NonNullable<SessionAbort.State["canceled"]>
+      { entry, pause, starts }: {
+        readonly entry: Marking
         readonly pause: SessionPause.Info | undefined
-        readonly run: Run | undefined
         readonly starts: number
       },
     ) {
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      if ((run && !run.drained) || (!pause && !starts)) return
+      if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
       // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
-      if ((marked.get(sessionID) ?? 0) >= canceled.at) return
+      if (entry.tried) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-      yield* storeCanceled(sessionID, canceled).pipe(
+      yield* storeCanceled(sessionID, entry).pipe(
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
         Effect.catchCause(() => Effect.void),
       )
@@ -2119,12 +2120,17 @@ const layer = Layer.effect(
       return fresh
     }
 
+    // Whether the marks of `canceled` are also those of an earlier cancel. An abort that does not end the turn stores less
+    // than a person's Stop.
+    const coveredBy = (sessionID: SessionID, canceled: NonNullable<SessionAbort.State["canceled"]>) => (entry: Marking) =>
+      entry.sessionID === sessionID && entry.at <= canceled.at && (canceled.endsTurn || !entry.endsTurn)
+
     // Marks the work a cancel ended, so that input which comes in later does not bring it back.
     const storeCanceled = Effect.fnUntraced(function* (
       sessionID: SessionID,
       canceled: NonNullable<SessionAbort.State["canceled"]>,
     ) {
-      marked.set(sessionID, canceled.at)
+      for (const entry of marking) if (coveredBy(sessionID, canceled)(entry)) entry.tried = true
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
       const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
@@ -2149,7 +2155,7 @@ const layer = Layer.effect(
         Effect.logWarning("canceled work not marked; the next input can bring it back", {
           "session.id": sessionID, cause: Cause.pretty(cause),
         })),
-      Effect.ensuring(marksDone((entry) => entry.sessionID === sessionID && entry.at <= canceled.at)),
+      Effect.ensuring(marksDone(coveredBy(sessionID, canceled))),
     ))
 
     const tracked = (

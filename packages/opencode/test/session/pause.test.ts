@@ -4212,6 +4212,59 @@ fileBacked.instance("a Stop while another process keeps a run from being recorde
   60_000,
 )
 
+it.instance("an abort that does not end the turn leaves a person's Stop to store its marks", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const background = yield* BackgroundJob.Service
+    const [running, ending, end, releasing, go] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* background.start({
+      type: "task",
+      metadata: { parentSessionId: sessionID, background: true },
+      run: Deferred.succeed(running, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))),
+      ),
+    })
+    yield* awaitWithTimeout(Deferred.await(running), "the background subagent never began", "15 seconds")
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "Stop never reached the background subagent", "15 seconds")
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "api" }), "the abort never returned", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+
+      // Nor does that abort end the wait for the marks of the Stop.
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      expect(yield* ctx.llm.calls).toBe(calls)
+      yield* Deferred.succeed(end, undefined)
+      yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+      yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(end, undefined)])))
+  }),
+  { git: true },
+  60_000,
+)
+
 fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at most for a writer that never comes free", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)
