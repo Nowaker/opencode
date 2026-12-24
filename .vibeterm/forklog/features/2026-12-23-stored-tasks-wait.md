@@ -2,7 +2,7 @@
 
 ## Identity
 
-- Status: active (reverted by `3efec95ac5` on 2026-12-24, brought back by `b4a2565322` with the fixes `f5e38ee502` and `d0f1d55cf2`)
+- Status: active (reverted by `3efec95ac5` on 2026-12-24, brought back by `b4a2565322` with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`)
 - Integration branch: `dev-nowaker`
 - Development branch(es): `stored-tasks-wait` (on `87e4caa472`)
 - First local commit: `367590b02d`
@@ -53,6 +53,7 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 ## The order the model reads
 
 - After a finished compaction: its request, the summary, the kept tail, then everything stored after the request, also what is older than the summary (`orderCompacted`). The summary of an older request stands right behind that request, and is left out when the request is not kept: the newest one covers it. Read last, it would take back what came since (`d0f1d55cf2`, found by the review of `f5e38ee502`).
+- An older request that is kept, and its summary, are not sent to the model (`withoutReplacedCompactions`, `0af06812b1`): only the loop needs them, to know that nothing waits.
 - The newest summary is told by its time (`MessageV2.newestSummary`), never by its position: the next compaction, a cancelled compaction's debts and the size since the last summary all use it.
 - In a session that already has something stored between a request and its summary, the first request on this version is ordered anew, so its cached prefix is written once more.
 
