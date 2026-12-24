@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `bounded-stored-diffs`, `bounded-diffs-followups`
+- Development branch(es): `bounded-stored-diffs`, `bounded-diffs-followups`, `review-panel-gap`
 - First local commit: `011457a5b2`
-- Current local commit(s): `011457a5b2`, `d4191436be`, `884825175a`
+- Current local commit(s): `011457a5b2`, `d4191436be`, `884825175a`, `a26fce4187`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -45,13 +45,14 @@ From the disk coordinator `ses_e1bd6e6cbffe`, relayed by the fork coordinator [`
 | `011457a5b2` | 2026-12-23 | 3 context lines, 1 MiB per result, old rows left alone, web readers | `maxPatchBytes` and `patch` in `diffFull`, `packages/opencode/src/snapshot/index.ts`; `sameChanges` in `packages/opencode/src/session/summary.ts`; `selectionText` and `omitted` in `packages/session-ui/src/components/session-diff.ts` |
 | `d4191436be` | 2026-12-23 | large rewrites diffed by git, bound counted in stored JSON, no patch parsing in the write transaction, names git would quote | `maxLineDiff`, `patchBytes` and `gitHunks` in `packages/opencode/src/snapshot/index.ts`; `summarize` in `packages/opencode/src/session/summary.ts` |
 | `884825175a` | 2026-12-23 | web app: no "too large" while loading, a note for a left-out patch in the session turn, no dead expand toggle | `loading` in `session-review-file-preview-v2.tsx`, `expandable` in `session-review-v2.tsx` |
+| `a26fce4187` | 2026-12-23 | web app: the review panel says how many lines lie between two changes, as the timeline does | `hunkSeparators` in `session-review-file-preview-v2.tsx` |
 
 ## Verification
 
 - One-line change in a 2.8 MB file on a scratch database: message row 2,856,345 bytes before, 1,055 after; `message.updated` events 2,857,204 before, 1,914 after.
 - `snapshot.test.ts`, `summary-events.test.ts` and `session-diff.test.ts` have new cases that failed before the change.
 - Follow-ups: the cases for stored JSON size and quoted names failed before the change. A 4,000-line rewrite gives a patch that applies cleanly, before and after.
-- Not checked in a browser: the web app's turn view with the new patches.
+- In a headless browser on mini, with the diffs served from a fixture: old and new patches show the right lines and line numbers in the timeline and in the review panel, and a left-out one says "Diff too large to render". The panel's "71 unmodified lines" is missing without `a26fce4187` and there with it.
 
 ## Timeline
 
