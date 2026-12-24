@@ -63,6 +63,8 @@ const literal = ["--literal-pathspecs", "-c", "core.precomposeunicode=false"]
 export const revertFiles = Effect.fnUntraced(function* (input: {
   readonly worktree: string
   readonly patches: readonly { readonly hash: string; readonly files: readonly string[] }[]
+  /** The snapshot from before the first step, empty when there is none. That step may have no patch of its own. */
+  readonly first: string
   /** Runs git on the snapshot store, with options that go before the subcommand. */
   readonly git: (options: string[], command: string[], stdin?: string) => Effect.Effect<Result>
   /** The files git ignores in the worktree now, or undefined when that cannot be read. */
@@ -105,6 +107,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   const twin = Effect.fnUntraced(function* (hash: string, rel: string) {
     if (!fold.applies(rel)) return
     if (listing.hash !== hash) {
+      listing.files = undefined
       const result = yield* input.git(literal, ["ls-tree", "-r", "-z", hash])
       listing.hash = hash
       listing.files =
@@ -117,7 +120,11 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   const find = Effect.fnUntraced(function* (hash: string, list: Op[]) {
     const result = new Map<Op, { rel: string; entry: Entry | "unreadable" }>()
     for (const chunk of chunks(list)) {
-      const all = yield* listTree(hash, chunk)
+      const all = hash ? yield* listTree(hash, chunk) : undefined
+      if (!all && !(hash && (yield* input.git([], ["cat-file", "-e", `${hash}^{tree}`])).code === 0)) {
+        for (const op of chunk) result.set(op, { rel: op.rel, entry: "unreadable" })
+        continue
+      }
       for (const op of chunk) {
         // One damaged folder in the snapshot must not hide the rest.
         const names = all ?? (yield* listTree(hash, [op]))
@@ -159,19 +166,23 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   tracked.sort((a, b) => a.step - b.step)
 
   // One step can hide a file from the snapshots, mostly by a new .gitignore, and a later one show it again. It then looks
-  // created there, but the snapshot from before it was hidden has it. The first snapshot also covers the files that were
-  // hidden by other means.
+  // created there, but the snapshot from before it was hidden has it. The first snapshot has every file that was there
+  // before all steps, and the others are for files made since. A snapshot that cannot be read may have had the file.
   const hidden = new Set<Op>()
   const looked = new Set<string>()
-  for (const [step, patch] of input.patches.entries()) {
-    const rule = patch.files.some((file) => isRule(file.replaceAll(path.sep, "/")))
-    if ((!rule && step > 0) || looked.has(patch.hash)) continue
-    looked.add(patch.hash)
-    const later = absent.filter((op) => op.step > step && op.hash !== patch.hash && !hidden.has(op))
-    for (const [op, item] of yield* find(patch.hash, later)) {
-      if (item.entry === "unreadable" && !rule) continue
+  const earlier = [
+    { step: -1, hash: input.first },
+    ...input.patches.flatMap((patch, step) =>
+      patch.files.some((file) => isRule(file.replaceAll(path.sep, "/"))) ? [{ step, hash: patch.hash }] : [],
+    ),
+  ]
+  for (const { step, hash } of earlier) {
+    if (looked.has(hash)) continue
+    looked.add(hash)
+    const later = absent.filter((op) => op.step > step && op.hash !== hash && !hidden.has(op))
+    for (const [op, item] of yield* find(hash, later)) {
       hidden.add(op)
-      yield* keep(at(op.rel), item.entry === "unreadable" ? "missing" : "hidden", { hash: patch.hash })
+      yield* keep(at(op.rel), item.entry === "unreadable" ? "missing" : "hidden", { hash })
     }
   }
   const created = absent.filter((op) => !hidden.has(op))

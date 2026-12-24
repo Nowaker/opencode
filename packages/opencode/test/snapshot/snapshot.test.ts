@@ -1252,6 +1252,7 @@ for (const wrote of [true, false])
       const kept = yield* revertFiles({
         worktree: dir,
         patches: [{ hash: "b".repeat(40), files: [fwd(dir, "a.txt")] }],
+        first: "b".repeat(40),
         // git cannot be made to stop halfway through a write on purpose, as it does on a full disk.
         git: (_, command) =>
           Effect.promise(async () => {
@@ -1308,24 +1309,40 @@ it.instance(
   { git: true },
 )
 
-for (const rule of [true, false])
+for (const listed of [".gitignore", "other.txt"])
   it.instance(
-    `revert ${rule ? "keeps" : "deletes"} a created file when an earlier snapshot ${rule ? "with a changed .gitignore " : ""}cannot be read`,
+    `revert keeps a created file when the first snapshot cannot be read, ${listed} changed`,
     withTrackedSnapshot(({ tmp, snapshot, before }) =>
       Effect.gen(function* () {
         yield* write(`${tmp.path}/new.txt`, "NEW")
         const patch = yield* snapshot.patch(before)
-        const gone = { hash: "0".repeat(39) + "1", files: [fwd(tmp.path, rule ? ".gitignore" : "other.txt")] }
+        const gone = { hash: "0".repeat(39) + "1", files: [fwd(tmp.path, listed)] }
 
         expect(yield* snapshot.revert([gone, patch])).toContainEqual({
-          file: path.join(tmp.path, rule ? "new.txt" : "other.txt"),
+          file: path.join(tmp.path, "new.txt"),
           reason: "missing",
         })
-        expect(yield* exists(`${tmp.path}/new.txt`)).toBe(rule)
+        expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
       }),
     ),
     { git: true },
   )
+
+it.instance(
+  "revert keeps created files when no snapshot from before the first step exists",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      yield* write(`${tmp.path}/a.txt`, "CHANGED")
+      const patch = yield* snapshot.patch(before)
+
+      expect(yield* snapshot.revert([patch], "")).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "missing" }])
+      expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
+    }),
+  ),
+  { git: true },
+)
 
 it.instance(
   "revert deletes a created file although a later step changed .gitignore",

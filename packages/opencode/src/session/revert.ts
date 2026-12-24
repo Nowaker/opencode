@@ -107,19 +107,26 @@ const layer = Layer.effect(
       let rev: Session.Info["revert"]
       let crossesGap = false
       const patches: Snapshot.Patch[] = []
+      // The start of the first reverted step. A step that only hid files from the snapshots has no patch.
+      let first: SessionV1.StepStartPart | undefined
       for (const msg of all) {
         if (msg.info.role === "user") lastUser = msg.info
         const remaining = []
+        let start: SessionV1.StepStartPart | undefined
         let stepSkipped = false
         for (const part of msg.parts) {
           const skipped = input.files !== false && skippedSnapshot(part)
           if (rev) {
             crossesGap ||= skipped
+            if (part.type === "step-start") first ??= part
             if (part.type === "patch") patches.push(part)
             continue
           }
 
-          if (part.type === "step-start") stepSkipped = false
+          if (part.type === "step-start") {
+            stepSkipped = false
+            start = part
+          }
           stepSkipped ||= skipped
           if ((msg.info.id === input.messageID && !input.partID) || part.id === input.partID) {
             const partID = remaining.some((item) => ["text", "tool"].includes(item.type)) ? input.partID : undefined
@@ -129,8 +136,12 @@ const layer = Layer.effect(
             }
             // File patches operate on whole steps even when the transcript cutoff is inside one.
             crossesGap = stepSkipped
+            first = start
           }
-          if (part.type === "step-finish") stepSkipped = false
+          if (part.type === "step-finish") {
+            stepSkipped = false
+            start = undefined
+          }
           remaining.push(part)
         }
       }
@@ -158,7 +169,7 @@ const layer = Layer.effect(
         return yield* new NoUndoSnapshot({ message })
       }
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
-      const kept = yield* snap.revert(patches)
+      const kept = yield* snap.revert(patches, first?.snapshot ?? "")
       if (kept.length) yield* reportKept(input.sessionID, kept)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)

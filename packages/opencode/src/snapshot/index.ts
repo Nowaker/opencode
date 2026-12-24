@@ -76,8 +76,11 @@ export interface Interface {
   readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string) => Effect.Effect<void>
-  /** Returns the files it left as they are, each with the reason. */
-  readonly revert: (patches: Patch[]) => Effect.Effect<Kept[]>
+  /**
+   * Returns the files it left as they are, each with the reason. `first` is the snapshot from before the first step,
+   * empty when there is none; without it, the first patch's.
+   */
+  readonly revert: (patches: Patch[], first?: string) => Effect.Effect<Kept[]>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[], SnapshotDiffTimeout>
 }
@@ -813,11 +816,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const revert = Effect.fnUntraced(function* (patches: Patch[]) {
+        const revert = Effect.fnUntraced(function* (patches: Patch[], first = patches[0]?.hash ?? "") {
           return yield* writeLocked(
             revertFiles({
               worktree: state.worktree,
               patches,
+              first,
               git: (options, command, stdin) =>
                 git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin }),
               ignored,
@@ -1142,8 +1146,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))
       }),
-      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[]) {
-        return yield* InstanceState.useEffect(state, (s) => s.revert(patches))
+      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], first?: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, first))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))
