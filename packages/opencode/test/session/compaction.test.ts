@@ -1908,6 +1908,31 @@ describe("session.compaction.process", () => {
   )
 
   itCompaction.instance(
+    "lists what is stored behind the request of an overflow compaction for the compacting hook",
+    () => {
+      const stub = llm()
+      stub.push(reply("summary"))
+      let input: Compacting[0] | undefined
+      return Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        yield* createMessageAt(session.id, 1_000, { text: "older context" })
+        const refused = yield* createMessageAt(session.id, 2_000, { text: "the refused prompt" })
+        const request = yield* createMessageAt(session.id, 3_000, { compaction: true })
+        const behind = yield* createMessageAt(session.id, 4_000, { text: "stored behind the request" })
+        yield* SessionCompaction.use.process({
+          parentID: request.id, messages: yield* ssn.messages({ sessionID: session.id }), sessionID: session.id, auto: true, overflow: true,
+        })
+        expect(input?.retainedMessages).toEqual([
+          { id: behind.id, role: "user", text: "[User]: stored behind the request", rawText: "stored behind the request" },
+          { id: refused.id, role: "user", text: "[User]: the refused prompt", rawText: "the refused prompt" },
+        ])
+      }).pipe(withCompaction({ llm: stub.llmLayer, plugin: compactingHook((value) => { input = value }) }))
+    },
+    { git: true },
+  )
+
+  itCompaction.instance(
     "lists the retained tail for the compacting hook",
     () => {
       const stub = llm()

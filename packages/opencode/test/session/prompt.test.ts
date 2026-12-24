@@ -2077,6 +2077,74 @@ for (const compacted of ["fails", "cuts the history at the command"] as const) {
   )
 }
 
+/** Stores rows of a session as an engine left them, in the order they are added. */
+const storedRows = Effect.fn("test.storedRows")(function* (sessionID: SessionID) {
+  const sessions = yield* Session.Service
+  const { directory } = yield* TestInstance
+  const add = Effect.fn("test.storedRows.add")(function* (info: SessionV1.Info, parts: readonly Record<string, unknown>[]) {
+    yield* sessions.createMessage(info)
+    for (const part of parts) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...part } as SessionV1.Part)
+    return info.id
+  })
+  const user = (parts: readonly Record<string, unknown>[]) => Effect.suspend(() => add({
+    id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+  }, parts))
+  const task = (status: "completed" | "running", prompt: string) => ({ type: "tool", tool: "task", callID: `call_${prompt}`, state: {
+    status, input: { prompt, description: "inspect", subagent_type: "general", command: "inspect" }, time: { start: 1, ...(status === "completed" && { end: 2 }) },
+    ...(status === "completed" && { output: `result of ${prompt}`, title: "inspect", metadata: {} }),
+  } })
+  return {
+    prompt: (text: string) => user([{ type: "text", text }]),
+    command: (prompt: string) => user([{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt, model: ref }]),
+    compact: (part: Partial<SessionV1.CompactionPart> = {}) => user([{ type: "compaction", auto: false, ...part }]),
+    /** A model step that called a tool, unless `parts` say otherwise. */
+    step: (parentID: MessageID, extra: Partial<SessionV1.Assistant> = {}, parts: readonly Record<string, unknown>[] = [
+      { type: "step-start" },
+      { type: "tool", tool: "glob", callID: "call_glob", state: { status: "completed", input: {}, output: "a file", title: "", metadata: {}, time: { start: 1, end: 2 } } },
+    ]) => Effect.suspend(() => add({
+      id: MessageID.ascending(), role: "assistant", parentID, sessionID, mode: "build", agent: "build", path: { cwd: directory, root: directory },
+      cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: ref.modelID, providerID: ref.providerID,
+      time: { created: Date.now(), completed: Date.now() }, finish: "tool-calls", ...extra,
+    }, parts)),
+    task,
+  }
+})
+
+// A turn a person ended at one of its own steps stays ended when a command they had sent runs before their /compact: the
+// command's step is the newest then, and says nothing about that. The model still answers the command from its result.
+for (const [how, ended] of [
+  ["an ESC between two steps", { ended: "cancel" }],
+  ["a rejected tool", { ended: "reject" }],
+  ["an ESC during a step", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+] as const) {
+  it.instance(`a turn ended by ${how} does not come back when a waiting command runs before a /compact`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const rows = yield* storedRows(chat.id)
+      const turnID = yield* rows.prompt("the ended work")
+      yield* rows.step(turnID, ended)
+      const commandID = yield* rows.command("look into the cache key path")
+      yield* rows.compact()
+      yield* llm.textMatch(notSummaryHit, "the command's result")
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the run never ended", "20 seconds")
+      expect(subtaskSteps(yield* sessions.messages({ sessionID: chat.id })).map((step) => step.parentID)).toEqual([commandID])
+      const hits = yield* llm.hits
+      expect(hits.map(isSummaryHit)).toEqual([false, true, false])
+      const last = JSON.stringify(hits[2]?.body)
+      expect(occurrences(last, goOn)).toBe(0)
+      expect(last).toContain("the command's result")
+      expect(last).toContain("Summarize the task tool output above")
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 // A subtask a killed engine left running may already have done its work: it is not run again. The next run settles its
 // call as interrupted, the model reads that, and the turn goes on; that run's caller gets its answer.
 it.instance("a subtask command a killed engine left running is settled as interrupted, not run again, and the turn goes on", () =>
