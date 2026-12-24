@@ -3,6 +3,7 @@
 This directory is the tracked source of truth for local OpenCode behavior on
 `dev-nowaker`. It answers two different questions through linked views:
 
+- [A session keeps its history when it moves between Meridian account pools](./features/2026-12-24-pool-move-keeps-history.md)
 - [`features/`](./features/) explains why each durable customization exists,
   where its stable seams live, and how its behavior changed over time.
 - [`sessions/`](./sessions/) records what one coding-agent session did to which
