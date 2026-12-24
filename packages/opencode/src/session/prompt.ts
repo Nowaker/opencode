@@ -3574,7 +3574,11 @@ const layer = Layer.effect(
               !lastAssistant?.error
             // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
             const last = latestWork(history).assistant
-            const stopped = newestStep(history).assistant?.ended !== undefined
+            // A person ends the turn at its newest step. That can be a command's, or the turn's own with a command run since,
+            // which says nothing about it. A cancel during a step leaves an error in place of the mark, and does not say who
+            // asked: only behind a command does it count, whose waiting result then takes the place of a continuation.
+            const newest = newestStep(history).assistant
+            const stopped = !!newest?.ended || !!last?.ended || (!!last && last.id !== newest?.id && MessageV2.isCanceled(last))
             const behind = pendingContinuation(history, last)
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
