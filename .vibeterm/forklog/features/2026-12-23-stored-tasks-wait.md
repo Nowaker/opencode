@@ -31,6 +31,16 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - `newestStep` counts a command's step too. Whether a person ended the turn, and whether the session stopped at a tool call, is read from it and stored on it, because the turn stops there while a command runs.
 - A turn a person ended at one of its own steps stays ended when a command that waited runs before a later compaction. Its summary goes without a continuation, and the model answers the command's result behind it. That includes a turn an ESC cut off during a step, which has an aborted error in place of the mark.
 
+## Tasks an older engine dropped
+
+- Until this change the newest waiting task ran first, and its finished step or summary hid every task stored before it. Such a task can still look like one that waits. Decided by the forks coordinator on 2026-12-24: it must not suddenly run.
+- A task is lost if a task stored after it has a final outcome while it has none (`MessageV2.lostTasks`). Final means finished or failed for good; a summary that will be tried again is not. This engine runs the oldest first, so it cannot create that state. The one exception, a person's /compact whose automatic one directly behind it failed for good, still runs. Only a task that would run now is looked at.
+- A command with a sign that an older engine started it may have run and does not run again: a `task` step without a `step-start` that names the same prompt, description and agent, stored after it under a message that is no command. If that message is gone from the history, the step only counts for a command that is lost anyway, since a command a summary cut away leaves such a step too.
+- `settleLost` stores the outcome under the task and dates it to the task: a failed `task` call that says "Never run" or "may have run" for a command, a summary that failed for good for a /compact. The history is read again under the write lock, so a second process or a second start finds nothing.
+- The person gets one ignored notice (`metadata.lost_tasks`) that names each command. The model never sees it and it starts no turn. A lost /compact is named only when no later summary covers it, a lost automatic one never.
+- Limit: only tasks in the visible history are found. One a summary has cut away stays unrun, as before.
+- Limit: a command whose admission takes so long that a task sent later is stored and finished first counts as lost. The notice tells the person.
+
 ## Restart, ESC, revert and fork
 
 - Restart: a subtask command whose step a killed engine left running may have done its work, so it never runs again. The next run settles its task call as interrupted (`MessageV2.INTERRUPTED_CALL`, "It may have run: check before repeating it.") and finishes its step with `tool-calls`. The model reads that in the turn that goes on, and that run's caller gets its answer.
@@ -50,5 +60,6 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 
 ## Verification
 
+- Tasks an older engine dropped, in `test/session/prompt.test.ts`: two commands where the newer one ran, one before and one behind a /compact whose summary finished or failed for good, one killed in the middle, a dropped /compact, and a run that still sees the command waiting. `test/session/message-v2.test.ts` ("lost tasks") also covers what this engine is still going to run.
 - Added after the review of `20446c07c9` in `test/session/prompt.test.ts`: a /compact and an automatic compaction with commands behind the request and a history larger than the kept tail, ESC while a command runs (another model, `turn_end`, then a compaction, a failing /compact and one with a chosen cut), and a prompt parked for want of an account with a command stored behind it. `test/session/message-v2.test.ts` covers which steps under a command are its own.
 - `test/session/prompt.test.ts`: both orders of a command and a /compact, a failing summary, two commands, a command during a step that fills the context (order and profile after the summary), one refused as too large, a subtask a killed engine left running, ESC before a stored command started, a /compact whose summary a shutdown cut off, a /compact during a step that fills the context, with and without a command, a /compact typed after an ESC during an automatic or a manual summary, a /compact typed behind a waiting automatic compaction while a command runs, and a served /compact after a restart. `test/session/message-v2.test.ts` covers the grouping rule itself. "a prompt sent after a manual compaction failed is answered when compacting fails again" covers a /compact that failed at rest.

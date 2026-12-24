@@ -541,6 +541,11 @@ function providerMeta(metadata: Record<string, any> | undefined) {
 /** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
 export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
 
+/** The outcomes of tasks an older engine dropped (`lostTasks`), for the model and for the person. */
+export const NEVER_RUN_COMMAND = "Never run: an older OpenCode dropped this command. It has to be sent again to run."
+export const MAYBE_RUN_COMMAND = "An older OpenCode started this command and lost track of it. It may have run: check before sending it again."
+export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this compaction."
+
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {
   const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
@@ -1319,18 +1324,25 @@ function compactionCanceled(parts: Part[]) {
  * good serves nothing, and the person's request runs on its own.
  */
 export function servedCompactions(msgs: readonly WithParts[]) {
+  const served = new Map<MessageID, boolean>()
+  for (const [request, { attempts }] of pairedCompactions(msgs))
+    if (!attempts.some((attempt) => attempt.finish && attempt.error))
+      served.set(request, attempts.some((attempt) => attempt.finish && !attempt.error))
+  return served
+}
+
+/** Each person's request with the automatic one directly behind it, and the summaries that one got. */
+function pairedCompactions(msgs: readonly WithParts[]) {
   const summaries = new Map<string, Assistant[]>()
   for (const { info } of msgs)
     if (info.role === "assistant" && info.summary) summaries.set(info.parentID, [...(summaries.get(info.parentID) ?? []), info])
-  const served = new Map<MessageID, boolean>()
+  const pairs = new Map<MessageID, { readonly automatic: MessageID; readonly attempts: readonly Assistant[] }>()
   let waiting: MessageID | undefined
   for (const { info, parts } of msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))) {
     const request = parts.find((part): part is CompactionPart => part.type === "compaction")
     if (info.role === "user" && request && compactionCanceled(parts)) continue
     if (info.role === "user" && request) {
-      const attempts = summaries.get(info.id) ?? []
-      if (waiting && request.auto && !attempts.some((attempt) => attempt.finish && attempt.error))
-        served.set(waiting, attempts.some((attempt) => attempt.finish && !attempt.error))
+      if (waiting && request.auto) pairs.set(waiting, { automatic: info.id, attempts: summaries.get(info.id) ?? [] })
       waiting = request.auto ? undefined : info.id
       continue
     }
@@ -1338,7 +1350,63 @@ export function servedCompactions(msgs: readonly WithParts[]) {
     if (info.role === "assistant" && info.summary && !info.finish) continue
     waiting = undefined
   }
-  return served
+  return pairs
+}
+
+export type LostTask = {
+  readonly message: WithParts
+  readonly part: CompactionPart | SubtaskPart
+  /** The step an older engine started this command with. */
+  readonly started?: WithParts
+  /** Whether the person has to hear of it. */
+  readonly told: boolean
+}
+
+/*
+ * The waiting tasks an older engine dropped. It took the newest one first, and its finished step or summary hid what was
+ * stored before it. This engine runs the oldest first, so it never leaves a task without an outcome before one that has a
+ * final one: finished, or failed for good. The one exception is a person's request whose automatic one, directly behind it,
+ * failed for good: that request still runs.
+ *
+ * An older engine also stored a command's step under the newest prompt. Killed there, the command still looks like one that
+ * waits, though it was started. Its step is found by the command it names. Once a summary moved that prompt, the step answers
+ * nothing in the history. So does the step of a command a summary cut away, which says nothing about another command, so
+ * such a step only counts for a command that is lost anyway.
+ */
+export function lostTasks(msgs: WithParts[]): LostTask[] {
+  const waiting = waitingTasks(withoutSettledCompactions(msgs))
+  if (waiting.length === 0) return []
+  const byID = new Map<string, WithParts>(msgs.map((msg) => [msg.info.id, msg]))
+  const final = new Set<string>(msgs.flatMap((msg) => msg.info.role === "assistant" && msg.info.finish &&
+    (msg.info.summary || ranSubtask(msg, msgs, (id) => byID.get(id))) ? [msg.info.parentID] : []))
+  const later = msgs.filter(({ info }) => final.has(info.id))
+  const pairs = pairedCompactions(msgs)
+  const seen = new Set<string>()
+  return waiting.flatMap((part): LostTask[] => {
+    const message = byID.get(part.messageID)
+    if (!message || seen.has(part.messageID)) return []
+    seen.add(part.messageID)
+    const after = later.filter(({ info }) => isAfter(info, message.info) && pairs.get(part.messageID)?.automatic !== info.id)
+    if (part.type === "compaction") {
+      if (after.length === 0) return []
+      const covered = msgs.some(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error &&
+        after.some((task) => task.info.id === info.parentID))
+      return [{ message, part, told: !part.auto && !covered }]
+    }
+    const started = msgs.find((msg) => isAfter(msg.info, message.info) && startedElsewhere(msg, part, byID))
+    if (after.length === 0 && !(started?.info.role === "assistant" && byID.has(started.info.parentID))) return []
+    return [{ message, part, told: true, ...(started && { started }) }]
+  })
+}
+
+/** Whether a step is one an older engine started `command` with, stored under a message that is no command. */
+function startedElsewhere({ info, parts }: WithParts, command: SubtaskPart, byID: ReadonlyMap<string, WithParts>) {
+  if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
+  if (byID.get(info.parentID)?.parts.some((part) => part.type === "subtask")) return false
+  const tools = parts.filter((part) => part.type === "tool")
+  const input = tools[0]?.state.input
+  return tools.length === 1 && tools[0]?.tool === "task" && input?.prompt === command.prompt &&
+    input.description === command.description && input.subagent_type === command.agent
 }
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */

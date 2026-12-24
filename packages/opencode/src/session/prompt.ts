@@ -908,6 +908,79 @@ const layer = Layer.effect(
         .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
     })
 
+    /** Settles the call of a command's step that an engine was killed in: it may have done its work. */
+    const settleInterrupted = Effect.fnUntraced(function* (info: SessionV1.Assistant, parts: readonly SessionV1.Part[]) {
+      const now = Date.now()
+      for (const part of parts) {
+        if (part.type !== "tool" || part.tool !== TaskTool.id || (part.state.status !== "running" && part.state.status !== "pending")) continue
+        yield* sessions.updatePart({ ...part, state: { status: "error", input: part.state.input, error: MessageV2.INTERRUPTED_CALL,
+          metadata: { ...(part.state.status === "running" ? part.state.metadata : {}), interrupted: true },
+          time: { start: part.state.status === "running" ? part.state.time.start : now, end: now } } })
+      }
+      yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: now } })
+    })
+
+    /*
+     * Gives every task an older engine dropped (`MessageV2.lostTasks`) a final outcome, stored under it as this engine's own
+     * would be, so that it never runs, and tells the person in one notice, which starts no turn. The history is read again
+     * under the write lock: another process may have settled them since. The outcome carries its task's own time, or it would
+     * be the session's newest step and pass for the point where the session stopped.
+     */
+    const settleLost = Effect.fnUntraced(function* (sessionID: SessionID, withdrawn: ReadonlySet<MessageID>) {
+      const ctx = yield* InstanceState.context
+      const write = Effect.gen(function* () {
+        yield* sessions.requireExecutionHome(sessionID)
+        const lines: string[] = []
+        const ids: MessageID[] = []
+        // Settling an automatic request can leave the person's one behind that it would have served.
+        while (true) {
+          const history = (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)))
+            .filter((msg) => !withdrawn.has(msg.info.id))
+          const lost = MessageV2.lostTasks(history)
+          for (const { message, part, started, told } of lost) {
+            if (message.info.role !== "user") continue
+            const created = message.info.time.created
+            const command = part.type === "subtask" ? part : undefined
+            const step: SessionV1.Assistant = yield* sessions.createMessage({
+              id: MessageID.ascending(), role: "assistant", parentID: message.info.id, sessionID,
+              mode: command?.agent ?? "compaction", agent: command?.agent ?? "compaction",
+              path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID: message.info.model.modelID, providerID: message.info.model.providerID,
+              time: { created, completed: created },
+              ...(command ? { finish: "tool-calls" } : { summary: true, finish: "error",
+                error: new NamedError.Unknown({ message: MessageV2.NEVER_RUN_COMPACTION }).toObject() }),
+            })
+            if (command) yield* sessions.updatePart({
+              id: PartID.ascending(), messageID: step.id, sessionID, type: "tool", callID: ulid(), tool: TaskTool.id,
+              state: { status: "error", error: started ? MessageV2.MAYBE_RUN_COMMAND : MessageV2.NEVER_RUN_COMMAND,
+                input: { prompt: command.prompt, description: command.description, subagent_type: command.agent, command: command.command },
+                time: { start: created, end: created } },
+            } satisfies SessionV1.ToolPart)
+            if (started?.info.role === "assistant" && !started.info.finish) yield* settleInterrupted(started.info, started.parts)
+            if (!told) continue
+            ids.push(message.info.id)
+            const name = !command ? "/compact" : command.command ? `/${command.command}` : command.description
+            lines.push(`- ${name}, sent ${new Date(created).toISOString()}: ` +
+              (started ? "it may have run. Check before you send it again." : "it was never run. Send it again if you still want it."))
+          }
+          if (lost.length > 0) continue
+          // On the last prompt's selection, as a pause notice is: the composer takes it from the newest message.
+          const { user } = MessageV2.latest(history.filter(({ info }) => !MessageV2.isOneTurn(info)))
+          if (ids.length === 0 || !user) return
+          const notice = yield* sessions.createMessage({
+            id: MessageID.ascending(), role: "user", sessionID, agent: user.agent, model: user.model, time: { created: Date.now() },
+          })
+          yield* sessions.updatePart({
+            id: PartID.ascending(), messageID: notice.id, sessionID, type: "text", ignored: true, metadata: { lost_tasks: ids },
+            text: ["An older version of OpenCode dropped work you had sent here. It is not run now:", ...lines].join("\n"),
+          })
+          return
+        }
+      })
+      yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)))
+    })
+
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
       task: SessionV1.SubtaskPart
       model: Provider.Model
@@ -3255,17 +3328,14 @@ const layer = Layer.effect(
           let interrupted = false
           for (const { info, parts } of unwithdrawn) {
             if (info.role !== "assistant" || info.finish || !MessageV2.answersSubtask({ info, parts }, unwithdrawn)) continue
-            const now = Date.now()
-            for (const part of parts) {
-              if (part.type !== "tool" || part.tool !== TaskTool.id || (part.state.status !== "running" && part.state.status !== "pending")) continue
-              yield* sessions.updatePart({ ...part, state: { status: "error", input: part.state.input, error: MessageV2.INTERRUPTED_CALL,
-                metadata: { ...(part.state.status === "running" ? part.state.metadata : {}), interrupted: true },
-                time: { start: part.state.status === "running" ? part.state.time.start : now, end: now } } })
-            }
-            yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: now } })
+            yield* settleInterrupted(info, parts)
             interrupted = true
           }
           if (interrupted) continue
+          if (MessageV2.lostTasks(unwithdrawn).length > 0) {
+            yield* settleLost(sessionID, run.withdrawn)
+            continue
+          }
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined
           const history = owed ? withoutOwed(filtered, owed) : filtered
