@@ -1992,6 +1992,89 @@ it.instance("a subtask command that had not started when ESC came waits like a q
   30_000,
 )
 
+/** A turn whose command a person stopped with ESC while its subtask streamed. */
+const escDuringCommand = Effect.fn("test.escDuringCommand")(function* (
+  step?: ReturnType<typeof reply>, config?: (url: string) => Partial<ConfigV1.Info>,
+) {
+  const held = yield* heldTurn(step, config)
+  yield* held.llm.pushMatch(notSummaryHit, reply().hang())
+  const stored = yield* held.command()
+  yield* held.release
+  yield* held.llm.wait(2)
+  yield* held.prompt.cancel(held.chat.id, { requester: "tui", endsTurn: true })
+  yield* awaitWithTimeout(Fiber.await(held.turn), "the stopped turn never returned", "10 seconds")
+  yield* awaitWithTimeout(Fiber.await(stored.fiber), "the stopped command's caller never returned", "10 seconds")
+  const before = yield* held.llm.calls
+  return { ...held, stored, hitsSince: held.llm.hits.pipe(Effect.map((hits) => hits.slice(before))) }
+})
+
+// ESC while a command runs ends the turn at the command's step, the newest one. Left unmarked, that step reads as one that
+// goes on, and the person's next prompt waits behind work they stopped.
+for (const [name, model, config] of [
+  ["a prompt for another model", other, twoModelCfg],
+  ["a prompt with turn_end", ref, (url: string) => ({ ...twoModelCfg(url), queued_prompts: "turn_end" as const })],
+] as const) {
+  it.instance(`${name} after an ESC while a command ran is answered at once`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, chat, stored, messages, hitsSince } = yield* escDuringCommand(undefined, config)
+      const steps = subtaskSteps(yield* messages)
+      expect(steps.map((step) => [step.parentID, step.finish, step.ended])).toEqual([[stored.messageID, "tool-calls", "cancel"]])
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      const answer = yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "do this instead", { model })), "the prompt was never answered", "20 seconds")
+      const sent = yield* hitsSince
+      expect(sent.map((hit) => hit.body.model)).toEqual([model.modelID])
+      expect(JSON.stringify(sent[0]?.body)).toContain("do this instead")
+      expect(answer.parts).toContainEqual(expect.objectContaining({ type: "text", text: "reply 1" }))
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+// The stopped work stays stopped when the next prompt needs a compaction first: its summary goes without a continuation.
+it.instance("a compaction after an ESC while a command ran does not bring the stopped turn back", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat, hitsSince } = yield* escDuringCommand(
+      reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 80_000, output: 10 }),
+      (url) => {
+        const config = twoModelCfg(url)
+        const models = config.provider.test.models
+        return { ...config, provider: { test: { ...config.provider.test, models: {
+          ...models, "other-model": { ...models["other-model"], limit: { context: 70_000, output: 10_000 } },
+        } } } }
+      },
+    )
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "do this instead", { model: other })), "the prompt was never answered", "20 seconds")
+    const sent = yield* hitsSince
+    expect(sent.map(isSummaryHit)).toEqual([true, false])
+    expect(JSON.stringify(sent[1]?.body)).toContain("do this instead")
+    expect(JSON.stringify(sent[1]?.body)).not.toContain(goOn)
+  }),
+  { git: true },
+  30_000,
+)
+
+// Nor does a /compact sent at rest after that ESC: the command was answered by its stopped step, so nothing waits.
+for (const compacted of ["fails", "cuts the history at the command"] as const) {
+  it.instance(`a /compact that ${compacted} after an ESC while a command ran starts no step`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, chat, stored, hitsSince } = yield* escDuringCommand()
+      const compaction = yield* SessionCompaction.Service
+      yield* llm.pushMatch(isSummaryHit, compacted === "fails"
+        ? httpError(400, { error: { message: "summary refused" } }) : reply().text("the summary"))
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false,
+        ...(compacted !== "fails" && { cut: stored.messageID }) })
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the /compact never ended", "20 seconds")
+      expect((yield* hitsSince).map(isSummaryHit)).toEqual([true])
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 // A subtask a killed engine left running may already have done its work: it is not run again. The next run settles its
 // call as interrupted, the model reads that, and the turn goes on; that run's caller gets its answer.
 it.instance("a subtask command a killed engine left running is settled as interrupted, not run again, and the turn goes on", () =>
