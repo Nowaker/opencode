@@ -2065,8 +2065,9 @@ for (const compacted of ["fails", "cuts the history at the command"] as const) {
     Effect.gen(function* () {
       const { llm, prompt, chat, stored, hitsSince } = yield* escDuringCommand()
       const compaction = yield* SessionCompaction.Service
+      // A summary without a finish reason would be stored as "unknown", which the loop never takes for an ended turn.
       yield* llm.pushMatch(isSummaryHit, compacted === "fails"
-        ? httpError(400, { error: { message: "summary refused" } }) : reply().text("the summary"))
+        ? httpError(400, { error: { message: "summary refused" } }) : reply().text("the summary").stop())
       for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
       yield* compaction.create({ sessionID: chat.id, agent: "build", model: ref, auto: false,
         ...(compacted !== "fails" && { cut: stored.messageID }) })

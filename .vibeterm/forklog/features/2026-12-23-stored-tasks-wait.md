@@ -59,8 +59,11 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - Every caller of one run still gets that run's final answer, not its own command's step. That answer is newer than its own command's step.
 - If a command waits behind a prompt refused as too large, that prompt's caller gets the command's answer, not the error: the error is stored under the prompt and published, and the run goes on to answer the command. For a subagent the parent then sees an answer although its task was refused; it takes a command typed in the child at that moment.
 
+- Older than this branch, not fixed here: a summary the provider ended without a finish reason is stored with `finish: "unknown"`, which the loop never takes for an ended turn. After a /compact at a chosen message that request stays the newest input, so the loop asks the model for one more step. The same happens on `b92c0e8e01` without this branch, also in plain turns.
+
 ## Verification
 
+- "a /compact that cuts the history at the command after an ESC while a command ran starts no step" only guards: with a summary that ends properly it also passes on `20446c07c9`, so it proves nothing about the ESC fix. Its "fails" variant does.
 - For `git bisect`: `test/session/prompt.test.ts` does not parse from `20d26d4675` to `79a3f98584`, because a test helper took a name that was in use. `82e52edfc8` fixes it. The source parses in every commit, so skip those four.
 - Tasks an older engine dropped, in `test/session/prompt.test.ts`: two commands where the newer one ran, one before and one behind a /compact whose summary finished or failed for good, one killed in the middle, a command or a /compact dropped before the one it was killed in, a dropped /compact, and a run that still sees the command waiting. `test/session/message-v2.test.ts` ("lost tasks") also covers what this engine is still going to run.
 - Added after the review of `20446c07c9` in `test/session/prompt.test.ts`: a /compact and an automatic compaction with commands behind the request and a history larger than the kept tail, ESC while a command runs (another model, `turn_end`, then a compaction, a failing /compact and one with a chosen cut), and a prompt parked for want of an account with a command stored behind it. `test/session/message-v2.test.ts` covers which steps under a command are its own.
