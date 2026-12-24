@@ -18,6 +18,22 @@ export function loanerTier(providerID: string) {
   }
 }
 
+/**
+ * The provider whose upstream these account pools share. A model reached through another pool is the same model, so
+ * its reasoning signatures and item IDs stay valid and a session that moves keeps its history, and its cache, unchanged.
+ */
+export function upstreamProvider(providerID: string) {
+  switch (providerID) {
+    case "anthropic-prioritized":
+    case "anthropic-unrestricted":
+    case "anthropic-cybersec":
+    case "anthropic-restricted": return "anthropic"
+    case "openai-prioritized":
+    case "openai-unrestricted": return "openai"
+  }
+  return providerID
+}
+
 // `anthropic-cybersec` stays off auto-switch: security work waits for a CVP account.
 export function routeProvider(providerID: string): RouteProvider | undefined {
   if (loanerTier(providerID)) return providerID.startsWith("anthropic-") ? "claude" : "chatgpt"
