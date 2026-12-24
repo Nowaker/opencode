@@ -2323,6 +2323,28 @@ nonWindowsIt(
 )
 
 it.instance(
+  "diff names a file that git ignores by now, without its content",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/.env`, "SECRET\n@@ -1 +1 @@\n-- SECRET\n")
+    yield* write(`${tmp.path}/gone.txt`, "GONE")
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    yield* write(`${tmp.path}/a.txt`, "CHANGED")
+    yield* rm(`${tmp.path}/gone.txt`)
+    yield* write(`${tmp.path}/.gitignore`, ".env\n")
+
+    const diff = yield* snapshot.diff(before!)
+    expect(diff).toContain("+CHANGED")
+    expect(diff).toContain("-GONE")
+    expect(diff).toContain("+.env")
+    expect(diff).toContain("--- a/.env")
+    expect(diff).not.toContain("SECRET")
+  }),
+  { git: true },
+)
+
+it.instance(
   "gitignore changes",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
     Effect.gen(function* () {

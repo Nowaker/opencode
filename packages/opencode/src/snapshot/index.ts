@@ -40,6 +40,20 @@ const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
 const contextLines = 3
+/** Only the lines of a diff that name the files. In git's output every line of content starts with a sign or a space. */
+function withoutContent(diff: string) {
+  let content = false
+  return diff
+    .split("\n")
+    .filter((line) => {
+      if (line.startsWith("diff --git ")) content = false
+      if (line.startsWith("@@")) content = true
+      return !content
+    })
+    .map((line) => `${line}\n`)
+    .join("")
+}
+
 /** The patches of one diffFull result take at most this many bytes. A user message stores them, and so does its event. */
 export const maxPatchBytes = 1024 * 1024
 const topLimit = 10
@@ -959,19 +973,37 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               const gitlinks = yield* gitlinkTypeChanges(["--cached", hash], opts)
               if (!gitlinks) return ""
               const excluded = gitlinks.map((file) => `:(top,exclude,literal)${file}`)
-              const result = yield* git(
-                [...quote, ...args(["diff", "--cached", "--no-ext-diff", ignoreSubmodules, hash, "--", ".", ...excluded])],
-                opts,
-              )
-              if (result.code !== 0) {
+              const read = Effect.fnUntraced(function* (options: string[], files: string[]) {
+                const result = yield* git(
+                  [
+                    ...quote,
+                    ...args(["diff", "--cached", "--no-ext-diff", ignoreSubmodules, ...options, hash, "--", ...files]),
+                  ],
+                  opts,
+                )
+                if (result.code === 0) return result.text
                 yield* Effect.logWarning("failed to get diff", {
                   hash,
                   exitCode: result.code,
                   stderr: result.stderr,
                 })
-                return ""
+              })
+              const listed = yield* read(["--name-only", "--no-renames", "-z"], [".", ...excluded])
+              if (!listed) return ""
+              const files = listed.split("\0").filter(Boolean)
+              // A file that git ignores by now, such as a kept .env, only looks deleted. Its content must not be shown.
+              const hidden = yield* ignore(files)
+              if (!hidden.size) return ((yield* read([], [".", ...excluded])) ?? "").trim()
+              const parts: string[] = []
+              for (const secret of [false, true]) {
+                const names = files.filter((file) => hidden.has(file) === secret).map((file) => `:(top,literal)${file}`)
+                for (let from = 0; from < names.length; from += 100) {
+                  const part = yield* read([], names.slice(from, from + 100))
+                  if (part === undefined) return ""
+                  parts.push(secret ? withoutContent(part) : part)
+                }
               }
-              return result.text.trim()
+              return parts.join("").trim()
             }),
           )
         })
