@@ -660,6 +660,7 @@ function sourceOf(source: SessionPause.Source | undefined): SessionPause.Source 
 
 export interface Interface {
   readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  readonly exactAbort: SessionRunState.Interface["exactAbort"]
   readonly prompt: (
     input: PromptInput,
     admission?: Deferred.Deferred<void, AdmissionError>,
@@ -878,6 +879,10 @@ const layer = Layer.effect(
         Effect.ensuring(marksDone((open) => open === entry)),
       )
     }, Effect.uninterruptible)
+
+    // As for `cancel`: a run ended before its first model call has not used up the input a lifted pause left for it.
+    const exactAbort: Interface["exactAbort"] = (sessionID, target, fence) =>
+      state.exactAbort(sessionID, target, fence, () => releasedInput.delete(sessionID))
 
     const cancelAndMark = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -5132,6 +5137,7 @@ const layer = Layer.effect(
 
     return Service.of({
       cancel,
+      exactAbort,
       prompt,
       settleApprovedAction: (input) => OwnerQuiescence.activity(settleApprovedAction(input)),
       receiptApprovedAction,

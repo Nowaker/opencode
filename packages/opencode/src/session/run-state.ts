@@ -32,6 +32,8 @@ export interface Interface {
     sessionID: SessionID,
     target: Runner.ExactTarget,
     fence: ExactOwnerFence,
+    /** Runs as the claim succeeds, before the run is interrupted. Must be synchronous: SQLite's writer is reserved. */
+    onClaim?: () => void,
   ) => Effect.Effect<ExactAbortResult, EffectDrizzleQueryError | SqlError>
   readonly ensureRunning: (
     sessionID: SessionID,
@@ -159,7 +161,7 @@ const layer = Layer.effect(
     })
 
     const exactAbort: Interface["exactAbort"] = Effect.fn("SessionRunState.exactAbort")(
-      function* (sessionID, target, fence) {
+      function* (sessionID, target, fence, onClaim) {
         const data = yield* InstanceState.get(state)
         return yield* Effect.suspend(() => {
           let reserved: Runner.ClaimedRun | null = null
@@ -170,6 +172,7 @@ const layer = Layer.effect(
               const abort = entry.abort
               const result = entry.runner.claimExact(target, checkDeadline, () => {
                 SessionAbort.markCanceled(abort, { requester: "api" })
+                onClaim?.()
               })
               if (result.kind === "claimed") reserved = result.value
               return result

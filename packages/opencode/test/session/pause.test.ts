@@ -125,10 +125,10 @@ const lsp = Layer.succeed(
 /*
  * A loop that stopped at its step boundary still finishes its step before its run ends: it waits for the step's
  * snapshots, which took 13s on m4max on 2026-11-16. `hold` keeps that settle open for a paused session that has
- * stopped, so a test can unpause it inside that window.
+ * stopped, so a test can unpause it inside that window. With `unpaused` it holds the next settle of any session.
  */
 const settleHold: {
-  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+  current?: { readonly reached: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void>; readonly unpaused?: true }
 } = {}
 // Completed when the loop waits for a session's snapshots while its pause is still pending.
 const settleWatch: { pending?: Deferred.Deferred<void> } = {}
@@ -148,7 +148,7 @@ const heldSettle = LayerNode.make({
             const hold = settleHold.current
             const pause = watch || hold ? yield* pauses.get(sessionID) : undefined
             if (watch && pause?.state === "pending") yield* Deferred.succeed(watch, undefined)
-            if (hold && pause?.stoppedAt !== undefined) {
+            if (hold && (hold.unpaused || pause?.stoppedAt !== undefined)) {
               settleHold.current = undefined
               yield* Deferred.succeed(hold.reached, undefined)
               yield* Deferred.await(hold.release)
@@ -301,6 +301,10 @@ const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect
 const BeforeFindMessage = Context.Reference("test/BeforeFindMessage", {
   defaultValue: () => Effect.void,
 })
+// A run reads its session right after it chose its input, before it uses up what a lifted pause left.
+const BeforeGet = Context.Reference("test/BeforeGet", {
+  defaultValue: () => Effect.void,
+})
 const heldReads = LayerNode.make({
   service: Session.Service,
   layer: Layer.effect(
@@ -313,6 +317,7 @@ const heldReads = LayerNode.make({
           Effect.flatMap(BeforeChildren, (beforeChildren) => beforeChildren(sessionID)).pipe(
             Effect.andThen(real.children(sessionID)),
           ),
+        get: (sessionID) => Effect.flatMap(BeforeGet, (beforeGet) => beforeGet).pipe(Effect.andThen(real.get(sessionID))),
         findMessage: (...args) =>
           Effect.flatMap(BeforeFindMessage, (beforeFindMessage) => beforeFindMessage).pipe(
             Effect.andThen(real.findMessage(...args)),
@@ -4314,6 +4319,64 @@ it.instance("a Stop while an unpause releases a park that dropped its step keeps
   { git: true },
   60_000,
 )
+
+for (const stop of ["a Stop that still waits for its snapshots", "an exact abort"] as const) {
+  it.instance(`the next prompt is answered alone when ${stop} ended an unpaused run before its first model call`, () =>
+    Effect.gen(function* () {
+      const machineId = "pause-exact-abort-owner"
+      const previous = process.env.VIBETERM_MACHINE_ID
+      yield* Effect.addFinalizer(() => Effect.sync(() => {
+        if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+        else process.env.VIBETERM_MACHINE_ID = previous
+      }))
+      process.env.VIBETERM_MACHINE_ID = machineId
+      const ctx = yield* refusedAfterTool(() => Effect.void)
+      const { sessionID } = ctx
+      const runs = yield* SessionRunState.Service
+      const selected = yield* Deferred.make<Runner.ExactTarget>()
+      const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+      yield* ctx.prompt.unpause({ sessionID }).pipe(
+        Effect.provideService(BeforeGet, Effect.gen(function* () {
+          const target = yield* runs.exactTarget(sessionID)
+          if (!target) return
+          yield* Deferred.succeed(selected, target)
+          yield* Effect.never
+        })),
+        Effect.forkScoped,
+      )
+      const target = yield* awaitWithTimeout(Deferred.await(selected), "the unpaused run never chose its input", "15 seconds")
+
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const exact = stop === "an exact abort"
+      if (!exact) settleHold.current = hold
+      const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+      const stopping = yield* (exact
+        ? ctx.prompt.exactAbort(sessionID, target, fence)
+        : ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      ).pipe(Effect.forkScoped)
+      yield* Effect.gen(function* () {
+        if (exact) {
+          expect(yield* Fiber.join(stopping)).toEqual({ kind: "accepted" })
+          yield* idle(sessionID)
+        }
+        if (!exact) yield* awaitWithTimeout(Deferred.await(hold.reached), "the stopped run never waited for its snapshots", "15 seconds")
+        const next = text(sessionID, "do this instead")
+        const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+        expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+        expect(answerTexts([answer])).toEqual(["the next answer"])
+        expect(yield* ctx.llm.calls).toBe(calls + 1)
+        if (!exact) expect(stopping.pollUnsafe()).toBeUndefined()
+      }).pipe(Effect.ensuring(Effect.suspend(() => {
+        settleHold.current = undefined
+        return Deferred.succeed(hold.release, undefined)
+      })))
+      yield* awaitWithTimeout(Fiber.join(stopping), "the Stop never returned", "15 seconds")
+    }),
+    { git: true },
+    60_000,
+  )
+}
 
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
