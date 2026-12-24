@@ -819,9 +819,10 @@ const layer = Layer.effect(
       } satisfies TaskPromptOps
     })
 
-    // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
+    // Admitted prompts and unpauses whose run has not started yet: Stop finds no run to end for them, so it marks them.
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
-    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
+    type Starting = { readonly sessionID: SessionID; stopped: boolean; idles: boolean }
+    const starting = new Set<Starting>()
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
@@ -2790,16 +2791,40 @@ const layer = Layer.effect(
     const unpause = Effect.fn("SessionPrompt.unpause")(function* (input: UnpauseInput) {
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
-      const { orphans, ...result } = yield* finishRelease(input, current).pipe(
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
-      )
       if (!current) {
+        const { orphans, ...result } = yield* finishRelease(input, current)
         yield* resumeOrphans(orphans)
         return { sessionID: input.sessionID, deferred: 0, ...result }
       }
-      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID).pipe(
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
-      )).length
+      const start = { sessionID: input.sessionID, stopped: false, idles: false }
+      starting.add(start)
+      const { drives, orphans, unread, ...result } = yield* prepareResume(input, guarded, current).pipe(
+        Effect.onError(() => dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))),
+      )
+      if (drives)
+        yield* drive(input.sessionID, undefined, unread, guarded !== undefined, start).pipe(
+          Effect.ignore,
+          Effect.ensuring(dropTakingUp(input.sessionID, current)),
+          Effect.ensuring(leaveStart(start)),
+          (run) => OwnerQuiescence.fork(run, scope),
+        )
+      else {
+        if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
+        yield* leaveStart(start)
+      }
+      yield* resumeOrphans(start.stopped ? orphans.filter((id) => id !== input.sessionID) : orphans, guarded !== undefined)
+      return { sessionID: input.sessionID, ...result }
+      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
+    }, Effect.uninterruptible)
+
+    // Releases the subagents, and tells whether the session itself has work left that a run must go on with.
+    const prepareResume = Effect.fnUntraced(function* (
+      input: UnpauseInput,
+      guarded: { readonly deferred: number } | undefined,
+      current: SessionPause.Info,
+    ) {
+      const { orphans, ...result } = yield* finishRelease(input, current)
+      const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID)).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
       // stopped at the boundary is still finishing its step (its snapshots took 13s on m4max, 2026-11-16) and has
@@ -2811,21 +2836,9 @@ const layer = Layer.effect(
       const over = current.stoppedAt !== undefined || !run || run.drained === true
       const unreadHeld = () => !!current.held?.some(({ messageID }) =>
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
-      if (
-        needsResume(current, deferred) &&
-        !orphans.includes(input.sessionID) &&
-        (over || !!current.held?.length)
-      )
-        yield* drive(input.sessionID, undefined, over ? () => true : unreadHeld, guarded !== undefined).pipe(
-          Effect.ignore,
-          Effect.ensuring(dropTakingUp(input.sessionID, current)),
-          (run) => OwnerQuiescence.fork(run, scope),
-        )
-      else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
-      yield* resumeOrphans(orphans, guarded !== undefined)
-      return { sessionID: input.sessionID, deferred, ...result }
-      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
-    }, Effect.uninterruptible)
+      const drives = needsResume(current, deferred) && !orphans.includes(input.sessionID) && (over || !!current.held?.length)
+      return { ...result, orphans, deferred, drives, unread: over ? () => true : unreadHeld }
+    })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
@@ -3352,9 +3365,7 @@ const layer = Layer.effect(
         // A caller that went away leaves its run going, which takes the entry itself.
         Effect.onExit((exit) =>
           driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
-        Effect.ensuring(Effect.sync(() => starting.delete(start))),
-        // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
-        Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(input.sessionID) : Effect.void))),
+        Effect.ensuring(leaveStart(start)),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
@@ -3370,6 +3381,13 @@ const layer = Layer.effect(
         Busy.track("session.start", { session: sessionID, root: true }),
       )
     })
+
+    // A pause release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
+    const leaveStart = (start: Starting) =>
+      Effect.suspend(() => {
+        starting.delete(start)
+        return start.idles ? idleWithoutRun(start.sessionID) : Effect.void
+      })
 
     const idleWithoutRun = Effect.fnUntraced(function* (sessionID: SessionID) {
       // Another prompt still on its way to a run keeps the session busy, and ends that in turn if none comes.

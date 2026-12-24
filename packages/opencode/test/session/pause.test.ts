@@ -4234,6 +4234,47 @@ it.instance("a Stop leaves the copy of a session that moved to another machine u
   60_000,
 )
 
+it.instance("a Stop while an unpause releases a park that dropped its step keeps the session from going on", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.llm.push(httpError(429, refusalBody))
+    yield* ctx.prompt.prompt(text(sessionID, "send it"))
+    const calls = yield* ctx.llm.calls
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    let started = false
+    const lifting = yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } }).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.provideService(BeforeRun, Effect.sync(() => {
+        started = true
+      })),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    yield* ctx.llm.text("the next answer")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(lifting), "the unpause never returned", "15 seconds")
+
+    // The unpause leaves its run to a fiber of its own, which has begun by the time the next prompt is answered. That
+    // prompt would join its run, so its answer alone does not show that there was none.
+    const next = text(sessionID, "do this instead")
+    const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+    expect(yield* ctx.llm.calls).toBe(calls + 1)
+    yield* idle(sessionID)
+    expect(started).toBe(false)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
