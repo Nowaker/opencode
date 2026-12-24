@@ -22,9 +22,10 @@ async function removeFiles(dir: string, files: Record<string, string>) {
   }
   const copies = keepRemoved({ worktree: dir })
   const names = Object.keys(files)
-  expect([...(await copies.save(names)).keys()].toSorted()).toEqual(names.toSorted())
+  const saved = await copies.save(names)
+  expect([...saved.keys()].toSorted()).toEqual(names.toSorted())
   for (const name of names) await fs.rm(path.join(dir, name))
-  await copies.finish(new Set(names))
+  await copies.finish(new Set([...saved.values()].map((copy) => copy.item)))
   return (await listRemoved()).find((undo) => undo.id === copies.id)!
 }
 
@@ -95,6 +96,31 @@ test("files come back when the project folder is gone", async () => {
   expect(await fs.readFile(path.join(dir, "a/x.txt"), "utf8")).toBe("OLD")
 })
 
+posix("a file that cannot be read does not make another one stay", async () => {
+  await using tmp = await tmpdir()
+  for (const name of ["a.txt", "locked.txt", "b.txt", "c.txt"]) await fs.writeFile(path.join(tmp.path, name), name)
+  await fs.chmod(path.join(tmp.path, "locked.txt"), 0)
+  const copies = keepRemoved({ worktree: tmp.path })
+  expect([...(await copies.save(["locked.txt", "a.txt"])).keys()]).toEqual(["a.txt"])
+  expect([...(await copies.save(["b.txt", "c.txt"])).keys()].toSorted()).toEqual(["b.txt", "c.txt"])
+  await fs.chmod(path.join(tmp.path, "locked.txt"), 0o600)
+})
+
+test("a record cannot name files outside its folder or the project", async () => {
+  await using tmp = await tmpdir()
+  const dir = path.join(tmp.path, "project")
+  const undo = await removeFiles(dir, { "x.txt": "OLD" })
+  await fs.writeFile(path.join(tmp.path, "secret"), "OLD")
+  const [file] = undo.files
+  const bad = ["../out.txt", "a/../../out.txt", path.join(tmp.path, "out.txt"), "", ".", "a//b"].map((name) => ({ ...file!, path: name }))
+  const result = await recoverRemoved(undo, [...bad, { ...file!, copy: "../../../secret" }])
+  expect(result.map((item) => [item.result, item.error])).toEqual(
+    result.map(() => ["failed", "the record names a file outside the project"]),
+  )
+  expect(await fs.readdir(tmp.path)).toEqual(["project", "secret"])
+  expect(await fs.readdir(dir)).toEqual([])
+})
+
 test("a damaged copy is reported and leaves nothing behind", async () => {
   await using tmp = await tmpdir()
   const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
@@ -151,10 +177,10 @@ test("an undo that removed nothing leaves no copies, and one that removed a part
 
   const part = keepRemoved({ worktree: tmp.path })
   await part.save(["x.txt"])
-  await part.save(["y.txt"])
+  const saved = await part.save(["y.txt"])
   // Before it is finished, a crash still leaves everything named.
   expect((await listRemoved())[0]!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
-  await part.finish(new Set(["y.txt"]))
+  await part.finish(new Set([saved.get("y.txt")!.item]))
   const [undo] = await listRemoved()
   expect(undo!.files.map((file) => file.path)).toEqual(["y.txt"])
   expect((await fs.readdir(path.join(store, part.id))).toSorted()).toEqual([undo!.files[0]!.copy!, "undo.json"])

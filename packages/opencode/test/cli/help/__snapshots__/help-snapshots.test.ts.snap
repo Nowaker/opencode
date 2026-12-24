@@ -364,6 +364,29 @@ Options:
       --pure        run without external plugins                                           [boolean]"
 `;
 
+exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode recover --help 1`] = `
+"opencode recover [id] [paths..]
+
+bring back files that an undo or redo took away
+
+Positionals:
+  id     the undo, as the undo's message and the list name it                               [string]
+  paths  only these files or folders, by default all that were removed or overwritten
+                                                                               [array] [default: []]
+
+Options:
+  -h, --help        show help                                                              [boolean]
+  -v, --version     show version number                                                    [boolean]
+      --print-logs  print logs to stderr                                                   [boolean]
+      --log-level   log level                   [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
+      --pure        run without external plugins                                           [boolean]
+      --all         list the undos of all projects                        [boolean] [default: false]
+      --list        only list the files of the undo                       [boolean] [default: false]
+      --changed     also the newer versions of files that the undo changed back
+                                                                          [boolean] [default: false]
+      --to          restore below this folder instead of the project                        [string]"
+`;
+
 exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode plugin --help 1`] = `
 "opencode plugin <module>
 
@@ -620,24 +643,4 @@ Options:
       --print-logs  print logs to stderr                                                   [boolean]
       --log-level   log level                   [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
       --pure        run without external plugins                                           [boolean]"
-`;
-
-exports[`opencode CLI help-text snapshots every documented command emits stable help text: opencode recover --help 1`] = `
-"opencode recover [id] [paths..]
-
-bring back files that an undo removed
-
-Positionals:
-  id     the undo, as the undo's message and the list name it                               [string]
-  paths  only these files or folders, by default all files of the undo         [array] [default: []]
-
-Options:
-  -h, --help        show help                                                              [boolean]
-  -v, --version     show version number                                                    [boolean]
-      --print-logs  print logs to stderr                                                   [boolean]
-      --log-level   log level                   [string] [choices: "DEBUG", "INFO", "WARN", "ERROR"]
-      --pure        run without external plugins                                           [boolean]
-      --all         list the undos of all projects                        [boolean] [default: false]
-      --list        only list the files of the undo                       [boolean] [default: false]
-      --to          restore below this folder instead of the project                        [string]"
 `;

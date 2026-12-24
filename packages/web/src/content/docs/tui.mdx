@@ -386,7 +386,7 @@ Open or close the [delivery provenance](#delivery-provenance) of every prompt in
 Redo a previously undone message. Only available after using `/undo`.
 
 :::tip
-If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. An undo that kept the files restores only the messages.
+If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. An undo that kept the files restores only the messages.
 :::
 
 Internally, this uses Git to manage the file changes. So your project **needs to
@@ -488,7 +488,7 @@ be a Git repository**.
 
 Undo last message and the file changes it made.
 
-Files that the undone messages created are removed, after a copy of each was saved. [`opencode recover`](/docs/cli#recover) brings them back within 30 days.
+Files that the undone messages created are removed and others are changed back, after a copy of each was saved. [`opencode recover`](/docs/cli#recover) brings them back within 30 days.
 
 ```bash frame="none"
 /undo-files

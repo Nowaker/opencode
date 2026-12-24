@@ -9,7 +9,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { Snapshot } from "../snapshot"
 import { recoverDays } from "../snapshot/removed"
-import { keptReasons, type Kept, type Step } from "../snapshot/revert"
+import { keptReasons, type Step } from "../snapshot/revert"
 import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
@@ -191,21 +191,20 @@ const layer = Layer.effect(
         })
         return yield* new NoUndoSnapshot({ message })
       }
-      if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       const last: Step | undefined = steps.at(-1)
       if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
-      const { kept, undo } = yield* snap.revert(
+      const result = yield* snap.revert(
         patches,
         { first: first?.snapshot ?? "", starts, steps, since },
         { id: input.sessionID, title: session.title },
+        session.revert?.snapshot
+          ? {
+              snapshot: session.revert.snapshot,
+              patches: patchesIn(all.slice(all.findIndex((msg) => msg.info.id === session.revert?.messageID))),
+            }
+          : undefined,
       )
-      const notice =
-        undo &&
-        `Undo removed ${undo.files === 1 ? "1 file. Get it" : `${undo.files} files. Get them`} back within ${recoverDays} days: opencode recover ${undo.id}`
-      // One message, because the TUI shows only the last.
-      if (kept.length) yield* reportKept(input.sessionID, kept, notice)
-      if (!kept.length && notice)
-        yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
+      yield* report(input.sessionID, "Undo", result)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
@@ -229,23 +228,27 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const reportKept = Effect.fnUntraced(function* (sessionID: SessionID, kept: Kept[], notice?: string) {
+    const report = Effect.fnUntraced(function* (sessionID: SessionID, action: "Undo" | "Redo", result: Snapshot.Undone) {
+      const notice = result.undo && takenAway(action, result.undo)
+      if (!result.kept.length) {
+        if (notice) yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
+        return
+      }
       const ctx = yield* InstanceState.context
-      const lines = [...Map.groupBy(kept, (item) => item.reason)]
-        .map(([reason, items]) => {
-          const names = items.map((item) =>
-            reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll(path.sep, "/"),
-          )
-          const listed = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "")
-          const count = names.length === 1 ? "1 file" : `${names.length} files`
-          if (reason === "lost") return `Revert failed on ${count}, now missing: ${listed}`
-          if (reason === "changed") return `Revert failed on ${count} and changed the content: ${listed}`
-          return `Revert kept ${count} as is because ${keptReasons[reason]}: ${listed}`
-        })
-      const message = [...lines, ...(notice ? [notice] : [])].join("\n")
+      const lines = [...Map.groupBy(result.kept, (item) => item.reason)].map(([reason, items]) => {
+        const names = items.map((item) =>
+          reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll(path.sep, "/"),
+        )
+        const listed = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "")
+        const name = action === "Undo" ? "Revert" : action
+        if (reason === "lost") return `${name} failed on ${count(names.length)}, now missing: ${listed}`
+        if (reason === "changed") return `${name} failed on ${count(names.length)} and changed the content: ${listed}`
+        return `${name} kept ${count(names.length)} as is because ${keptReasons[reason]}: ${listed}`
+      })
+      // One message, because the TUI shows only the last.
       yield* events.publish(Session.Event.Error, {
         sessionID,
-        error: new NamedError.Unknown({ message }).toObject(),
+        error: new NamedError.Unknown({ message: [...lines, ...(notice ? [notice] : [])].join("\n") }).toObject(),
       })
     })
 
@@ -254,7 +257,18 @@ const layer = Layer.effect(
       yield* state.assertNotBusy(input.sessionID)
       const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
       if (!session.revert) return session
-      if (session.revert.snapshot) yield* snap.restore(session.revert.snapshot)
+      if (session.revert.snapshot) {
+        const target = yield* MessageV2.get({ sessionID: input.sessionID, messageID: session.revert.messageID }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.option,
+        )
+        const undone = [...Option.toArray(target), ...(yield* newerThan(input.sessionID, session.revert.messageID))]
+        const result = yield* snap.restore(session.revert.snapshot, patchesIn(undone), {
+          id: input.sessionID,
+          title: session.title,
+        })
+        yield* report(input.sessionID, "Redo", result)
+      }
       yield* sessions.clearRevert(input.sessionID)
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
@@ -316,6 +330,21 @@ const layer = Layer.effect(
     })
   }),
 )
+
+const patchesIn = (messages: SessionV1.WithParts[]): Snapshot.Patch[] =>
+  messages.flatMap((msg) => msg.parts.filter((part) => part.type === "patch"))
+
+const count = (files: number) => (files === 1 ? "1 file" : `${files} files`)
+
+function takenAway(action: "Undo" | "Redo", undo: NonNullable<Snapshot.Undone["undo"]>) {
+  const parts = [
+    ...(undo.removed ? [`removed ${count(undo.removed)}`] : []),
+    ...(undo.changed ? [`changed ${undo.removed ? undo.changed : count(undo.changed)} back`] : []),
+    ...(undo.overwritten ? [`overwrote later edits in ${count(undo.overwritten)}`] : []),
+  ]
+  const text = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0]
+  return `${action} ${text}. For ${recoverDays} days, get the content back with: opencode recover ${undo.id}`
+}
 
 export const node = LayerNode.make({
   service: Service,

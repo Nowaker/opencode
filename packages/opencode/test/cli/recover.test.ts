@@ -20,8 +20,9 @@ cliIt.live(
           await fs.writeFile(path.join(real, name), content)
         }
         const copies = keepRemoved({ worktree: real, session: { id: "ses_1", title: "Tidy up" } })
-        await copies.save(Object.keys(files))
-        await copies.finish(new Set(Object.keys(files)))
+        const saved = await copies.save(Object.keys(files))
+        const changed = await copies.save(["a.txt"], "changed")
+        await copies.finish(new Set([...saved.values(), ...changed.values()].map((copy) => copy.item)))
         for (const name of Object.keys(files)) await fs.rm(path.join(real, name))
         const from = path.join(Global.Path.data, "undo", copies.id)
         const to = path.join(home, ".local/share/opencode/undo", copies.id)
@@ -36,9 +37,11 @@ cliIt.live(
       opencode.expectExit(list, 0, "recover")
       expect(list.stdout.trim().split("\n")).toHaveLength(1)
       expect(list.stdout).toContain(undo)
-      expect(list.stdout).toContain("4 files  Tidy up")
+      expect(list.stdout).toContain("4 files, 1 changed back  Tidy up")
       expect((yield* run("--all")).stdout).toContain(real)
-      expect((yield* run(undo, "--list")).stdout.trim().split("\n").toSorted()).toEqual(Object.keys(files).toSorted())
+      expect((yield* run(undo, "--list")).stdout.trim().split("\n").toSorted()).toEqual(
+        [...Object.keys(files), "a.txt  (changed back)"].toSorted(),
+      )
       expect(existsSync(at("a.txt"))).toBe(false)
 
       // Nothing is restored when one of the names is wrong.
@@ -68,7 +71,8 @@ cliIt.live(
         `present   ${at("docs/b c.txt")}`,
         `present   ${at("docs/deep/ü.txt")}`,
         `restored  ${at("-dash")}`,
-      ])
+        `The undo also changed 1 file back. To put the newer versions beside them: opencode recover ${undo} --changed`,
+      ].toSorted())
       expect(yield* Effect.promise(() => fs.readFile(at("a.txt"), "utf8"))).toBe("THE USER'S")
 
       yield* Effect.promise(() => fs.rm(at("docs"), { recursive: true }))

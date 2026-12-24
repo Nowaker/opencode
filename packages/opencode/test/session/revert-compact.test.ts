@@ -17,7 +17,7 @@ import { existsSync } from "fs"
 import { $ } from "bun"
 import { MessageV2 } from "../../src/session/message-v2"
 import { Snapshot } from "../../src/snapshot"
-import { listRemoved, recoverRemoved } from "../../src/snapshot/removed"
+import { listRemoved, recoverRemoved, type Undo } from "../../src/snapshot/removed"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -1738,7 +1738,7 @@ describe("revert + compact workflow", () => {
 
           const undo = (yield* Effect.promise(() => listRemoved())).find((item) => item.session?.id === sid)!
           expect(undo.session?.title).toBe("Move the report")
-          expect(notices).toEqual([`Undo removed 8 files. Get them back within 30 days: opencode recover ${undo.id}`])
+          expect(notices).toEqual([`Undo removed 8 files. For 30 days, get the content back with: opencode recover ${undo.id}`])
           const result = yield* Effect.promise(() => recoverRemoved(undo, undo.files))
           expect(result.map((item) => item.result)).toEqual(Array(8).fill("restored"))
           for (const [name, file] of Object.entries(files)) {
@@ -1784,7 +1784,7 @@ describe("revert + compact workflow", () => {
           const undo = (yield* Effect.promise(() => listRemoved())).find((item) => item.session?.id === sid)!
           expect(messages).toEqual([
             "Revert kept 1 file as is because it is older than the undone steps: old.txt\n" +
-              `Undo removed 1 file. Get it back within 30 days: opencode recover ${undo.id}`,
+              `Undo removed 1 file. For 30 days, get the content back with: opencode recover ${undo.id}`,
           ])
         }),
       { git: true },
@@ -1811,11 +1811,189 @@ describe("revert + compact workflow", () => {
 
           const undos = (yield* Effect.promise(() => listRemoved())).filter((item) => item.session?.id === sid)
           expect(undos.map((undo) => undo.files.map((file) => file.path).toSorted())).toEqual([
-            ["one.txt", "two.txt"],
+            // The person's version and the session's.
+            ["one.txt", "two.txt", "two.txt"],
             ["two.txt"],
           ])
           expect((yield* Effect.promise(() => recoverRemoved(undos[1]!, undos[1]!.files))).map((x) => x.result)).toEqual(["restored"])
           expect(yield* read(path.join(dir, "two.txt"))).toBe("TWO")
+        }),
+      { git: true },
+    ),
+  )
+
+  const undosOf = (sid: SessionID) =>
+    Effect.promise(async () => (await listRemoved()).filter((item) => item.session?.id === sid))
+  const recoverAll = (undo: Undo) => Effect.promise(() => recoverRemoved(undo, undo.files))
+
+  for (const next of ["a second revert", "a redo"] as const)
+    it.live(
+      `edits made after a revert are saved before ${next} overwrites them`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const at = (name: string) => path.join(dir, name)
+            yield* write(at("main.ts"), "0")
+            yield* write(at("other.ts"), "0")
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, at("main.ts"), { next: "1", also: () => fs.writeFile(at("other.ts"), "1") })
+            const two = yield* prompt(sid, dir)
+            yield* fileStep(two.a, at("main.ts"), {
+              next: "2",
+              also: async () => {
+                await fs.writeFile(at("other.ts"), "2")
+                await fs.writeFile(at("notes.md"), "THE SESSION'S")
+                await fs.writeFile(at("data"), "A FILE")
+              },
+            })
+            yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+            const [first] = yield* undosOf(sid)
+
+            yield* write(at("main.ts"), "THE USER'S")
+            yield* write(at("notes.md"), "THE USER'S")
+            yield* Effect.promise(async () => {
+              await fs.mkdir(at("data/deep"), { recursive: true })
+              await fs.writeFile(at("data/deep/x.txt"), "THE USER'S")
+            })
+            if (next === "a redo") yield* revert.unrevert({ sessionID: sid })
+            else yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+            expect(yield* read(at("main.ts"))).toBe(next === "a redo" ? "2" : "0")
+            const undo = (yield* undosOf(sid)).find((item) => item.id !== first!.id)!
+            const mine = undo.files.filter((file) => file.kind === "overwritten").map((file) => file.path)
+            // What the first revert itself wrote, like other.ts, is no edit.
+            expect(mine).toEqual(["data/deep/x.txt", "main.ts", "notes.md"])
+            yield* Effect.promise(() => fs.rm(at("data"), { force: true }))
+            yield* recoverAll(undo)
+            const contents = yield* Effect.promise(async () => {
+              const names = (await fs.readdir(dir)).filter((name) => /^(main|notes)/.test(name))
+              return Promise.all(names.map((name) => fs.readFile(at(name), "utf8")))
+            })
+            expect(contents.filter((text) => text === "THE USER'S")).toHaveLength(2)
+            expect(yield* read(at("data/deep/x.txt"))).toBe("THE USER'S")
+          }),
+        { git: true },
+      ),
+    )
+
+  it.live(
+    "a redo keeps edits that cannot be saved and tells",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const errors: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === Session.Event.Error.type)
+              errors.push((evt.data as { error: { data: { message: string } } }).error.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const at = (name: string) => path.join(dir, name)
+          yield* write(at("main.ts"), "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, at("main.ts"), { next: "1", also: () => fs.writeFile(at("new.ts"), "NEW") })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          yield* write(at("main.ts"), "THE USER'S")
+          const store = path.join(Global.Path.data, "undo")
+          const aside = `${store}-aside`
+          yield* Effect.promise(async () => {
+            await fs.rename(store, aside)
+            await fs.writeFile(store, "in the way")
+          })
+
+          yield* revert.unrevert({ sessionID: sid }).pipe(
+            Effect.ensuring(
+              Effect.promise(async () => {
+                await fs.rm(store)
+                await fs.rename(aside, store)
+              }),
+            ),
+          )
+
+          expect(yield* read(at("main.ts"))).toBe("THE USER'S")
+          expect(yield* read(at("new.ts"))).toBe("NEW")
+          expect(errors).toEqual([
+            "Redo kept 1 file as is because a copy to bring it back later could not be made: main.ts",
+          ])
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a redo without edits saves nothing and leaves equal files untouched",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          yield* write(path.join(dir, "main.ts"), "0")
+          yield* write(path.join(dir, "same.ts"), "SAME")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "main.ts"), {
+            next: "1",
+            also: () => fs.writeFile(path.join(dir, "new.ts"), "NEW"),
+          })
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          expect(yield* undosOf(sid)).toHaveLength(1)
+          const before = (yield* Effect.promise(() => fs.stat(path.join(dir, "same.ts"), { bigint: true }))).ctimeNs
+
+          yield* revert.unrevert({ sessionID: sid })
+
+          expect(yield* read(path.join(dir, "main.ts"))).toBe("1")
+          expect(yield* read(path.join(dir, "new.ts"))).toBe("NEW")
+          expect((yield* Effect.promise(() => fs.stat(path.join(dir, "same.ts"), { bigint: true }))).ctimeNs).toBe(before)
+          expect(yield* undosOf(sid)).toHaveLength(1)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "the newer version of a file that a revert changed back can be recovered",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const notices: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === "tui.toast.show") notices.push((evt.data as { message: string }).message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          yield* write(path.join(dir, "main.ts"), "0")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "main.ts"), {
+            next: "1",
+            also: () => fs.writeFile(path.join(dir, "new.ts"), "NEW"),
+          })
+          yield* write(path.join(dir, "main.ts"), "EDITED BY HAND")
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          yield* revert.apply({ sessionID: sid })
+
+          const [undo] = yield* undosOf(sid)
+          expect(undo!.files.map((file) => [file.path, file.kind])).toEqual([
+            ["main.ts", "changed"],
+            ["new.ts", undefined],
+          ])
+          expect(notices).toEqual([
+            `Undo removed 1 file and changed 1 back. For 30 days, get the content back with: opencode recover ${undo!.id}`,
+          ])
+          yield* recoverAll(undo!)
+          expect(yield* read(path.join(dir, "main.ts"))).toBe("0")
+          expect(yield* read(path.join(dir, "main.recovered.ts"))).toBe("EDITED BY HAND")
         }),
       { git: true },
     ),

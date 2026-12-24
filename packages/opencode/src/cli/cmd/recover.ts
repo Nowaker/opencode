@@ -8,19 +8,24 @@ import { effectCmd, fail } from "../effect-cmd"
 
 export const RecoverCommand = effectCmd({
   command: "recover [id] [paths..]",
-  describe: "bring back files that an undo removed",
+  describe: "bring back files that an undo or redo took away",
   // It has to work when a project or its configuration does not load.
   instance: false,
   builder: (yargs) =>
     yargs
       .positional("id", { describe: "the undo, as the undo's message and the list name it", type: "string" })
       .positional("paths", {
-        describe: "only these files or folders, by default all files of the undo",
+        describe: "only these files or folders, by default all that were removed or overwritten",
         type: "string",
         array: true,
       })
       .option("all", { describe: "list the undos of all projects", type: "boolean", default: false })
       .option("list", { describe: "only list the files of the undo", type: "boolean", default: false })
+      .option("changed", {
+        describe: "also the newer versions of files that the undo changed back",
+        type: "boolean",
+        default: false,
+      })
       .option("to", { describe: "restore below this folder instead of the project", type: "string" }),
   handler: Effect.fn("Cli.recover")(function* (args) {
     const undos = yield* Effect.promise(() => listRemoved())
@@ -30,7 +35,7 @@ export const RecoverCommand = effectCmd({
       for (const undo of shown) console.log(describe(undo, args.all))
       if (shown.length) return
       const other = undos.length ? ` There are ${undos.length} in other folders: opencode recover --all` : ""
-      console.log(`No undo removed files here in the last ${recoverDays} days.${other}`)
+      console.log(`No undo took files away here in the last ${recoverDays} days.${other}`)
       return
     }
 
@@ -40,13 +45,20 @@ export const RecoverCommand = effectCmd({
     const wanted = paths.map((name) => ({ name, files: select(undo, name) }))
     const unknown = wanted.find((item) => !item.files.length)
     if (unknown) return yield* fail(`${undo.id} has no file ${unknown.name}. List its files with: opencode recover ${undo.id} --list`)
-    const files = paths.length ? undo.files.filter((file) => wanted.some((item) => item.files.includes(file))) : undo.files
+    const named = paths.length ? undo.files.filter((file) => wanted.some((item) => item.files.includes(file))) : undo.files
     if (args.list) {
-      for (const file of files) console.log(file.path)
+      for (const file of named) console.log(file.kind ? `${file.path}  (${kinds[file.kind]})` : file.path)
       return
     }
+    // Their earlier version is what the undo was for, so they come back only on request.
+    const files = paths.length || args.changed ? named : named.filter((file) => file.kind !== "changed")
     const result = yield* Effect.promise(() => recoverRemoved(undo, files, args.to === undefined ? undefined : path.resolve(args.to)))
     for (const item of result) console.log(outcome(item))
+    const left = named.length - files.length
+    if (left)
+      console.log(
+        `The undo also changed ${left === 1 ? "1 file" : `${left} files`} back. To put the newer versions beside them: opencode recover ${undo.id} --changed`,
+      )
     const failed = result.filter((item) => item.result === "failed").length
     if (failed)
       return yield* fail(
@@ -63,8 +75,15 @@ async function ofProject(undos: Undo[]) {
   return undos.filter((_, index) => folders[index] === project)
 }
 
+const kinds = { changed: "changed back", overwritten: "edits overwritten" }
+
 function describe(undo: Undo, folder: boolean) {
-  const count = undo.files.length === 1 ? "1 file" : `${undo.files.length} files`
+  const changed = undo.files.filter((file) => file.kind === "changed").length
+  const other = undo.files.length - changed
+  const count = [
+    ...(other ? [other === 1 ? "1 file" : `${other} files`] : []),
+    ...(changed ? [`${changed} changed back`] : []),
+  ].join(", ")
   const text = [undo.id, Locale.datetime(undo.time), count, undo.session?.title ?? ""]
   return [...text, ...(folder ? [undo.worktree] : [])].join("  ")
 }

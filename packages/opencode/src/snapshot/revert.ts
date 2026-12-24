@@ -2,7 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { fingerprint, parents } from "./removed"
+import { fingerprint, parents, type Item, type Saved } from "./removed"
 
 /** Why undo left a file as it is. */
 export type KeptReason =
@@ -101,8 +101,8 @@ interface Input {
   readonly indexed: () => Effect.Effect<string[] | undefined>
   /** Whether git's own ignore files, which no snapshot has, may have changed since then. */
   readonly excludesChanged: (since: number) => Effect.Effect<boolean>
-  /** Saves files so that they can be brought back, and returns those it saved, each with its fingerprint from then. */
-  readonly save: (files: string[]) => Effect.Effect<ReadonlyMap<string, string>>
+  /** Saves files so that they can be brought back, and returns those it saved. */
+  readonly save: (files: string[], kind?: Item["kind"]) => Effect.Effect<ReadonlyMap<string, Saved>>
 }
 
 const batch = 100
@@ -114,8 +114,8 @@ const literal = ["--literal-pathspecs", "-c", "core.precomposeunicode=false"]
 
 /**
  * Puts files back to the version each patch names, the earliest patch first. It deletes a file only when the snapshot is
- * readable and has no such file, and only after it was saved. Whatever it cannot read or tell apart stays as it is and is
- * returned with the reason.
+ * readable and has no such file. Whatever it removes or changes back is saved before. Whatever it cannot read, save or
+ * tell apart stays as it is and is returned with the reason.
  */
 export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const kept: Kept[] = []
@@ -334,29 +334,40 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const created = absent.filter((op) => !hidden.has(op))
 
   const restored = new Set<string>()
+  const used = new Set<Item>()
   const restore = Effect.fnUntraced(function* (list: Op[]) {
+    const current: string[] = []
+    for (const op of list) if (["file", "symlink"].includes(yield* kind(at(op.rel)))) current.push(op.rel)
+    const saved = current.length ? yield* input.save(current, "changed") : new Map<string, Saved>()
     const checkout = (chunk: Op[]) =>
       input.git(literal, ["checkout", chunk[0]!.hash, "--", ...chunk.map((op) => op.rel)])
     for (const run of runs(list)) {
       const ready: Op[] = []
+      const before = new Map<Op, string>()
       for (const op of run) {
         const blocked = yield* restoreBlocked(input.worktree, op.rel, restored)
-        if (blocked) yield* keep(at(op.rel), blocked, { hash: op.hash })
-        if (!blocked) ready.push(op)
+        const now = yield* Effect.promise(() => fingerprint(at(op.rel)))
+        // What is there now and was not saved is an empty folder.
+        const there = now !== "missing" && (yield* kind(at(op.rel))) !== "folder"
+        const reason = blocked ?? (there && now !== saved.get(op.rel)?.print ? (saved.has(op.rel) ? "written" : "unsaved") : undefined)
+        if (reason) yield* keep(at(op.rel), reason, { hash: op.hash })
+        if (reason) continue
+        before.set(op, now)
+        ready.push(op)
       }
       if (!ready.length) continue
       yield* Effect.logInfo("reverting", { hash: ready[0]!.hash, files: ready.length })
-      const before = new Map<Op, string>()
-      for (const op of ready) before.set(op, yield* Effect.promise(() => fingerprint(at(op.rel))))
       const all = yield* checkout(ready)
       for (const op of ready) {
         const result = all.code === 0 || ready.length === 1 ? all : yield* checkout([op])
+        const after = yield* Effect.promise(() => fingerprint(at(op.rel)))
+        const copy = saved.get(op.rel)
+        if (copy && after !== before.get(op)) used.add(copy.item)
         if (result.code === 0) {
           restored.add(op.rel)
           continue
         }
         // git removes the current file before it writes the earlier one, so a failure can leave neither.
-        const after = yield* Effect.promise(() => fingerprint(at(op.rel)))
         const reason = after === "missing" ? "lost" : after === before.get(op) ? "failed" : "changed"
         yield* keep(at(op.rel), reason, { hash: op.hash, stderr: result.stderr })
       }
@@ -366,7 +377,6 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const createdPaths = new Set(created.map((op) => op.rel))
   // Folders whose earlier ignore rules are unknown.
   const unruled: string[] = []
-  const removed = new Set<string>()
   const remove = Effect.fnUntraced(function* (list: Op[]) {
     const removable: Op[] = []
     for (const op of list) {
@@ -399,13 +409,14 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
     for (const op of unwanted) {
       const now = yield* Effect.promise(() => fingerprint(at(op.rel)))
       if (now === "missing") continue
-      if (now !== saved.get(op.rel)) {
-        yield* keep(at(op.rel), saved.has(op.rel) ? "written" : "unsaved", { hash: op.hash })
+      const copy = saved.get(op.rel)
+      if (now !== copy?.print) {
+        yield* keep(at(op.rel), copy ? "written" : "unsaved", { hash: op.hash })
         continue
       }
       yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: at(op.rel), hash: op.hash })
       const failed = yield* attempt(() => fs.unlink(at(op.rel)))
-      if (!(failed instanceof Error)) removed.add(op.rel)
+      if (copy && !(failed instanceof Error)) used.add(copy.item)
       if (failed instanceof Error && !gone(failed)) yield* keep(at(op.rel), "failed", { error: failed.message })
     }
   })
@@ -438,7 +449,111 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   }
   yield* remove(copies.filter((op) => isRule(op.rel)))
   yield* remove(copies.filter((op) => !isRule(op.rel)))
-  return { kept, removed }
+  return { kept, used }
+})
+
+/**
+ * Writes a whole snapshot back, as redo does. Files that already are as in the snapshot are not touched. What `patches`,
+ * the undone ones, say undo wrote itself is simply overwritten. Anything else was edited since and is saved before.
+ */
+export const restoreFiles = Effect.fnUntraced(function* (
+  input: Pick<Input, "worktree" | "patches" | "git" | "save"> & { readonly snapshot: string },
+) {
+  const kept: Kept[] = []
+  const used = new Set<Item>()
+  const at = (rel: string) => path.join(input.worktree, rel)
+  const failed = (step: string, result: Result) =>
+    Effect.logError("failed to restore snapshot", {
+      snapshot: input.snapshot,
+      step,
+      exitCode: result.code,
+      stderr: result.stderr,
+    }).pipe(Effect.as({ kept, used }))
+  // This keeps what the index knows of files that are the same in the snapshot, so they need not be read or written.
+  const read = yield* input.git([], ["read-tree", "--reset", input.snapshot])
+  if (read.code !== 0) return yield* failed("read-tree", read)
+  yield* input.git([], ["update-index", "-q", "--refresh"])
+  const listed = yield* input.git([], ["diff-files", "--name-only", "-z", "--ignore-submodules=all"])
+  if (listed.code !== 0) return yield* failed("diff-files", listed)
+
+  // What has to go for each file: its present version, a file in place of one of its folders, or a folder in its own.
+  const targets = new Map<string, string[]>()
+  for (const rel of listed.text.split("\0").filter(Boolean)) {
+    const states = yield* Effect.all(parents(rel).map((folder) => kind(at(folder)).pipe(Effect.map((state) => ({ folder, state })))))
+    const above = states.find((item) => item.state !== "folder")
+    if (above) {
+      targets.set(rel, above.state === "missing" ? [] : [above.folder])
+      continue
+    }
+    const state = yield* kind(at(rel))
+    if (state !== "folder") targets.set(rel, state === "missing" ? [] : [rel])
+    if (state === "folder") targets.set(rel, yield* attempt(() => filesBelow(at(rel), rel)).pipe(Effect.map((list) => (list instanceof Error ? [rel] : list))))
+  }
+  const present = new Set([...targets.values()].flat())
+  const own = yield* undoneVersions(input, present)
+  const edited = [...present].filter((rel) => !own.has(rel))
+  const saved = edited.length ? yield* input.save(edited, "overwritten") : new Map<string, Saved>()
+
+  const reasons = new Map<string, KeptReason>()
+  for (const rel of edited) {
+    const copy = saved.get(rel)
+    if (!copy) reasons.set(rel, "unsaved")
+    if (copy && copy.print !== (yield* Effect.promise(() => fingerprint(at(rel))))) reasons.set(rel, "written")
+  }
+  for (const [rel, reason] of reasons) {
+    yield* Effect.logWarning("restore did not overwrite a file", { file: at(rel), reason })
+    kept.push({ file: at(rel), reason })
+  }
+  const files = [...targets].filter(([, list]) => !list.some((rel) => reasons.has(rel)))
+  if (!files.length) return { kept, used }
+  const checkout = yield* input.git(
+    [],
+    ["checkout-index", "-f", "-z", "--stdin"],
+    files.map(([rel]) => `${rel}\0`).join(""),
+  )
+  for (const rel of files.flatMap(([, list]) => list)) {
+    const copy = saved.get(rel)
+    if (copy && copy.print !== (yield* Effect.promise(() => fingerprint(at(rel))))) used.add(copy.item)
+  }
+  if (checkout.code !== 0) return yield* failed("checkout-index", checkout)
+  return { kept, used }
+})
+
+/** Those of the files that are as undo left them: like in the snapshot of the first patch that lists them. */
+const undoneVersions = Effect.fnUntraced(function* (
+  input: Pick<Input, "worktree" | "patches" | "git">,
+  files: ReadonlySet<string>,
+) {
+  const result = new Set<string>()
+  if (!files.size) return result
+  const fold = yield* folding(input.worktree)
+  const locate = yield* locator(input.worktree)
+  const names = new Map([...files].map((rel) => [fold(rel), rel]))
+  const first = new Map<string, string>()
+  for (const patch of input.patches)
+    for (const file of patch.files) {
+      const found = yield* locate(file)
+      const rel = found === undefined ? undefined : names.get(fold(found))
+      if (rel !== undefined && !first.has(rel)) first.set(rel, patch.hash)
+    }
+  for (const [hash, list] of Map.groupBy([...first.keys()], (rel) => first.get(rel)!))
+    for (const chunk of chunks(list)) {
+      const tree = yield* input.git(literal, ["ls-tree", "-z", hash, "--", ...chunk])
+      const ids = new Map(
+        tree.text.split("\0").flatMap((line) => {
+          const match = /^100\d+ blob ([0-9a-f]+)\t([^]+)$/.exec(line)
+          return match ? [[match[2]!, match[1]!] as const] : []
+        }),
+      )
+      const known = chunk.filter((rel) => ids.has(rel))
+      if (!known.length) continue
+      // With the filters git uses to store a file. If one cannot be read, all of the chunk count as edited.
+      const now = yield* input.git([], ["hash-object", "--", ...known])
+      const current = now.code === 0 ? now.text.split("\n") : []
+      for (const [index, rel] of known.entries())
+        if (current[index] === ids.get(rel) && (yield* kind(path.join(input.worktree, rel))) === "file") result.add(rel)
+    }
+  return result
 })
 
 /**
@@ -785,6 +900,17 @@ const restoreBlocked = Effect.fnUntraced(function* (worktree: string, rel: strin
   if (holds instanceof Error) return "unreadable"
   return holds ? "folder" : undefined
 })
+
+async function filesBelow(folder: string, rel: string): Promise<string[]> {
+  const items = await fs.readdir(folder, { withFileTypes: true })
+  const lists = await Promise.all(
+    items.map((item) => {
+      const below = `${rel}/${item.name}`
+      return item.isDirectory() ? filesBelow(path.join(folder, item.name), below) : [below]
+    }),
+  )
+  return lists.flat()
+}
 
 async function holdsFiles(folder: string): Promise<boolean> {
   for (const item of await fs.readdir(folder, { withFileTypes: true })) {

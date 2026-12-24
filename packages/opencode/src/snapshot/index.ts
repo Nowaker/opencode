@@ -13,8 +13,8 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
-import { expireRemoved, keepRemoved, type Undo } from "./removed"
-import { revertFiles, type Earlier, type Kept } from "./revert"
+import { expireRemoved, keepRemoved, type Item, type Undo } from "./removed"
+import { restoreFiles, revertFiles, type Earlier, type Kept } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -72,21 +72,30 @@ const heldIndexLock = (result: GitResult) =>
 
 type State = Omit<Interface, "init">
 
+export interface Undone {
+  readonly kept: Kept[]
+  /** The saved files, by what happened to them. */
+  readonly undo?: { readonly id: string; readonly removed: number; readonly changed: number; readonly overwritten: number }
+}
+
 export interface Interface {
   readonly init: () => Effect.Effect<void>
   readonly cleanup: () => Effect.Effect<void>
   readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
-  readonly restore: (snapshot: string) => Effect.Effect<void>
+  /** Writes a snapshot back. `patches` are those undone since, so that only later edits are saved as overwritten. */
+  readonly restore: (snapshot: string, patches?: Patch[], session?: Undo["session"]) => Effect.Effect<Undone>
   /**
    * Returns the files it left as they are, each with the reason. `earlier` tells which files were there before these
-   * patches; without it, only the patches' own snapshots do. `undo` names the copies of the files it removed.
+   * patches; without it, only the patches' own snapshots do. `previous` is an undo that is still pending: its files are
+   * put back first.
    */
   readonly revert: (
     patches: Patch[],
     earlier?: Earlier,
     session?: Undo["session"],
-  ) => Effect.Effect<{ readonly kept: Kept[]; readonly undo?: { readonly id: string; readonly files: number } }>
+    previous?: { readonly snapshot: string; readonly patches: Patch[] },
+  ) => Effect.Effect<Undone>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[], SnapshotDiffTimeout>
 }
@@ -832,57 +841,77 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const restore = Effect.fnUntraced(function* (snapshot: string) {
-          return yield* writeLocked(
-            Effect.gen(function* () {
-              yield* Effect.logInfo("restore", { commit: snapshot })
-              const result = yield* git([...core, ...args(["read-tree", snapshot])], { cwd: state.worktree })
-              if (result.code === 0) {
-                const checkout = yield* git([...core, ...args(["checkout-index", "-a", "-f"])], {
-                  cwd: state.worktree,
-                })
-                if (checkout.code === 0) return
-                yield* Effect.logError("failed to restore snapshot", {
-                  snapshot,
-                  exitCode: checkout.code,
-                  stderr: checkout.stderr,
-                })
-                return
-              }
-              yield* Effect.logError("failed to restore snapshot", {
-                snapshot,
-                exitCode: result.code,
-                stderr: result.stderr,
-              })
+        const inStore = (options: string[], command: string[], stdin?: string) =>
+          git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin })
+
+        // When this fails, the record also names files that are still there, which does no harm.
+        const undone = Effect.fnUntraced(function* (
+          copies: ReturnType<typeof keepRemoved>,
+          kept: Kept[],
+          used: ReadonlySet<Item>,
+        ) {
+          yield* Effect.tryPromise(() => copies.finish(used)).pipe(
+            Effect.catch((error) => Effect.logWarning("failed to tidy up an undo", { undo: copies.id, error })),
+          )
+          const count = (kind: Item["kind"]) => [...used].filter((item) => item.kind === kind).length
+          return {
+            kept,
+            ...(used.size && {
+              undo: {
+                id: copies.id,
+                removed: count(undefined),
+                changed: count("changed"),
+                overwritten: count("overwritten"),
+              },
+            }),
+          }
+        })
+
+        const restore = Effect.fnUntraced(function* (
+          snapshot: string,
+          patches: Patch[] = [],
+          session?: Undo["session"],
+        ) {
+          yield* Effect.logInfo("restore", { commit: snapshot })
+          const copies = keepRemoved({ worktree: state.worktree, session })
+          const { kept, used } = yield* writeLocked(
+            restoreFiles({
+              worktree: state.worktree,
+              snapshot,
+              patches,
+              git: inStore,
+              save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
             }),
           )
+          return yield* undone(copies, kept, used)
         })
 
         const revert = Effect.fnUntraced(function* (
           patches: Patch[],
           earlier: Earlier = { starts: [], steps: [] },
           session?: Undo["session"],
+          previous?: { readonly snapshot: string; readonly patches: Patch[] },
         ) {
           const copies = keepRemoved({ worktree: state.worktree, session })
-          const { kept, removed } = yield* writeLocked(
-            revertFiles({
-              worktree: state.worktree,
-              patches,
-              earlier,
-              git: (options, command, stdin) =>
-                git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin }),
-              ignored,
-              indexed,
-              excludesChanged,
-              save: (files) => Effect.promise(() => copies.save(files)),
-            }),
+          const input = {
+            worktree: state.worktree,
+            patches,
+            git: inStore,
+            save: (files: string[], kind?: Item["kind"]) => Effect.promise(() => copies.save(files, kind)),
+          }
+          const before = previous
+            ? yield* writeLocked(restoreFiles({ ...input, ...previous }))
+            : { kept: [], used: new Set<Item>() }
+          const { kept, used } = yield* writeLocked(
+            revertFiles({ ...input, earlier, ignored, indexed, excludesChanged }),
             { unsafeOnInterrupt: true },
           )
-          // When this fails, the record also names files that are still there, which does no harm.
-          yield* Effect.tryPromise(() => copies.finish(removed)).pipe(
-            Effect.catch((error) => Effect.logWarning("failed to tidy up an undo", { undo: copies.id, error })),
+          const files = new Set(kept.map((item) => item.file))
+          return yield* undone(
+            copies,
+            [...before.kept.filter((item) => !files.has(item.file)), ...kept],
+            new Set([...before.used, ...used]),
           )
-          return { kept, ...(removed.size && { undo: { id: copies.id, files: removed.size } }) }
         })
 
         const diff = Effect.fnUntraced(function* (hash: string) {
@@ -1200,11 +1229,11 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       patch: Effect.fn("Snapshot.patch")(function* (hash: string, sessionID?: string) {
         return yield* InstanceState.useEffect(state, (s) => s.patch(hash, sessionID))
       }, (work, _hash, sessionID) => work.pipe(Busy.track("snapshot.patch", { session: sessionID, background: true }))),
-      restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))
+      restore: Effect.fn("Snapshot.restore")(function* (snapshot: string, patches?: Patch[], session?: Undo["session"]) {
+        return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot, patches, session))
       }),
-      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], earlier?: Earlier, session?: Undo["session"]) {
-        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, earlier, session))
+      revert: Effect.fn("Snapshot.revert")(function* (...input: Parameters<Interface["revert"]>) {
+        return yield* InstanceState.useEffect(state, (s) => s.revert(...input))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))

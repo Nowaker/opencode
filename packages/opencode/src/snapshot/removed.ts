@@ -5,7 +5,7 @@ import { randomBytes } from "crypto"
 import { Option, Schema } from "effect"
 import { Global } from "@opencode-ai/core/global"
 
-/** How long the files an undo removed can be brought back. */
+/** How long the content that an undo or redo took away can be brought back. */
 export const recoverDays = 30
 
 const Item = Schema.Struct({
@@ -18,8 +18,15 @@ const Item = Schema.Struct({
   /** The copy's name, or for a symlink its target in base64. */
   copy: Schema.optional(Schema.String),
   link: Schema.optional(Schema.String),
+  /** What happened to it, when it was not removed: undo changed it back, or edits since the last undo were overwritten. */
+  kind: Schema.optional(Schema.Literals(["changed", "overwritten"])),
 })
-type Item = typeof Item.Type
+export type Item = typeof Item.Type
+/** A saved file, with its fingerprint from before the copy. */
+export interface Saved {
+  readonly print: string
+  readonly item: Item
+}
 const Undo = Schema.Struct({
   id: Schema.String,
   time: Schema.Number,
@@ -37,26 +44,33 @@ const day = 24 * 60 * 60 * 1000
 const concurrency = 16
 
 /**
- * Keeps copies of the files one undo is about to remove, in a folder of its own. The snapshot store cannot do that: it
- * leaves out content that the project's own git has, which can go away there, and its cleanup drops a second copy again.
- * Nothing here goes through git, so filters and line endings do not change a file either.
+ * Keeps copies of the files one undo or redo is about to remove or overwrite, in a folder of its own. The snapshot store
+ * cannot do that: it leaves out content that the project's own git has, which can go away there, and its cleanup drops a
+ * second copy again. Nothing here goes through git, so filters and line endings do not change a file either.
  */
 export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   const undo = { ...input, id: `u-${randomBytes(4).toString("hex")}`, time: Date.now() }
   const folder = path.join(base(), undo.id)
-  const items = new Map<string, Item>()
+  const items = new Set<Item>()
+  let next = 0
   // The record appears whole or not at all, and only after the copies it names.
   const write = async (files: Item[]) => {
     const file = path.join(folder, record)
-    const sorted = files.toSorted((a, b) => (a.path < b.path ? -1 : 1))
+    const sorted = files.toSorted((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
     await writeSynced(`${file}.new`, JSON.stringify({ ...undo, files: sorted }))
     await fs.rename(`${file}.new`, file)
     await syncFolder(folder)
   }
-  const copy = async (rel: string, name: string) => {
+  const copy = async (rel: string, name: string, kind: Item["kind"]): Promise<Saved | undefined> => {
     const file = path.join(input.worktree, rel)
     const before = await fs.lstat(file, { bigint: true })
-    const item = { path: rel, mode: Number(before.mode) & 0o7777, mtime: Number(before.mtimeMs), size: Number(before.size) }
+    const item = {
+      path: rel,
+      mode: Number(before.mode) & 0o7777,
+      mtime: Number(before.mtimeMs),
+      size: Number(before.size),
+      ...(kind && { kind }),
+    }
     if (before.isSymbolicLink()) {
       const link = (await fs.readlink(file, { encoding: "buffer" })).toString("base64")
       return { print: print(before), item: { ...item, link } }
@@ -72,33 +86,32 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   return {
     id: undo.id,
     /**
-     * Returns the files it saved, each with its fingerprint from before the copy. When a file has another one now, the
-     * copy may be half old, half new.
+     * Returns the files it saved. When one has another fingerprint than its copy by now, the copy may be half old, half
+     * new.
      */
-    save: async (files: readonly string[]) => {
-      const result = new Map<string, string>()
-      const start = items.size
+    save: async (files: readonly string[], kind?: Item["kind"]) => {
+      const result = new Map<string, Saved>()
       try {
         await fs.mkdir(folder, { recursive: true, mode: 0o700 })
-        await each([...files.entries()], async ([index, rel]) => {
-          const saved = await copy(rel, String(start + index)).catch(() => undefined)
+        await syncFolder(base())
+        await each([...files], async (rel) => {
+          const saved = await copy(rel, String(next++), kind).catch(() => undefined)
           if (!saved) return
-          items.set(rel, saved.item)
-          result.set(rel, saved.print)
+          items.add(saved.item)
+          result.set(rel, saved)
         })
-        if (result.size) await write([...items.values()])
+        if (result.size) await write([...items])
         return result
       } catch {
-        for (const rel of result.keys()) items.delete(rel)
-        return new Map<string, string>()
+        for (const saved of result.values()) items.delete(saved.item)
+        return new Map<string, Saved>()
       }
     },
-    /** Leaves only the files that were really removed, and nothing when there are none. */
-    finish: async (removed: ReadonlySet<string>) => {
-      const files = [...items.values()].filter((item) => removed.has(item.path))
+    /** Leaves only the files that were really taken away, and nothing when there are none. */
+    finish: async (used: ReadonlySet<Item>) => {
+      const files = [...items].filter((item) => used.has(item))
       if (!files.length) return remove(folder)
-      if (files.length === items.size) return
-      await write(files)
+      if (files.length < items.size) await write(files)
       const names = new Set<string>([record, ...files.flatMap((item) => item.copy ?? [])])
       for (const name of await fs.readdir(folder)) if (!names.has(name)) await fs.rm(path.join(folder, name))
     },
@@ -149,10 +162,14 @@ export interface Recovered {
   readonly error?: string
 }
 
-/** Brings removed files back below `to`. It never overwrites anything: a file whose place is taken goes beside it. */
+/**
+ * Brings files back below `to`. It never overwrites anything: a file whose place is taken goes beside it. Overwritten
+ * edits come first, so that they get the place when the same undo also removed a file there.
+ */
 export async function recoverRemoved(undo: Undo, files: readonly Item[], to = undo.worktree) {
   const result: Recovered[] = []
-  for (const item of files)
+  const order = [...files.filter((item) => item.kind === "overwritten"), ...files.filter((item) => item.kind !== "overwritten")]
+  for (const item of order)
     result.push(
       await bringBack(undo.id, item, to).catch((error) => ({
         path: item.path,
@@ -164,6 +181,9 @@ export async function recoverRemoved(undo: Undo, files: readonly Item[], to = un
 }
 
 async function bringBack(id: string, item: Item, to: string): Promise<Recovered> {
+  const steps = item.path.split(path.sep === "/" ? "/" : /[\\/]/)
+  if (path.isAbsolute(item.path) || steps.some((step) => ["", ".", ".."].includes(step)) || !/^\d+$/.test(item.copy ?? "0"))
+    throw new Error("the record names a file outside the project")
   const file = path.join(to, item.path)
   for (const folder of parents(item.path)) {
     const stat = await lstat(path.join(to, folder))

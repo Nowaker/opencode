@@ -12,8 +12,8 @@ import { TestClock } from "effect/testing"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { Config } from "../../src/config/config"
 import { Snapshot } from "../../src/snapshot"
-import { keepRemoved } from "../../src/snapshot/removed"
-import { revertFiles, type KeptReason } from "../../src/snapshot/revert"
+import { keepRemoved, listRemoved, recoverRemoved } from "../../src/snapshot/removed"
+import { restoreFiles, revertFiles, type KeptReason } from "../../src/snapshot/revert"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { existsSync } from "fs"
@@ -31,6 +31,7 @@ const it = testEffect(
 )
 // Windows forbids both * and : in directory names.
 const nonWindowsIt = process.platform === "win32" ? it.live.skip : it.live
+const nonWindowsInstance = process.platform === "win32" ? it.instance.skip : it.instance
 
 // Git always outputs /-separated paths internally. Snapshot.patch() joins them
 // with path.join (which produces \ on Windows) then normalizes back to /.
@@ -1249,8 +1250,9 @@ for (const wrote of [true, false])
       const dir = yield* scopedTmpdir()
       yield* write(`${dir}/a.txt`, "CURRENT")
       const id = "a".repeat(40)
+      const copies = keepRemoved({ worktree: dir })
       const result = (code: number, text = "") => ({ code, text, stdout: Buffer.from(text), stderr: "" })
-      const { kept } = yield* revertFiles({
+      const { kept, used } = yield* revertFiles({
         worktree: dir,
         patches: [{ hash: "b".repeat(40), files: [fwd(dir, "a.txt")] }],
         earlier: { starts: [], steps: [] },
@@ -1265,9 +1267,11 @@ for (const wrote of [true, false])
         ignored: () => Effect.succeed(new Set<string>()),
         indexed: () => Effect.succeed([]),
         excludesChanged: () => Effect.succeed(false),
-        save: () => Effect.succeed(new Map()),
+        save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
       })
       expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: wrote ? "changed" : "failed" }])
+      expect([...used].map((item) => item.path)).toEqual(wrote ? ["a.txt"] : [])
+      yield* Effect.promise(() => copies.finish(new Set()))
     }),
   )
 
@@ -1660,7 +1664,7 @@ it.live(
     yield* write(`${dir}/other.txt`, "OTHER")
     const copies = keepRemoved({ worktree: dir })
     const hash = "b".repeat(40)
-    const { kept, removed } = yield* revertFiles({
+    const { kept, used } = yield* revertFiles({
       worktree: dir,
       patches: [{ hash, files: [fwd(dir, "new.txt"), fwd(dir, "other.txt")] }],
       earlier: { starts: [], steps: [] },
@@ -1672,19 +1676,101 @@ it.live(
       ignored: () => Effect.succeed(new Set<string>()),
       indexed: () => Effect.succeed([]),
       excludesChanged: () => Effect.succeed(false),
-      save: (files) =>
+      save: (files, kind) =>
         Effect.promise(async () => {
-          const saved = await copies.save(files)
+          const saved = await copies.save(files, kind)
           await fs.appendFile(path.join(dir, "new.txt"), " AND MORE")
           return saved
         }),
     })
     yield* Effect.promise(() => copies.finish(new Set()))
     expect(kept).toEqual([{ file: path.join(dir, "new.txt"), reason: "written" }])
-    expect([...removed]).toEqual(["other.txt"])
+    expect([...used].map((item) => item.path)).toEqual(["other.txt"])
     expect(yield* readText(`${dir}/new.txt`)).toBe("NEW AND MORE")
   }),
 )
+
+for (const [name, inTheWay] of [
+  ["a file", (dir: string) => fs.writeFile(`${dir}/src`, "THE USER'S")],
+  ["a link", (dir: string) => fs.symlink("elsewhere", `${dir}/src`)],
+] as const)
+  nonWindowsInstance(
+    `restore saves ${name} in place of a folder before the folder comes back`,
+    withTrackedSnapshot(({ tmp, snapshot }) =>
+      Effect.gen(function* () {
+        yield* write(`${tmp.path}/src/a.ts`, "A")
+        yield* write(`${tmp.path}/src/b.ts`, "B")
+        const full = (yield* snapshot.track())!
+        yield* rm(`${tmp.path}/src`)
+        yield* mkdirp(`${tmp.path}/elsewhere`)
+        yield* Effect.promise(() => inTheWay(tmp.path))
+
+        const { kept, undo } = yield* snapshot.restore(full)
+
+        expect(kept).toEqual([])
+        expect(undo).toMatchObject({ removed: 0, changed: 0, overwritten: 1 })
+        expect(yield* readText(`${tmp.path}/src/a.ts`)).toBe("A")
+        expect(yield* Effect.promise(() => fs.readdir(`${tmp.path}/elsewhere`))).toEqual([])
+        const saved = (yield* Effect.promise(() => listRemoved())).find((item) => item.id === undo!.id)!
+        const [back] = yield* Effect.promise(() => recoverRemoved(saved, saved.files))
+        expect(back).toMatchObject({ path: "src", result: "beside" })
+        if (name === "a file") expect(yield* readText(back!.target!)).toBe("THE USER'S")
+        if (name === "a link") expect(yield* Effect.promise(() => fs.readlink(back!.target!))).toBe("elsewhere")
+      }),
+    ),
+    { git: true },
+  )
+
+for (const action of ["revert", "restore"] as const)
+  it.live(
+    `${action} does not overwrite a file that was written to after its copy was made`,
+    Effect.gen(function* () {
+      const dir = yield* scopedTmpdir()
+      yield* write(`${dir}/a.txt`, "NOW")
+      const hash = "b".repeat(40)
+      const id = "a".repeat(40)
+      const copies = keepRemoved({ worktree: dir })
+      const commands: string[] = []
+      const input = {
+        worktree: dir,
+        patches: [{ hash, files: [fwd(dir, "a.txt")] }],
+        git: (_: string[], command: string[]) => {
+          commands.push(command[0]!)
+          const text =
+            command[0] === "ls-tree"
+              ? `100644 blob ${id}\ta.txt\0`
+              : command[0] === "cat-file"
+                ? `${id} blob 9\n`
+                : command[0] === "diff-files"
+                  ? "a.txt\0"
+                  : ""
+          return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
+        },
+        save: (files: string[], kind?: "changed" | "overwritten") =>
+          Effect.promise(async () => {
+            const saved = await copies.save(files, kind)
+            await fs.appendFile(path.join(dir, "a.txt"), " AND MORE")
+            return saved
+          }),
+      }
+      const { kept, used } =
+        action === "restore"
+          ? yield* restoreFiles({ ...input, snapshot: hash })
+          : yield* revertFiles({
+              ...input,
+              earlier: { starts: [], steps: [] },
+              ignored: () => Effect.succeed(new Set<string>()),
+              indexed: () => Effect.succeed([]),
+              excludesChanged: () => Effect.succeed(false),
+            })
+      yield* Effect.promise(() => copies.finish(new Set()))
+      expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: "written" }])
+      expect(used.size).toBe(0)
+      expect(commands).not.toContain("checkout")
+      expect(commands).not.toContain("checkout-index")
+      expect(yield* readText(`${dir}/a.txt`)).toBe("NOW AND MORE")
+    }),
+  )
 
 it.instance(
   "revert keeps moved files whose originals cannot be brought back",
