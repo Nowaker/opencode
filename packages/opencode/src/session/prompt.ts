@@ -523,9 +523,10 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 }
 
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
-// has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
+// has read. An interrupted step is finished business: whoever stopped it decides when it goes on. A command's step counts:
+// nothing has read its result yet, and a person can have ended the turn there.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
-  const { assistant } = latestWork(msgs)
+  const { assistant } = newestStep(msgs)
   return (!!assistant && !assistant.error && !endsTurn(assistant) && assistant.finish === "tool-calls") || promptWaits(msgs)
 }
 
@@ -536,23 +537,34 @@ function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
     compareMessageTime(msg.info, answered) > 0)
 }
 
+// A command's step reads no prompt, so one stored before it can still wait. A command that step answered does not.
 function promptWaits(msgs: SessionV1.WithParts[]) {
-  const { assistant, user } = latestWork(msgs)
+  const { assistant } = latestWork(msgs)
+  const ran = new Set(msgs.flatMap((msg) =>
+    msg.info.role === "assistant" && MessageV2.answersSubtask(msg, msgs) ? [msg.info.parentID] : []))
+  const { user } = newestStep(msgs.filter(({ info }) => !ran.has(info.id)))
   return user !== undefined && MessageV2.isAfter(user, assistant)
 }
 
-function latestWork(msgs: SessionV1.WithParts[]) {
+/** The newest step, a command's included, and the newest input: where the session stopped. */
+function newestStep(msgs: SessionV1.WithParts[]) {
   // A summary that failed is not a step of the work, nor is one a killed process left with neither an error nor a finish.
-  // One that succeeded is: what it interrupted was settled with it. Nor is the step that ran a stored subtask command: it
-  // has the subtask's agent and model, and answers the command, not the turn.
+  // One that succeeded is: what it interrupted was settled with it.
   return MessageV2.latest(
     msgs.filter(
       ({ info, parts }) =>
         !(info.role === "assistant" && info.summary && (info.error || !info.finish)) &&
-        !MessageV2.answersSubtask({ info, parts }, msgs) &&
         !parts.some((part) => part.type === "compaction"),
     ),
   )
+}
+
+/**
+ * The newest step of the turn itself. The step that ran a stored subtask command is not one: it has the subtask's agent and
+ * model, and answers the command, not the turn.
+ */
+function latestWork(msgs: SessionV1.WithParts[]) {
+  return newestStep(msgs.filter((msg) => !MessageV2.answersSubtask(msg, msgs)))
 }
 
 function pendingContinuation(msgs: SessionV1.WithParts[], last: SessionV1.Assistant | undefined) {
@@ -1935,8 +1947,9 @@ const layer = Layer.effect(
             const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
             // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
             const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
-            // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
-            const last = latestWork(history).assistant
+            // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the
+            // step of a command that was stopped.
+            const last = newestStep(history).assistant
             if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
               yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
             // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
@@ -3561,6 +3574,7 @@ const layer = Layer.effect(
               !lastAssistant?.error
             // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
             const last = latestWork(history).assistant
+            const stopped = newestStep(history).assistant?.ended !== undefined
             const behind = pendingContinuation(history, last)
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
@@ -3591,7 +3605,7 @@ const layer = Layer.effect(
             const unread = last ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const ended = !!last?.ended && !owed?.resume && !behind && unread.every(isRequeueable)
+            const ended = stopped && !owed?.resume && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -3620,7 +3634,7 @@ const layer = Layer.effect(
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
-              asked: behind ?? (last && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
+              asked: behind ?? (last && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
                 ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
               ended,

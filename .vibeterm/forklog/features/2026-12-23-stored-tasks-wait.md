@@ -27,12 +27,14 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - A cancelled request serves nothing and parts nothing: a /compact typed after an ESC during a summary runs.
 - A cancelled compaction keeps its stamp, and the stamp keeps it out.
 - A subtask command's step is known by its command while that is in the history, and by its own parts only once it is not: the loop stores it with the `task` call as its one tool part and no `step-start`, which a model step writes before any call. A summary that keeps no tail cuts the history at its /compact, so a command stored before it goes while its step, stored later, stays; known only by its command, that step became the bound and hid every command stored before it.
-- `latestWork` leaves out a step that answers a subtask command, as it leaves out a failed summary. The profile, format and system text after a summary, and the step a failed overflow compaction answers with its error, come from the turn's own newest step, not from the subtask's.
+- `latestWork` is the turn's own newest step: it leaves out a step that answers a subtask command, as it leaves out a failed summary. The profile, format and system text after a summary, and the step a failed overflow compaction answers with its error, come from the turn's own newest step, not from the subtask's.
+- `newestStep` counts a command's step too. Whether a person ended the turn, and whether the session stopped at a tool call, is read from it and stored on it, because the turn stops there while a command runs.
 
 ## Restart, ESC, revert and fork
 
 - Restart: a subtask command whose step a killed engine left running may have done its work, so it never runs again. The next run settles its task call as interrupted (`MessageV2.INTERRUPTED_CALL`, "It may have run: check before repeating it.") and finishes its step with `tool-calls`. The model reads that in the turn that goes on, and that run's caller gets its answer.
 - ESC: a command that had not started yet does what a prompt queued beside it does. Neither runs, both callers get the stopped run's result, and the next run runs the command once and reads the prompt.
+- ESC while a command runs: its step gets `ended: "cancel"`, as the newest step. The next prompt is answered at once, also on another model or with `turn_end`, and a later compaction does not bring the stopped turn back.
 - Revert removes a command together with its step.
 - Fork: a copy that kept a command but not its step has it waiting only if it is newer than the copy's newest finished step, as before, and only a prompt starts that run.
 
