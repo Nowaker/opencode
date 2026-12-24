@@ -14,6 +14,7 @@ const decodeSession = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String
 const decodeHistory = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({
   info: Schema.Struct({ id: Schema.String, role: Schema.String, promptOrigin: Schema.optional(Schema.Unknown) }),
 })))
+const decodeStatus = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))
 
 cliIt.live("attributes only the selected v1 prompt through tool steps, queued input and database reopen", ({ home, llm, opencode }) =>
   Effect.gen(function* () {
@@ -75,6 +76,14 @@ cliIt.live("attributes only the selected v1 prompt through tool steps, queued in
       const attributed = yield* post(server.url, async, work("fixture async prompt", { promptOrigin: subagent }))
       expect(attributed.status).toBe(204)
       yield* llm.wait(6)
+      // The request has arrived, but its turn still runs. A prompt stored now could be picked up by that turn.
+      yield* pollWithTimeout(
+        client.get(new URL("/session/status", server.url)).pipe(
+          Effect.flatMap((response) => response.json),
+          Effect.map((status) => (session.id in decodeStatus(status) ? undefined : true)),
+        ),
+        "the async turn never ended",
+      )
       const deferred = yield* post(server.url, async, work("fixture review prompt", { noReply: true, promptOrigin: review }))
       expect(deferred.status).toBe(204)
       return { id: session.id, base, sync }
