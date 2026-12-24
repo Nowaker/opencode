@@ -806,7 +806,8 @@ const layer = Layer.effect(
     })
 
     // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
-    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean }>()
+    // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
+    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
@@ -815,10 +816,20 @@ const layer = Layer.effect(
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
-      for (const start of starting) if (start.sessionID === sessionID) start.stopped = true
+      const starts = [...starting].filter((start) => start.sessionID === sessionID)
+      for (const start of starts) start.stopped = true
+      const run = runs.get(sessionID)
+      const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
-    })
+      // A run stores what the cancel ended as it stops. Before one began, nobody else does.
+      if ((run && !run.drained) || (!pause && !starts.length)) return
+      // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
+      yield* storeCanceled(sessionID, canceled).pipe(
+        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
+        Effect.catchCause(() => Effect.void),
+      )
+    }, Effect.uninterruptible)
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
       const ctx = yield* InstanceState.context
@@ -1968,7 +1979,10 @@ const layer = Layer.effect(
       const resume = leftUnfinished(history)
       for (const { info } of pendingCompactions(history, canceled.at))
         yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
-    })
+    }, (work, sessionID) => work.pipe(Effect.tapCause((cause) =>
+      Effect.logWarning("canceled work not marked; the next input can bring it back", {
+        "session.id": sessionID, cause: Cause.pretty(cause),
+      }))))
 
     const tracked = (
       sessionID: SessionID,
@@ -3224,7 +3238,7 @@ const layer = Layer.effect(
         yield* Deferred.succeed(admission, undefined)
         return message
       }
-      const start = { sessionID: input.sessionID, stopped: false }
+      const start = { sessionID: input.sessionID, stopped: false, idles: cleared !== undefined }
       starting.add(start)
       yield* Deferred.succeed(admission, undefined)
       let driven = false
@@ -3239,7 +3253,7 @@ const layer = Layer.effect(
           driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
         Effect.ensuring(Effect.sync(() => starting.delete(start))),
         // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
-        Effect.ensuring(cleared ? idleWithoutRun(input.sessionID) : Effect.void),
+        Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(input.sessionID) : Effect.void))),
         // The sender has its answer. Giving up on a write from here on would leave the prompt stored and never run,
         // unless a Stop came: then what is left shares a minute, as the closing writes of a run do.
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => start.stopped)),
@@ -3257,6 +3271,12 @@ const layer = Layer.effect(
     })
 
     const idleWithoutRun = Effect.fnUntraced(function* (sessionID: SessionID) {
+      // Another prompt still on its way to a run keeps the session busy, and ends that in turn if none comes.
+      const other = [...starting].find((start) => start.sessionID === sessionID)
+      if (other) {
+        other.idles = true
+        return
+      }
       if ((yield* status.get(sessionID)).type === "idle") return
       yield* state.assertNotBusy(sessionID).pipe(
         Effect.andThen(status.set(sessionID, { type: "idle" })),

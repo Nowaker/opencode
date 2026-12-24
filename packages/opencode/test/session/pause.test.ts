@@ -63,6 +63,7 @@ import { ModelV2 } from "@opencode-ai/core/model"
 import { AutoSwitch } from "@/session/auto-switch"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Runner } from "@/effect/runner"
 import { BackgroundTask } from "@/session/background-task"
 import { AppProcess } from "@opencode-ai/core/process"
 
@@ -3781,10 +3782,20 @@ it.instance("a prompt that joins the run a Stop ended before it began is answere
   Effect.gen(function* () {
     const ctx = yield* setup()
     const sessionID = ctx.chat.id
-    const [ready, go, ending, end, joining] = yield* Effect.all([
-      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    const [ready, go, ending, end] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
     ])
     let armed = false
+    let joined = () => false
+    const make = Runner.make
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+        const runner = make(scope, options)
+        joined = () => runner.state._tag === "Running" && runner.state.run.again.length > 0
+        return runner
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
     const stopped = yield* ctx.prompt.prompt(text(sessionID, "never run")).pipe(
       Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
       // The stopped run's only read: the message it answers its caller with.
@@ -3803,13 +3814,8 @@ it.instance("a prompt that joins the run a Stop ended before it began is answere
 
     yield* ctx.llm.text("answered")
     const input = text(sessionID, "run this")
-    const next = yield* ctx.prompt.prompt(input).pipe(
-      Effect.provideService(BeforeRun, Deferred.succeed(joining, undefined).pipe(Effect.asVoid)),
-      Effect.forkScoped,
-    )
-    yield* awaitWithTimeout(Deferred.await(joining), "the next prompt never reached a run", "15 seconds")
-    // Lets it join. If it came later it would start a run of its own, which has to answer it just the same.
-    for (let turn = 0; turn < 50; turn++) yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    const next = yield* ctx.prompt.prompt(input).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "the next prompt never joined the stopped run", "15 seconds")
     yield* Deferred.succeed(end, undefined)
 
     const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
@@ -3885,6 +3891,116 @@ it.instance("a prompt that lifted a pause and then cannot run leaves the session
     expect(yield* ctx.llm.calls).toBe(0)
   }),
 )
+
+it.instance("a Stop just before a prompt shows its pause release as busy leaves the session idle", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const statuses = yield* SessionStatus.Service
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const reached = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const set = statuses.set
+    let held = false
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(statuses, "set").mockImplementation((id, status) => {
+        if (held || status.type !== "busy") return set(id, status)
+        held = true
+        return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(set(id, status)))
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(Effect.forkScoped)
+    // Added after the fork, so a failed check lets the held prompt end before the scope waits for it.
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(reached), "the prompt never showed as busy", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID)
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(turn), "the stopped prompt never returned", "15 seconds")
+    expect((yield* statuses.get(sessionID)).type).toBe("idle")
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+it.instance("a prompt that ends without a run leaves the session busy while another one still releases a pause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const statuses = yield* SessionStatus.Service
+    const [ready, fail, releasing, go] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const first = yield* ctx.prompt.prompt(text(sessionID, "first", { unpause: true })).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(
+        Effect.andThen(Deferred.await(fail)),
+        Effect.andThen(Effect.die(new Error("no run"))),
+      )),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(fail, undefined))
+    yield* awaitWithTimeout(Deferred.await(ready), "the first prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    yield* ctx.llm.text("answered")
+    const second = yield* ctx.prompt.prompt(text(sessionID, "second", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the second prompt never released the pause", "15 seconds")
+    yield* Deferred.succeed(fail, undefined)
+    expect(Exit.isFailure(yield* awaitWithTimeout(Fiber.await(first), "the first prompt never failed", "15 seconds"))).toBe(true)
+    expect((yield* statuses.get(sessionID)).type).toBe("busy")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(second), "the second prompt never returned", "15 seconds")
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+)
+
+for (const lift of ["prompt", "unpause"] as const) {
+  it.instance(`a Stop while a pause is lifted by ${lift === "prompt" ? "a prompt" : "an unpause"} ends the turn that pause had cut`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* refusedAfterTool(() => Effect.void)
+      const { sessionID } = ctx
+      const compaction = yield* SessionCompaction.Service
+      yield* compaction.create({ sessionID, agent: "build", model: ref, auto: true })
+      const releasing = yield* Deferred.make<void>()
+      const go = yield* Deferred.make<void>()
+      const work: Effect.Effect<unknown, unknown> = lift === "prompt"
+        ? ctx.prompt.prompt(text(sessionID, "go on", { unpause: true }))
+        : ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
+      const calls = yield* ctx.llm.calls
+      const lifting = yield* work.pipe(
+        Effect.provideService(ChatMessageFixture, (parts) =>
+          isUnpauseNotice(parts)
+            ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+            : Effect.void,
+        ),
+        Effect.forkScoped,
+      )
+      yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+      yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      const stored = yield* ctx.sessions.messages({ sessionID })
+      expect(assistants(stored).map(({ info }) => info.role === "assistant" && [info.finish, info.ended])).toEqual([
+        ["tool-calls", "cancel"],
+      ])
+      const due = stored.find((msg) => msg.parts.some((part) => part.type === "compaction"))
+      expect(due?.parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)).toBe(true)
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped call never returned", "15 seconds")
+      yield* idle(sessionID)
+      expect(yield* ctx.llm.calls).toBe(calls)
+    }),
+    { git: true },
+    60_000,
+  )
+}
 
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
