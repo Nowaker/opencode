@@ -307,27 +307,34 @@ if (process.platform !== "win32") {
       ).get(sessionID ?? "")
       expect(stored?.directory).toBe(directory)
       expect(stored?.projectId).toEqual(expect.any(String))
-      const native = tui.events()
+      // The recorder stores the start of an activity, then one event per 15 s, separately for each kind and session.
+      const recorded = new Map<string, number>()
+      const kept = tui.events().map((event) => Object(event)).filter(({ kind, sessionID, atMs }) => {
+        const last = recorded.get(`${kind} ${sessionID}`)
+        if (last !== undefined && atMs - last < 15_000) return false
+        recorded.set(`${kind} ${sessionID}`, atMs)
+        return true
+      })
       const rows = yield* tui.until(() => {
         try {
           const current = readRows()
-          return current.length === native.length ? current : undefined
+          return current.length === kept.length ? current : undefined
         } catch (error) {
           if (error instanceof SQLiteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code ?? "")) return undefined
           throw error
         }
-      }, `${native.length} gestures in the scratch collector`)
-      expect(rows).toEqual(native.map((event) => ({
+      }, `${kept.length} gestures in the scratch collector`)
+      expect(rows).toEqual(kept.map((event) => ({
         origin: tui.machineID,
         gesture: {
           id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
           version: 1,
           surface: "tui",
-          kind: Reflect.get(Object(event), "kind"),
-          atMs: Reflect.get(Object(event), "atMs"),
-          context: Reflect.get(Object(event), "sessionID") === null ? { kind: "global" } : { kind: "session", sessionId: sessionID, ...stored },
+          kind: event.kind,
+          atMs: event.atMs,
+          context: event.sessionID === null ? { kind: "global" } : { kind: "session", sessionId: sessionID, ...stored },
         },
       })))
-      expect(new Set(rows.map(({ gesture }) => gesture.id)).size).toBe(native.length)
+      expect(new Set(rows.map(({ gesture }) => gesture.id)).size).toBe(kept.length)
     }), 150_000)
 }
