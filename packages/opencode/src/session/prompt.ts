@@ -2545,7 +2545,9 @@ const layer = Layer.effect(
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
       const source = sourceOf(input.source)
-      const stays = (current: SessionPause.Info) => !SessionPause.byPerson(source) || SessionPause.byPerson(current.source)
+      // Nor is a recovery pause taken over: it alone says whether the child's linked input may be sent.
+      const stays = (current: SessionPause.Info) =>
+        !SessionPause.byPerson(source) || SessionPause.byPerson(current.source) || ParkedChildRecovery.isRecovery(current)
       const existing = yield* pauses.get(input.sessionID)
       if (existing && stays(existing)) return { sessionID: input.sessionID, pause: existing, changed: false }
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.

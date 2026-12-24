@@ -1479,12 +1479,11 @@ function startedElsewhere({ info, parts }: WithParts, command: SubtaskPart, byID
  * The user messages whose turn is over: their newest reply ended it, by a finished step with nothing outstanding, a cancel or a
  * final error. One with no reply, one whose newest reply a shutdown or a killed engine cut off (an error of cause "dispose",
  * or neither an error nor a finish), and one whose newest step asked for more are still open. A subtask command is over once
- * its own step settled. A compaction request is over only once a summary of it has a finish, a person cancelled it (its
- * stamp), or an automatic compaction's finished summary served it: a summary that failed without a finish leaves it waiting,
- * as the loop's task list does.
+ * the step that ran it settled, unless a model step stored under the command since still asks for more. A compaction request
+ * is over only once a summary of it has a finish, a person cancelled it (its stamp), or an automatic compaction's finished
+ * summary served it: a summary that failed without a finish leaves it waiting, as the loop's task list does.
  */
 export function endedInputs(msgs: readonly WithParts[]) {
-  const subtasks = new Set(msgs.flatMap(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "subtask") ? [info.id] : []))
   const newest = new Map<string, WithParts>()
   for (const msg of msgs) {
     const info = msg.info
@@ -1493,7 +1492,8 @@ export function endedInputs(msgs: readonly WithParts[]) {
   const ended = new Set<string>()
   for (const [request, done] of servedCompactions(msgs)) if (done) ended.add(request)
   const summarized = new Set(msgs.flatMap(({ info }) => info.role === "assistant" && info.summary && info.finish ? [info.parentID] : []))
-  for (const { info, parts } of msgs) {
+  for (const msg of msgs) {
+    const { info, parts } = msg
     if (info.role !== "user") continue
     if (compactionCanceled(parts) || summarized.has(info.id)) {
       ended.add(info.id)
@@ -1507,7 +1507,7 @@ export function endedInputs(msgs: readonly WithParts[]) {
       if (!(AbortedError.isInstance(step.error) && step.error.data.cause === "dispose")) ended.add(info.id)
       continue
     }
-    if (step.finish && (subtasks.has(info.id) || step.summary || !hasOutstandingTurn(reply))) ended.add(info.id)
+    if (step.finish && (step.summary || !hasOutstandingTurn(reply) || ranSubtask(reply, msgs, () => msg))) ended.add(info.id)
   }
   return ended
 }
