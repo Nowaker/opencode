@@ -4893,6 +4893,64 @@ it.instance("a turn parked for want of an account after its compaction failed is
   30_000,
 )
 
+// Unpause pins the run to the parked prompt. The command stored behind it runs first and is then the newest input that run
+// sees, so the step that reads the prompt is stored under the command. It is still a step of the turn: taken for the
+// command's own, it left the prompt unread, and a summary moved it behind itself to be asked a second time.
+for (const full of [false, true]) {
+  it.instance(`a parked prompt with a command stored behind it is asked once after unpause${full ? ", also when its step fills the context" : ""}`, () =>
+    Effect.gen(function* () {
+      const { llm, chat, ask, messages } = yield* startLargeTurn()
+      const prompt = yield* SessionPrompt.Service
+      const gate = yield* Deferred.make<void>()
+      yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
+      yield* llm.textMatch(notSummaryHit, "an earlier answer")
+      yield* ask("the earlier work")
+      yield* llm.pushMatch(notSummaryHit, httpError(429, {
+        type: "error",
+        error: { type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account", profiles: [] },
+      }, deferredAsPromise(gate)))
+      const parkedID = MessageID.ascending()
+      const parked = yield* prompt.prompt(queuedPrompt(chat.id, parkedID, "the parked work")).pipe(Effect.forkChild)
+      yield* llm.wait(2)
+      const commandID = MessageID.ascending()
+      const command = yield* prompt.prompt({ sessionID: chat.id, messageID: commandID, agent: "build", model: ref,
+        parts: [{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model: ref }],
+      }).pipe(Effect.forkChild)
+      yield* stored(chat.id, commandID)
+      yield* Deferred.succeed(gate, undefined)
+      yield* waitForPause(chat.id)
+      yield* awaitWithTimeout(Fiber.await(parked), "the parked prompt's caller never returned", "10 seconds")
+      yield* awaitWithTimeout(Fiber.await(command), "the command's caller never returned", "10 seconds")
+
+      yield* llm.textMatch(notSummaryHit, "the command's result")
+      yield* llm.pushMatch(notSummaryHit, reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: full ? 97_000 : 100, output: 10 }))
+      yield* llm.textMatch(notSummaryHit, "the answer")
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      const before = yield* llm.calls
+      yield* prompt.unpause({ sessionID: chat.id })
+      yield* finalAnswer(messages, "the answer")
+
+      const all = yield* messages
+      expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([commandID])
+      // The step that read the prompt, stored under the command: without it this test would prove nothing.
+      const read = all.filter(({ info, parts }) => info.role === "assistant" && info.parentID === commandID &&
+        parts.some((part) => part.type === "tool" && part.tool === "glob"))
+      expect(read).toHaveLength(1)
+      const asked = all.filter(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "text" && part.text === "the parked work"))
+      expect(asked.map(({ info }): string => info.id)).toEqual([parkedID])
+      const sent = (yield* llm.hits).slice(before)
+      const summary = sent.findIndex(isSummaryHit)
+      expect(summary >= 0).toBe(full)
+      if (full) {
+        expect(JSON.stringify(sent[summary]?.body)).toContain("the parked work")
+        expect(sent.slice(summary + 1).filter((hit) => JSON.stringify(hit.body).includes("the parked work"))).toHaveLength(0)
+      }
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 it.instance("a loop with nothing new to read stays finished after a turn that went on without its compaction", () =>
   Effect.gen(function* () {
     const { llm, chat, ask } = yield* startLargeTurn()

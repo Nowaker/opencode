@@ -2410,6 +2410,38 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks).toEqual([])
   })
 
+  // A step stored under a command is not always the command's own: a model step is stored under the newest input its run
+  // sees, which can be a command that has run. The command's own step comes first and has no tool but `task`.
+  test("of the steps stored under a command, only the one that ran it answers it", () => {
+    const command: SessionV1.WithParts = {
+      info: { ...userInfo("msg_b_command"), time: { created: 200 } },
+      parts: [{ ...basePart("msg_b_command", "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[],
+    }
+    const under = (id: string, created: number, tools: readonly string[], started: boolean): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, "msg_b_command"), time: { created }, finish: "tool-calls" } as SessionV1.Assistant,
+      parts: [
+        ...(started ? [{ ...basePart(id, "s"), type: "step-start" }] : []),
+        ...tools.map((tool, index) => ({ ...basePart(id, `t${index}`), type: "tool", tool, callID: `call_${index}`,
+          state: { status: "completed", input: {}, output: "done", title: tool, metadata: {}, time: { start: created, end: created } } })),
+      ] as SessionV1.Part[],
+    })
+    const own = under("msg_c_own", 300, ["task"], false)
+    const answers = (step: SessionV1.WithParts, ...others: SessionV1.WithParts[]) => MessageV2.answersSubtask(step, [command, ...others, step])
+    expect(answers(own)).toBe(true)
+    // Killed before its tool part was stored.
+    expect(answers(under("msg_c_own", 300, [], false))).toBe(true)
+    expect(answers(under("msg_d_model", 400, ["glob"], true), own)).toBe(false)
+    expect(answers(under("msg_d_model", 400, ["task"], true), own)).toBe(false)
+    // The session cleaner took its step-start.
+    expect(answers(under("msg_d_model", 400, ["glob"], false), own)).toBe(false)
+    // Refused before it stored anything.
+    expect(answers(under("msg_d_model", 400, [], false), own)).toBe(false)
+    // The model step bounds what waits, as any step of the turn does.
+    const older: SessionV1.WithParts = { ...command, info: { ...userInfo("msg_a_older"), time: { created: 150 } },
+      parts: command.parts.map((part) => ({ ...part, id: PartID.make("prt_older"), messageID: MessageID.make("msg_a_older") })) }
+    expect(MessageV2.latest([older, command, own, under("msg_d_model", 400, ["glob"], true)]).tasks).toEqual([])
+  })
+
   // Only a person's request stored directly before an automatic one is served by it; the other way round both run.
   test("a /compact directly before an automatic compaction is served by it, and one after it is not", () => {
     const served = MessageV2.latest([step, request("msg_b_typed", 200, false), request("msg_c_auto", 300, true)])
