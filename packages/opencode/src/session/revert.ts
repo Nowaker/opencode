@@ -295,6 +295,9 @@ const layer = Layer.effect(
         const name = action === "Undo" ? "Revert" : action
         if (reason === "lost") return `${name} failed on ${count(names.length)}, now missing: ${listed}`
         if (reason === "changed") return `${name} failed on ${count(names.length)} and changed the content: ${listed}`
+        if (reason === "absent") return `${name} could not restore ${count(names.length)}, still missing: ${listed}`
+        if (reason === "replaced")
+          return `${name} replaced ${count(names.length)} by a folder, because a later step had files in it: ${listed}`
         return `${name} kept ${count(names.length)} as is because ${keptReasons[reason]}: ${listed}`
       })
       // One message, because the TUI shows only the last.

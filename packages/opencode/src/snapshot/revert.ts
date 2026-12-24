@@ -24,8 +24,11 @@ export type KeptReason =
   | "written"
   | "original"
   | "failed"
-/** What a failed restore did to a file, which is then not as it was. */
-export type Damage = "lost" | "changed"
+/**
+ * Files that are not as they were, or not there: a failed restore removed or changed it, it was missing already, or a
+ * later step had files in a folder of its name.
+ */
+export type Damage = "lost" | "changed" | "absent" | "replaced"
 export interface Kept {
   readonly file: string
   readonly reason: KeptReason | Damage
@@ -125,8 +128,10 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const kept: Kept[] = []
   const at = (rel: string) => path.join(input.worktree, rel)
   const keep = Effect.fnUntraced(function* (file: string, reason: Kept["reason"], detail?: Record<string, unknown>) {
-    yield* Effect.logWarning("revert did not undo a file", { file, reason, ...detail })
-    kept.push({ file, reason })
+    const wanted = reason === "missing" || reason === "hidden" || reason === "failed"
+    const actual = wanted && (yield* kind(file)) === "missing" ? "absent" : reason
+    yield* Effect.logWarning("revert did not undo a file", { file, reason: actual, ...detail })
+    kept.push({ file, reason: actual })
   })
 
   const fold = yield* folding(input.worktree)
@@ -368,11 +373,13 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
         const copy = saved.get(op.rel)
         if (copy && after !== before.get(op)) used.add(copy.item)
         if (result.code === 0) {
+          for (const folder of parents(op.rel))
+            if (restored.delete(folder)) yield* keep(at(folder), "replaced", { by: op.rel })
           restored.add(op.rel)
           continue
         }
         // git removes the current file before it writes the earlier one, so a failure can leave neither.
-        const reason = after === "missing" ? "lost" : after === before.get(op) ? "failed" : "changed"
+        const reason = after === before.get(op) ? "failed" : after === "missing" ? "lost" : "changed"
         yield* keep(at(op.rel), reason, { hash: op.hash, stderr: result.stderr })
       }
     }

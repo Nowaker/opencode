@@ -1344,6 +1344,41 @@ for (const listed of [".gitignore", "other.txt"])
     { git: true },
   )
 
+it.instance(
+  "revert says when a file it cannot restore is still missing",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* rm(yield* looseObject(yield* snapshotStore(tmp.path), "a.txt"))
+      yield* rm(`${tmp.path}/a.txt`)
+      expect((yield* snapshot.revert([{ hash: before, files: [fwd(tmp.path, "a.txt")] }])).kept).toEqual([
+        { file: path.join(tmp.path, "a.txt"), reason: "absent" },
+      ])
+    }),
+  ),
+  { git: true },
+)
+
+it.instance(
+  "revert says so when a later step's files take the place of a restored file",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* rm(`${tmp.path}/a.txt`)
+      yield* write(`${tmp.path}/a.txt/made.txt`, "MADE")
+      const first = yield* snapshot.patch(before)
+      yield* write(`${tmp.path}/a.txt/user.txt`, "THE USER'S")
+      const middle = yield* snapshot.track()
+      yield* rm(`${tmp.path}/a.txt/user.txt`)
+      const second = yield* snapshot.patch(middle!)
+
+      expect((yield* snapshot.revert([first, second])).kept).toEqual([
+        { file: path.join(tmp.path, "a.txt"), reason: "replaced" },
+      ])
+      expect(yield* readText(`${tmp.path}/a.txt/user.txt`)).toBe("THE USER'S")
+    }),
+  ),
+  { git: true },
+)
+
 for (const [name, end] of [
   ["has no snapshot from its end", undefined],
   ["has an end snapshot that is gone", "1".repeat(40)],
@@ -1854,7 +1889,7 @@ it.instance(
     const { kept } = yield* snapshot.revert([patch], { starts: [], steps: [], since })
     expect(kept.toSorted((a, b) => a.file.localeCompare(b.file))).toEqual([
       { file: path.join(tmp.path, "new/big.txt"), reason: "original" },
-      { file: path.join(tmp.path, "old/big.txt"), reason: "lost" },
+      { file: path.join(tmp.path, "old/big.txt"), reason: "absent" },
     ])
     expect(yield* exists(`${tmp.path}/new/big.txt`)).toBe(true)
     expect(yield* exists(`${tmp.path}/new/small.txt`)).toBe(false)
