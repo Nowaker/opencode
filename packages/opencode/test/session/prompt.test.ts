@@ -10,7 +10,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
@@ -8139,7 +8139,11 @@ for (const [name, options, ended] of [
   )
 }
 
-it.instance("a cancel that is still ending its run leaves the turn started since alone", () =>
+for (const [name, mode] of [
+  ["a prompt sent while a cancel still stores its marks waits for them, and its turn is not marked", "wait"],
+  ["a prompt sent while a cancel still stores its marks goes on after a minute, and its turn is not marked", "expired"],
+  ["Stop ends a prompt that waits for the marks of the cancel before it", "stop"],
+] as const) it.instance(name, () =>
   Effect.gen(function* () {
     const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
     const reading = yield* Deferred.make<void>()
@@ -8163,16 +8167,50 @@ it.instance("a cancel that is still ending its run leaves the turn started since
     const gate = yield* Deferred.make<void>()
     yield* llm.push(reply().tool("first", { value: "b" }))
     yield* llm.push(reply().text("the answer").wait(deferredAsPromise(gate)).stop())
-    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
-    yield* llm.wait(3)
-    yield* Deferred.succeed(read, undefined)
-    yield* Fiber.join(cancel)
-    yield* Fiber.await(turn)
-    yield* Deferred.succeed(gate, undefined)
-    yield* Fiber.join(next)
+    const clock = yield* Clock.Clock
+    const now = () => clock.currentTimeMillisUnsafe() + (mode === "expired" ? 61_000 : 0)
+    const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(
+      Effect.provideService(Clock.Clock, {
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        currentTimeMillisUnsafe: now,
+        currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        sleep: (duration) => clock.sleep(duration),
+      }),
+      Effect.forkChild,
+    )
+    yield* Effect.gen(function* () {
+      if (mode !== "expired") {
+        yield* pollWithTimeout(
+          Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+          "the next run never waited for the marks",
+          "10 seconds",
+        )
+        expect(JSON.stringify(yield* sessions.messages({ sessionID }))).toContain("do this instead")
+        expect(yield* llm.calls).toBe(1)
+      }
+      if (mode === "stop") {
+        yield* awaitWithTimeout(prompt.cancel(sessionID, { requester: "tui", endsTurn: true }), "Stop waited for the marks", "10 seconds")
+        yield* awaitWithTimeout(Fiber.await(next), "the stopped prompt never returned", "10 seconds")
+        yield* Deferred.succeed(read, undefined)
+        yield* Fiber.join(cancel)
+        yield* Fiber.await(turn)
+        expect(yield* llm.calls).toBe(1)
+        return
+      }
+      // One that waited goes on only once the marks are stored; one whose wait expired goes on without them.
+      if (mode === "wait") yield* Deferred.succeed(read, undefined)
+      yield* llm.wait(3)
+      yield* Deferred.succeed(read, undefined)
+      yield* Fiber.join(cancel)
+      yield* Fiber.await(turn)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(next)
 
-    const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
-    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined]])
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["tool-calls", undefined], ["stop", undefined]])
+      // Released before the test ends: the cancel waits for this, and the end of the test waits for the cancel.
+    }).pipe(Effect.ensuring(Deferred.succeed(read, undefined).pipe(Effect.andThen(Deferred.succeed(gate, undefined)))))
   }),
   30_000,
 )
