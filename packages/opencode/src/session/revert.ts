@@ -242,7 +242,7 @@ const layer = Layer.effect(
           "No file was changed, because the session went on while a background command was stopping. Undo again once the turn has ended, or use Revert messages to keep file changes.",
           backgroundNotice(background),
         )
-      rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
+      rev.snapshot = session.revert?.snapshot || (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
       if (rev.snapshot === "" && patches.length)
         return yield* refuse(
