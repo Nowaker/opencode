@@ -3,6 +3,7 @@ import { Busy } from "@/busy"
 import { Cause, Clock, Duration, Effect, Layer, Option, Random, Schedule, Schema, Context } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { formatPatch, structuredPatch } from "diff"
+import { lstat } from "fs/promises"
 import path from "path"
 import { AppProcess } from "@opencode-ai/core/process"
 import { InstanceState } from "@/effect/instance-state"
@@ -12,7 +13,7 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
-import { revertFiles, type Kept } from "./revert"
+import { revertFiles, type Earlier, type Kept } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -77,10 +78,10 @@ export interface Interface {
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string) => Effect.Effect<void>
   /**
-   * Returns the files it left as they are, each with the reason. `first` is the snapshot from before the first step,
-   * empty when there is none; without it, the first patch's.
+   * Returns the files it left as they are, each with the reason. `earlier` tells which files were there before these
+   * patches; without it, only the patches' own snapshots do.
    */
-  readonly revert: (patches: Patch[], first?: string) => Effect.Effect<Kept[]>
+  readonly revert: (patches: Patch[], earlier?: Earlier) => Effect.Effect<Kept[]>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[], SnapshotDiffTimeout>
 }
@@ -206,6 +207,42 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               .filter(Boolean)
               .map((item) => (item.startsWith("./:") ? item.slice(2) : item)),
           )
+        })
+
+        const indexed = () =>
+          git(
+            [
+              ...quote,
+              "--git-dir",
+              path.join(state.worktree, ".git"),
+              "--work-tree",
+              state.worktree,
+              "ls-files",
+              "--cached",
+              "-z",
+            ],
+            { cwd: state.worktree },
+          ).pipe(Effect.map((result) => (result.code === 0 ? result.text.split("\0").filter(Boolean) : undefined)))
+
+        // A deleted file renews its folder instead. That is not checked for core.excludesFile, whose folder is often the home.
+        const excludesChanged = Effect.fnUntraced(function* (since: number) {
+          const root = { cwd: state.worktree }
+          const [local, configured] = yield* Effect.all([
+            git(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"], root),
+            git(["config", "--null", "--path", "--get", "core.excludesFile"], root),
+          ])
+          const file = local.text.trim()
+          if (local.code !== 0 || !file) return true
+          const changed = (target: string) =>
+            Effect.promise(() =>
+              lstat(target).then(
+                (stat) => stat.ctimeMs >= since,
+                (error) => (error?.code === "ENOENT" ? undefined : true),
+              ),
+            )
+          if ((yield* changed(file)) ?? (yield* changed(path.dirname(file))) ?? false) return true
+          const other = configured.text.replace(/\0$/, "")
+          return !!other && ((yield* changed(path.resolve(state.worktree, other))) ?? false)
         })
 
         const ignore = (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) =>
@@ -816,15 +853,17 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const revert = Effect.fnUntraced(function* (patches: Patch[], first = patches[0]?.hash ?? "") {
+        const revert = Effect.fnUntraced(function* (patches: Patch[], earlier: Earlier = { starts: [], steps: [] }) {
           return yield* writeLocked(
             revertFiles({
               worktree: state.worktree,
               patches,
-              first,
+              earlier,
               git: (options, command, stdin) =>
                 git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin }),
               ignored,
+              indexed,
+              excludesChanged,
             }),
             { unsafeOnInterrupt: true },
           )
@@ -1146,8 +1185,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))
       }),
-      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], first?: string) {
-        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, first))
+      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], earlier?: Earlier) {
+        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, earlier))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))

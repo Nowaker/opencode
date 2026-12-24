@@ -12,6 +12,8 @@ export type KeptReason =
   | "ignored"
   | "rules"
   | "hidden"
+  | "indexed"
+  | "older"
   | "folder"
   | "file"
   | "unreadable"
@@ -29,11 +31,34 @@ export const keptReasons: Record<KeptReason, string> = {
   repository: "another repository or worktree is there",
   ignored: "git ignores such files",
   rules: "the earlier .gitignore could not be restored, so git might have ignored such files",
-  hidden: "an earlier snapshot already has it, so the session did not create it",
+  hidden: "an earlier snapshot already has it, so the undone steps did not create it",
+  indexed: "ignore rules were hidden or changed and git's index lists such files, so they may be older than the undone steps",
+  older: "it is older than the undone steps",
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
   failed: "the change failed",
+}
+
+/** A step from before the undone part. */
+export interface Step {
+  readonly start: string
+  /** The snapshot from its end, when it has one. */
+  readonly end?: string
+  /** The files its patch lists: changed, created and deleted ones alike. */
+  readonly files: readonly string[]
+}
+/** What is known from before the undone part. */
+export interface Earlier {
+  /**
+   * The snapshots from the start of each undone step, with the number of patches before it. A step that only hid files has
+   * no patch. An empty hash stands for a state that no snapshot has.
+   */
+  readonly starts: readonly { readonly hash: string; readonly step: number }[]
+  /** The session's older steps, the oldest first. */
+  readonly steps: readonly Step[]
+  /** When the undone part began, in milliseconds since 1970. */
+  readonly since?: number
 }
 
 interface Op {
@@ -49,10 +74,28 @@ interface Entry {
 interface Result {
   readonly code: number
   readonly text: string
+  readonly stdout: Uint8Array
   readonly stderr: string
 }
 
+interface Input {
+  readonly worktree: string
+  readonly patches: readonly { readonly hash: string; readonly files: readonly string[] }[]
+  readonly earlier: Earlier
+  /** Runs git on the snapshot store, with options that go before the subcommand. */
+  readonly git: (options: string[], command: string[], stdin?: string) => Effect.Effect<Result>
+  /** The files git ignores in the worktree now, or undefined when that cannot be read. */
+  readonly ignored: (files: string[]) => Effect.Effect<Set<string> | undefined>
+  /** All files in the index of the project's own git, or undefined when that cannot be read. */
+  readonly indexed: () => Effect.Effect<string[] | undefined>
+  /** Whether git's own ignore files, which no snapshot has, may have changed since then. */
+  readonly excludesChanged: (since: number) => Effect.Effect<boolean>
+}
+
 const batch = 100
+const treeBatch = 500
+/** git stops at a damaged object. After this many, the rest counts as unreadable. */
+const damageLimit = 20
 // Names are names: not patterns, not quoted, and not converted between Unicode forms.
 const literal = ["--literal-pathspecs", "-c", "core.precomposeunicode=false"]
 
@@ -60,16 +103,7 @@ const literal = ["--literal-pathspecs", "-c", "core.precomposeunicode=false"]
  * Puts files back to the version each patch names, the earliest patch first. It deletes a file only when the snapshot is
  * readable and has no such file. Whatever it cannot read or tell apart stays as it is and is returned with the reason.
  */
-export const revertFiles = Effect.fnUntraced(function* (input: {
-  readonly worktree: string
-  readonly patches: readonly { readonly hash: string; readonly files: readonly string[] }[]
-  /** The snapshot from before the first step, empty when there is none. That step may have no patch of its own. */
-  readonly first: string
-  /** Runs git on the snapshot store, with options that go before the subcommand. */
-  readonly git: (options: string[], command: string[], stdin?: string) => Effect.Effect<Result>
-  /** The files git ignores in the worktree now, or undefined when that cannot be read. */
-  readonly ignored: (files: string[]) => Effect.Effect<Set<string> | undefined>
-}) {
+export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const kept: Kept[] = []
   const at = (rel: string) => path.join(input.worktree, rel)
   const keep = Effect.fnUntraced(function* (file: string, reason: Kept["reason"], detail?: Record<string, unknown>) {
@@ -166,23 +200,80 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   tracked.sort((a, b) => a.step - b.step)
 
   // One step can hide a file from the snapshots, mostly by a new .gitignore, and a later one show it again. It then looks
-  // created there, but the snapshot from before it was hidden has it. The first snapshot has every file that was there
-  // before all steps, and the others are for files made since. A snapshot that cannot be read may have had the file.
+  // created there, but a snapshot from before it was hidden has it. A snapshot from within the undone part that cannot be
+  // read may have had it.
   const hidden = new Set<Op>()
-  const looked = new Set<string>()
-  const earlier = [
-    { step: -1, hash: input.first },
-    ...input.patches.flatMap((patch, step) =>
-      patch.files.some((file) => isRule(file.replaceAll(path.sep, "/"))) ? [{ step, hash: patch.hash }] : [],
-    ),
-  ]
-  for (const { step, hash } of earlier) {
-    if (looked.has(hash)) continue
-    looked.add(hash)
-    const later = absent.filter((op) => op.step > step && op.hash !== hash && !hidden.has(op))
-    for (const [op, item] of yield* find(hash, later)) {
+  const starts = [...input.earlier.starts, ...input.patches.map((patch, step) => ({ hash: patch.hash, step }))]
+  const history = yield* older(input, starts, absent, fold)
+  for (const op of absent) {
+    const before = starts.filter((item) => item.step <= op.step && item.hash !== op.hash)
+    const has = before.find((item) => history.has(item.hash, op.rel) === true)
+    const unclear = has ?? before.find((item) => history.has(item.hash, op.rel) === "unreadable")
+    if (!unclear) continue
+    hidden.add(op)
+    yield* keep(at(op.rel), has ? "hidden" : "missing", { hash: unclear.hash })
+  }
+
+  // The file can also have been hidden before the undone part, by an older step or by hand.
+  const open = absent.filter((op) => !hidden.has(op))
+  /** Whether an older step deleted the file for good. A patch alone does not tell a deletion from a change. */
+  const deleted = Effect.fnUntraced(function* (op: Op, last: { step: Step; end: boolean }) {
+    if (last.end || !last.step.end || history.has(last.step.end, op.rel)) return false
+    for (const file of last.step.files) {
+      const rel = yield* locate(file)
+      if (rel !== undefined && fold(rel) === fold(op.rel)) return true
+    }
+    return false
+  })
+  for (const op of open) {
+    const last = history.last(op.rel)
+    if (!last || (yield* deleted(op, last))) continue
+    hidden.add(op)
+    yield* keep(at(op.rel), "hidden", { hash: last.end ? last.step.end : last.step.start })
+  }
+
+  // A copy or a move gives a file a new change time, so the undone part cannot have made a file with an older one. Moving
+  // a folder renews only the folder's own, and so does a file added to it, but a folder that the step's snapshot has at
+  // this place was not moved here. A newer time says nothing: an edit, an undo or a redo sets it as well. The stored
+  // time is in whole milliseconds, so the same one counts as older. Nothing has been changed so far here.
+  const since = input.earlier.since
+  for (const op of since === undefined ? [] : open.filter((op) => !hidden.has(op))) {
+    const folders = parents(op.rel).filter((_, depth) => !history.folder(op.hash, op.rel, depth))
+    const stats = yield* Effect.all([...folders, op.rel].map((rel) => attempt(() => fs.lstat(at(rel)))))
+    if (!stats.every((stat) => !(stat instanceof Error) && Math.floor(stat.ctimeMs) <= since!)) continue
+    hidden.add(op)
+    yield* keep(at(op.rel), "older", { hash: op.hash })
+  }
+
+  // An older snapshot that is gone may have had the file as well. Snapshots are cleaned up after 7 days, so that alone
+  // keeps nothing. It does when a .gitignore was hidden, as by one that ignores itself: then so were other files. The same
+  // goes for a change to git's exclude file, which can have shown them again.
+  const rest = open.filter((op) => !hidden.has(op))
+  const index = rest.length ? yield* input.indexed() : []
+  const listed = index && new Set(index.map(fold))
+  const rules = new Set([...seen].filter(isRule))
+  const excludes = rest.length && since !== undefined ? yield* input.excludesChanged(since) : false
+  for (const [hash, list] of Map.groupBy(rest, (op) => op.hash)) {
+    const above = new Map<string, Op>()
+    for (const op of list)
+      for (const folder of ["", ...parents(op.rel).map((item) => `${item}/`)]) {
+        const rel = `${folder}.gitignore`
+        if (rules.has(fold(rel)) || listed?.has(fold(rel))) above.set(folder, { step: op.step, hash, rel })
+      }
+    const found = above.size ? yield* find(hash, [...above.values()]) : new Map<Op, unknown>()
+    const unseen = [...above].flatMap(([folder, rule]) => (found.has(rule) ? [] : [folder]))
+    for (const op of list) {
+      const suspect = excludes || unseen.some((folder) => fold(op.rel).startsWith(fold(folder)))
+      const reason = !listed
+        ? "unreadable"
+        : suspect && history.unreadable(op.rel)
+          ? "missing"
+          : suspect && listed.has(fold(op.rel))
+            ? "indexed"
+            : undefined
+      if (!reason) continue
       hidden.add(op)
-      yield* keep(at(op.rel), item.entry === "unreadable" ? "missing" : "hidden", { hash })
+      yield* keep(at(op.rel), reason, { hash })
     }
   }
   const created = absent.filter((op) => !hidden.has(op))
@@ -269,25 +360,165 @@ export const revertFiles = Effect.fnUntraced(function* (input: {
   // The earlier .gitignore files come first. A file they ignore was there unseen before the session listed it, so the
   // session need not have made it.
   yield* remove(created.filter((op) => isRule(op.rel)))
-  const rules: Op[] = []
+  const ruleOps: Op[] = []
   for (const op of restorable.filter((op) => isRule(op.rel))) {
-    if (!(yield* restoreBlocked(input.worktree, op.rel, restored))) rules.push(op)
+    if (!(yield* restoreBlocked(input.worktree, op.rel, restored))) ruleOps.push(op)
   }
-  yield* restore(rules)
+  yield* restore(ruleOps)
   unruled.push(
     ...[
       ...kept
         .filter((item) => item.reason !== "outside")
         .map((item) => ({ rel: path.relative(input.worktree, item.file).split(path.sep).join("/") })),
-      ...restorable.filter((op) => !rules.includes(op)),
+      ...restorable.filter((op) => !ruleOps.includes(op)),
     ]
       .filter((item) => isRule(item.rel))
       .map((item) => path.posix.dirname(item.rel)),
   )
   yield* remove(created.filter((op) => !isRule(op.rel)))
-  yield* restore(restorable.filter((op) => !rules.includes(op)))
+  yield* restore(restorable.filter((op) => !ruleOps.includes(op)))
   return kept
 })
+
+/**
+ * Looks files up in all snapshots of the undone and the older steps. A long session has thousands of them, mostly with
+ * the same folders, so each folder is read once and one git process reads many.
+ */
+const older = Effect.fnUntraced(function* (
+  input: Pick<Input, "git" | "earlier">,
+  starts: Earlier["starts"],
+  ops: Op[],
+  fold: Fold,
+) {
+  const split = new Map(ops.map((op) => [op.rel, fold(op.rel).split("/")]))
+  const paths = [...split.values()]
+  const names = new Set(paths.flat())
+  const steps = input.earlier.steps
+  const hashes = [...new Set(steps.flatMap((step) => (step.end ? [step.start, step.end] : [step.start])))]
+  const trees = new Map<string, Map<string, Entry[]> | undefined>()
+
+  const read = Effect.fnUntraced(function* (ids: string[]) {
+    let damaged = 0
+    for (let from = 0; from < ids.length; ) {
+      const chunk = ids.slice(from, from + treeBatch)
+      const result = yield* input.git([], ["cat-file", "--batch"], chunk.join("\n") + "\n")
+      const objects = parseObjects(result.stdout)
+      for (const [offset, id] of chunk.entries()) {
+        const object = objects[offset]
+        if (object || result.code === 0) trees.set(id, object?.type === "tree" ? parseTree(object, fold, names) : undefined)
+      }
+      if (result.code === 0) {
+        from += chunk.length
+        continue
+      }
+      // The object after the last whole one is damaged. Whatever is not read stays unreadable.
+      from += objects.length + 1
+      damaged++
+      if (damaged > damageLimit) return
+    }
+  })
+
+  // One round per folder level.
+  let level = paths.length
+    ? [...new Set([...starts.map((item) => item.hash), ...hashes])]
+        .filter((hash) => /^[0-9a-f]+$/.test(hash))
+        .map((id) => ({ id, prefix: "" }))
+    : []
+  for (let depth = 0; level.length; depth++) {
+    yield* read([...new Set(level.map((item) => item.id))].filter((id) => !trees.has(id)))
+    const next = new Map<string, { id: string; prefix: string }>()
+    const wanted = Map.groupBy(
+      paths.filter((parts) => parts.length > depth + 1),
+      (parts) => parts.slice(0, depth).join("/"),
+    )
+    for (const { id, prefix } of level)
+      for (const name of new Set((wanted.get(prefix) ?? []).map((parts) => parts[depth]!)))
+        for (const entry of trees.get(id)?.get(name) ?? []) {
+          const folder = prefix ? `${prefix}/${name}` : name
+          if (entry.type === "tree") next.set(`${entry.id} ${folder}`, { id: entry.id, prefix: folder })
+        }
+    level = [...next.values()]
+  }
+
+  /** Whether the snapshot has the file's folder at this depth. */
+  const folder = (hash: string, rel: string, depth: number) => {
+    let folders = [hash]
+    for (const name of (split.get(rel) ?? []).slice(0, depth + 1))
+      folders = folders.flatMap((id) =>
+        (trees.get(id)?.get(name) ?? []).flatMap((entry) => (entry.type === "tree" ? [entry.id] : [])),
+      )
+    return folders.length > 0
+  }
+  const has = (hash: string, rel: string) => {
+    const parts = split.get(rel) ?? []
+    let folders = [hash]
+    for (const [depth, name] of parts.entries()) {
+      const found: Entry[] = []
+      for (const id of folders) {
+        const tree = trees.get(id)
+        if (!tree) return "unreadable" as const
+        found.push(...(tree.get(name) ?? []))
+      }
+      if (depth === parts.length - 1) return found.some((entry) => entry.type !== "tree")
+      folders = found.filter((entry) => entry.type === "tree").map((entry) => entry.id)
+    }
+    return false
+  }
+  return {
+    has,
+    folder,
+    /** The newest snapshot of the older steps that has the file. */
+    last: (rel: string) => {
+      for (const step of steps.toReversed()) {
+        if (step.end && has(step.end, rel) === true) return { step, end: true }
+        if (has(step.start, rel) === true) return { step, end: false }
+      }
+    },
+    /** Whether any snapshot of the older steps cannot tell. */
+    unreadable: (rel: string) => hashes.some((hash) => has(hash, rel) === "unreadable"),
+  }
+})
+
+interface GitObject {
+  readonly id: string
+  readonly type: string
+  readonly content: Buffer
+}
+
+/** The whole objects in the output of `git cat-file --batch`, in the order asked for. */
+function parseObjects(output: Uint8Array) {
+  const data = Buffer.from(output.buffer, output.byteOffset, output.byteLength)
+  const result: GitObject[] = []
+  for (let at = 0; at < data.length; ) {
+    const line = data.indexOf(10, at)
+    if (line < 0) break
+    const [id = "", type = "", size] = data.toString("latin1", at, line).split(" ")
+    const end = line + 1 + (size === undefined ? 0 : Number(size))
+    if (size !== undefined && data[end] !== 10) break
+    result.push({ id, type, content: data.subarray(line + 1, end) })
+    at = size === undefined ? end : end + 1
+  }
+  return result
+}
+
+/** The entries of a folder with one of these names. */
+function parseTree(object: GitObject, fold: Fold, names: Set<string>) {
+  const result = new Map<string, Entry[]>()
+  const idLength = object.id.length / 2
+  for (let at = 0; at < object.content.length; ) {
+    const space = object.content.indexOf(32, at)
+    const zero = object.content.indexOf(0, space)
+    if (space < 0 || zero < 0) return
+    const name = fold(object.content.toString("utf8", space + 1, zero))
+    const next = zero + 1 + idLength
+    if (names.has(name)) {
+      const type = object.content.toString("latin1", at, space) === "40000" ? "tree" : "blob"
+      result.set(name, [...(result.get(name) ?? []), { type, id: object.content.toString("hex", zero + 1, next) }])
+    }
+    at = next
+  }
+  return result
+}
 
 type Fold = ((rel: string) => string) & { readonly applies: (rel: string) => boolean }
 

@@ -703,7 +703,7 @@ describe("revert + compact workflow", () => {
   const fileStep = Effect.fn("test.fileStep")(function* (
     a: SessionV1.Assistant,
     file: string,
-    change: { readonly next: string; readonly skipped?: boolean },
+    change: { readonly next: string; readonly skipped?: boolean; readonly also?: () => Promise<void> },
   ) {
     const session = yield* Session.Service
     const snapshot = yield* Snapshot.Service
@@ -712,6 +712,7 @@ describe("revert + compact workflow", () => {
     const owner = { messageID: a.id, sessionID: a.sessionID }
     yield* session.updatePart({ ...owner, id: PartID.ascending(), type: "step-start", snapshot: before })
     yield* write(file, change.next)
+    if (change.also) yield* Effect.promise(change.also)
     yield* tool(a.sessionID, a.id, change.skipped ? { engine: { snapshot: "skipped" } } : {})
     const cutoff = yield* text(a.sessionID, a.id, `wrote ${path.basename(file)}`)
     const after = change.skipped ? undefined : yield* snapshot.track()
@@ -1121,6 +1122,401 @@ describe("revert + compact workflow", () => {
           yield* revert.revert({ sessionID: sid, messageID: u.id })
 
           expect(existsSync(path.join(dir, "notes.txt"))).toBe(true)
+        }),
+      { git: true },
+    ),
+  )
+
+  // Files that were there before the session, hidden before the reverted part and shown again within it.
+  const userFiles = Effect.fn("test.userFiles")(function* (dir: string) {
+    yield* write(path.join(dir, ".gitignore"), "build/\n")
+    yield* write(path.join(dir, "notes.txt"), "THE USER'S")
+    yield* Effect.promise(() => fs.mkdir(path.join(dir, "src")))
+    yield* write(path.join(dir, "src", "a.ts"), "THE USER'S")
+  })
+  const expectUserFiles = Effect.fn("test.expectUserFiles")(function* (dir: string) {
+    for (const name of ["notes.txt", "src/a.ts"]) {
+      expect(existsSync(path.join(dir, name))).toBe(true)
+      expect(yield* read(path.join(dir, name))).toBe("THE USER'S")
+    }
+  })
+  // A later edit renews the change time, which would protect these files by itself.
+  const touchUserFiles = Effect.fn("test.touchUserFiles")(function* (dir: string) {
+    for (const name of ["notes.txt", "src/a.ts"])
+      if (existsSync(path.join(dir, name))) yield* Effect.promise(() => fs.chmod(path.join(dir, name), 0o600))
+  })
+  const prompt = Effect.fn("test.prompt")(function* (sid: SessionID, dir: string) {
+    const u = yield* user(sid)
+    yield* text(sid, u.id, "go on")
+    return { u, a: yield* assistant(sid, u.id, dir) }
+  })
+
+  for (const [name, hide, show] of [
+    ["* and !src/ in .gitignore, then repaired", [".gitignore", "*\n!src/\n"], [".gitignore", "dist/\n"]],
+    ["* in .gitignore, then repaired", [".gitignore", "*\n"], [".gitignore", "dist/\n"]],
+    ["* in .gitignore, then deleted", [".gitignore", "*\n"], undefined],
+    [".git/info/exclude, then repaired", [".git/info/exclude", "notes.txt\nsrc/\n"], [".git/info/exclude", "dist/\n"]],
+  ] as const)
+    it.live(
+      `a revert of only the second prompt keeps files that the first one hid: ${name}`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            yield* userFiles(dir)
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            yield* fileStep(one.a, path.join(dir, hide[0]), { next: hide[1] })
+            const two = yield* prompt(sid, dir)
+            // Without a rule to write, the step deletes the file before its patch is taken.
+            if (show) yield* fileStep(two.a, path.join(dir, show[0]), { next: show[1] })
+            if (!show)
+              yield* fileStep(two.a, path.join(dir, "new.txt"), { next: "NEW", also: () => fs.rm(path.join(dir, ".gitignore")) })
+
+            yield* touchUserFiles(dir)
+            yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+            yield* expectUserFiles(dir)
+          }),
+        { git: true },
+      ),
+    )
+
+  for (const [name, file, broken] of [
+    [".gitignore", ".gitignore", "*\n"],
+    [".git/info/exclude", ".git/info/exclude", "notes.txt\nsrc/\n"],
+  ] as const)
+    it.live(
+      `a revert keeps a file that an earlier prompt only changed, hidden by hand since through ${name}`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            yield* userFiles(dir)
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            // Its patch lists the file, as it would for a deletion.
+            yield* fileStep(one.a, path.join(dir, "notes.txt"), { next: "CHANGED" })
+            yield* write(path.join(dir, file), broken)
+            const two = yield* prompt(sid, dir)
+            yield* fileStep(two.a, path.join(dir, file), { next: "dist/\n" })
+
+            yield* touchUserFiles(dir)
+            yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+            expect(existsSync(path.join(dir, "notes.txt"))).toBe(true)
+            expect(yield* read(path.join(dir, "notes.txt"))).toBe("CHANGED")
+            expect(existsSync(path.join(dir, "src", "a.ts"))).toBe(true)
+          }),
+        { git: true },
+      ),
+    )
+
+  it.live(
+    "a revert deletes a file that an earlier prompt deleted and the reverted one made again",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          yield* userFiles(dir)
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE", also: () => fs.rm(path.join(dir, "notes.txt")) })
+          const two = yield* prompt(sid, dir)
+          yield* fileStep(two.a, path.join(dir, "notes.txt"), { next: "AGAIN" })
+
+          yield* touchUserFiles(dir)
+          yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+          expect(existsSync(path.join(dir, "notes.txt"))).toBe(false)
+          expect(existsSync(path.join(dir, "one.txt"))).toBe(true)
+        }),
+      { git: true },
+    ),
+  )
+
+  for (const [rules, how] of [
+    [undefined, "deletes a new file when older snapshots are gone and no ignore rule was hidden"],
+    [".gitignore", "keeps a new file when older snapshots are gone and a .gitignore may have been hidden"],
+    [".git/info/exclude", "keeps a new file when older snapshots are gone and the exclude file changed"],
+  ] as const)
+    it.live(
+      `a revert ${how}`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            yield* write(path.join(dir, "mine.txt"), "THE USER'S")
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            // The cleanup removes snapshots after 7 days.
+            yield* session.updatePart({
+              id: PartID.ascending(),
+              messageID: one.a.id,
+              sessionID: sid,
+              type: "step-start",
+              snapshot: "1".repeat(40),
+            })
+            const two = yield* prompt(sid, dir)
+            yield* fileStep(two.a, path.join(dir, "new.txt"), { next: "NEW" })
+            if (rules) yield* fileStep(two.a, path.join(dir, rules), { next: "dist/\n" })
+
+            yield* touchUserFiles(dir)
+            yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+            expect(existsSync(path.join(dir, "new.txt"))).toBe(rules !== undefined)
+            expect(existsSync(path.join(dir, "mine.txt"))).toBe(true)
+          }),
+        { git: true },
+      ),
+    )
+
+  it.live(
+    "a revert keeps a file older than the reverted part when nothing else tells",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const exclude = path.join(dir, ".git", "info", "exclude")
+          yield* userFiles(dir)
+          yield* write(exclude, "notes.txt\nsrc/\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, exclude, { next: "dist/\n" })
+          yield* fileStep(one.a, path.join(dir, "new.txt"), { next: "NEW" })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          yield* expectUserFiles(dir)
+          expect(existsSync(path.join(dir, "new.txt"))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert keeps an older file in a folder where the reverted part added another",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const exclude = path.join(dir, ".git", "info", "exclude")
+          yield* userFiles(dir)
+          yield* write(path.join(dir, "src", ".env"), "THE USER'S")
+          yield* write(exclude, ".env\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, exclude, { next: "dist/\n" })
+          yield* fileStep(one.a, path.join(dir, "src", "new.txt"), { next: "NEW" })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          expect(existsSync(path.join(dir, "src", ".env"))).toBe(true)
+          expect(existsSync(path.join(dir, "src", "new.txt"))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert undoes the move of a folder whose files are older than the reverted part",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          yield* userFiles(dir)
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "new.txt"), {
+            next: "NEW",
+            also: () => fs.rename(path.join(dir, "src"), path.join(dir, "lib")),
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          yield* expectUserFiles(dir)
+          expect(existsSync(path.join(dir, "lib", "a.ts"))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert keeps files the project's git index lists when no snapshot from before they were hidden exists",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          yield* userFiles(dir)
+          yield* Effect.promise(() => $`git add .gitignore notes.txt src/a.ts`.cwd(dir).quiet())
+          // Another session hid them.
+          yield* write(path.join(dir, ".gitignore"), "*\n")
+          yield* write(path.join(dir, "mine.txt"), "THE USER'S")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, ".gitignore"), { next: "dist/\n" })
+
+          yield* touchUserFiles(dir)
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          yield* expectUserFiles(dir)
+        }),
+      { git: true },
+    ),
+  )
+
+  for (const before of ["a snapshot", "no snapshot"])
+    it.live(
+      `a revert keeps files hidden by a command outside any step, with ${before} from before it`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const exclude = path.join(dir, ".git", "info", "exclude")
+            yield* userFiles(dir)
+            const sid = (yield* session.create({})).id
+            if (before === "a snapshot") {
+              const zero = yield* prompt(sid, dir)
+              yield* fileStep(zero.a, path.join(dir, "zero.txt"), { next: "ZERO" })
+            }
+            const one = yield* prompt(sid, dir)
+            // A subagent command stores only its tool part.
+            yield* tool(sid, one.a.id)
+            yield* write(exclude, "notes.txt\nsrc/\n")
+            const next = yield* assistant(sid, one.u.id, dir)
+            yield* fileStep(next, exclude, { next: "dist/\n" })
+            yield* fileStep(next, path.join(dir, "new.txt"), { next: "NEW" })
+
+            yield* touchUserFiles(dir)
+            yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+            yield* expectUserFiles(dir)
+            expect(existsSync(path.join(dir, "new.txt"))).toBe(before === "no snapshot")
+          }),
+        { git: true },
+      ),
+    )
+
+  for (const place of ["before the reverted part", "first in it", "later in it", "cut inside it"] as const)
+    it.live(
+      `a revert keeps files hidden by a step without a snapshot, ${place}`,
+      provideTmpdirInstance(
+        (dir) =>
+          Effect.gen(function* () {
+            const session = yield* Session.Service
+            const revert = yield* SessionRevert.Service
+            const exclude = path.join(dir, ".git", "info", "exclude")
+            // As with snapshots switched off for a while.
+            const hide = Effect.fnUntraced(function* (a: SessionV1.Assistant) {
+              const owner = { messageID: a.id, sessionID: a.sessionID }
+              yield* session.updatePart({ ...owner, id: PartID.ascending(), type: "step-start" })
+              yield* write(exclude, "notes.txt\nsrc/\n")
+              const ran = yield* tool(a.sessionID, a.id)
+              yield* session.updatePart({
+                ...owner,
+                id: PartID.ascending(),
+                type: "step-finish",
+                reason: "stop",
+                cost: 0,
+                tokens,
+              })
+              return ran.id
+            })
+            const sid = (yield* session.create({})).id
+            const one = yield* prompt(sid, dir)
+            if (place === "later in it") yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE" })
+            yield* userFiles(dir)
+            const hidden = yield* hide(one.a)
+            const two = place === "before the reverted part" ? yield* prompt(sid, dir) : one
+            yield* fileStep(two.a, exclude, { next: "dist/\n" })
+
+            yield* touchUserFiles(dir)
+            const cut = place === "cut inside it" ? { messageID: one.a.id, partID: hidden } : { messageID: two.u.id }
+            yield* revert.revert({ sessionID: sid, ...cut })
+
+            yield* expectUserFiles(dir)
+            expect(existsSync(path.join(dir, "one.txt"))).toBe(false)
+          }),
+        { git: true },
+      ),
+    )
+
+  it.live(
+    "a revert ignores a step that stopped before it had a snapshot or ran a tool",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE" })
+          yield* session.updatePart({ id: PartID.ascending(), messageID: one.a.id, sessionID: sid, type: "step-start" })
+          const next = yield* assistant(sid, one.u.id, dir)
+          yield* fileStep(next, path.join(dir, "two.txt"), { next: "TWO" })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          for (const name of ["one.txt", "two.txt"]) expect(existsSync(path.join(dir, name))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert keeps a file made between steps that a later step hid without a patch",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const exclude = path.join(dir, ".git", "info", "exclude")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE" })
+          yield* write(path.join(dir, "notes.txt"), "THE USER'S")
+          yield* fileStep(one.a, exclude, { next: "notes.txt\n" })
+          yield* fileStep(one.a, exclude, { next: "dist/\n" })
+
+          yield* touchUserFiles(dir)
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          expect(existsSync(path.join(dir, "notes.txt"))).toBe(true)
+          expect(existsSync(path.join(dir, "one.txt"))).toBe(false)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert of a later prompt still deletes what that prompt made, a new .gitignore included",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          yield* write(path.join(dir, "notes.txt"), "THE USER'S")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE" })
+          const two = yield* prompt(sid, dir)
+          yield* fileStep(two.a, path.join(dir, "two.txt"), { next: "TWO" })
+          yield* fileStep(two.a, path.join(dir, ".gitignore"), { next: "dist/\n" })
+
+          yield* touchUserFiles(dir)
+          yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+
+          for (const name of ["two.txt", ".gitignore"]) expect(existsSync(path.join(dir, name))).toBe(false)
+          for (const name of ["notes.txt", "one.txt"]) expect(existsSync(path.join(dir, name))).toBe(true)
         }),
       { git: true },
     ),

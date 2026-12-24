@@ -1248,11 +1248,11 @@ for (const wrote of [true, false])
       const dir = yield* scopedTmpdir()
       yield* write(`${dir}/a.txt`, "CURRENT")
       const id = "a".repeat(40)
-      const result = (code: number, text = "") => ({ code, text, stderr: "" })
+      const result = (code: number, text = "") => ({ code, text, stdout: Buffer.from(text), stderr: "" })
       const kept = yield* revertFiles({
         worktree: dir,
         patches: [{ hash: "b".repeat(40), files: [fwd(dir, "a.txt")] }],
-        first: "b".repeat(40),
+        earlier: { starts: [], steps: [] },
         // git cannot be made to stop halfway through a write on purpose, as it does on a full disk.
         git: (_, command) =>
           Effect.promise(async () => {
@@ -1262,6 +1262,8 @@ for (const wrote of [true, false])
             return result(128)
           }),
         ignored: () => Effect.succeed(new Set<string>()),
+        indexed: () => Effect.succeed([]),
+        excludesChanged: () => Effect.succeed(false),
       })
       expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: wrote ? "changed" : "failed" }])
     }),
@@ -1328,6 +1330,98 @@ for (const listed of [".gitignore", "other.txt"])
     { git: true },
   )
 
+for (const [name, end] of [
+  ["has no snapshot from its end", undefined],
+  ["has an end snapshot that is gone", "1".repeat(40)],
+] as const)
+  it.instance(
+    `revert keeps a file listed by an older step that ${name}`,
+    withTrackedSnapshot(({ tmp, snapshot, before }) =>
+      Effect.gen(function* () {
+        // The step's patch lists the file, but that can be a change as well as a deletion.
+        const steps = [{ start: before, end, files: [fwd(tmp.path, "a.txt")] }]
+        yield* write(`${tmp.path}/a.txt`, "CHANGED")
+        yield* write(`${tmp.path}/.git/info/exclude`, "a.txt\n")
+        const hash = (yield* snapshot.track())!
+        yield* write(`${tmp.path}/.git/info/exclude`, "")
+        const patch = yield* snapshot.patch(hash)
+        expect(patch.files).toEqual([fwd(tmp.path, "a.txt")])
+
+        expect(yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).toEqual([
+          { file: path.join(tmp.path, "a.txt"), reason: "hidden" },
+        ])
+        expect(yield* readText(`${tmp.path}/a.txt`)).toBe("CHANGED")
+      }),
+    ),
+    { git: true },
+  )
+
+it.instance(
+  "revert finds a file in an older snapshot listed after a damaged one",
+  withTrackedSnapshot(({ tmp, snapshot }) =>
+    Effect.gen(function* () {
+      // Large enough for its header to survive, so git stops at it.
+      yield* Effect.forEach(Array.from({ length: 200 }), () => write(`${tmp.path}/${crypto.randomUUID()}`, ""))
+      yield* write(`${tmp.path}/notes.txt`, "THE USER'S")
+      const damaged = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/b.txt`, "CHANGED")
+      const whole = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/.git/info/exclude`, "notes.txt\n")
+      const hash = (yield* snapshot.track())!
+      yield* write(`${tmp.path}/.git/info/exclude`, "")
+      const patch = yield* snapshot.patch(hash)
+      expect(patch.files).toEqual([fwd(tmp.path, "notes.txt")])
+      const object = path.join(yield* snapshotStore(tmp.path), "objects", damaged.slice(0, 2), damaged.slice(2))
+      yield* cutObject(object)
+
+      const steps = [damaged, whole].map((start) => ({ start, files: [] }))
+      expect(yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).toEqual([
+        { file: path.join(tmp.path, "notes.txt"), reason: "hidden" },
+      ])
+      expect(yield* readText(`${tmp.path}/notes.txt`)).toBe("THE USER'S")
+    }),
+  ),
+  { git: true },
+)
+
+for (const [name, offset, kept] of [
+  ["keeps a file changed in the millisecond the undone part began", 0, true],
+  ["deletes a file changed a millisecond later", -1, false],
+] as const)
+  it.instance(
+    `revert ${name}`,
+    withTrackedSnapshot(({ tmp, snapshot, before }) =>
+      Effect.gen(function* () {
+        const file = path.join(tmp.path, "new.txt")
+        yield* write(file, "NEW")
+        const patch = yield* snapshot.patch(before)
+        // Stored times are whole milliseconds, change times are finer.
+        const since = Math.floor((yield* Effect.promise(() => fs.lstat(file))).ctimeMs) + offset
+
+        expect(yield* snapshot.revert([patch], { starts: [], steps: [], since })).toEqual(
+          kept ? [{ file, reason: "older" }] : [],
+        )
+        expect(yield* exists(file)).toBe(kept)
+      }),
+    ),
+    { git: true },
+  )
+
+it.instance(
+  "revert keeps created files when the project's git index cannot be read",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      const patch = yield* snapshot.patch(before)
+      yield* write(`${tmp.path}/.git/index`, "damaged")
+
+      expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "unreadable" }])
+      expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
+    }),
+  ),
+  { git: true },
+)
+
 it.instance(
   "revert keeps created files when no snapshot from before the first step exists",
   withTrackedSnapshot(({ tmp, snapshot, before }) =>
@@ -1336,7 +1430,7 @@ it.instance(
       yield* write(`${tmp.path}/a.txt`, "CHANGED")
       const patch = yield* snapshot.patch(before)
 
-      expect(yield* snapshot.revert([patch], "")).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "missing" }])
+      expect(yield* snapshot.revert([patch], { starts: [{ hash: "", step: 0 }], steps: [] })).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "missing" }])
       expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
     }),

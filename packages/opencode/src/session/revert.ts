@@ -8,7 +8,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { Snapshot } from "../snapshot"
-import { keptReasons, type Kept } from "../snapshot/revert"
+import { keptReasons, type Kept, type Step } from "../snapshot/revert"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
@@ -109,16 +109,30 @@ const layer = Layer.effect(
       const patches: Snapshot.Patch[] = []
       // The start of the first reverted step. A step that only hid files from the snapshots has no patch.
       let first: SessionV1.StepStartPart | undefined
+      // A subagent command or a "!" command runs outside any step, so no snapshot was taken right before it.
+      let outside = false
+      let since: number | undefined
+      const steps: { start: string; end?: string; files: string[] }[] = []
+      const starts: { hash: string; step: number }[] = []
       for (const msg of all) {
         if (msg.info.role === "user") lastUser = msg.info
         const remaining = []
         let start: SessionV1.StepStartPart | undefined
         let stepSkipped = false
+        // The current step has no snapshot from its start. It then either ran no tool, or snapshots were off or failed.
+        let blank = false
         for (const part of msg.parts) {
           const skipped = input.files !== false && skippedSnapshot(part)
+          if (part.type === "step-start") blank = !part.snapshot
+          if (part.type === "step-finish") blank = false
           if (rev) {
             crossesGap ||= skipped
-            if (part.type === "step-start") first ??= part
+            if (part.type === "step-start") {
+              first ??= part
+              if (part.snapshot) starts.push({ hash: part.snapshot, step: patches.length })
+            }
+            if (part.type === "tool" && !first) outside = true
+            if (part.type === "tool" && blank) starts.push({ hash: "", step: patches.length })
             if (part.type === "patch") patches.push(part)
             continue
           }
@@ -137,7 +151,14 @@ const layer = Layer.effect(
             // File patches operate on whole steps even when the transcript cutoff is inside one.
             crossesGap = stepSkipped
             first = start
+            outside = part.type === "tool" && !start
+            since = msg.info.time.created
           }
+          if (!rev && part.type === "step-start" && part.snapshot) steps.push({ start: part.snapshot, files: [] })
+          if (!rev && part.type === "tool" && blank) steps.push({ start: "", files: [] })
+          const step = steps.at(-1)
+          if (!rev && step && start?.snapshot === step.start && part.type === "step-finish") step.end = part.snapshot
+          if (!rev && step && part.type === "patch" && part.hash === step.start) step.files.push(...part.files)
           if (part.type === "step-finish") {
             stepSkipped = false
             start = undefined
@@ -169,7 +190,10 @@ const layer = Layer.effect(
         return yield* new NoUndoSnapshot({ message })
       }
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
-      const kept = yield* snap.revert(patches, first?.snapshot ?? "")
+      const last: Step | undefined = steps.at(-1)
+      starts.push({ hash: first?.snapshot ?? "", step: 0 })
+      if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
+      const kept = yield* snap.revert(patches, { starts, steps, since })
       if (kept.length) yield* reportKept(input.sessionID, kept)
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
