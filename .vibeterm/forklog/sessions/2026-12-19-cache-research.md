@@ -99,3 +99,12 @@ The fork coordinator approved (a)-(d) on 2026-12-19 and deferred (e). Tests, typ
 - Red first: the 7 new tests fail on `e1fac4e694` and pass on the fix. A scratch run of the review's sequence with the clock moved past the window: 92 parts re-read before, 0 after; the same after deleting the first session.
 - On hania-arch, one file at a time with a 60 s test limit: `message-v2-part-cache` 12 pass, `history-read-bound` 4 pass, `message-v2-hydration` 11 pass. Under load 30 the part-cache file's oldest test had exceeded the default 5 s limit before any change. The typecheck of every package is the pre-push hook's, so a pushed branch has passed it.
 - Not measured: the effect on a real workload, and memory with the cache kept full.
+
+## Follow-ups to the review fix, 2026-12-24
+
+- Session: [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) on hania-arch. Branch `part-cache-followups`, on `part-cache-idle` `98194d92dc`: `98bc9325be` and the commit before this one. Not landed and not installed.
+- A cached part is served only for the message it was read with; a part moved under the same time and size kept its old message. Red first.
+- Removing a message no longer searches the whole part cache: 300 removals cost 0.2 s with 5,363 cached parts and 0.9 s with 60,349, inside the revert's write transaction. The ids now come from the part table's index.
+- `history.page` and `history.scan` spans in the busy log say `N not cached` when the full cache refused parts, to judge the five-minute limit on real use.
+- Decided against copying file and tool parts before `experimental.chat.messages.transform`. Copying itself is cheap: over the 26 of the 40 most recent hania-arch sessions with at least 50 such parts, a shallow copy took 0.02 to 0.08 ms per step and a full one 3 ms (median) to 13 ms. But `opencode-image-dim-cap-plugin` shrinks images inside the cached parts and keeps no copy of its own, so with copies it would shrink every oversized image again at each step.
+- `message-v2-part-cache`, `history-read-bound`, `revert-compact` and `test/busy`: 46 pass.
