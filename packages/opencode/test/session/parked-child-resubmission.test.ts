@@ -2400,6 +2400,29 @@ it.instance("a never-dispatched recovery is not sent after a takeover and tells 
   })),
 )
 
+// A person's pause takes over one a program set. A recovery pause is more than a stop: it alone says whether its linked input
+// may be sent. Taken over, lifting the person's pause would run an input that may already have run.
+for (const state of ["pending", "claimed"] as const) {
+  it.instance(`a person's pause leaves the recovery pause over a ${state} linked input in place`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const { child, handoff } = yield* lostBeforeDispatch(fixture, `person-over-${state}`)
+      const session = yield* sessions.get(child.id)
+      yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) =>
+        entry.messageID === handoff.messageID ? { ...entry, state } : entry))
+      expect(yield* prompts.recoverParkedChildren()).toBe(1)
+      const recovery = yield* pauses.get(child.id)
+      expect(recovery).toMatchObject({ source: { client: "parked-child-recovery" },
+        recovery: state === "pending" ? "never-dispatched" : "outcome-unknown" })
+      expect((yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })).changed).toBe(false)
+      expect(yield* pauses.get(child.id)).toEqual(recovery)
+      expect(fixture.captured.filter(({ method }) => method === "POST").map(({ wire }) => wire)).toEqual(["openai"])
+    })),
+  )
+}
+
 it.instance("a prompt that unpauses a child whose input may have run is refused with the relaunch reason", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

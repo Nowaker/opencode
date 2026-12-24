@@ -2704,6 +2704,28 @@ describe("session.message-v2.latest", () => {
     expect(["msg_b_failed", "msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"].filter((id) => ended.has(id)))
       .toEqual(["msg_c_given_up", "msg_d_cancelled", "msg_e_typed", "msg_f_auto"])
   })
+
+  // The step that ran a command settles it, but a model step can be stored under the command after that: the turn that read the
+  // command's result, which is still open while it asks for more.
+  test("a command is over by the step that ran it, not by a model step under it that asks for more", () => {
+    const command: SessionV1.WithParts = {
+      info: { ...userInfo("msg_b_command"), time: { created: 200 } },
+      parts: [{ ...basePart("msg_b_command", "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[],
+    }
+    const under = (id: string, created: number, tool: string, started: boolean): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, "msg_b_command"), time: { created }, finish: "tool-calls" } as SessionV1.Assistant,
+      parts: [
+        ...(started ? [{ ...basePart(id, "s"), type: "step-start" }] : []),
+        { ...basePart(id, "t"), type: "tool", tool, callID: `call_${id}`,
+          state: { status: "completed", input: {}, output: "done", title: tool, metadata: {}, time: { start: created, end: created } } },
+      ] as SessionV1.Part[],
+    })
+    const own = under("msg_c_own", 300, "task", false)
+    expect([...MessageV2.endedInputs([step, command, own])]).toEqual(["msg_b_command"])
+    expect([...MessageV2.endedInputs([step, command, own, under("msg_d_model", 400, "glob", true)])]).toEqual([])
+    const answered = { ...assistantInfo("msg_d_model", "msg_b_command"), time: { created: 400 }, finish: "stop" } as SessionV1.Assistant
+    expect([...MessageV2.endedInputs([step, command, own, { info: answered, parts: [] }])]).toEqual(["msg_b_command"])
+  })
 })
 
 describe("session.message-v2.answered", () => {
