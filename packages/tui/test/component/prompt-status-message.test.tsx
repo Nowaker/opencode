@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { json } from "../fixture/tui-sdk"
+import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
 setDefaultTimeout(30_000)
@@ -17,6 +17,11 @@ const flat = (frame: string) => frame.replace(/[\s┃]+/g, " ")
 
 // 100 characters: the line used to cut a retry error at 80 and open only the ones above 120.
 const retryError = "The provider answered 529 overloaded_error while it was streaming; the request is going to be resent".padEnd(100, ".")
+
+const retryEnds: Parameters<PromptRig["emit"]>[0] = {
+  directory,
+  payload: { id: "evt_busy", type: "session.status", properties: { sessionID, status: { type: "busy" } } },
+}
 
 function whileRetrying(body: (rig: PromptRig) => Promise<void>, width: number, message = retryError, copied: string[] = []) {
   return withPrompt(body, {
@@ -50,6 +55,28 @@ test("a retry error of 100 characters is cut to the width there is, and opens an
   )
 })
 
+test("an open retry error stays whole when the retry succeeds", async () => {
+  const copied: string[] = []
+  await whileRetrying(
+    async (rig) => {
+      await rig.settle()
+      await clickOn(rig, "The provider")
+      expect(flat(await rig.settle())).toContain(retryError)
+      rig.emit(retryEnds)
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes("attempt #3")
+      })
+      expect(flat(await rig.settle())).toContain(retryError)
+      await rig.press("\r")
+      expect(copied).toEqual([retryError])
+    },
+    120,
+    retryError,
+    copied,
+  )
+})
+
 test("a retry error gives way to the countdown and the interrupt hint at every width", async () => {
   await whileRetrying(async (rig) => {
     await wait(() => {
@@ -71,6 +98,12 @@ test("a retry error that fits is shown whole and opens nothing", async () => {
     expect(await rig.settle()).toContain(`${retryError} [retrying`)
     await clickOn(rig, "The provider")
     expect(await rig.settle()).not.toContain("Retry error")
+    // The click must leave nothing behind that still reads the error once it is gone.
+    rig.emit(retryEnds)
+    await wait(() => {
+      void rig.settle()
+      return !rig.frame().includes("attempt #3")
+    })
   }, 200)
 })
 

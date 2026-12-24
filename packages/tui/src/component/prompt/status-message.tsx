@@ -15,7 +15,10 @@ import { stringWidth, truncate } from "../../util/tool-input"
 // The parent lays it out in a row. Give the parent a minimum width, not this: Yoga leaves an item unshrunk at its own.
 export function StatusMessage(props: { title: string; text: string; full?: string; fg: RGBA }) {
   const dialog = useDialog()
-  const standsIn = () => props.full !== undefined && props.full !== props.text
+  // The click reads these, not the props: a conditional prop makes a new memo at every read, and one made in an event
+  // handler has no owner, so it lives on and throws once the row's <Show> is gone.
+  const message = createMemo(() => props.full ?? props.text)
+  const standsIn = createMemo(() => message() !== props.text)
   const line = createMemo(() => {
     const text = props.text.replace(/\s+/g, " ").trim()
     return standsIn() ? `${text}…` : text
@@ -23,7 +26,7 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
   const [width, setWidth] = createSignal(Infinity)
   const [hover, setHover] = createSignal(false)
   const shown = createMemo(() => truncate(line(), width()))
-  const opens = () => standsIn() || shown() !== line()
+  const opens = createMemo(() => standsIn() || shown() !== line())
   return (
     <box
       // Not a width: setting one turns flexShrink off (@opentui/core Renderable), and the text would overrun the row.
@@ -35,7 +38,11 @@ export function StatusMessage(props: { title: string; text: string; full?: strin
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
       {...onClick(() => {
-        if (opens()) dialog.replace(() => <DialogStatusMessage title={props.title} message={props.full ?? props.text} />)
+        if (!opens()) return
+        // Read now: the row can change or go away while the dialog is open.
+        const title = props.title
+        const text = message()
+        dialog.replace(() => <DialogStatusMessage title={title} message={text} />)
       })}
     >
       <text fg={props.fg} wrapMode="none" attributes={hover() && opens() ? TextAttributes.UNDERLINE : 0}>

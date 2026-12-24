@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
-import { json } from "../fixture/tui-sdk"
+import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
 setDefaultTimeout(30_000)
@@ -129,6 +129,29 @@ test("a cut-off reason opens whole in a dialog that copies it", async () => {
       await clickOn(rig, "Vibeterm")
       await rig.press("\r")
       expect(copied).toEqual([reason, reason])
+    },
+    { width: 100, copied },
+  )
+})
+
+test("an open reason stays whole when the session is unpaused elsewhere", async () => {
+  const copied: string[] = []
+  await whilePaused(
+    async (rig) => {
+      await rig.settle()
+      await clickOn(rig, "Vibeterm")
+      expect((await rig.settle()).replace(/\s+/g, " ")).toContain(reason)
+      rig.emit({
+        directory,
+        payload: { id: "evt_idle", type: "session.status", properties: { sessionID, status: { type: "idle" } } },
+      })
+      await wait(() => {
+        void rig.settle()
+        return !rig.frame().includes(button)
+      })
+      expect((await rig.settle()).replace(/\s+/g, " ")).toContain(reason)
+      await rig.press("\r")
+      expect(copied).toEqual([reason])
     },
     { width: 100, copied },
   )
