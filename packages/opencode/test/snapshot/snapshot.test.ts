@@ -935,7 +935,14 @@ it.instance(
     )
     expect(yield* readText(`${tmp.path}/other/created.txt`)).toBe("OTHER")
 
-    expect((yield* snapshot.revert([{ hash: before!, files: [fwd(tmp.path, "dir/tracked.txt")] }])).kept).toEqual([])
+    // Without the link in the list, somebody else made it.
+    const tracked = fwd(tmp.path, "dir/tracked.txt")
+    expect((yield* snapshot.revert([{ hash: before!, files: [tracked] }])).kept).toEqual([
+      { file: path.normalize(tracked), reason: "symlink" },
+    ])
+    expect((yield* Effect.promise(() => fs.lstat(`${tmp.path}/dir`))).isSymbolicLink()).toBe(true)
+
+    expect((yield* snapshot.revert([{ hash: before!, files: [fwd(tmp.path, "dir"), tracked] }])).kept).toEqual([])
     expect(yield* readText(`${tmp.path}/dir/tracked.txt`)).toBe("TRACKED")
     expect(yield* readText(`${outside}/tracked.txt`)).toBe("OUTSIDE")
     expect(yield* readText(`${outside}/created.txt`)).toBe("OUTSIDE")
