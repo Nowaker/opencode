@@ -6781,6 +6781,50 @@ for (const scenario of ["post-hook gap", "early abort", "retry ID reuse", "late 
     }), 30_000)
 }
 
+it.instance(
+  "prompts that waited behind a shell are not sent again after the run that read them all failed",
+  () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* llm.error(400, { error: { message: "invalid request" } })
+      yield* llm.text("sent again")
+
+      const marker = path.join(directory, "release")
+      const sh = yield* prompt
+        .shell({ sessionID, agent: "build", command: `while [ ! -f '${marker}' ]; do sleep 0.05; done` })
+        .pipe(Effect.forkChild)
+      yield* waitForBusy(sessionID)
+      const sent = yield* Effect.forEach(["first", "second"], (words) =>
+        prompt.prompt(typedInput(sessionID, words)).pipe(Effect.forkChild))
+      yield* pollWithTimeout(
+        sessions.messages({ sessionID }).pipe(Effect.map((messages) => {
+          const stored = JSON.stringify(messages)
+          return (stored.includes('"first"') && stored.includes('"second"')) || undefined
+        })),
+        "the prompts were never stored",
+        "10 seconds",
+      )
+      expect(yield* llm.calls).toBe(0)
+      yield* writeText(marker, "")
+      yield* Fiber.join(sh)
+      yield* Effect.forEach(sent, (fiber) => Fiber.await(fiber))
+
+      const [request] = yield* llm.inputs
+      expect(JSON.stringify(request)).toContain("first")
+      expect(JSON.stringify(request)).toContain("second")
+      expect(yield* llm.calls).toBe(1)
+    }),
+  { git: true },
+  30_000,
+)
+
 unixNoLLMServer(
   "cancel interrupts loop queued behind shell",
   () =>

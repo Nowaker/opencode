@@ -2105,6 +2105,8 @@ const layer = Layer.effect(
       closing?: boolean
     }
     const runs = new Map<SessionID, Run>()
+    // The last run of each session that began, also once it has ended.
+    const latestRun = new Map<SessionID, Run>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -2157,6 +2159,7 @@ const layer = Layer.effect(
       Effect.suspend(() => {
         const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
+        latestRun.set(sessionID, run)
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
@@ -4783,11 +4786,11 @@ const layer = Layer.effect(
       )
     })
 
-    // Asked when the joined run ends. A run between being started and its first read has no entry yet; it would
-    // read the prompt, but going again costs one history read, so that rare case is not told apart.
-    const unread = (sessionID: SessionID, messageID: MessageID) => {
-      const joined = runs.get(sessionID)
-      return () => !joined || (!joined.seen.has(messageID) && !joined.withdrawn.has(messageID))
+    // Asked when the joined run ends. One that still waited to begin when the prompt joined it, behind a shell or to be
+    // recorded, is known only by then. Going again without need is not free: a step that failed would be sent again.
+    const unread = (sessionID: SessionID, messageID: MessageID) => () => {
+      const ended = latestRun.get(sessionID)
+      return !ended || (!ended.seen.has(messageID) && !ended.withdrawn.has(messageID))
     }
 
     const receiptApprovedAction: Interface["receiptApprovedAction"] = Effect.fn("SessionPrompt.receiptApprovedAction")(
