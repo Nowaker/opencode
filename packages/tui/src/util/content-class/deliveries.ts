@@ -20,6 +20,9 @@
  * change; `vibeterm-opencode-client/AGENTS.md` says so.
  */
 
+/** The notice that tells a sender its queued delivery failed (`../delivery-inbox/watch-receipts.ts`). */
+export const DELIVERY_FAILURE_CALL = "vibeterm_delivery_failure";
+
 /** The two ways a delivery can carry a human's own words. */
 export type HumanDeliveryKind = "answer" | "paste" | "typed";
 
@@ -52,13 +55,18 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   vibeterm_system_question_auto_forward: { tag: "vt-system-question" },
   vibeterm_ask_session: { tag: "vt-side-question" },
   vibeterm_omo_task_resume: { tag: "vt-task-resume" },
+  /* OpenCode's own note above the messages a chosen compaction held back (`cutNote` in its session/compaction.ts). */
+  compaction_cut: { tag: "compaction" },
   vibeterm_notify_session: { tag: "vtns" },
   /* Machine notices to one session from one source, combined (`../vibeterm-orchestration/notice-outbox.ts`). */
   vibeterm_coalesced_notices: { tag: "vt-notices" },
+  [DELIVERY_FAILURE_CALL]: { tag: "vt-delivery-failure" },
   vibeterm_worktree_lifecycle: { tag: "vt-worktree" },
   vibeterm_repository_history: { tag: "vt-history" },
   vibeterm_schedule_prompt: { tag: "vtsp" },
+  vibeterm_callback: { tag: "vt-callback" },
   vibeterm_compact_session_and_continue: { tag: "vtcsc" },
+  vibeterm_compact_session: { tag: "vt-compact" },
   vibeterm_restart_tab: { tag: "vtrt" },
   vibeterm_abort_turn: { tag: "vtat" },
   vibeterm_abort_session: { tag: "vtas" },
@@ -67,6 +75,7 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   vibeterm_held_prompt: { tag: "vt-held" },
   vibeterm_bash_exit: { tag: "vt-bash-exit" },
   vibeterm_bash_lines: { tag: "vt-bash-lines" },
+  vibeterm_monitor_event: { tag: "vt-monitor" },
   vibeterm_queued_action_outcome: { tag: "vt-approved-action" },
   vibeterm_unarchive_notice: { tag: "vt-unarchive" },
   vibeterm_user_message: { tag: "vtum" },
@@ -106,11 +115,15 @@ export const VT_DELIVERIES: Readonly<Record<string, VtDelivery>> = {
   "vibeterm meridian restart": { tag: "vt-meridian-restart" },
   "vibeterm tmux restart": { tag: "vt-tmux-restart" },
   "vibeterm session priority": { tag: "vt-priority" },
+  "meridian-exhausted": { tag: "vt-meridian-resume" },
+  "ai-access": { tag: "vt-ai-access" },
   "vibeterm-unstucker": { tag: "vt-unstucker" },
+  "anthropic-hallucinated-tool-calls-guard": { tag: "vt-tool-call-guard" },
   /* A note a settings master relayed from a restricted companion whose own text carried no block (`../machine-routing/restricted-poll.ts`). */
   vibeterm_restricted_relay: { tag: "vt-relayed" },
   /* An inbound webhook (`vibeterm-api/hooks.ts`): a CI system or other app talking. */
   "vibeterm hook": { tag: "vt-hook" },
+  vibeterm_meridian_redelivery: { tag: "vt-redelivery" },
 };
 
 function deliveryOf(identifier: string): VtDelivery | undefined {

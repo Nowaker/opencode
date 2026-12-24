@@ -123,7 +123,7 @@ export function formatToolInput(input: unknown, width?: number, maxRows?: number
 }
 
 // `text` cut to at most `room` columns, its last column a `…` when anything was cut.
-function truncate(text: string, room: number) {
+export function truncate(text: string, room: number) {
   if (stringWidth(text) <= room) return text
   if (room <= 1) return "…"
   let used = 0
@@ -137,7 +137,7 @@ function truncate(text: string, room: number) {
   return result + "…"
 }
 
-function stringWidth(text: string) {
+export function stringWidth(text: string) {
   return /^[\x20-\x7e]*$/.test(text) ? text.length : Bun.stringWidth(text)
 }
 

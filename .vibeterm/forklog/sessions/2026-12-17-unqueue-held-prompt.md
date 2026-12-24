@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `fix/unqueue-held-prompt`
 - Upstream base: `dev-nowaker` `7702ae2ce9`
-- Source result commit(s): `8865ff426d`
+- Source result commit(s): `296a2bf922`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -27,7 +27,7 @@
 
 ## Constraints and non-goals
 
-- Oracle review of the first cut (`e9ab0a1e82`) found two races the old start-time check had hidden: a stale history read across runs, and `/compact` summarizing a held prompt after unqueue removed it. Both are closed in `8865ff426d`. The second review found a third: a prompt sent just after an idle `/compact`'s marker is summarized but the summary's parent is the marker, so after a pause/unpause it looked unread; a summary now answers everything older than itself.
+- Oracle review of the first cut (`e9ab0a1e82`) found two races the old start-time check had hidden: a stale history read across runs, and `/compact` summarizing a held prompt after unqueue removed it. Both are closed in `296a2bf922`. The second review found a third: a prompt sent just after an idle `/compact`'s marker is summarized but the summary's parent is the marker, so after a pause/unpause it looked unread; a summary now answers everything older than itself.
 
 - Unqueue still never deletes a prompt a step has read or compacted-away history.
 - Still requires a running turn in this process; idle sessions use Delete/Send now.

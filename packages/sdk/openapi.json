@@ -10771,7 +10771,7 @@
             }
           }
         },
-        "description": "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged; a pause never aborts.",
+        "description": "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts.",
         "summary": "Pause after this step",
         "requestBody": {
           "content": {
@@ -20800,7 +20800,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "enum": ["no_routable_account"]
+            "enum": ["no_routable_account", "loaner_tier_unavailable"]
           },
           "message": {
             "type": "string"
@@ -20824,6 +20824,9 @@
                 "type": "string"
               },
               "modelID": {
+                "type": "string"
+              },
+              "variant": {
                 "type": "string"
               }
             },
@@ -20865,6 +20868,20 @@
           },
           "root": {
             "type": "string"
+          },
+          "replaced": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "$ref": "#/components/schemas/SessionPauseSource"
+              }
+            },
+            "required": ["at", "source"],
+            "additionalProperties": false
           },
           "held": {
             "type": "array",

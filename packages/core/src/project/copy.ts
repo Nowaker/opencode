@@ -1,6 +1,6 @@
 export * as ProjectCopy from "./copy"
 
-import { Context, Effect, Layer, Schema } from "effect"
+import { Array, Context, Effect, Layer, Schema } from "effect"
 import path from "path"
 import { AbsolutePath } from "../schema"
 import { FSUtil } from "../fs-util"
@@ -99,6 +99,9 @@ export interface Strategy {
 
 export { Event }
 
+const UPDATE_BATCH = 100
+const REMOVE_BATCH = 500
+
 export interface Interface {
   readonly register: (strategy: Strategy) => Effect.Effect<void, DuplicateStrategyError>
   readonly create: (input: CreateInput) => Effect.Effect<Copy, Error>
@@ -116,8 +119,9 @@ export const refreshAfterBoot = Effect.gen(function* () {
     const result = yield* copies.refresh({ projectID: location.project.id })
     yield* Effect.logInfo("project copy refresh done", {
       projectID: location.project.id,
-      updated: result.updated,
-      removed: result.removed,
+      // Counts: the 7,750 paths one refresh removed were a 770 KB log line.
+      updated: result.updated.length,
+      removed: result.removed.length,
     })
   }).pipe(
     Effect.catchCause((cause) => Effect.logWarning("project copy refresh failed", { cause })),
@@ -155,7 +159,7 @@ const layer = Layer.effect(
     // Register default strategies
     yield* register(makeGitWorktreeStrategy({ git, canonical })).pipe(Effect.orDie)
 
-    const strategies = () => Array.from(registry.values())
+    const strategies = () => registry.values().toArray()
 
     const source = Effect.fnUntraced(function* (input: AbsolutePath, projectID: Project.ID) {
       const sourceDirectory = yield* canonical(input)
@@ -241,34 +245,50 @@ const layer = Layer.effect(
       ).pipe(
         Effect.map((sets) => new Map(sets.flat(2).map((item) => [item.directory, item] as const)).values().toArray()),
       )
-      const removed = checked.filter((item) => !item.exists).map((item) => item.directory)
+      const missing = checked.filter((item) => !item.exists).map((item) => item.directory)
       // A project's every worktree is stored and rediscovered on each refresh; upserting them all under one write
       // lock held m2pro's writer for 185 s (2026-12-21). Only rows that differ from the stored ones are written.
       const known = new Map(stored.map((item) => [item.directory, item.strategy]))
       const differing = discovered.filter(
         (item) => !known.has(item.directory) || known.get(item.directory) !== item.strategy,
       )
-      if (differing.length === 0 && removed.length === 0) return { updated: [], removed: [] }
-      const result = yield* DatabaseTransaction.boundedBatch(
-        db,
-        Effect.all({
-          updated: Effect.forEach(differing, (item) =>
-            directories.create({
-              projectID: input.projectID,
-              directory: item.directory,
-              strategy: item.strategy,
-              behavior: "replace",
-            }),
-          ),
-          removed: Effect.forEach(removed, (directory) => directories.remove({ projectID: input.projectID, directory })),
-        }),
-      ).pipe(Effect.orDie)
-      const changes = {
-        updated: differing.filter((_, index) => result.updated[index]).map((item) => item.directory),
-        removed: removed.filter((_, index) => result.removed[index]),
-      }
-      yield* changed(input.projectID, changes.updated.length > 0 || changes.removed.length > 0)
-      return changes
+
+      // Each row stands on its own, so the writes go in short transactions with the lock left free in between, and a
+      // refresh stopped halfway leaves the rest to the next one. Directories another refresh already wrote or removed
+      // are not reported again.
+      const updated: AbsolutePath[] = []
+      const removed: AbsolutePath[] = []
+      const write = <A>(work: Effect.Effect<A>, record: (result: A) => void) =>
+        // Recorded as it commits: an interruption right after must still report what was written.
+        DatabaseTransaction.boundedBatch(
+          db,
+          work.pipe(Effect.tap((result) => DatabaseTransaction.afterCommit(Effect.sync(() => record(result))))),
+        ).pipe(Effect.orDie, Effect.andThen(DatabaseTransaction.leaveWriterFree))
+      yield* Effect.gen(function* () {
+        for (const batch of Array.chunksOf(differing, UPDATE_BATCH))
+          yield* write(
+            Effect.filter(batch, (item) =>
+              directories.create({
+                projectID: input.projectID,
+                directory: item.directory,
+                strategy: item.strategy,
+                behavior: "replace",
+              }),
+            ),
+            (items) => updated.push(...items.map((item) => item.directory)),
+          )
+        for (const batch of Array.chunksOf(missing, REMOVE_BATCH)) {
+          // A copy may have been created since the check above, while earlier batches were written.
+          const gone = yield* Effect.filter(batch, (directory) => fs.isDir(directory).pipe(Effect.map((exists) => !exists)), {
+            concurrency: "unbounded",
+          })
+          if (gone.length > 0)
+            yield* write(directories.removeMany({ projectID: input.projectID, directories: gone }), (directories) =>
+              removed.push(...directories),
+            )
+        }
+      }).pipe(Effect.ensuring(Effect.suspend(() => changed(input.projectID, updated.length > 0 || removed.length > 0))))
+      return { updated, removed }
     })
 
     return Service.of({

@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `unpause-lock`
 - First local commit: `e013116e27`
-- Current local commit(s): `e013116e27`
+- Current local commit(s): `e013116e27`, `c59e95b0e4`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`)
 - Last checked against upstream: `006d837c50` (`v1.19.5`)
 
@@ -34,7 +34,7 @@ From coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal.vibeterm.mini
 - On m4max on 2026-12-18 (build vt-838), `SessionPrompt.unpause` held the write lock for 55,791 ms (529 statements, `ses_ef8235798ffejGr4sa22eXmVNv`, 24k messages) and 78,346 ms (557 statements, `ses_db3847fb5ffejnoEK26vSvBe4c`, 15.8k messages, 693 MB message JSON). Native samples showed SQLite's JSON functions, matching `projectedMessageColumns` re-parsing each message row.
 - Measured on a fixture (3,000 messages, 20-40 subagents): the single `clearPause` transaction walked the subagent tree (about 27 statements per inherited pause: `Session.get`, `requireExecutionHome`, a full `setMetadata` write) and, with a selection, read the compacted history page by page (about 2 statements per 50 messages, each re-parsing message JSON). `prompt(unpause: true)` ran the same walk inside the admission transaction.
 - Inherited pauses are released one short transaction per child after the root's commit, mirroring how `pause()` writes them. A root paused again in between keeps its children waiting: that new pause skipped them because they held the old one, and its own unpause releases them.
-- A selection's history is read before `BEGIN IMMEDIATE`. Inside, it is used only while the pause (JSON-equal) and the newest message's id, `time_updated`, part count and newest part `time_updated` are unchanged; otherwise it is read again under the lock and an info log line says so.
+- A selection's history is read before `BEGIN IMMEDIATE`. Inside, it is used only while the pause (JSON-equal) and the newest message's id, `time_updated`, part count and newest part `time_updated` are unchanged; otherwise the unpause rolls back, reads again outside the lock and retries; only the third attempt reads under it, with an info log line (`22ba1e664d`, 2026-12-21, `ses_d6360f8c4ffeX1UrLr16ngUAVF`). `/discard` still reads a moved history under the lock.
 
 ## Changes
 
@@ -42,6 +42,7 @@ From coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https://portal.vibeterm.mini
 |---|---|---|---|
 | `e013116e27` | 2026-12-17 | Root-only `clearPause`; `releaseInherited` per-child transactions; history observed before the lock (`observeHistory`, `historyMark`, `currentHistory`) for selection unpause and `discard`; index-only ID scan for a pending run's eligible inputs | `SessionPrompt` `clearPause`, `releaseInherited`, `finishRelease(input, root)`, `release`, `discard`, `admit`; `SessionPause.inherited` |
 | `e013116e27` | 2026-12-17 | `WriteHold.observe` reports every released write transaction with its statement count | `packages/core/src/database/write-hold.ts` `observe`, `Released` |
+| `c59e95b0e4` | 2026-12-21 | Prompt admission, unpause and every other pause write no longer let other work run while they hold the lock. On a swapping m2pro an admission had held it for 56 s over 56 statements. Statement counts are unchanged (`ses_d6360f8c4ffeX1UrLr16ngUAVF`) | `DatabaseTransaction.boundedBatch` in `SessionPause.mutate` (`pause.ts`), `createUserMessage` and `unpause` (`prompt.ts`); "prompt admission and unpause do not give the event loop away while they hold the writer" in `test/session/pause.test.ts` |
 
 ## Verification
 

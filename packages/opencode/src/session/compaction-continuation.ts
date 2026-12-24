@@ -12,6 +12,7 @@ import { MessageV2 } from "./message-v2"
 import { SessionPause } from "./pause"
 import { compareMessageTime, isMachineInput, readsMidTurn, sameProfile, takerOf, type Profile, type QueueRule } from "./prompt-profile"
 import { MessageID, PartID, type SessionID } from "./schema"
+import { senderOf } from "./sender"
 import { Session } from "./session"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { SessionAbort } from "./abort"
@@ -34,6 +35,13 @@ export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
 
 export function isExplicitInput(msg: SessionV1.WithParts): msg is UserMessage {
   return isQueuedInput(msg) && !isMachineInput(msg)
+}
+
+/** Also a person's words that Vibeterm delivered, whose profile was not their choice. */
+export function isPersonsInput(msg: SessionV1.WithParts) {
+  return isExplicitInput(msg) || (isQueuedInput(msg) && msg.parts.some((part) =>
+    part.type === "text" && !part.ignored && !part.synthetic && senderOf(part).kind === "person",
+  ))
 }
 
 export function continuationPart(msg: SessionV1.WithParts) {
@@ -118,7 +126,7 @@ export type Owed = {
  * settles these debts with a continuation of its own, which waits for that prompt too.
  */
 export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefined {
-  const summary = messages.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
+  const summary = MessageV2.newestSummary(messages)?.info
   const last = MessageV2.latest(messages).assistant
   const canceled = canceledBy(messages, last)
   const debts = messages.flatMap((msg): Debt[] => {

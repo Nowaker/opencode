@@ -5,7 +5,7 @@
 - Workday: 2026-12-14 (America/Chicago).
 - Session: [`ses_d8b3d0aa5ffenubmAQy1kB9b4c`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8b3d0aa5ffenubmAQy1kB9b4c), for the Tools answer-wake worker [`ses_d8bdb0c34ffe0Rp5jgg1X3EH2k`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8bdb0c34ffe0Rp5jgg1X3EH2k); requested by the [cluster coordinator](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_db3847fb5ffejnoEK26vSvBe4c); reviewed and landed by [`ses_ef8235798ffejGr4sa22eXmVNv`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_ef8235798ffejGr4sa22eXmVNv).
 - Integration: `dev-nowaker`; development branch `feat/live-guard-unpaused`, cut from `689343f493`.
-- Source and forklog: this record's introducing commit.
+- Source and forklog: `9fac92d250`.
 
 ## Contract
 

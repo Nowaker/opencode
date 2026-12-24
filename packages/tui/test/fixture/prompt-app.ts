@@ -1,5 +1,5 @@
 import { mock } from "bun:test"
-import type { TuiComposerDraft, TuiPluginApi } from "@opencode-ai/plugin/tui"
+import type { TuiComposerDraft, TuiPluginApi, TuiPluginStatus } from "@opencode-ai/plugin/tui"
 import type { Session } from "@opencode-ai/sdk/v2"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
@@ -7,6 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { tmpdir } from "./fixture"
 import { createTuiResolvedConfig } from "./tui-runtime"
 import { createEventSource, createFetch, directory, json, type FetchHandler } from "./tui-sdk"
+import type { ClipboardService } from "../../src/context/clipboard"
 import type { BuiltinTuiPlugin } from "../../src/feature-plugins/builtins"
 import { pluginMeta, withSlots } from "./sidebar"
 
@@ -41,6 +42,7 @@ export type PromptRig = {
   text(): string
   parts(): TuiComposerDraft["parts"]
   paths: string[]
+  emit: ReturnType<typeof createEventSource>["emit"]
 }
 
 // Runs the TUI in a session whose turn is running, or on the home screen with `home`, and hands the
@@ -53,9 +55,13 @@ export async function withPrompt(
     config?: Parameters<typeof createTuiResolvedConfig>[0]
     home?: boolean
     plugins?: BuiltinTuiPlugin[]
+    // The TUI plugins the host says it loaded.
+    status?: TuiPluginStatus[]
     kv?: Record<string, unknown>
     session?: Partial<Session>
     fetch?: FetchHandler
+    // Without one the TUI writes the real clipboard of the machine the test runs on.
+    clipboard?: ClipboardService
   },
 ) {
   await using tmp = await tmpdir()
@@ -68,6 +74,7 @@ export async function withPrompt(
   const core = await import("@opentui/core")
   mock.module("@opentui/core", () => ({ ...core, createCliRenderer: async () => setup.renderer }))
   const paths: string[] = []
+  const events = createEventSource()
   const chat = { ...session, ...options?.session }
   const calls = createFetch(async (url, request) => {
     paths.push(url.pathname)
@@ -111,13 +118,15 @@ export async function withPrompt(
         directory,
         config: createTuiResolvedConfig({ plugin_enabled: {}, ...options?.config }),
         fetch: calls.fetch,
-        events: createEventSource().source,
+        events: events.source,
+        clipboard: options?.clipboard,
         args: options?.home ? {} : { continue: true },
         pluginHost: {
           async start(input) {
             const host = input.runtime.setupSlots(input.api)
             for (const plugin of options?.plugins ?? [])
               await plugin.tui(withSlots(input.api, host, plugin.id), undefined, pluginMeta(plugin.id))
+            input.runtime.update({ status: options?.status })
             started.resolve(input.api)
           },
           async dispose() {},
@@ -174,6 +183,7 @@ export async function withPrompt(
         text: () => api.prompt.read().input,
         parts: () => JSON.parse(JSON.stringify(api.prompt.read().parts)),
         paths,
+        emit: events.emit,
       })
     } finally {
       // A prompt that unmounts with text hands it to the next one mounted in this process, in any test file.

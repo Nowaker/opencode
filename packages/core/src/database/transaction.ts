@@ -18,16 +18,50 @@ const RetriesBusyBegin = Context.Reference<boolean>("opencode/DatabaseTransactio
   defaultValue: () => false,
 })
 
-const WAIT_MS = 60_000
+const DEFAULT_WAIT_MS = 60_000
+const PATIENT_WAIT_MS = 10 * 60_000
+
+/*
+ * How long a transaction waits for SQLite's writer. A refused BEGIN has written nothing: waiting longer never loses or
+ * repeats work, it only keeps the caller, so requests keep the short default and a running turn does not.
+ */
+export interface Deadline {
+  /** When a wait that began at `started` ends. Asked again before every retry, so a caller can cut a wait short. */
+  readonly until: (started: number, now: number) => number
+  /** Runs whenever a transaction of the caller got the writer. */
+  readonly acquired?: () => void
+  /** For work the caller forks to outlive it; the caller's own deadline when absent. */
+  readonly detached?: Deadline
+}
+export const Deadline = Context.Reference<Deadline>("opencode/DatabaseTransaction.Deadline", {
+  defaultValue: () => ({ until: (started) => started + DEFAULT_WAIT_MS }),
+})
+export const patient: Deadline = { until: (started) => started + PATIENT_WAIT_MS }
 
 /*
  * How long a refused BEGIN sleeps before the next one: a random few milliseconds. A connection that writes back to back
  * holds the writer over 95% of the time and leaves it free for a millisecond or two (mini, 2026-12-22: a starting
  * engine's plugin, in holds of 0.5-0.9 s). Waiters polling every 100 ms missed those gaps for 60 s and their turns
  * died. The jitter keeps many waiters from polling in step.
+ *
+ * Every refused BEGIN costs CPU, and each waiting write polls by itself. One still waiting after a minute is more likely
+ * behind a writer that is stuck than unlucky, so it polls less often from then on.
  */
-const RETRY_MIN_MS = 2
-const RETRY_MAX_MS = 8
+const RETRY_MS = { min: 2, max: 8 }
+const LONG_WAIT_RETRY_MS = { min: 10, max: 40 }
+
+/** Between the transactions of a long write: longer than a waiting BEGIN sleeps, so every waiter gets a free writer. */
+export const leaveWriterFree = Effect.sleep(10)
+
+const waitObservers = new Set<(context: Context.Context<never>) => () => void>()
+
+/** `observer` runs when a transaction starts to wait for the writer, and what it returns when that wait is over. */
+export function observeWait(observer: (context: Context.Context<never>) => () => void) {
+  waitObservers.add(observer)
+  return () => {
+    waitObservers.delete(observer)
+  }
+}
 
 /** Runs a driver's `statement` so that a retried transaction's BEGIN never waits on busy_timeout. */
 export function withoutBusyWait<T>(
@@ -88,6 +122,14 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
       Effect.gen(function* () {
         const nested = Option.isSome(yield* Effect.serviceOption(db.$client.transactionService))
         const started = yield* Clock.currentTimeMillis
+        const context = yield* Effect.context<never>()
+        const deadline = Context.get(context, Deadline)
+        let waiting: Array<() => void> | undefined
+        let reported = false
+        const waited = () => {
+          for (const done of waiting ?? []) done()
+          waiting = []
+        }
         let attempts = 0
         let phase: TransactionDiagnostic.Details["phase"] = "acquire"
         let bodyOutcome: TransactionDiagnostic.Details["bodyOutcome"]
@@ -119,6 +161,8 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
                   // Mark entry before constructing user work: neither thrown construction nor commit can be retried.
                   yield* Effect.sync(() => {
                     entered = true
+                    waited()
+                    deadline.acquired?.()
                   })
                   return yield* Effect.suspend(body).pipe(
                     Effect.onExit((exit) =>
@@ -148,17 +192,29 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
               ),
             )
         }
-        // A loop, not recursion: a full wait makes over ten thousand attempts.
+        // A loop, not recursion: a patient wait makes tens of thousands of attempts.
         const acquire = Effect.gen(function* () {
           while (true) {
             yield* restore(Effect.void)
             const result = yield* attempt()
             if ("value" in result) return result.value
-            const remaining = WAIT_MS - ((yield* Clock.currentTimeMillis) - started)
+            const now = yield* Clock.currentTimeMillis
+            const remaining = deadline.until(started, now) - now
             if (remaining <= 0) return yield* Effect.fail(result.refused)
-            yield* restore(Effect.sleep(Math.min(yield* Random.nextIntBetween(RETRY_MIN_MS, RETRY_MAX_MS), remaining)))
+            waiting ??= Array.from(waitObservers, (observer) => observer(context))
+            if (!reported && now - started >= DEFAULT_WAIT_MS) {
+              reported = true
+              yield* Effect.logWarning("still waiting for the sqlite writer", {
+                attempts,
+                elapsedMs: now - started,
+                remainingMs: remaining,
+              })
+            }
+            const retry = now - started < DEFAULT_WAIT_MS ? RETRY_MS : LONG_WAIT_RETRY_MS
+            yield* restore(Effect.sleep(Math.min(yield* Random.nextIntBetween(retry.min, retry.max), remaining)))
             // No BEGIN starts at or past the deadline.
-            if ((yield* Clock.currentTimeMillis) - started >= WAIT_MS) return yield* Effect.fail(result.refused)
+            const woke = yield* Clock.currentTimeMillis
+            if (woke >= deadline.until(started, woke)) return yield* Effect.fail(result.refused)
           }
         })
         return yield* Effect.gen(function* () {
@@ -169,6 +225,7 @@ function immediateWith<A, E, R, E2 = never, R2 = never>(
           }
           return value
         }).pipe(
+          Effect.ensuring(Effect.sync(waited)),
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               const elapsedMs = (yield* Clock.currentTimeMillis) - started

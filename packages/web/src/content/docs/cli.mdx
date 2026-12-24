@@ -407,6 +407,40 @@ This starts an HTTP server that provides API access to opencode functionality wi
 
 ---
 
+### recover
+
+Bring back files that an undo or redo took away.
+
+```bash
+opencode recover [id] [paths..]
+```
+
+An undo that reverts files removes the ones it takes for new and changes others back. A redo, or a second undo, first writes the state from before the undo back, over any edits made since. OpenCode saves a copy of everything these are about to remove or overwrite, keeps it for 30 days, and names the undo in its message. A file that cannot be saved stays as it is.
+
+```bash
+opencode recover                              # list the undos of this project
+opencode recover u-1a2b3c4d --list            # list the files of one undo
+opencode recover u-1a2b3c4d                   # bring back removed files and overwritten edits
+opencode recover u-1a2b3c4d --changed         # also the newer versions of files it changed back
+opencode recover u-1a2b3c4d docs report.csv   # only a folder and a file
+opencode recover u-1a2b3c4d --to ~/recovered  # into another folder
+```
+
+Files come back byte for byte, with their permissions and modification time. An existing file is never overwritten: the recovered one goes beside it, such as `report.recovered.csv`, and the output says so. The command exits with an error when a file could not be brought back. It needs no running session, and the copies stay until they expire.
+
+The copies are in the `undo` folder of OpenCode's data directory, `~/.local/share/opencode/undo`, readable only by you. They can contain secrets if a saved file did. All copies together take at most 2 GiB, or a tenth of the free disk space when that is less. At the limit an undo leaves files as they are and says so; it never drops older copies early. The list shows how much space they take.
+
+#### Flags
+
+| Flag                                    | Description                                                    |
+| --------------------------------------- | -------------------------------------------------------------- |
+| <nobr><code>{"--all"}</code></nobr>     | List the undos of all projects                                 |
+| <nobr><code>{"--list"}</code></nobr>    | Only list the files of the undo                                |
+| <nobr><code>{"--changed"}</code></nobr> | Also the newer versions of files that the undo changed back    |
+| <nobr><code>{"--to"}</code></nobr>      | Restore below this folder instead of the project               |
+
+---
+
 ### session
 
 Manage OpenCode sessions.

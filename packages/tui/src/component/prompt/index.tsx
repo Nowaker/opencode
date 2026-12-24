@@ -24,7 +24,7 @@ import { batch, createEffect, createMemo, onMount, createSignal, onCleanup, on, 
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
 import { fileURLToPath } from "url"
-import { useLocal } from "../../context/local"
+import { useLocal, type SessionPick } from "../../context/local"
 import { Flag } from "@opencode-ai/core/flag/flag"
 import { tint, useTheme } from "../../context/theme"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
@@ -73,7 +73,6 @@ import { usageColors } from "../../util/usage-color"
 import { busyIndicator } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
-import { DialogAlert } from "../../ui/dialog-alert"
 import { DialogConfirm } from "../../ui/dialog-confirm"
 import { useToast } from "../../ui/toast"
 import { useKV } from "../../context/kv"
@@ -90,6 +89,7 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
+import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
@@ -109,6 +109,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
+import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
@@ -124,7 +125,6 @@ import "./textarea"
 import type { PromptTextareaRenderable } from "./textarea"
 import { DEFAULT_INDENT_WIDTH } from "../../util/markdown-continuation"
 import { discardLine } from "../../util/line-discard"
-import { isClick } from "../../ui/click"
 
 registerOpencodeSpinner()
 
@@ -744,8 +744,8 @@ export function Prompt(props: PromptProps) {
   // from Portal, a delivery whose ticket rewrote its row under the same ID, or a Vibeterm model bump, which changes
   // only the session row. Opening a session takes the row, which opencode keeps current on every submission, and
   // falls back to the newest user message. After that, whichever of the two changes moves the pick; a re-render never
-  // does. While a dialog is open the move waits, and a pick the person changed meanwhile wins. A permission or question
-  // takes this prompt away until it is answered; a change during that time loses to a pick made by hand before it.
+  // does. While a dialog is open the move waits. A pick made by hand stays through all of that until a prompt is sent on
+  // it, also while a permission or question has taken this prompt away.
   const sessionPick = createMemo(() => {
     const model = props.sessionID ? sync.session.get(props.sessionID)?.model : undefined
     if (!model) return
@@ -761,18 +761,19 @@ export function Prompt(props: PromptProps) {
       if (m.role !== "user") return false
       const once = m.promptOptions
       if (once && (once.agent !== undefined || once.model !== undefined || once.variant !== undefined)) return false
-      return sync.data.part[m.id]?.some((part) => part.type !== "text" || !part.ignored) ?? false
+      // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
+      const parts = sync.data.part[m.id] ?? []
+      if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+      return parts.some((part) => part.type !== "text" || !part.ignored)
     })
   })
   const messagePick = createMemo(() => {
     const msg = lastSelectionMessage()
     if (!msg) return
-    return { id: msg.id, agent: msg.agent, model: msg.model }
+    const variant = msg.model.variant === "default" ? undefined : msg.model.variant
+    return { id: msg.id, at: msg.time.created, agent: msg.agent, model: { ...msg.model, variant } }
   })
   const adopted = local.adopted
-  onCleanup(() => {
-    adopted.held ??= adopted.pick
-  })
   createEffect(() => {
     const sessionID = props.sessionID
     const row = sessionPick()
@@ -780,42 +781,62 @@ export function Prompt(props: PromptProps) {
     // Home, or a session that names no choice yet, such as an empty fork: a pick made there is not the last session's.
     if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
-    const identity = (pick?: { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }) =>
+    const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
+    const chosen = local.chosen()
     const switched = sessionID !== adopted.sessionID
     // What is not loaded, as after another screen was open, is no change.
     const known = switched ? undefined : adopted
+    const choice = identity(message)
     const keys = {
       row: identity(row) ?? known?.row,
-      message: message ? [message.id, identity(message)].join("\0") : known?.message,
+      message: message ? [message.id, choice].join("\0") : known?.message,
     }
-    if (!switched && keys.row === adopted.row && keys.message === adopted.message) {
-      adopted.held = undefined
-      return
-    }
-    if (!switched && dialog.stack.length > 0) {
-      adopted.held ??= untrack(currentPick)
-      return
-    }
-    const next = switched || keys.row !== adopted.row ? (row ?? message) : message
-    const held = switched ? undefined : adopted.held
-    Object.assign(adopted, { sessionID, ...keys, held: undefined })
-    if (!next || (held !== undefined && held !== untrack(currentPick))) return
-    untrack(() => {
-      // A submission from here names the pick it was made with; setting it again would rewrite model.json each turn.
-      if (identity(next) === currentPick()) return
-      // Only a primary agent, not a subagent, and never over a command line --agent.
-      if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
-      if (!args.agent) local.agent.set(next.agent)
-      const model = next.model
-      if (!model) return
-      // Opening a session reports a model this TUI does not have; following another client skips it quietly.
-      if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
-      local.model.set({ providerID: model.providerID, modelID: model.modelID })
-      local.model.variant.set(model.variant)
+    const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
+    // Back on the choice from before a pick made by hand, the change that pick kept out is due.
+    const due = !changed && chosen === adopted.pick ? adopted.missed : undefined
+    if (!changed && !due) return
+    if (!switched && dialog.stack.length > 0) return
+    const moved = switched || keys.row !== adopted.row
+    // Applying a revert leaves an older message as the newest; that is not a choice made now.
+    const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
+    // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
+    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant.
+    const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
+      (message.model.variant === undefined &&
+        choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
+    const next = due ?? (moved ? (row ?? message) : message)
+    Object.assign(adopted, {
+      sessionID,
+      ...keys,
+      at: message?.at ?? known?.at,
+      choice: repeats ? adopted.choice : (choice ?? known?.choice),
+      ...(switched ? { missed: undefined } : {}),
     })
-    adopted.pick = untrack(currentPick)
+    if (!next || (!due && (older || repeats))) return
+    untrack(() => {
+      if (!switched && chosen !== adopted.pick && identity(next) !== currentPick()) {
+        adopted.missed = next
+        return
+      }
+      follow(next, switched)
+      adopted.pick = local.chosen()
+      adopted.missed = undefined
+    })
   })
+
+  function follow(next: SessionPick, switched: boolean) {
+    // Only a primary agent, not a subagent, and never over a command line --agent.
+    if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
+    if (!args.agent) local.agent.set(next.agent)
+    const model = next.model
+    if (!model) return
+    // Opening a session reports a model this TUI does not have; following another client skips it quietly.
+    if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
+    local.model.set({ providerID: model.providerID, modelID: model.modelID })
+    // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
+    if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
+  }
 
   function currentPick() {
     const model = local.model.current()
@@ -1541,29 +1562,36 @@ export function Prompt(props: PromptProps) {
     <Switch>
       <Match when={unconfirmed()[0]}>
         {(entry) => (
-          <box onMouseUp={(event) => isClick(event) && resendUnconfirmed()}>
-            <text fg={theme.warning} wrapMode="word">
-              Prompt may not have been received: {entry().error ?? "no response"}
-              <span style={{ fg: theme.textMuted }}> · click or {paletteShortcut()} "Resend unconfirmed prompt"</span>
-            </text>
+          <box flexDirection="row" gap={TuiLayout.Prompt.statusGap}>
+            <StatusMessage
+              title="Prompt delivery"
+              text={`Prompt may not have been received: ${entry().error ?? "no response"}`}
+              fg={theme.warning}
+            />
+            <StatusButton label="Resend" onPress={resendUnconfirmed} />
           </box>
         )}
       </Match>
       <Match when={admissionBusy()}>
         {(entry) => (
-          <Spinner color={theme.accent}>
-            {entry().state === "confirmed"
-              ? "Prompt accepted · syncing transcript"
-              : entry().state === "checking" ? "Checking whether the prompt was received" : "Submitting prompt"}
-          </Spinner>
+          <box flexDirection="row" gap={1}>
+            <Spinner color={theme.accent} />
+            <StatusMessage
+              title="Prompt delivery"
+              text={
+                entry().state === "confirmed"
+                  ? "Prompt accepted · syncing transcript"
+                  : entry().state === "checking"
+                    ? "Checking whether the prompt was received"
+                    : "Submitting prompt"
+              }
+              fg={theme.accent}
+            />
+          </box>
         )}
       </Match>
       <Match when={unsent()}>
-        {(notice) => (
-          <text fg={theme.error} wrapMode="word">
-            {notice()}
-          </text>
-        )}
+        {(notice) => <StatusMessage title="Prompt delivery" text={notice()} fg={theme.error} />}
       </Match>
     </Switch>
   )
@@ -1571,6 +1599,10 @@ export function Prompt(props: PromptProps) {
   // A draft the server turned down comes back to the composer, in its own mode when the composer is empty. Text
   // typed there since stays, below the draft, with the caret on the same character it was on.
   function giveBack(draft: PromptInfo): keyof typeof givenBack {
+    // Not sent after all, so a pick made by hand holds again, unless a change was followed since.
+    const sent = adopted.sent
+    if (sent && sent.draftID === draft.draftID && sent.sessionID === adopted.sessionID && sent.as === adopted.pick)
+      Object.assign(adopted, { pick: sent.pick, missed: adopted.missed ?? sent.missed, sent: undefined })
     if (!input.plainText && store.prompt.parts.length === 0) {
       typing.replace(draft.draftID)
       input.setText(draft.input)
@@ -2082,6 +2114,7 @@ export function Prompt(props: PromptProps) {
     }
 
     const variant = local.model.variant.current()
+    const chosen = local.chosen()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
@@ -2281,6 +2314,10 @@ export function Prompt(props: PromptProps) {
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
+    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again.
+    adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
+    adopted.pick = chosen
+    adopted.missed = undefined
     setUnsent(undefined)
     history.append(
       {
@@ -2902,9 +2939,14 @@ export function Prompt(props: PromptProps) {
       {(notice) => (
         <Show
           when={notice().type === "queued"}
-          fallback={<text fg={theme.error}>{TuiLayout.StartupNotice[notice().type]}</text>}
+          fallback={
+            <StatusMessage title="Startup" text={TuiLayout.StartupNotice[notice().type]} fg={theme.error} />
+          }
         >
-          <Spinner color={theme.text}>{TuiLayout.StartupNotice.queued}</Spinner>
+          <box flexDirection="row" gap={1}>
+            <Spinner color={theme.text} />
+            <StatusMessage title="Startup" text={TuiLayout.StartupNotice.queued} fg={theme.text} />
+          </box>
         </Show>
       )}
     </Show>
@@ -3430,8 +3472,8 @@ export function Prompt(props: PromptProps) {
                 flexGrow={1}
                 justifyContent={status().type === "retry" ? "space-between" : "flex-start"}
               >
-                <box flexShrink={0} flexDirection="row" gap={1}>
-                  <box marginLeft={1}>
+                <box flexShrink={status().type === "retry" ? 1 : 0} flexDirection="row" gap={1}>
+                  <box marginLeft={1} flexShrink={0}>
                     <Show when={kv.get("animations_enabled", true)} fallback={<text fg={theme.textMuted}>[⋯]</text>}>
                       <spinner
                         color={spinnerDef().color}
@@ -3440,25 +3482,12 @@ export function Prompt(props: PromptProps) {
                       />
                     </Show>
                   </box>
-                  <box flexDirection="row" gap={1} flexShrink={0}>
+                  <box flexDirection="row" gap={1} flexShrink={1}>
                     {(() => {
                       const retry = createMemo(() => {
                         const s = status()
                         if (s.type !== "retry") return
                         return s
-                      })
-                      const message = createMemo(() => {
-                        const r = retry()
-                        if (!r) return
-                        if (r.message.includes("exceeded your current quota") && r.message.includes("gemini"))
-                          return "gemini is way too hot right now"
-                        if (r.message.length > 80) return r.message.slice(0, 80) + "…"
-                        return r.message
-                      })
-                      const isTruncated = createMemo(() => {
-                        const r = retry()
-                        if (!r) return false
-                        return r.message.length > 120
                       })
                       const [seconds, setSeconds] = createSignal(0)
                       onMount(() => {
@@ -3471,29 +3500,31 @@ export function Prompt(props: PromptProps) {
                           clearInterval(timer)
                         })
                       })
-                      const handleMessageClick = () => {
-                        const r = retry()
-                        if (!r) return
-                        if (isTruncated()) {
-                          void DialogAlert.show(dialog, "Retry Error", r.message)
-                        }
-                      }
-
-                      const retryText = () => {
-                        const r = retry()
-                        if (!r) return ""
-                        const baseMessage = message()
-                        const truncatedHint = isTruncated() ? " (click to expand)" : ""
+                      const due = () => {
                         const duration = formatDuration(seconds())
-                        const retryInfo = ` [retrying ${duration ? `in ${duration} ` : ""}attempt #${r.attempt}]`
-                        return baseMessage + truncatedHint + retryInfo
+                        return duration ? `in ${duration} ` : ""
                       }
 
                       return (
                         <Show when={retry()}>
-                          <box onMouseUp={(event) => isClick(event) && handleMessageClick()}>
-                            <text fg={theme.error}>{retryText()}</text>
-                          </box>
+                          {(failed) => (
+                            <>
+                              <StatusMessage
+                                title="Retry error"
+                                text={
+                                  failed().message.includes("exceeded your current quota") &&
+                                  failed().message.includes("gemini")
+                                    ? "gemini is way too hot right now"
+                                    : failed().message
+                                }
+                                full={failed().message}
+                                fg={theme.error}
+                              />
+                              <text fg={theme.error} flexShrink={0} wrapMode="none">
+                                [retrying {due()}attempt #{failed().attempt}]
+                              </text>
+                            </>
+                          )}
                         </Show>
                       )
                     })()}
@@ -3512,7 +3543,8 @@ export function Prompt(props: PromptProps) {
                     </text>
                   </box>
                 </Show>
-                <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} flexShrink={1}>
+                {/* Only a notice gives way here; the interrupt hint stays whole beside a stage or a retry error. */}
+                <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} flexShrink={admissionShown() ? 1 : 0}>
                   <box flexShrink={0}>
                     <Show when={paused()?.state === "pending" && !aborting()}>
                       <text fg={theme.warning}>
@@ -3535,7 +3567,7 @@ export function Prompt(props: PromptProps) {
                     </Show>
                   </box>
                   <Show when={admissionShown()}>
-                    <box flexShrink={1} paddingRight={TuiLayout.Prompt.statusGap}>
+                    <box flexDirection="row" flexShrink={1}>
                       {admissionNotice()}
                     </box>
                   </Show>
@@ -3543,39 +3575,43 @@ export function Prompt(props: PromptProps) {
               </box>
             </Match>
             <Match when={paused()}>
-              {/* One line that truncates on the right, so its parts never wrap into misaligned columns. */}
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
-                <text fg={theme.warning} wrapMode="none" {...onClick(() => pauseAction("unpause"))}>
-                  paused <span style={{ fg: theme.textMuted }}>· /unpause</span>
-                  <Show when={pauseTools().deferred > 0}>
-                    <span style={{ fg: theme.textMuted }}>
-                      {" "}
-                      · {pauseTools().deferred} deferred, /discard
-                    </span>
-                  </Show>
-                  <Show when={paused()?.reason}>
-                    {(reason) => (
-                      <span style={{ fg: paused()?.error ? theme.error : theme.textMuted }}> · {reason()}</span>
-                    )}
-                  </Show>
-                </text>
+              <box flexDirection="row" gap={TuiLayout.Prompt.statusGap} paddingLeft={3} flexShrink={0}>
+                <text fg={theme.warning}>paused</text>
+                <StatusButton label="/unpause" onPress={() => pauseAction("unpause")} />
+              </box>
+              {/* Only the message gives way, down to its ellipsis. /discard drops work, so it is named here but only typed. */}
+              <box
+                flexDirection="row"
+                paddingLeft={TuiLayout.Prompt.statusGap}
+                flexGrow={1}
+                flexShrink={1}
+                flexBasis={0}
+                minWidth={TuiLayout.Prompt.statusGap + 1}
+              >
+                <StatusMessage
+                  title="Session paused"
+                  text={[pauseTools().deferred > 0 && `${pauseTools().deferred} deferred, /discard`, paused()?.reason]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  fg={paused()?.error ? theme.error : theme.textMuted}
+                />
               </box>
             </Match>
             <Match when={approvedRunning()}>
               {/* No "esc interrupt": the model is idle, and this line only says the owner is running an action. */}
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
-                <text fg={theme.textMuted} wrapMode="none">
-                  approved action running
-                </text>
+              <box flexDirection="row" paddingLeft={3} flexGrow={1} flexShrink={1}>
+                <StatusMessage title="Approved action" text="approved action running" fg={theme.textMuted} />
               </box>
             </Match>
             <Match when={admissionShown()}>
-              <box paddingLeft={3} paddingRight={TuiLayout.Prompt.statusGap} flexGrow={1} flexShrink={1}>
+              <box flexDirection="row" paddingLeft={3} flexGrow={1} flexShrink={1}>
                 {admissionNotice()}
               </box>
             </Match>
             <Match when={!props.sessionID && startupNotice()}>
-              <box marginLeft={TuiLayout.Prompt.statusInset}>{startupNoticeView()}</box>
+              <box flexDirection="row" flexShrink={1} marginLeft={TuiLayout.Prompt.statusInset}>
+                {startupNoticeView()}
+              </box>
             </Match>
             <Match when={workspace.notice()}>
               {(notice) => (
@@ -3643,8 +3679,15 @@ export function Prompt(props: PromptProps) {
             </Match>
           </Switch>
           <Show when={status().type !== "retry"}>
-            {/* Only the left side wraps when the row is too narrow, so its layout stays predictable. */}
-            <box gap={TuiLayout.Prompt.statusGap} flexDirection="row" flexShrink={0}>
+            {/* Only the left side gives way when the row is too narrow, and never the gap between the two. A startup
+                notice too long for the row alone is cut at its width. */}
+            <box
+              gap={TuiLayout.Prompt.statusGap}
+              paddingLeft={TuiLayout.Prompt.statusGap}
+              flexDirection="row"
+              flexShrink={0}
+              maxWidth={props.sessionID && startupNotice() ? "100%" : undefined}
+            >
               <Show when={props.sessionID && startupNotice()}>{startupNoticeView()}</Show>
               <Show
                 when={

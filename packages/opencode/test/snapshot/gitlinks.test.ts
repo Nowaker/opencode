@@ -105,7 +105,7 @@ it.instance(
 
     const patch = yield* snapshot.patch(fixture.before)
     expect(patch.files).toEqual([fixture.file.replaceAll("\\", "/")])
-    expect(yield* snapshot.revert([patch])).toEqual([])
+    expect((yield* snapshot.revert([patch])).kept).toEqual([])
     expect(yield* fs.readFileString(fixture.file)).toBe(original)
     expect(yield* fs.readFileString(unchangedFile)).toBe("unchanged ordinary contents\n")
     expect(yield* fs.readFileString(fixture.nestedFile)).toBe("committed nested contents\n")
@@ -165,7 +165,7 @@ it.instance(
     expect(diff).not.toContain("replacement")
     const patch = yield* snapshot.patch(before)
     expect(patch.files).toEqual([after.file.replaceAll("\\", "/")])
-    expect(yield* snapshot.revert([patch])).toEqual([])
+    expect((yield* snapshot.revert([patch])).kept).toEqual([])
     expect(yield* fs.readFileString(after.file)).toBe(edited)
     expect(yield* fs.readFileString(after.nestedFile)).toBe("committed nested contents\n")
   }),

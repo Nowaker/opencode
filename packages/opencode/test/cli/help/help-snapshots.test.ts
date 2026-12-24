@@ -61,6 +61,7 @@ const TOP_LEVEL = [
   "github",
   "pr",
   "session",
+  "recover",
   "plugin",
   "db",
 ] as const

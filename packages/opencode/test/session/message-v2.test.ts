@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
 import { APICallError, generateText, type ModelMessage } from "ai"
+import { owedContinuation } from "../../src/session/compaction-continuation"
 import { MessageV2 } from "../../src/session/message-v2"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -913,6 +914,61 @@ describe("session.message-v2.toModelMessage", () => {
         ],
       },
     ])
+  })
+
+  const replayed = (from: { providerID: string; modelID: string }, to: { providerID: string; modelID: string }) => {
+    const npm = to.providerID.startsWith("openai") ? "@ai-sdk/openai" : "@ai-sdk/anthropic"
+    const key = npm === "@ai-sdk/openai" ? "openai" : "anthropic"
+    const target: Provider.Model = {
+      ...model,
+      id: ModelV2.ID.make(to.modelID),
+      providerID: ProviderV2.ID.make(to.providerID),
+      api: { id: to.modelID, url: "http://meridian-proxy.localhost:3450/v1", npm },
+      capabilities: { ...model.capabilities, reasoning: true },
+    }
+    const input: SessionV1.WithParts[] = [
+      { info: userInfo("m-user"), parts: [{ ...basePart("m-user", "u1"), type: "text", text: "run tool" }] as SessionV1.Part[] },
+      {
+        info: assistantInfo("m-assistant", "m-user", undefined, from),
+        parts: [
+          { ...basePart("m-assistant", "a1"), type: "reasoning", text: "thinking", metadata: { [key]: { signature: "sig" } }, time: { start: 0 } },
+          { ...basePart("m-assistant", "a2"), type: "text", text: "done", metadata: { [key]: { itemId: "item" } } },
+          {
+            ...basePart("m-assistant", "a3"),
+            type: "tool",
+            callID: "call-1",
+            tool: "bash",
+            state: { status: "completed", input: { cmd: "ls" }, output: "ok", title: "Bash", metadata: {}, time: { start: 0, end: 1 } },
+            metadata: { [key]: { itemId: "tool" } },
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+    return MessageV2.toModelMessages(input, target)
+  }
+
+  test.each([
+    ["anthropic", "claude-opus-5-6", ["anthropic-prioritized", "anthropic-unrestricted", "anthropic-cybersec", "anthropic-restricted"]],
+    ["openai", "gpt-6.2-sol", ["openai-prioritized", "openai-unrestricted"]],
+  ])("replays the history unchanged when a session moves between %s and its Meridian account pools", async (base, modelID, pools) => {
+    const plain = { providerID: base, modelID }
+    const unmoved = await replayed(plain, plain)
+    expect(JSON.stringify(unmoved)).toContain('"type":"reasoning"')
+    for (const providerID of pools) {
+      expect(await replayed(plain, { providerID, modelID })).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, plain)).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, { providerID: pools[0], modelID })).toStrictEqual(unmoved)
+    }
+  })
+
+  test.each([
+    ["another model of the same pool", { providerID: "anthropic", modelID: "claude-opus-5-5" }],
+    ["a provider with its own upstream", { providerID: "anthropic2", modelID: "claude-opus-5-6" }],
+    ["the other family", { providerID: "openai-unrestricted", modelID: "claude-opus-5-6" }],
+  ])("does not replay reasoning from %s", async (_, from) => {
+    const result = await replayed(from, { providerID: "anthropic-unrestricted", modelID: "claude-opus-5-6" })
+    expect(JSON.stringify(result)).not.toContain('"type":"reasoning"')
+    expect(JSON.stringify(result)).not.toContain("sig")
   })
 
   test("omits provider metadata when assistant model differs", async () => {
@@ -2294,6 +2350,115 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks).toEqual([])
   })
 
+  // Stored: a prompt, a command, the compaction's request, a failed attempt, the command's result, the summary, a next prompt.
+  for (const [name, tail, order] of [
+    ["with the command in the kept tail", "msg_1_prompt", ["request", "failed", "summary", "prompt", "command", "result", "next"]],
+    ["with a kept tail that starts at the command", "msg_2_command", ["request", "failed", "summary", "command", "result", "next"]],
+    ["with a kept tail that starts behind the command", "msg_2b_note", ["request", "failed", "summary", "note", "result", "next"]],
+    ["without a kept tail", undefined, ["request", "failed", "summary", "result", "next"]],
+  ] as const) {
+    test(`what was stored between a compaction's request and its summary comes behind both, ${name}`, () => {
+      const user = (id: string, parts: Record<string, unknown>[]) => ({ info: userInfo(id),
+        parts: parts.map((part, index) => ({ ...basePart(id, `p${index}`), ...part })) }) as SessionV1.WithParts
+      const answer = (id: string, parentID: string, extra: Partial<SessionV1.Assistant>) => ({
+        info: { ...assistantInfo(id, parentID), finish: "stop", ...extra } as SessionV1.Assistant, parts: [] }) as SessionV1.WithParts
+      const stored = [
+        user("msg_1_prompt", [{ type: "text", text: "the prompt" }]),
+        user("msg_2_command", [{ type: "subtask", agent: "general", description: "inspect", prompt: "inspect" }]),
+        ...(tail === "msg_2b_note" ? [user("msg_2b_note", [{ type: "text", text: "a note" }])] : []),
+        user("msg_3_request", [{ type: "compaction", auto: false, tail_start_id: tail }]),
+        answer("msg_4_failed", "msg_3_request", { summary: true, finish: "error", error: { name: "UnknownError", data: { message: "refused" } } as SessionV1.Assistant["error"] }),
+        answer("msg_5_result", "msg_2_command", { finish: "tool-calls" }),
+        answer("msg_6_summary", "msg_3_request", { summary: true }),
+        user("msg_7_next", [{ type: "text", text: "the next prompt" }]),
+      ]
+      expect(MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id).split("_")[2])).toEqual([...order])
+    })
+  }
+
+  // Two compactions can wait together: the automatic one behind a command (R1) and a /compact typed while it runs (R2).
+  describe("a newer compaction next to an older one", () => {
+    const user = (id: string, part: Record<string, unknown>) =>
+      ({ info: userInfo(id), parts: [{ ...basePart(id, "p"), ...part }] }) as SessionV1.WithParts
+    const answer = (id: string, parentID: string, extra: Partial<SessionV1.Assistant> = {}) =>
+      ({ info: { ...assistantInfo(id, parentID), finish: "stop", ...extra } as SessionV1.Assistant, parts: [] }) as SessionV1.WithParts
+    const read = (stored: SessionV1.WithParts[]) => MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id).slice(6))
+    const both = (tail?: string) => [
+      user("msg_1_work", { type: "text", text: "the work" }),
+      user("msg_2_command", { type: "subtask", agent: "general", description: "inspect", prompt: "inspect" }),
+      user("msg_3_R1", { type: "compaction", auto: true }),
+      answer("msg_4_result", "msg_2_command", { finish: "tool-calls" }),
+      user("msg_5_R2", { type: "compaction", auto: false, tail_start_id: tail }),
+      answer("msg_6_S1", "msg_3_R1", { summary: true }),
+      user("msg_7_C1", { type: "text", text: "go on" }),
+      answer("msg_8_S2", "msg_5_R2", { summary: true }),
+      user("msg_9_C2", { type: "text", text: "go on" }),
+    ]
+
+    // S1 was written without the command's result, so read after S2 it would list the command as still to do.
+    test("the replaced summary is left out when its request is", () => {
+      expect(read(both())).toEqual(["R2", "S2", "C1", "C2"])
+      expect(read(both("msg_4_result"))).toEqual(["R2", "S2", "result", "C1", "C2"])
+    })
+
+    // Without its summary the request would count as waiting and run again.
+    test("the replaced summary stands behind its request when the tail keeps that", () => {
+      expect(read(both("msg_2_command"))).toEqual(["R2", "S2", "command", "R1", "S1", "result", "C1", "C2"])
+    })
+
+    test("the model is sent neither the replaced summary nor its request", () => {
+      const sent = (stored: SessionV1.WithParts[]) => MessageV2.withoutReplacedCompactions(MessageV2.filterCompacted(stored.toReversed()))
+        .map((msg) => String(msg.info.id).slice(6))
+      expect(sent(both("msg_2_command"))).toEqual(["R2", "S2", "command", "result", "C1", "C2"])
+      // One that waits, failed or is the only one stays.
+      expect(sent([...both(), user("msg_a_R3", { type: "compaction", auto: false })])).toEqual(["R2", "S2", "C1", "C2", "R3"])
+      expect(sent(both().slice(0, 7))).toEqual(["R1", "S1", "result", "R2", "C1"])
+    })
+
+    // By position the older summary would be the last one, and the continuation behind it would bring the old work back.
+    test("a continuation the newest summary covers is not owed any more", () => {
+      const waiting = user("msg_7_C1", { type: "text", text: "go on", synthetic: true,
+        metadata: { compaction_continue: true, compaction_wait_for_prompt: true } })
+      const stored = both("msg_2_command").map((msg) => (msg.info.id === waiting.info.id ? waiting : msg))
+      expect(owedContinuation(MessageV2.filterCompacted(stored.slice(0, 7).toReversed()))).toBeDefined()
+      expect(owedContinuation(MessageV2.filterCompacted(stored.toReversed()))).toBeUndefined()
+    })
+
+    test("a replaced summary that stands in the tail without its request is left out", () => {
+      expect(read([
+        user("msg_1_R1", { type: "compaction", auto: false }),
+        user("msg_2_prompt", { type: "text", text: "a prompt" }),
+        answer("msg_3_S1", "msg_1_R1", { summary: true }),
+        answer("msg_4_answer", "msg_2_prompt"),
+        user("msg_5_R2", { type: "compaction", auto: false, tail_start_id: "msg_2_prompt" }),
+        answer("msg_6_S2", "msg_5_R2", { summary: true }),
+      ])).toEqual(["R2", "S2", "prompt", "answer"])
+    })
+
+    test("a newer request that still waits, and its cut-off attempt, stay where they are stored", () => {
+      const stored = [...both(), user("msg_a_R3", { type: "compaction", auto: false }), user("msg_b_prompt", { type: "text", text: "a prompt" }),
+        answer("msg_c_cut", "msg_a_R3", { summary: true, finish: undefined })]
+      expect(read(stored)).toEqual(["R2", "S2", "C1", "C2", "R3", "prompt", "cut"])
+    })
+
+    test("the newest summary is told by time, not by where it is read", () => {
+      const history = MessageV2.filterCompacted(both("msg_2_command").toReversed())
+      expect(history.findLast(({ info }) => info.role === "assistant" && info.summary)?.info.id).toBe(MessageID.make("msg_6_S1"))
+      expect(MessageV2.newestSummary(history)?.info.id).toBe(MessageID.make("msg_8_S2"))
+    })
+
+    // A machine whose clock is behind can date a summary before its request. The history is not cut there.
+    test("a summary stored before its request leaves the history whole", () => {
+      expect(read([
+        user("msg_1_work", { type: "text", text: "the work" }),
+        answer("msg_2_step", "msg_1_work"),
+        answer("msg_3_S1", "msg_4_R1", { summary: true }),
+        user("msg_4_R1", { type: "compaction", auto: false }),
+        user("msg_5_next", { type: "text", text: "next" }),
+      ])).toEqual(["work", "step", "S1", "R1", "next"])
+    })
+  })
+
   test("a fresh compaction-user newer than the latest summary surfaces in tasks", () => {
     const newCompactionUser: SessionV1.WithParts = {
       info: userInfo(NEW_COMPACTION_USER),
@@ -2408,6 +2573,111 @@ describe("session.message-v2.latest", () => {
           state: { status: "completed", input: {}, output: "done", title: "inspect", metadata: {}, time: { start: 400, end: 410 } } }] as SessionV1.Part[] },
     ])
     expect(state.tasks).toEqual([])
+  })
+
+  // A step stored under a command is not always the command's own: a model step is stored under the newest input its run
+  // sees, which can be a command that has run. The command's own step comes first and has no tool but `task`.
+  test("of the steps stored under a command, only the one that ran it answers it", () => {
+    const command: SessionV1.WithParts = {
+      info: { ...userInfo("msg_b_command"), time: { created: 200 } },
+      parts: [{ ...basePart("msg_b_command", "t"), type: "subtask", agent: "general", description: "inspect", prompt: "inspect", command: "inspect" }] as SessionV1.Part[],
+    }
+    const under = (id: string, created: number, tools: readonly string[], started: boolean): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, "msg_b_command"), time: { created }, finish: "tool-calls" } as SessionV1.Assistant,
+      parts: [
+        ...(started ? [{ ...basePart(id, "s"), type: "step-start" }] : []),
+        ...tools.map((tool, index) => ({ ...basePart(id, `t${index}`), type: "tool", tool, callID: `call_${index}`,
+          state: { status: "completed", input: {}, output: "done", title: tool, metadata: {}, time: { start: created, end: created } } })),
+      ] as SessionV1.Part[],
+    })
+    const own = under("msg_c_own", 300, ["task"], false)
+    const answers = (step: SessionV1.WithParts, ...others: SessionV1.WithParts[]) => MessageV2.answersSubtask(step, [command, ...others, step])
+    expect(answers(own)).toBe(true)
+    // Killed before its tool part was stored.
+    expect(answers(under("msg_c_own", 300, [], false))).toBe(true)
+    expect(answers(under("msg_d_model", 400, ["glob"], true), own)).toBe(false)
+    expect(answers(under("msg_d_model", 400, ["task"], true), own)).toBe(false)
+    // The session cleaner took its step-start.
+    expect(answers(under("msg_d_model", 400, ["glob"], false), own)).toBe(false)
+    // Refused before it stored anything.
+    expect(answers(under("msg_d_model", 400, [], false), own)).toBe(false)
+    // The model step bounds what waits, as any step of the turn does.
+    const older: SessionV1.WithParts = { ...command, info: { ...userInfo("msg_a_older"), time: { created: 150 } },
+      parts: command.parts.map((part) => ({ ...part, id: PartID.make("prt_older"), messageID: MessageID.make("msg_a_older") })) }
+    expect(MessageV2.latest([older, command, own, under("msg_d_model", 400, ["glob"], true)]).tasks).toEqual([])
+  })
+
+  // The new engine runs waiting tasks oldest first, so a later task with a final outcome tells one an older engine dropped.
+  // What this engine is still going to run must never be taken for that.
+  describe("lost tasks", () => {
+    const command = (id: string, created: number, prompt = id): SessionV1.WithParts => ({
+      info: { ...userInfo(id), time: { created } },
+      parts: [{ ...basePart(id, "t"), type: "subtask", agent: "general", description: "inspect", prompt, command: "inspect" }] as SessionV1.Part[],
+    })
+    const prompt = (id: string, created: number): SessionV1.WithParts => ({
+      info: { ...userInfo(id), time: { created } }, parts: [{ ...basePart(id, "x"), type: "text", text: "a prompt" }] as SessionV1.Part[],
+    })
+    const ran = (id: string, parentID: string, created: number, input: string, finish: string | null = "tool-calls"): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, finish: finish ?? undefined } as SessionV1.Assistant,
+      parts: [{ ...basePart(id, "t"), type: "tool", tool: "task", callID: `call_${id}`, state: {
+        status: finish ? "completed" : "running", input: { prompt: input, description: "inspect", subagent_type: "general", command: "inspect" }, time: { start: created } } }] as SessionV1.Part[],
+    })
+    const summary = (id: string, parentID: string, created: number, end: "finished" | "failed for good" | "cut off"): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, summary: true, ...(end !== "cut off" && { finish: end === "finished" ? "stop" : "error" }),
+        ...(end !== "finished" && { error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() }) } as SessionV1.Assistant,
+      parts: [],
+    })
+    const lost = (...msgs: SessionV1.WithParts[]) => MessageV2.lostTasks([step, ...msgs])
+      .map(({ message, started, told }): readonly [string, string[], boolean] =>
+        [message.info.id, [started ?? []].flat().map((step): string => step.info.id), told])
+
+    test("a task stored before one with a final outcome is lost", () => {
+      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", [], true]])
+      for (const end of ["finished", "failed for good"] as const)
+        expect(lost(command("msg_b", 200), request("msg_c", 300, false), command("msg_d", 350), summary("msg_e", "msg_c", 400, end)))
+          .toEqual([["msg_b", [], true]])
+      // A /compact a later summary covers, and an automatic one nobody asked for, need no word to the person.
+      expect(lost(request("msg_b", 200, false), command("msg_c", 300), request("msg_d", 350, false), ran("msg_e", "msg_c", 400, "msg_c"), summary("msg_f", "msg_d", 500, "finished")))
+        .toEqual([["msg_b", [], false]])
+      expect(lost(request("msg_b", 200, true), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", [], false]])
+    })
+
+    test("a command whose step an older engine left under a later prompt was started", () => {
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", null))).toEqual([["msg_b", ["msg_d"], true]])
+      // It ran to its end: that step bounds the turn, and nothing waits.
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b"))).toEqual([])
+      // A summary moved the prompt away since.
+      expect(lost(command("msg_b", 200), request("msg_c", 250, false), ran("msg_d", "msg_gone", 400, "msg_b"), summary("msg_e", "msg_c", 500, "finished")))
+        .toEqual([["msg_b", ["msg_d"], true]])
+    })
+
+    test("what is stored before the step of a started command is lost with it", () => {
+      const started = [command("msg_c", 300), prompt("msg_d", 350), ran("msg_e", "msg_d", 400, "msg_c", null)]
+      expect(lost(command("msg_b", 200), ...started)).toEqual([["msg_b", [], true], ["msg_c", ["msg_e"], true]])
+      expect(lost(request("msg_b", 200, false), ...started)).toEqual([["msg_b", [], true], ["msg_c", ["msg_e"], true]])
+      // Stored while the older engine was about to start the other one: its step hides this one too.
+      expect(lost(...started, command("msg_f", 380))).toEqual([["msg_c", ["msg_e"], true], ["msg_f", [], true]])
+      // Stored behind that step, it still waits.
+      expect(lost(...started, command("msg_f", 500))).toEqual([["msg_c", ["msg_e"], true]])
+      // Killed in it a second time, under a newer prompt.
+      expect(lost(...started, prompt("msg_f", 500), ran("msg_g", "msg_f", 600, "msg_c", null))).toEqual([["msg_c", ["msg_e", "msg_g"], true]])
+    })
+
+    test("what this engine still runs is not lost", () => {
+      // Nothing after it is final yet.
+      expect(lost(command("msg_b", 200), request("msg_c", 300, false), command("msg_d", 400))).toEqual([])
+      expect(lost(command("msg_b", 200), request("msg_c", 300, false), summary("msg_d", "msg_c", 400, "cut off"))).toEqual([])
+      // A person's /compact runs on its own once the automatic one that would have served it failed for good.
+      expect(lost(request("msg_b", 200, false), request("msg_c", 300, true), summary("msg_d", "msg_c", 400, "failed for good"))).toEqual([])
+      expect(lost(request("msg_b", 200, false), request("msg_c", 300, true), summary("msg_d", "msg_c", 400, "finished"))).toEqual([])
+      // The same command sent twice around a /compact, whose summary cut the first one away and left its step.
+      expect(lost(request("msg_b", 200, false), command("msg_c", 300, "same"), ran("msg_d", "msg_cut_away", 400, "same"), summary("msg_e", "msg_b", 500, "finished"))).toEqual([])
+      // Such a step is no sign for what is stored before the second one either, whether it finished or not.
+      for (const finish of ["tool-calls", null])
+        expect(lost(command("msg_b", 200), command("msg_c", 300, "same"), ran("msg_d", "msg_cut_away", 400, "same", finish))).toEqual([])
+      // Its own step, also one that failed.
+      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_b", 400, "msg_b"))).toEqual([])
+    })
   })
 
   // Only a person's request stored directly before an automatic one is served by it; the other way round both run.

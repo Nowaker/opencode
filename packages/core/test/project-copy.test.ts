@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test"
 import { $ } from "bun"
+import { mkdirSync } from "fs"
 import fs from "fs/promises"
 import path from "path"
 import { eq, sql } from "drizzle-orm"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { AbsolutePath } from "@opencode-ai/core/schema"
@@ -446,6 +447,90 @@ describe("ProjectCopy", () => {
     30_000,
   )
 })
+
+// Rows of directories that do not exist, as session sync copied them to mini from another machine: 7,750 at a time.
+const storeMissing = (input: { db: Database.Interface["db"]; projectID: Project.ID }, parent: string, count: number) => {
+  const rows = Array.from({ length: count }, (_, index) => ({
+    project_id: input.projectID,
+    directory: abs(path.join(parent, `gone-${index}`)),
+    strategy: "git_worktree",
+  }))
+  return Effect.forEach(
+    Array.from({ length: Math.ceil(count / 500) }, (_, index) => rows.slice(index * 500, (index + 1) * 500)),
+    (batch) => input.db.insert(ProjectDirectoryTable).values(batch).run().pipe(Effect.orDie),
+  ).pipe(Effect.as(rows.map((row) => row.directory)))
+}
+
+fileBacked.live("refresh removes thousands of missing directories in short transactions", () =>
+  Effect.gen(function* () {
+    const input = yield* setup()
+    const copy = yield* ProjectCopy.Service
+    const missing = yield* storeMissing(input, input.root.path, 7750)
+
+    const { result, holds } = yield* underLock(copy.refresh({ projectID: input.projectID }))
+
+    expect(result.updated).toEqual([])
+    expect(new Set(result.removed)).toEqual(new Set(missing))
+    // BEGIN, one DELETE and COMMIT each.
+    expect(holds.length).toBeGreaterThan(10)
+    expect(Math.max(...holds.map((hold) => hold.statements))).toBe(3)
+    expect(yield* stored(input.projectID)).toEqual([{ directory: input.sourceDirectory, strategy: null }])
+  }),
+  60_000,
+)
+
+fileBacked.live("a refresh stopped halfway reports what it removed, and the next one finishes", () =>
+  Effect.gen(function* () {
+    const input = yield* setup()
+    const copy = yield* ProjectCopy.Service
+    const events = yield* EventV2.Service
+    yield* storeMissing(input, input.root.path, 2000)
+    const updated = yield* events
+      .subscribe(ProjectCopy.Event.Updated)
+      .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+    yield* Effect.yieldNow
+    const first = yield* Deferred.make<void>()
+    const stop = WriteHold.observe(() => Effect.runSync(Deferred.succeed(first, undefined)))
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
+
+    const refresh = yield* copy.refresh({ projectID: input.projectID }).pipe(Effect.forkScoped)
+    yield* Deferred.await(first)
+    yield* Fiber.interrupt(refresh)
+
+    const left = (yield* stored(input.projectID)).length - 1
+    expect(left).toBeGreaterThan(0)
+    expect(left).toBeLessThan(2000)
+    expect(Array.from(yield* Fiber.join(updated))).toHaveLength(1)
+    expect((yield* copy.refresh({ projectID: input.projectID })).removed).toHaveLength(left)
+    expect(yield* stored(input.projectID)).toEqual([{ directory: input.sourceDirectory, strategy: null }])
+  }),
+  60_000,
+)
+
+fileBacked.live("two refreshes at once remove each directory once and keep one that came back", () =>
+  Effect.gen(function* () {
+    const input = yield* setup()
+    const copy = yield* ProjectCopy.Service
+    const missing = yield* storeMissing(input, path.join(input.root.path, "copies"), 2000)
+    // Another engine creates a copy after both refreshes looked for it: it is in their last batch, not yet deleted.
+    const back = missing[0]
+    const stop = WriteHold.observe(() => mkdirSync(back, { recursive: true }))
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
+
+    const results = yield* Effect.all(
+      [copy.refresh({ projectID: input.projectID }), copy.refresh({ projectID: input.projectID })],
+      { concurrency: "unbounded" },
+    )
+
+    const removed = results.flatMap((result) => result.removed)
+    expect(new Set(removed).size).toBe(removed.length)
+    expect(new Set(removed)).toEqual(new Set(missing.filter((directory) => directory !== back)))
+    expect((yield* stored(input.projectID)).map((row) => row.directory).toSorted()).toEqual(
+      [input.sourceDirectory, back].toSorted(),
+    )
+  }),
+  60_000,
+)
 
 fileBacked.live("refresh does not give the event loop away while it holds the writer", () =>
   Effect.gen(function* () {

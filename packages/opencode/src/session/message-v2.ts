@@ -35,6 +35,7 @@ import { or } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProviderError } from "@/provider/error"
+import { upstreamProvider } from "@/provider/meridian-endpoints"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia, isTextAttachment } from "@/util/media"
@@ -544,6 +545,11 @@ function providerMeta(metadata: Record<string, any> | undefined) {
 /** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
 export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
 
+/** The outcomes of tasks an older engine dropped (`lostTasks`), for the model and for the person. */
+export const NEVER_RUN_COMMAND = "Never run: an older OpenCode dropped this command. It has to be sent again to run."
+export const MAYBE_RUN_COMMAND = "An older OpenCode started this command and lost track of it. It may have run: check before sending it again."
+export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this compaction."
+
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {
   const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
@@ -738,7 +744,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     }
 
     if (msg.info.role === "assistant") {
-      const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
+      const differentModel =
+        model.id !== msg.info.modelID || upstreamProvider(model.providerID) !== upstreamProvider(msg.info.providerID)
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
       const parts = replayable(msg)
@@ -1253,31 +1260,63 @@ function compactionCut() {
   }
 }
 
+const isSummary = ({ info }: WithParts) => info.role === "assistant" && info.summary === true
+const isFinishedSummary = ({ info }: WithParts) =>
+  info.role === "assistant" && info.summary === true && !!info.finish && !info.error
+
+/** The newest summary that finished. An older one can be read behind it, so its position does not tell. */
+export function newestSummary(msgs: readonly WithParts[]) {
+  return msgs.reduce<WithParts | undefined>(
+    (newest, msg) => (isFinishedSummary(msg) && isAfter(msg.info, newest?.info) ? msg : newest), undefined)
+}
+
+/**
+ * What the model is sent of a history that keeps older compactions: not their requests, nor their summaries. The newest
+ * summary was written from them, and what they call the next move may be done by now. The loop still needs them, to know
+ * that nothing waits.
+ */
+export function withoutReplacedCompactions(msgs: WithParts[]) {
+  const newest = newestSummary(msgs)?.info
+  const replaced = new Set(msgs.flatMap((msg) =>
+    isFinishedSummary(msg) && msg.info.role === "assistant" && newest?.role === "assistant" && msg.info.parentID !== newest.parentID
+      ? [msg.info.parentID] : []))
+  if (replaced.size === 0) return msgs
+  return msgs.filter(({ info }) => !replaced.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
+}
+
+/**
+ * The order the model reads: the newest finished compaction's request and its summary, the tail kept from before the
+ * request, then everything stored after the request. Some of that is older than the summary: the result of a command that
+ * ran ahead of the waiting compaction, or a prompt sent while it summarized. The summary covers none of it. Before the
+ * summary it would stand ahead of the tail, and a command kept there would look as if nothing had run it.
+ *
+ * The summary of an older request stands right behind that request as well. Read later it would take back what came
+ * since. When its request is not kept it is left out: the newest summary covers it. A request that is kept needs its
+ * summary, or it would count as waiting and run again.
+ */
 function orderCompacted(result: WithParts[]) {
   result.reverse()
-  const compactionIndex = result.findLastIndex(
-    (msg) => msg.info.role === "user" && compactionTail(msg.parts) !== undefined,
-  )
-  const compaction = result[compactionIndex]
-  const tail = compaction && compactionTail(compaction.parts)
-  const summaryIndex = compaction
-    ? result.findIndex(
-        (msg, index) =>
-          index > compactionIndex &&
-          msg.info.role === "assistant" &&
-          msg.info.summary &&
-          msg.info.parentID === compaction.info.id,
-      )
-    : -1
-  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : -1
-  if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
-    return [
-      ...result.slice(compactionIndex, summaryIndex + 1),
-      ...result.slice(tailIndex, compactionIndex),
-      ...result.slice(summaryIndex + 1),
-    ]
-  }
-  return result
+  // The same request the history is cut at: the newest with a finished summary stored behind it.
+  const requestIndex = result.findLastIndex(({ info, parts }, index) =>
+    info.role === "user" && parts.some((part) => part.type === "compaction") &&
+    result.slice(index + 1).some((msg) => isFinishedSummary(msg) && msg.info.role === "assistant" && msg.info.parentID === info.id))
+  if (requestIndex === -1) return result
+  const request = result[requestIndex]
+  const tail = compactionTail(request.parts)
+  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : requestIndex
+  // A tail that is gone, or that an older engine started behind the request, was never cut: the history is whole.
+  if (tailIndex === -1 || tailIndex > requestIndex) return result
+  const summaries = new Map<MessageID, WithParts[]>()
+  for (const msg of result)
+    if (msg.info.role === "assistant" && isSummary(msg))
+      summaries.set(msg.info.parentID, [...(summaries.get(msg.info.parentID) ?? []), msg])
+  const later = result.slice(requestIndex + 1)
+  const waiting = new Set(later.map((msg) => msg.info.id))
+  return [
+    ...[request, ...result.slice(tailIndex, requestIndex).filter((msg) => !isSummary(msg))]
+      .flatMap((msg) => [msg, ...(summaries.get(msg.info.id) ?? [])]),
+    ...later.filter((msg) => !isSummary(msg) || (msg.info.role === "assistant" && waiting.has(msg.info.parentID))),
+  ]
 }
 
 // filterCompacted reorders messages for model consumption
@@ -1312,7 +1351,7 @@ function waitingTasks(msgs: WithParts[]) {
   let bound: Assistant | undefined
   for (const { info, parts } of msgs) {
     if (info.role !== "assistant") continue
-    const ofSubtask = ranSubtask({ info, parts }, byID.get(info.parentID))
+    const ofSubtask = ranSubtask({ info, parts }, msgs, (id) => byID.get(id))
     if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
@@ -1342,18 +1381,25 @@ function compactionCanceled(parts: Part[]) {
  * good serves nothing, and the person's request runs on its own.
  */
 export function servedCompactions(msgs: readonly WithParts[]) {
+  const served = new Map<MessageID, boolean>()
+  for (const [request, { attempts }] of pairedCompactions(msgs))
+    if (!attempts.some((attempt) => attempt.finish && attempt.error))
+      served.set(request, attempts.some((attempt) => attempt.finish && !attempt.error))
+  return served
+}
+
+/** Each person's request with the automatic one directly behind it, and the summaries that one got. */
+function pairedCompactions(msgs: readonly WithParts[]) {
   const summaries = new Map<string, Assistant[]>()
   for (const { info } of msgs)
     if (info.role === "assistant" && info.summary) summaries.set(info.parentID, [...(summaries.get(info.parentID) ?? []), info])
-  const served = new Map<MessageID, boolean>()
+  const pairs = new Map<MessageID, { readonly automatic: MessageID; readonly attempts: readonly Assistant[] }>()
   let waiting: MessageID | undefined
   for (const { info, parts } of msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))) {
     const request = parts.find((part): part is CompactionPart => part.type === "compaction")
     if (info.role === "user" && request && compactionCanceled(parts)) continue
     if (info.role === "user" && request) {
-      const attempts = summaries.get(info.id) ?? []
-      if (waiting && request.auto && !attempts.some((attempt) => attempt.finish && attempt.error))
-        served.set(waiting, attempts.some((attempt) => attempt.finish && !attempt.error))
+      if (waiting && request.auto) pairs.set(waiting, { automatic: info.id, attempts: summaries.get(info.id) ?? [] })
       waiting = request.auto ? undefined : info.id
       continue
     }
@@ -1361,7 +1407,72 @@ export function servedCompactions(msgs: readonly WithParts[]) {
     if (info.role === "assistant" && info.summary && !info.finish) continue
     waiting = undefined
   }
-  return served
+  return pairs
+}
+
+export type LostTask = {
+  readonly message: WithParts
+  readonly part: CompactionPart | SubtaskPart
+  /** The steps an older engine started this command with, one for each time it was killed in it. */
+  readonly started: readonly WithParts[]
+  /** Whether the person has to hear of it. */
+  readonly told: boolean
+}
+
+/*
+ * The waiting tasks an older engine dropped. It took the newest one first, and its finished step or summary hid what was
+ * stored before it. This engine runs the oldest first, so it never leaves a task without an outcome before one that has a
+ * final one: finished, or failed for good. The one exception is a person's request whose automatic one, directly behind it,
+ * failed for good: that request still runs.
+ *
+ * An older engine also stored a command's step under the newest prompt. Killed there, the command still looks like one that
+ * waits, though it was started. Its step is found by the command it names. Once a summary moved that prompt, the step answers
+ * nothing in the history. So does the step of a command a summary cut away, which says nothing about another command, so
+ * such a step only counts for a command that is lost anyway.
+ *
+ * A started step whose message is still there becomes the turn's newest finished step once it is settled, and hides every
+ * task stored before it. Those are lost with its command.
+ */
+export function lostTasks(msgs: WithParts[]): LostTask[] {
+  const waiting = waitingTasks(withoutSettledCompactions(msgs))
+  if (waiting.length === 0) return []
+  const byID = new Map<string, WithParts>(msgs.map((msg) => [msg.info.id, msg]))
+  const final = new Set<string>(msgs.flatMap((msg) => msg.info.role === "assistant" && msg.info.finish &&
+    (msg.info.summary || ranSubtask(msg, msgs, (id) => byID.get(id))) ? [msg.info.parentID] : []))
+  const later = msgs.filter(({ info }) => final.has(info.id))
+  const pairs = pairedCompactions(msgs)
+  const starts = new Map<string, WithParts[]>()
+  for (const part of waiting) {
+    const message = byID.get(part.messageID)
+    if (part.type !== "subtask" || !message) continue
+    const steps = msgs.filter((msg) => isAfter(msg.info, message.info) && startedElsewhere(msg, part, byID))
+    starts.set(part.messageID, [...(starts.get(part.messageID) ?? []), ...steps])
+  }
+  const hiding = [...starts.values()].flat().filter(({ info }) => info.role === "assistant" && byID.has(info.parentID))
+  const seen = new Set<string>()
+  return waiting.flatMap((part): LostTask[] => {
+    const message = byID.get(part.messageID)
+    if (!message || seen.has(part.messageID)) return []
+    seen.add(part.messageID)
+    const after = later.filter(({ info }) => isAfter(info, message.info) && pairs.get(part.messageID)?.automatic !== info.id)
+    if (after.length === 0 && !hiding.some((step) => isAfter(step.info, message.info))) return []
+    if (part.type === "compaction") {
+      const covered = msgs.some(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error &&
+        after.some((task) => task.info.id === info.parentID))
+      return [{ message, part, started: [], told: !part.auto && !covered }]
+    }
+    return [{ message, part, started: starts.get(part.messageID) ?? [], told: true }]
+  })
+}
+
+/** Whether a step is one an older engine started `command` with, stored under a message that is no command. */
+function startedElsewhere({ info, parts }: WithParts, command: SubtaskPart, byID: ReadonlyMap<string, WithParts>) {
+  if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
+  if (byID.get(info.parentID)?.parts.some((part) => part.type === "subtask")) return false
+  const tools = parts.filter((part) => part.type === "tool")
+  const input = tools[0]?.state.input
+  return tools.length === 1 && tools[0]?.tool === "task" && input?.prompt === command.prompt &&
+    input.description === command.description && input.subagent_type === command.agent
 }
 
 /*
@@ -1403,20 +1514,25 @@ export function endedInputs(msgs: readonly WithParts[]) {
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
 export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
-  const { info } = step
-  return info.role === "assistant" && ranSubtask(step, msgs.find((msg) => msg.info.id === info.parentID))
+  return ranSubtask(step, msgs, (id) => msgs.find((msg) => msg.info.id === id))
 }
 
 /*
- * The message a step answers decides while it is in the history. A summary that kept no tail cuts a command out while its
- * step, stored later, stays: only then do the step's own parts tell it. The loop stores it with the `task` call as its one
- * tool part and no step-start, which a model step writes before any call.
+ * The loop stores the step that runs a command under it, with the `task` call as its one tool part and no step-start, which
+ * a model step writes before any call. A model step can be stored under a command too: the newest input its run sees can be
+ * a command that has run. While the answered message is in the history it has to be a command; a summary that kept no tail
+ * cuts one out while its step, stored later, stays, and then the parts alone tell. A step killed before its tool part was
+ * stored has none: it is the command's when it is the first one under it, since nothing else is stored there before that.
  */
-function ranSubtask({ info, parts }: WithParts, answered: WithParts | undefined) {
-  if (answered) return answered.parts.some((part) => part.type === "subtask")
+function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find: (id: MessageID) => WithParts | undefined) {
+  // Nearly every step of a long history ends here, before the lookup.
+  if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
+  const answered = find(info.parentID)
+  if (answered && !answered.parts.some((part) => part.type === "subtask")) return false
   const tools = parts.filter((part) => part.type === "tool")
-  return info.role === "assistant" && !info.summary && tools.length === 1 && tools[0]?.tool === "task" &&
-    !parts.some((part) => part.type === "step-start")
+  if (tools.length > 0) return tools.length === 1 && tools[0]?.tool === "task"
+  return answered !== undefined && !msgs.some((msg) =>
+    msg.info.role === "assistant" && msg.info.parentID === info.parentID && isAfter(info, msg.info))
 }
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left

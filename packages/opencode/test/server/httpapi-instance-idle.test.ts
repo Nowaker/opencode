@@ -1,4 +1,4 @@
-import { NodeHttpServer, NodeServices } from "@effect/platform-node"
+import { NodeServices } from "@effect/platform-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { expect } from "bun:test"
@@ -19,6 +19,7 @@ import {
 import { WorkspaceRouteContext } from "../../src/server/routes/instance/httpapi/middleware/workspace-routing"
 import { tmpdirScoped } from "../fixture/fixture"
 import { pollWithTimeout, testEffect } from "../lib/effect"
+import { testHttpServer } from "../lib/http-server"
 
 class Routing extends HttpApiMiddleware.Service<Routing, { provides: WorkspaceRouteContext }>()("IdleProbeRouting") {}
 class Control extends Context.Service<
@@ -100,7 +101,7 @@ const routes = HttpApiBuilder.layer(Api).pipe(
 
 const it = testEffect(
   Layer.mergeAll(
-    NodeHttpServer.layerTest,
+    testHttpServer,
     NodeServices.layer,
     control,
     LayerNode.compile(LayerNode.group([InstanceStore.node, CrossSpawnSpawner.node]), [

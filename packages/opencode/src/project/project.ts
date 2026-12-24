@@ -11,7 +11,7 @@ import { GlobalBus } from "@/bus/global"
 import { which } from "@opencode-ai/core/util/which"
 import { Command } from "@/command"
 import { InstanceState } from "@/effect/instance-state"
-import { Effect, Layer, Scope, Context, Stream, Types, Schema } from "effect"
+import { Array, Effect, Layer, Scope, Context, Stream, Types, Schema } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { AppProcess } from "@opencode-ai/core/process"
@@ -102,6 +102,8 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Project") {}
 
+const MIGRATE_BATCH = 100
+
 type GitResult = { code: number; text: string; stderr: string }
 
 const layer = Layer.effect(
@@ -144,6 +146,13 @@ const layer = Layer.effect(
 
     const scope = yield* Scope.Scope
 
+    /*
+     * Files everything stored under `oldID` under `newID`. A project can have thousands of sessions (4,700 under one ID
+     * on m4max), so they move in short transactions with the write lock left free in between. The old project's row
+     * goes last, once a transaction has seen that no session is left under it: deleting it deletes its sessions too.
+     * A move stopped halfway leaves both projects in place, and the next open of the directory, which still has the
+     * old ID cached, finishes it. Several engines may move the same project at once.
+     */
     const migrateProjectId = Effect.fn("Project.migrateProjectId")(function* (
       oldID: ProjectV2.ID | undefined,
       newID: ProjectV2.ID,
@@ -151,42 +160,81 @@ const layer = Layer.effect(
       if (!oldID) return
       if (oldID === ProjectV2.ID.global) return
       if (oldID === newID) return
+      const project = (id: ProjectV2.ID) => db.select().from(ProjectTable).where(eq(ProjectTable.id, id)).get()
+      const sessions = db
+        .select({ id: SessionTable.id })
+        .from(SessionTable)
+        .where(eq(SessionTable.project_id, oldID))
+        .limit(MIGRATE_BATCH)
+        .all()
+      const write = <A, E>(work: Effect.Effect<A, E>) =>
+        DatabaseTransaction.boundedBatch(db, work).pipe(Effect.tap(() => DatabaseTransaction.leaveWriterFree))
 
-      yield* DatabaseTransaction.immediate(db, () =>
-        Effect.gen(function* () {
-          const oldProject = yield* db.select().from(ProjectTable).where(eq(ProjectTable.id, oldID)).get()
-          const newProject = yield* db.select().from(ProjectTable).where(eq(ProjectTable.id, newID)).get()
-          if (oldProject && !newProject) {
-            yield* db
-              .insert(ProjectTable)
-              .values({
-                ...oldProject,
-                id: newID,
-                time_updated: Date.now(),
-              })
-              .run()
+      yield* Effect.gen(function* () {
+        // Everything stored under a project goes with its row.
+        if (!(yield* project(oldID))) return
+        if (!(yield* project(newID)))
+          yield* write(
+            Effect.gen(function* () {
+              const old = yield* project(oldID)
+              if (!old) return
+              yield* db
+                .insert(ProjectTable)
+                .values({ ...old, id: newID, time_updated: Date.now() })
+                .onConflictDoNothing()
+                .run()
+            }),
+          )
+
+        // Project directories may be shared across distinct
+        // checkouts which have diverged. Clear the directory
+        // list and rely on it being re-populated to ensure
+        // accuracy
+        const directories = yield* projectDirectories.list(oldID)
+        for (const batch of Array.chunksOf(directories, MIGRATE_BATCH))
+          yield* write(
+            projectDirectories.removeMany({ projectID: oldID, directories: batch.map((item) => item.directory) }),
+          )
+
+        while (true) {
+          const batch = yield* sessions
+          if (batch.length > 0) {
+            yield* write(
+              db
+                .update(SessionTable)
+                .set({ project_id: newID, time_updated: sql`${SessionTable.time_updated}` })
+                .where(
+                  and(
+                    eq(SessionTable.project_id, oldID),
+                    inArray(
+                      SessionTable.id,
+                      batch.map((row) => row.id),
+                    ),
+                  ),
+                )
+                .run(),
+            )
+            continue
           }
-
-          // Project directories may be shared across distinct
-          // checkouts which have diverged. Clear the directory
-          // list and rely on it being re-populated to ensure
-          // accuracy
-          yield* db.delete(ProjectDirectoryTable).where(eq(ProjectDirectoryTable.project_id, oldID)).run()
-
-          yield* db
-            .update(SessionTable)
-            .set({ project_id: newID, time_updated: sql`${SessionTable.time_updated}` })
-            .where(eq(SessionTable.project_id, oldID))
-            .run()
-          yield* db
-            .update(WorkspaceTable)
-            .set({ project_id: newID })
-            .where(eq(WorkspaceTable.project_id, oldID))
-            .run()
-
-          if (oldProject) yield* db.delete(ProjectTable).where(eq(ProjectTable.id, oldID)).run()
-        }),
-      ).pipe(Effect.orDie)
+          const done = yield* write(
+            Effect.gen(function* () {
+              // An engine still running under the old ID may have filed another session since.
+              if ((yield* sessions).length > 0) return false
+              if (!(yield* project(oldID))) return true
+              yield* db
+                .update(WorkspaceTable)
+                .set({ project_id: newID })
+                .where(eq(WorkspaceTable.project_id, oldID))
+                .run()
+              // One the new project already has stays behind and goes with the old row.
+              yield* db.run(sql`update or ignore permission set project_id = ${newID} where project_id = ${oldID}`)
+              yield* db.delete(ProjectTable).where(eq(ProjectTable.id, oldID)).run()
+              return true
+            }),
+          )
+          if (done) return
+        }
+      }).pipe(Effect.orDie)
     })
 
     /*

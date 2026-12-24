@@ -11,6 +11,7 @@ import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
+import { LiveEvents } from "./live-events"
 
 /*
  * The durable pause of a session lives in `session.metadata.pause`: no column, so every existing copy of a session
@@ -80,6 +81,41 @@ export function sameSource(a: Source, b: Source) {
   return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
 }
 
+export function samePause(a: Pick<Info, "at" | "source">, b: Pick<Info, "at" | "source">) {
+  return a.at === b.at && sameSource(a.source, b.source)
+}
+
+/**
+ * Whether a person asked: in the TUI, in Portal, by voice, or with Vibeterm's pause command outside any session. A
+ * person's pause outranks one a program set, which the program would lift again once it is done.
+ */
+export function byPerson(source: Source) {
+  if (source.kind === "tui") return true
+  // Vibeterm's voice API names the tool; its client is the name of the paired device.
+  if (source.kind === "api") return source.client === "portal" || source.tool === "voice"
+  return source.tool === "vibeterm_pause_turn" && source.sessionID === undefined && source.client === undefined
+}
+
+/**
+ * `pause` handed to whoever set `by`: all that the stopped turn needs to go on stays, the refused step of a park and
+ * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
+ */
+export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root">): Info {
+  const { reason: _reason, root: _root, replaced: _replaced, error, ...rest } = pause
+  return {
+    ...rest,
+    at: by.at,
+    source: by.source,
+    ...(by.reason !== undefined && { reason: by.reason }),
+    ...(by.root !== undefined && { root: by.root }),
+    ...(error && { error: withoutRoute(error) }),
+  }
+}
+
+function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
+  return refusal
+}
+
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
   return part.type === "tool" && part.state?.status === "pending" && !!part.state.metadata?.deferred
@@ -122,13 +158,22 @@ export type Refusal = SessionPauseEvent.Refusal & {
 
 export const REFUSAL_CODE = "no_routable_account"
 export const REFUSAL_PREFIX = "No routable Claude account: "
+const isRefusalCode = Schema.is(Refusal.fields.code)
+
+/** Whether opencode parked the session itself for a refusal, of whichever code: that is what its source names as the client. */
+export function isPark(pause: Pick<Info, "source">) {
+  return pause.source.kind === "api" && isRefusalCode(pause.source.client)
+}
 
 /*
  * Pause reasons are read by a person ("paused · /unpause · <reason>"), so each says who paused the session and why.
  * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
  * trailing "(incident inc_...)" token from there.
  */
-export function parkReason(message: string) {
+export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE) {
+  if (code === "loaner_tier_unavailable") {
+    return `opencode paused this session because its Meridian routing tier had no eligible profile; it resumes when that route can run. ${message}`
+  }
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
 
@@ -273,7 +318,7 @@ export interface Interface {
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
   /**
    * The sessions below this one that hold a pause inherited from it, newest pause first, or only those as old as
-   * `pause`. One indexed query.
+   * `pause` or the pause it replaced. One indexed query.
    */
   readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
 }
@@ -285,6 +330,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const sessions = yield* Session.Service
     const status = yield* SessionStatus.Service
+    const live = yield* LiveEvents.Service
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
 
@@ -303,8 +349,10 @@ const layer = Layer.effect(
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
+    // The session's publication lease comes before the write lock: taken inside it, by `write`, it would wait for a live
+    // view being attached, which waits for this very transaction to read the session.
     const mutate: Interface["mutate"] = (input, f) =>
-      DatabaseTransaction.boundedBatch(
+      live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
           const current = yield* get(input.sessionID)
@@ -314,7 +362,7 @@ const layer = Layer.effect(
             return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
-      ).pipe(Effect.catchTag("SqlError", Effect.die))
+      )).pipe(Effect.catchTag("SqlError", Effect.die))
 
     /*
      * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
@@ -383,7 +431,7 @@ const layer = Layer.effect(
           )
           select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
           where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}
-            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}
+            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') in (${pause.at}, ${pause.replaced?.at ?? pause.at})` : sql``}
           order by json_extract(row.metadata, '$.pause.at') desc, tree.id`)
         .pipe(Effect.orDie)
       return rows.map((row) => SessionID.make(row.id))
@@ -396,7 +444,7 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 export * as SessionPause from "./pause"

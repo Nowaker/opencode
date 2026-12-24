@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `test-preload-user-machine-wait`
 - Upstream base: `006d837c50` (v1.19.5)
-- Source result commit(s): `6aca4d75ec`
+- Source result commit(s): `c44b43ad8f`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -35,7 +35,7 @@
 
 | Feature | Outcome | Evidence |
 |---|---|---|
-| [A whole test suite waits on the user's own machine while they use it](../features/2026-12-19-test-preload-user-machine-wait.md) | added | `6aca4d75ec` |
+| [A whole test suite waits on the user's own machine while they use it](../features/2026-12-19-test-preload-user-machine-wait.md) | added | `c44b43ad8f` |
 
 ## Other delivered work
 
@@ -53,7 +53,7 @@
 
 ## Commit provenance
 
-- `6aca4d75ec` - the preload hook.
+- `c44b43ad8f` - the preload hook.
 - Required trailer: `AI-Session-ID: ses_d6ffdd3f4ffewe4ox6S6GnehwJ`
 
 ## Unknowns and blocked verification

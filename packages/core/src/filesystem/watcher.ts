@@ -24,6 +24,46 @@ const SUBSCRIBE_TIMEOUT_MS = 10_000
 
 export const Event = FileSystemWatcher.Event
 
+type Handle = { readonly started: Promise<ParcelWatcher.AsyncSubscription>; ended?: Promise<void> }
+
+export function registry() {
+  const handles = new Set<Handle>()
+  let closing = false
+
+  /** Ends a watcher once, however often it is asked to. One that never started or fails to end leaves nothing to do. */
+  const close = (handle: Handle) => {
+    const forget = () => void handles.delete(handle)
+    return (handle.ended ??= handle.started.then((subscription) => subscription.unsubscribe()).then(forget, forget))
+  }
+
+  return {
+    close,
+    closing: () => closing,
+    open: (started: Handle["started"]) => {
+      const handle: Handle = { started }
+      handles.add(handle)
+      return handle
+    },
+    /**
+     * Ends all watchers, including those of locations still in use, and waits for that up to `limit` milliseconds. No
+     * watcher starts afterwards.
+     *
+     * A worker must do this before it is terminated: an unsubscribe that finishes while its worker is torn down throws
+     * inside the native module, which aborts the whole process.
+     */
+    closeAll: async (limit: number) => {
+      closing = true
+      const waited = Promise.withResolvers<void>()
+      const timer = setTimeout(waited.resolve, limit)
+      await Promise.race([Promise.all([...handles].map(close)), waited.promise])
+      clearTimeout(timer)
+    },
+  }
+}
+
+/** Every watcher of this process, whatever location it belongs to. */
+export const watchers = registry()
+
 const watcher = lazy((): typeof import("@parcel/watcher") | undefined => {
   try {
     const libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC
@@ -59,6 +99,8 @@ export interface LayerOptions {
   readonly backend?: ReturnType<typeof getBackend>
   readonly watcher?: () => Pick<typeof import("@parcel/watcher"), "subscribe"> | undefined
   readonly probe?: () => ProbeFailure | undefined
+  /** Closing one is final, so a test that does it brings its own. */
+  readonly registry?: ReturnType<typeof registry>
 }
 
 // Loaded only on the inotify branch: the helper depends on bun:ffi, so a
@@ -96,10 +138,9 @@ export const layerWith = (options?: LayerOptions) =>
       const git = yield* Git.Service
       const context = yield* Effect.context()
       const runFork = Effect.runForkWith(context)
-      const subscriptions: ParcelWatcher.AsyncSubscription[] = []
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(() => Promise.allSettled(subscriptions.map((subscription) => subscription.unsubscribe()))),
-      )
+      const owner = options?.registry ?? watchers
+      const subscriptions: Handle[] = []
+      yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(subscriptions.map(owner.close))))
 
       const callback: ParcelWatcher.SubscribeCallback = (_error, updates) => {
         for (const update of updates) {
@@ -112,6 +153,7 @@ export const layerWith = (options?: LayerOptions) =>
       const subscribe = (directory: string, ignore: string[]) =>
         Effect.gen(function* () {
           const started = yield* Effect.sync(() => {
+            if (owner.closing()) return { type: "closing" as const }
             const failure = probe?.()
             if (failure) return { type: "unavailable" as const, failure }
             // Nothing may run between the probe and this call. subscribe()
@@ -119,8 +161,10 @@ export const layerWith = (options?: LayerOptions) =>
             // and a kernel that refuses an inotify instance there parks that
             // thread forever instead of failing, so the window in which another
             // process can take the last instance stays one expression wide.
-            return { type: "started" as const, pending: w.subscribe(directory, callback, { ignore, backend }) }
+            return { type: "started" as const, handle: owner.open(w.subscribe(directory, callback, { ignore, backend })) }
           })
+
+          if (started.type === "closing") return false
 
           if (started.type === "unavailable") {
             yield* Effect.logWarning("watcher unavailable, continuing without it", {
@@ -132,12 +176,15 @@ export const layerWith = (options?: LayerOptions) =>
             return false
           }
 
+          // The fork below ends with its location, perhaps before the watcher has started. It is ended then all the same,
+          // but nobody waits for one that is still starting.
+          yield* Effect.addFinalizer(() => Effect.sync(() => void owner.close(started.handle)))
           yield* Effect.forkScoped(
-            Effect.promise(() => started.pending).pipe(
-              Effect.tap((subscription) => Effect.sync(() => subscriptions.push(subscription))),
+            Effect.promise(() => started.handle.started).pipe(
+              Effect.tap(() => Effect.sync(() => subscriptions.push(started.handle))),
               Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
               Effect.catchCause((cause) => {
-                started.pending.then((subscription) => subscription.unsubscribe()).catch(() => {})
+                void owner.close(started.handle)
                 return Effect.logError("failed to subscribe", { directory, cause: Cause.pretty(cause) })
               }),
             ),

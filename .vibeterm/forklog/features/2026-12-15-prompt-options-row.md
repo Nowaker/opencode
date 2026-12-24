@@ -7,6 +7,7 @@
 - Development branch(es): `feat/composer-lists-and-options`, on top of `per-turn-options` (`829eff0f75`, `ff4a1ac08c`, worker [`ses_d8872c791ffehsT555OVZ9EzO3`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d8872c791ffehsT555OVZ9EzO3))
 - First local commit: `b71ecc5e78`
 - Current local commit(s): `b71ecc5e78`, `f7daa1fea9`, `a5eeb2b953`, `60a7a326c1`
+- Same patches on the first-parent line, rebased and closed by `5431bf25e8`: `800e4d20e9` (`829eff0f75`), `ab07d2c582` (`ff4a1ac08c`), `3204f42a62` (`b71ecc5e78`), `3e04275479` (`f7daa1fea9`), `e736808383` (`a5eeb2b953`). The older copies came in with the merge `8fd2416534`.
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 

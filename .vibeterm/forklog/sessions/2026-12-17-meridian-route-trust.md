@@ -13,6 +13,7 @@
 - On m4max, incident `inc_1797388111677_88` was served by mini. The owner built its trusted inference URL from the direct management address while the SDK used the loopback Caddy proxy's bare `/messages` endpoint. The exact match failed before the alternate was considered. Meridian's producer-side capacity attestation is separate.
 - `meridian-endpoints.ts` pairs readiness and inference on the same exact per-provider SDK mount, with explicit overrides first. Tools authorizes only configured canonical proxy routes. Unrelated localhost names, a different SDK mount, and cleartext paths that cannot be shown to bypass ambient proxies do not qualify. Separate direct GPT instances keep their own probe and POST. Existing request-bound refusal, single-dispatch and pin/agent fences remain.
 - `meridian-routing.ts`, `meridian-attribution.ts`, and `provider.ts` apply the same explicit Claude preservation preference on readiness and native inference independently of telemetry. The return rechecks the preference revision at dispatch. Tools proxy leg eligibility for ordinary Claude readiness now agrees with inference under the same health observation.
+- `6ef8896066` is a refactor ahead of `70670dfde3`: `setPreservation` and `directCleartext` in `packages/opencode/src/provider/meridian-attribution.ts` are exported so routing can apply the same header and cleartext rules. It changes no behavior.
 
 ## Verification and rollout
 

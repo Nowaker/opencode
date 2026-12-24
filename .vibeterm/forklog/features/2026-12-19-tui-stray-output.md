@@ -45,6 +45,7 @@ See the [session record](../sessions/2026-12-19-delivered-prompt-profile.md).
 ## Timeline
 
 - 2026-12-19 [`ses_d721526c6ffeaXmV9lPCDxrq2x`](../sessions/2026-12-19-delivered-prompt-profile.md) - initial build (`27fe0e082e`); vt-952 on hania-arch.
+- 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - `bd1de9c1da`, test only: `stray-output.test.ts` removes its tmux socket file even when the tmux server died before the clean-up.
 
 ## Current maintenance notes
 

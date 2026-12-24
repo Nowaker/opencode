@@ -126,6 +126,16 @@ describe("SessionPause.refusal", () => {
     expect(errors.map((error) => SessionPause.refusal(error))).toEqual([undefined, undefined, undefined, undefined])
   })
 
+  test("decodes a persisted tier park without losing its exact attempted variant", () => {
+    const code = "loaner_tier_unavailable"
+    const model = { providerID: "openai-unrestricted", modelID: "gpt-6.2-sol", variant: "xhigh" }
+    const pause = {
+      at: 1, mode: "soft", state: "paused", source: { kind: "api", client: code },
+      error: { code, model, message: "Tier empty", api_error: { statusCode: 503 } },
+    }
+    expect(Option.getOrUndefined(Schema.decodeUnknownOption(SessionPause.Info)(pause))?.error).toMatchObject({ code, model })
+  })
+
   test("malformed Meridian fields are left out, so the stored pause stays decodable", () => {
     const error = {
       name: "APIError",
@@ -146,4 +156,23 @@ describe("SessionPause.refusal", () => {
     const pause = { at: 1, mode: "soft", state: "paused", source: { kind: "api" }, reason: message, error: refusal }
     expect(Option.isSome(Schema.decodeUnknownOption(SessionPause.Info)(pause))).toBe(true)
   })
+})
+
+test("only the TUI, Portal, voice and the pause command outside a session pause for a person", () => {
+  const person: SessionPause.Source[] = [
+    { kind: "tui" },
+    { kind: "api", client: "portal", machine: "mini" },
+    { kind: "api", tool: "voice", client: "phone" },
+    { kind: "tool", tool: "vibeterm_pause_turn", machine: "mini" },
+  ]
+  const program: SessionPause.Source[] = [
+    { kind: "api" },
+    { kind: "api", client: SessionPause.REFUSAL_CODE },
+    { kind: "tool", tool: "vibeterm_schedule_meridian_restart", machine: "mini" },
+    { kind: "tool", tool: "vibeterm_schedule_tmux_restart", machine: "mini" },
+    { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_other" },
+    { kind: "tool", tool: "vibeterm_pause_turn", client: "vibeterm.session.transfer:job" },
+  ]
+  expect(person.filter(SessionPause.byPerson)).toEqual(person)
+  expect(program.filter(SessionPause.byPerson)).toEqual([])
 })

@@ -761,7 +761,7 @@ export type SessionPauseHeld = {
 }
 
 export type SessionPauseRefusal = {
-  code: "no_routable_account"
+  code: "no_routable_account" | "loaner_tier_unavailable"
   message: string
   incident_id?: string
   request_id?: string
@@ -770,6 +770,7 @@ export type SessionPauseRefusal = {
   model?: {
     providerID: string
     modelID: string
+    variant?: string
   }
   api_error: unknown
 }
@@ -783,6 +784,10 @@ export type SessionPause = {
   stoppedAt?: number
   cutTurn?: boolean
   root?: string
+  replaced?: {
+    at: number
+    source: SessionPauseSource
+  }
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
   recovery?: "never-dispatched" | "outcome-unknown" | "source-changed"

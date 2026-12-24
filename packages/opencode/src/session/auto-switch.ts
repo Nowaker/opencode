@@ -1,4 +1,5 @@
-import { Context, Effect, Schema, Semaphore } from "effect"
+import { Context, Effect, Schema } from "effect"
+import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { OwnerQuiescence } from "@/owner/quiescence"
@@ -50,8 +51,9 @@ export const Providers = Context.Reference<Provider.Interface | undefined>("Auto
 
 let root: SessionID | undefined
 const serving = new Map<SessionID, AutoSwitchSchema.Episode>()
-const ownerDispatch = Semaphore.makeUnsafe(1)
-export const withOwnerDispatch = ownerDispatch.withPermit
+// One lock per session: what it orders is one session's switch state, and a dispatch can hold it for as long as it waits
+// for SQLite's writer.
+export const withOwnerDispatch = KeyedMutex.makeUnsafe<SessionID>().withLock
 const cleanEnds = new Set<SessionID>()
 const idleSince = new Map<SessionID, number>()
 
@@ -461,7 +463,7 @@ export const mutate = Effect.fnUntraced(function* (
   const returns = input.action === "return-to-preferred" || (input.action === "set-preference" && input.preference === "off")
   const episode = current.episode
   const inFlight = !!episode && serving.get(sessionID)?.at === episode.at
-  const saved = yield* withOwnerDispatch(save(sessions, current, {
+  const saved = yield* withOwnerDispatch(sessionID)(save(sessions, current, {
     preference: input.action === "set-preference" ? input.preference : undefined,
     returnPreference: input.action === "set-return-preference" ? input.preference : undefined,
     episode:
