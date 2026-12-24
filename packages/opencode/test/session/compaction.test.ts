@@ -272,6 +272,7 @@ function fake(
     },
     refusal: undefined,
     routeRefusal: undefined,
+    tierRefusedBeforeInference: false,
     hasEffects: false,
     dispatchBlocked: false,
     toolCalled: false,

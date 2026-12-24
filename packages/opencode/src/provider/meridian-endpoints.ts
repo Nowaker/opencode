@@ -9,8 +9,18 @@ const availabilityPath = "/profiles/route-availability"
 const claudePath = "/v1/messages"
 const chatgptPath = "/v1/responses"
 
+export function loanerTier(providerID: string) {
+  switch (providerID) {
+    case "anthropic-prioritized":
+    case "openai-prioritized": return "prioritized"
+    case "anthropic-unrestricted":
+    case "openai-unrestricted": return "unrestricted"
+  }
+}
+
 // `anthropic-cybersec` stays off auto-switch: security work waits for a CVP account.
 export function routeProvider(providerID: string): RouteProvider | undefined {
+  if (loanerTier(providerID)) return providerID.startsWith("anthropic-") ? "claude" : "chatgpt"
   if (providerID === "anthropic" || providerID === "anthropic-meridian" || providerID === "anthropic-restricted")
     return "claude"
   if (providerID === "openai" || providerID === "openai-meridian") return "chatgpt"
@@ -20,7 +30,12 @@ export function matchesProvider(provider: RouteProvider, model: Model) {
   return routeProvider(model.providerID) === provider && model.api.npm === (provider === "claude" ? "@ai-sdk/anthropic" : "@ai-sdk/openai")
 }
 
-export function routeURLs(trust: TrustConfig, provider: RouteProvider, input: { readonly model: Model; readonly configuredBase?: unknown }) {
+export function routeURLs(trust: TrustConfig, provider: RouteProvider, input: { readonly model: Model; readonly configuredBase?: unknown }): {
+  readonly inference?: URL
+  readonly availability?: URL
+  readonly restricted: boolean
+  readonly tier?: ReturnType<typeof loanerTier>
+} | undefined {
   if (!matchesProvider(provider, input.model)) return undefined
   const binding = trust.dataProxy
   const id = routeIDs.find((id) => id === input.model.providerID)
@@ -28,8 +43,18 @@ export function routeURLs(trust: TrustConfig, provider: RouteProvider, input: { 
   const origin = binding?.origin
   const base = typeof input.configuredBase === "string" && input.configuredBase !== "" ? input.configuredBase : input.model.api.url
   const mountedBase = base?.replace(/\/$/, "")
-  const managed = origin && /^http:\/\/meridian-proxy\.localhost:[1-9][0-9]{0,4}$/.test(origin) &&
-    URL.parse(origin)?.origin === origin && typeof resource === "string" &&
+  const managedOrigin = origin && /^http:\/\/meridian-proxy\.localhost:[1-9][0-9]{0,4}$/.test(origin) && URL.parse(origin)?.origin === origin
+  const tier = loanerTier(input.model.providerID)
+  if (tier) {
+    const trustedBase = provider === "claude" ? trust.claudeBaseURL : trust.chatgptBaseURL
+    const resource = `/loaner-tiers/v1${provider === "claude" ? claudePath : chatgptPath}`
+    const managedEndpoint = managedOrigin && origin ? new URL(resource, origin) : undefined
+    const trusted = trustedURL(trustedBase)
+    const directEndpoint = trusted ? new URL(resource, trusted.origin) : undefined
+    const inference = [managedEndpoint, directEndpoint].find(endpoint => endpoint && mountedBase === sdkMount(endpoint))
+    return { inference, availability: undefined, restricted: false, tier }
+  }
+  const managed = origin && managedOrigin && typeof resource === "string" &&
     (provider === "claude" ? resource === "/messages" || resource === claudePath : resource === chatgptPath) &&
     mountedBase === origin + resource.slice(0, resource.lastIndexOf("/"))
     ? new URL(resource, origin)

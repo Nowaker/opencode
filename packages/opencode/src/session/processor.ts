@@ -87,6 +87,7 @@ export interface Handle {
    */
   readonly refusal: SessionPause.Refusal | undefined
   readonly routeRefusal: MeridianRouting.Refusal | undefined
+  readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
   /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
@@ -278,6 +279,7 @@ const layer = Layer.effect(
       let hasEffects = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
+      let tierRefusedBeforeInference = false
       let attempts = 0
       let singleDispatch = false
       let toolCalled = false
@@ -1438,7 +1440,11 @@ const layer = Layer.effect(
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
-        const refusal = ctx.assistantMessage.summary ? undefined : SessionPause.refusal(error)
+        const refusal = ctx.assistantMessage.summary ? undefined : e instanceof MeridianRouting.TierEmpty ? {
+          code: "loaner_tier_unavailable" as const,
+          message: e.message,
+          api_error: { name: error.name, statusCode: e.statusCode },
+        } : MeridianRouting.loanerTier(input.model.providerID) ? undefined : SessionPause.refusal(error)
         const attempt = failures + attempts
         const retry = toolCalled && !singleDispatch && !refusal
           ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
@@ -1457,7 +1463,10 @@ const layer = Layer.effect(
         }
         if (refusal) {
           ctx.refusal = refusal
-          if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
+          if (attempts === 1) {
+            routeRefusal = MeridianRouting.refusalOf(e)
+            tierRefusedBeforeInference = e instanceof MeridianRouting.TierEmpty
+          }
           return
         }
         if (retry) {
@@ -1485,6 +1494,7 @@ const layer = Layer.effect(
         ctx.refusal = undefined
         ctx.retry = undefined
         routeRefusal = undefined
+        tierRefusedBeforeInference = false
         hasEffects = false
         toolCalled = false
         dispatchBlocked = false
@@ -1596,6 +1606,7 @@ const layer = Layer.effect(
                   !singleDispatch &&
                   !toolCalled &&
                   !(error instanceof MeridianRouting.DispatchBlocked) &&
+                  !(error instanceof MeridianRouting.TierEmpty) &&
                   !SessionPause.refusal(parse(error)),
                 parse,
                 set: (info) => {
@@ -1668,6 +1679,9 @@ const layer = Layer.effect(
         },
         get routeRefusal() {
           return hasEffects ? undefined : routeRefusal
+        },
+        get tierRefusedBeforeInference() {
+          return !hasEffects && tierRefusedBeforeInference
         },
         get hasEffects() {
           return hasEffects

@@ -381,7 +381,7 @@ const live: Layer.Layer<
         type: "ai-sdk" as const,
         result: streamText({
           onError(error) {
-            if (error.error instanceof MeridianRouting.DispatchBlocked || MeridianRouting.refusalOf(error.error)) return
+            if (error.error instanceof MeridianRouting.DispatchBlocked || error.error instanceof MeridianRouting.TierEmpty || MeridianRouting.refusalOf(error.error)) return
             bridge.fork(
               Effect.logError("stream error", {
                 providerID: input.model.providerID,

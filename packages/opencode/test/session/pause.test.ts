@@ -2163,7 +2163,7 @@ it.instance("a wire inbox route guard is ignored and stripped before persistence
   }),
 )
 
-for (const scenario of ["exact park", "released park", "another message", "absent pause", "explicitly cleared"] as const) {
+for (const scenario of ["exact park", "tier park", "released park", "another message", "absent pause", "explicitly cleared"] as const) {
   it.instance(`a trusted inbox route guard checks ${scenario} before admitting the receipt`, () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
@@ -2171,9 +2171,10 @@ for (const scenario of ["exact park", "released park", "another message", "absen
       const messageID = MessageID.ascending()
       const partID = PartID.ascending()
       const receiptID = PartID.ascending()
+      const code = scenario === "tier park" ? "loaner_tier_unavailable" : "no_routable_account"
       const pause: SessionPause.Info = {
-        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: "no_routable_account" },
-        error: { code: "no_routable_account", message: refusalMessage, model: ref, api_error: {} },
+        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: code },
+        error: { code, message: refusalMessage, model: scenario === "tier park" ? { ...ref, variant: "high" } : ref, api_error: {} },
       }
       const parked = scenario !== "absent pause" && scenario !== "explicitly cleared"
       if (parked) yield* ctx.pauses.write(ctx.chat.id, pause)
@@ -2185,7 +2186,7 @@ for (const scenario of ["exact park", "released park", "another message", "absen
           vibetermInboxRouteGuard: {
             version: 1, sessionID: ctx.chat.id, messageID: scenario === "another message" ? MessageID.ascending() : messageID,
             expected: parked
-              ? { kind: "park", at: pause.at, source: { client: "no_routable_account", kind: "api" }, refusedRoute: ref }
+              ? { kind: "park", at: pause.at, source: { client: code, kind: "api" }, refusedRoute: ref }
               : { kind: "cleared" },
           },
         },
@@ -2202,7 +2203,7 @@ for (const scenario of ["exact park", "released park", "another message", "absen
       )
       const accepted = yield* Deferred.await(admission).pipe(Effect.result)
       const history = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
-      if (scenario === "exact park" || scenario === "explicitly cleared") {
+      if (scenario === "exact park" || scenario === "tier park" || scenario === "explicitly cleared") {
         expect(result._tag).toBe("Success")
         expect(accepted._tag).toBe("Success")
         expect(history.map(({ info }) => info.id)).toEqual([messageID])

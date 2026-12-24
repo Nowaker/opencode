@@ -2782,7 +2782,7 @@ const layer = Layer.effect(
       messageID: MessageID
       parentID: MessageID
       refusal: SessionPause.Refusal
-      route: Route
+      route: Route & { readonly variant: string | null }
       preserveAttempt?: boolean
       blockedReason?: AutoSwitchTranscript.BlockReason
       cutTurn: boolean
@@ -2790,20 +2790,22 @@ const layer = Layer.effect(
       const sessionID = input.session.id
       yield* processor.settle(sessionID)
       if (!input.preserveAttempt) yield* sessions.removeMessage({ sessionID, messageID: input.messageID })
-      yield* Effect.logWarning("step parked: no routable account", {
+      yield* Effect.logWarning("step parked: Meridian refusal", {
         "session.id": sessionID,
         messageID: input.messageID,
         incident: input.refusal.incident_id,
+        code: input.refusal.code,
       })
       const result = yield* pause(
         {
           sessionID,
-          source: { kind: "api", client: SessionPause.REFUSAL_CODE },
-          reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message),
+          source: { kind: "api", client: input.refusal.code },
+          reason: input.blockedReason ? SessionPause.switchParkReason(input.blockedReason) : SessionPause.parkReason(input.refusal.message, input.refusal.code),
         },
         {
           ...input.refusal,
-          model: { providerID: input.route.providerID, modelID: input.route.modelID },
+          model: { providerID: input.route.providerID, modelID: input.route.modelID,
+            ...(input.refusal.code === "loaner_tier_unavailable" && input.route.variant && { variant: input.route.variant }) },
           retryMessageID: input.parentID,
         },
         input.preserveAttempt,
@@ -4259,13 +4261,15 @@ const layer = Layer.effect(
             }
             let blockedReason: AutoSwitch.BlockedReason = handle.hasEffects || sourceRequestChanged
               ? "unsafe-step"
-              : !handle.routeRefusal ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
+              : !handle.routeRefusal && !handle.tierRefusedBeforeInference ? "stale-evidence" : episode?.turnID === lastUser.id || sticky ? "attempted" : "route-ineligible"
             let alternateProjectionReason: AutoSwitchTranscript.BlockReason | undefined
             let fencePredicate: AutoSwitch.FencePredicate | undefined
             const sourceEffort = preferredProvider && MeridianRouting.wireEffort({ provider: preferredProvider, model, variant: preferredRoute.variant })
-            const exactSource = !!handle.routeRefusal && handle.routeRefusal.type === preferredProvider &&
-              handle.routeRefusal.wireModel === model.api.id && model.id === model.api.id &&
-              sourceEffort !== undefined && handle.routeRefusal.variant === sourceEffort
+            const exactSource = model.id === model.api.id && sourceEffort !== undefined && (
+              handle.tierRefusedBeforeInference && AutoSwitch.same(preferredRoute, effectiveRoute) ||
+              handle.routeRefusal?.type === preferredProvider && handle.routeRefusal?.wireModel === model.api.id &&
+                handle.routeRefusal?.variant === sourceEffort
+            )
             let gate = !exactSource ? "source-wire" : !plannedAlternate ? "policy-candidate" : "source-admission"
             if (
               !sticky &&
@@ -4408,7 +4412,7 @@ const layer = Layer.effect(
                         messageID: attempt.handle.message.id,
                         parentID: attempt.handle.message.parentID,
                         refusal: attempt.handle.refusal,
-                        route: { providerID: target.value.providerID, modelID: target.value.id },
+                        route,
                         preserveAttempt: attempt.handle.hasEffects,
                         cutTurn: cutTurn || attempt.handle.toolCalled,
                       })
@@ -4437,7 +4441,7 @@ const layer = Layer.effect(
               yield* sessions.removeMessage({ sessionID, messageID: handle.message.id })
               continue
             }
-            if (switchState?.policy?.enabled && (plannedAlternate || handle.routeRefusal)) {
+            if (switchState?.policy?.enabled && (plannedAlternate || handle.routeRefusal || handle.tierRefusedBeforeInference)) {
               AutoSwitch.noteBlocked(sessionID, switchState.revision, blockedReason, fencePredicate)
               yield* Effect.logInfo("auto-switch stopped before alternate", {
                 sessionID, step, gate, reason: blockedReason, fencePredicate, projectionReason: alternateProjectionReason,
@@ -4448,7 +4452,7 @@ const layer = Layer.effect(
               messageID: handle.message.id,
               parentID: handle.message.parentID,
               refusal: handle.refusal,
-              route: { providerID: model.providerID, modelID: model.id },
+              route: effectiveRoute,
               preserveAttempt: handle.toolCalled || (!!switchState?.policy?.enabled && handle.hasEffects),
               blockedReason: alternateProjectionReason,
               cutTurn: cutTurn || handle.toolCalled,

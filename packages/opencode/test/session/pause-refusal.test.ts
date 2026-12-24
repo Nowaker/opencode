@@ -126,6 +126,16 @@ describe("SessionPause.refusal", () => {
     expect(errors.map((error) => SessionPause.refusal(error))).toEqual([undefined, undefined, undefined, undefined])
   })
 
+  test("decodes a persisted tier park without losing its exact attempted variant", () => {
+    const code = "loaner_tier_unavailable"
+    const model = { providerID: "openai-unrestricted", modelID: "gpt-6.2-sol", variant: "xhigh" }
+    const pause = {
+      at: 1, mode: "soft", state: "paused", source: { kind: "api", client: code },
+      error: { code, model, message: "Tier empty", api_error: { statusCode: 503 } },
+    }
+    expect(Option.getOrUndefined(Schema.decodeUnknownOption(SessionPause.Info)(pause))?.error).toMatchObject({ code, model })
+  })
+
   test("malformed Meridian fields are left out, so the stored pause stays decodable", () => {
     const error = {
       name: "APIError",
