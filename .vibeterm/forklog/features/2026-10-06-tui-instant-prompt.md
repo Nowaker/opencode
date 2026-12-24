@@ -87,6 +87,7 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `82592d24a1`, `25a6f2a368` | 2026-12-23 | A draft handed over by Vibeterm is taken also when macOS reports no file event: the request file is looked at every 200 ms until the handover ends or its directory is gone. Before, "wait in OpenCode" could keep the text and never send its Enter. Tests wait for the outcome instead of a turn count | `packages/tui/src/instant/startup-draft.ts`; `packages/tui/test/instant/startup-draft.test.ts` |
 | `4f69319ce3` | 2026-12-22 | A queued Enter on slash text, a mention or a handed-over draft ends in a sent prompt, a run command or a message. Taken-over text does not open the popup until it is edited; a lone `/name` runs its command, or says there is none; slash text waits up to 15 s for the server's commands; a command does not run on a draft with prompt options; Escape takes the Enter back | `queueStartupEnter()`, `refuseStartupCommand()`, `startupCommand()`, `startupCommandsPending` and the `onContentChange` condition in `component/prompt/index.tsx`; `StartupNotice.options`, `.commands` and `.unknown` in `layout.ts`; `test/component/prompt-startup-draft.test.ts` |
 | `51bdd23f73` | 2026-12-22 | An Enter queued on the instant screen is sent again. Since `1fb843478b` the text the real prompt took over counted as an edit, which cancels a queued Enter | `lastText` in `mountStartup()` in `component/prompt/index.tsx`; the last test in `test/component/prompt-startup-draft.test.ts` |
 | `ade311f3d9` | 2026-12-19 | While an Enter is sending a draft handed over at startup, a late change to that draft is refused as a conflict, and a second Enter does not send it twice (`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`) | `startupSubmission` in `component/prompt/index.tsx`; the three "mounted draft dispatches once" cases in `test/component/prompt-startup-draft.test.ts` |
@@ -172,6 +173,8 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 ## Timeline
 
+- 2026-12-24 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-24-pauses-picks-status-row.md)
+  - `82592d24a1`, `25a6f2a368`: a missed file event no longer loses the Enter. Known limit: with OpenCode busy for over 1.5 s at the commit, the text stays unsent without a message.
 - 2026-10-06
   [`ses_eebf9a83fffeIQQwW9gVFo5jaO`](../sessions/2026-10-06-tui-instant-prompt.md)
   - `b12845f999`: introduce; upstream issue #53696 and PR #53698; build and

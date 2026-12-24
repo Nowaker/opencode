@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `prompt-status-messages` (on `aabb980420`)
-- First local commit: `a267ba1298`
-- Current local commit(s): `a267ba1298`
+- First local commit: `8d860d222a` (reviewed as `a267ba1298`)
+- Current local commit(s): `8d860d222a`, `ca7a9b5979`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not checked
 
@@ -48,6 +48,7 @@ Damian, relayed verbatim by [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vi
 - An unconfirmed prompt was sent again by a click on its message. That is the same trap, so it has a **Resend** button now.
 - The retry line was cut at 80 characters but opened only above 120. It keeps its countdown and `esc interrupt` whole now.
 - `StatusMessage` asks for its cells with `flexBasis`, never `width`: OpenTUI's `width` setter turns `flexShrink` off, and the text then overruns the row.
+- `StatusMessage` reads its props in its own memos, never in the click handler. Solid makes a new memo at each read of a conditional prop, and one made in an event handler has no owner: it outlived the row and threw "Stale read from <Show>". `title` is still read there, so pass a literal.
 - `StatusMessage` has no `minWidth` or percentage `maxWidth` of its own. Yoga leaves an item unshrunk at its own minimum, and resolves the percentage against a stale width once the retry countdown grows. Its row holds the minimum.
 - The gap before the usage is the left padding of the right-hand side, so no state of the left side can touch it.
 - The notice that a session lives on another machine took several rows and showed its transfer command. It is one cut-off row now: the toast shows the command, and the dialog keeps it.
@@ -57,6 +58,7 @@ Damian, relayed verbatim by [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vi
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `a267ba1298` | 2026-12-23 | The button, the shared message and its dialog, the Resend button, the gap | `StatusMessage`, `StatusButton` in `packages/tui/src/component/prompt/status-message.tsx`; the status row in `packages/tui/src/component/prompt/index.tsx`; `truncate`, `stringWidth` in `packages/tui/src/util/tool-input.ts` |
+| `ca7a9b5979` | 2026-12-24 | A click no longer crashes the TUI once the clicked row changes, and an open dialog keeps its text | `message`, `standsIn`, `opens` in `StatusMessage` |
 
 - `packages/tui/src/ui/dialog-document.tsx` and `packages/tui/test/fixture/prompt-app.ts` are byte for byte those of `mcp-stack` at `1d3d184156`, whose MCP dialogs use the same reading dialog.
 
@@ -69,6 +71,7 @@ Damian, relayed verbatim by [`ses_d6467fdc0ffeY32nimoecUgT9m`](https://portal.vi
 
 ## Timeline
 
+- 2026-12-24 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](../sessions/2026-12-24-pauses-picks-status-row.md) - `ca7a9b5979`, after an independent review.
 - 2026-12-23 [`ses_d5b131486ffeyEx1m2VCU5V2Gn`](../sessions/2026-12-23-status-row-messages.md) - written.
 
 ## Current maintenance notes

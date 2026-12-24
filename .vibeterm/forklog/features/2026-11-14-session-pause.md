@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `session-pause`
 - First local commit: `d634b67a9be`
-- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`, `caeb46d320`, `2ef919ec85`, `cae7051a7d`, `f4ee781369`, `011a1a68f7`
+- Current local commit(s): `d634b67a9be`, `e60728ae6eb`, `05d3e55825c`, `3cdb14afd61`, `f2c0ed3b578`, `caeb46d320`, `2ef919ec85`, `cae7051a7d`, `f4ee781369`, `011a1a68f7`, `306c8eaa07`, `3dba6797e2`, `3dd53c7e74`, `af5d9eee21`, `384f8d0d1f`
 - Upstream base when introduced: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Last checked against upstream: `006d837c50` (upstream `v1`, `v1.19.5`)
 - Upstream: not filed; see [pr-queue entry 09](../pr-queue/09-session-pause.md). Answers [#27511](https://github.com/anomalyco/opencode/issues/27511); the v2 shape is [#63875](https://github.com/anomalyco/opencode/issues/63875) `soft`.
@@ -57,6 +57,10 @@ The user approved "build all, as recommended", and coordinator [`ses_ef8235798ff
 | `cae7051a7d` | 2026-12-08 | A pause is marked `paused` only after the step's background snapshot work has written the step-finish snapshot and the patch part, at the step boundary, at a turn's own end (which now reads the pause after that wait) and when an idle session is paused; the wait is bounded by the tool preflight's 2-minute snapshot limit | `settleForPause`, `stopForPause`, the turn-end block of `runLoop` and `SessionPrompt.pause` in `prompt.ts`; `SessionTools.SNAPSHOT_WAIT_LIMIT` in `tools.ts`; `processor.settle` |
 | `f4ee781369` | 2026-12-09 | Unpausing a root whose own pause is already gone (mirrored in by session sync, taken off by a move) clears the descendants still inheriting it (`pause.root`), instead of returning before looking at them; unpause resumes those of them a stopped loop no engine holds | `inheritedFrom` and the `!current` branch of `SessionPrompt.release`, `SessionPrompt.unpause` in `prompt.ts`; test `unpausing a root whose own pause is already gone ...` in `test/session/pause.test.ts` |
 | `3db07e471e` | 2026-12-17 | `SessionPause.list` (every `GET /session/status`) answers from its last result while a probe of `data_version`, `total_changes()` and the partial index's definition is unchanged; a re-read selects only `$.pause` through Vibeterm's `vt_session_paused_idx` when its definition matches (project index otherwise) and decodes only changed pauses | `list` and `PAUSED`/`PAUSED_INDEX_DEFINITION` in `pause.ts` (must equal opencode-tools `SESSION_PAUSE_DEFINITION`); `test/session/pause-list-bound.test.ts` |
+| `306c8eaa07` | 2026-12-24 | A person's pause (TUI, Portal, or Vibeterm's pause command outside a session) takes over one a program or another session set, so that program's release no longer lifts it. Held prompts, the cut turn and a park's refused step stay; only the refused route goes | `byPerson`, `handOver` in `pause.ts`; `pause` in `prompt.ts` |
+| `3dba6797e2` | 2026-12-24 | The root's record names the pause it replaced (`replaced`), and the release of the subagents accepts either, so a takeover cut off halfway leaves none paused | `releaseInherited` in `prompt.ts` |
+| `3dd53c7e74` | 2026-12-24 | A pause given by voice (`tool: "voice"`) counts as a person's | `byPerson` in `pause.ts` |
+| `af5d9eee21`, `384f8d0d1f` | 2026-12-24 | A Stop while a pause is being lifted ends the turn that pause had cut, and the next prompt is answered | `cancel`, `releasedInput` in `prompt.ts` |
 
 The wire contract (paths, bodies, events, field names) is in the [session record](../sessions/2026-11-14-session-pause.md#contract-draft-2-fixed-2026-11-14).
 
@@ -72,6 +76,7 @@ Session [`ses_e26c25ca4ffeYUicqdusaViOJa`](../sessions/2026-11-14-session-pause.
 
 ## Timeline
 
+- 2026-12-24 [A person's pause wins](../sessions/2026-12-24-pauses-picks-status-row.md) - [`ses_d6360f8c4ffeX1UrLr16ngUAVF`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6360f8c4ffeX1UrLr16ngUAVF) wrote `306c8eaa07` to `384f8d0d1f`. Known limits: with no engine running, the pause command takes over only restart pauses; a Stop during a plain `/unpause` works only through the stored marks.
 - 2026-12-23 [Only a button unpauses, and a cut-off status message opens whole](../sessions/2026-12-23-status-row-messages.md) - [`ses_d5b131486ffeyEx1m2VCU5V2Gn`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d5b131486ffeyEx1m2VCU5V2Gn): the one-line footer of `caeb46d320` was the unpause control as a whole; `a267ba1298` leaves that to a `/unpause` button ([feature](./2026-12-23-status-row-messages.md)).
 - 2026-12-17 [Unpause held the shared write lock for up to 78 s](../sessions/2026-12-17-unpause-write-lock.md) - [`ses_d793f6b2fffekdondqy2SVSZv2`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d793f6b2fffekdondqy2SVSZv2): `e013116e27` clears only the root's pause under the lock and releases inherited pauses afterwards, one short transaction each; a selection's history is read before the lock ([feature](./2026-12-17-pause-write-lock-bound.md)). Evidence: `pause.test.ts` 82 pass.
 - 2026-12-14 [Refuse guarded inbox admission while paused](../sessions/2026-12-14-unpaused-admission-guard.md) - a trusted `unpaused` receipt guard refuses admission atomically under the writer lock while any pause or route park is set, so an answer can neither wake a paused session nor auto-lift a route park; advertised as `inbox.admission.unpaused-guard.v1` on `/global/health`.
