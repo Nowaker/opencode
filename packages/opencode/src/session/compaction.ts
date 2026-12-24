@@ -502,6 +502,13 @@ const layer = Layer.effect(
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
       const previousSummary = prior.at(-1)?.summary
       const visible = history.filter((_, index) => !hidden.has(index))
+      // A command can be stored, and have run, behind a request that still waits. The history is cut at the request, so
+      // what is newer stays as it is: it is neither summarized nor a place where the kept tail can start.
+      const behind = (msg: SessionV1.WithParts) => compactionPart !== undefined && MessageV2.isAfter(msg.info, parent.info)
+      const older = visible.filter((msg) => !behind(msg))
+      // An overflow replay takes its messages from before the request only.
+      const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
+        .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
       const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
       const cut = cutIndex > 0 ? compactionPart?.cut : undefined
@@ -509,20 +516,22 @@ const layer = Layer.effect(
       // refused for.
       const selected = cut
         ? { head: visible.slice(0, cutIndex), tail_start_id: cut }
-        : replay ? { head: visible, tail_start_id: undefined }
+        : replay ? { head: older, tail_start_id: undefined }
         : yield* select({
-            messages: visible,
+            messages: older,
             cfg,
             model,
-          }).pipe(Busy.track("compaction.select", { detail: `${visible.length} messages` }))
+          }).pipe(Busy.track("compaction.select", { detail: `${older.length} messages` }))
       /*
        * What the conversation keeps verbatim after a successful compaction, in continuation order: the tail
-       * past the summarized head (only when the compaction message records where it starts), the overflow
-       * replay (re-added only for an auto or resumed compaction), and the queued prompts moved behind the
-       * summary. A plugin projecting the prior summary needs this to know which facts survive without it.
+       * past the summarized head (only when the compaction message records where it starts), what was stored
+       * after the request, the overflow replay (re-added only for an auto or resumed compaction), and the
+       * queued prompts moved behind the summary. A plugin projecting the prior summary needs this to know
+       * which facts survive without it.
        */
       const retained = [
-        ...(compactionPart && selected.tail_start_id ? visible.slice(selected.head.length) : []),
+        ...(compactionPart && selected.tail_start_id ? older.slice(selected.head.length) : []),
+        ...newer,
         ...(replay && (auto || input.resume) ? [replay] : []),
         ...queued,
       ].flatMap((msg) => {
