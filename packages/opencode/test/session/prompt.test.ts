@@ -1742,8 +1742,11 @@ const isSummaryHit = (hit: { readonly body: Record<string, unknown> }) => JSON.s
 const notSummaryHit = (hit: { readonly body: Record<string, unknown> }) => !isSummaryHit(hit)
 
 /** A turn whose first step is held at `gate` and calls a tool; `stored` runs while it is held. */
-const heldTurn = Effect.fn("test.heldTurn")(function* (step: ReturnType<typeof reply> = reply().tool("glob", { pattern: "**/*.txt" })) {
-  const { llm } = yield* useServerConfig(twoModelCfg)
+const heldTurn = Effect.fn("test.heldTurn")(function* (
+  step: ReturnType<typeof reply> = reply().tool("glob", { pattern: "**/*.txt" }),
+  config: (url: string) => Partial<ConfigV1.Info> = twoModelCfg,
+) {
+  const { llm } = yield* useServerConfig(config)
   const prompt = yield* SessionPrompt.Service
   const sessions = yield* Session.Service
   const compaction = yield* SessionCompaction.Service
@@ -1839,6 +1842,56 @@ it.instance("two subtask commands and a /compact stored during a step each run o
       expect(answer.info.role).toBe("assistant")
       for (const step of steps) expect(MessageV2.isAfter(answer.info, step)).toBe(true)
     }
+  }),
+  { git: true },
+  30_000,
+)
+
+// A compaction can run with messages stored after its request: a command that waits behind it, or one that ran before an
+// automatic one. The history is cut at the request, so those stay anyway, and the kept tail must not start at one of them:
+// the reader has passed it before it looks for the cut, and the whole session would come back.
+it.instance("a /compact with a command behind it, after a step larger than the kept tail, still cuts the history", () =>
+  Effect.gen(function* () {
+    const large = "a finding of the large step. "
+    const { llm, chat, turn, turnID, command, compact, release, messages } =
+      yield* heldTurn(reply().text(large.repeat(3_000)).tool("glob", { pattern: "**/*.txt" }))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* compact
+    const stored = yield* command()
+    yield* release
+    yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+    const active = yield* MessageV2.filterCompactedEffect(chat.id)
+    expect(active.some(({ info }) => info.id === turnID)).toBe(false)
+    expect(active.some(({ info }) => info.id === stored.messageID)).toBe(true)
+    const hits = yield* llm.hits
+    const summary = hits.findIndex(isSummaryHit)
+    expect(JSON.stringify(hits[summary]?.body)).toContain(large)
+    expect(hits.length).toBeGreaterThan(summary + 1)
+    expect(hits.slice(summary + 1).filter((hit) => JSON.stringify(hit.body).includes(large))).toHaveLength(0)
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("an automatic compaction behind two commands with large answers still cuts the history", () =>
+  Effect.gen(function* () {
+    const { llm, chat, turn, turnID, command, release, messages } =
+      yield* heldTurn(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+    // Each fits the kept tail alone; the two together do not.
+    for (const _ of [1, 2]) yield* llm.textMatch(notSummaryHit, "an answer of a command. ".repeat(1_700))
+    for (const n of [1, 2, 3, 4, 5]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    const first = yield* command()
+    const second = yield* command()
+    yield* release
+    yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+    for (const { fiber } of [first, second]) yield* awaitWithTimeout(Fiber.join(fiber), "a command's caller got no answer", "20 seconds")
+    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([first.messageID, second.messageID])
+    expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(1)
+    expect((yield* MessageV2.filterCompactedEffect(chat.id)).some(({ info }) => info.id === turnID)).toBe(false)
   }),
   { git: true },
   30_000,
