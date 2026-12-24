@@ -2205,14 +2205,22 @@ const layer = Layer.effect(
       const run = runs.get(sessionID)
       return run && !run.pauseRead ? ("pending" as const) : ("paused" as const)
     }
+    // A loop that already stopped for the pause handed over does not stop again for its successor.
+    const handedState = (sessionID: SessionID, from: SessionPause.Info) =>
+      from.state === "paused" ? from.state : pauseState(sessionID)
 
+    /*
+     * A person's pause takes over one a program set, which would otherwise end as soon as that program is done with it
+     * (a Meridian or tmux restart, a park). Any other pause already in place stays as it is.
+     */
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
-      const existing = yield* pauses.get(input.sessionID)
-      if (existing) return { sessionID: input.sessionID, pause: existing, changed: false }
-      const at = Date.now()
       const source = sourceOf(input.source)
+      const stays = (current: SessionPause.Info) => !SessionPause.byPerson(source) || SessionPause.byPerson(current.source)
+      const existing = yield* pauses.get(input.sessionID)
+      if (existing && stays(existing)) return { sessionID: input.sessionID, pause: existing, changed: false }
+      const at = Date.now()
       const next: SessionPause.Info = {
         at,
         mode: "soft",
@@ -2224,12 +2232,15 @@ const layer = Layer.effect(
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
       const written = yield* pauses
         .mutate({ sessionID: input.sessionID }, (current) => {
-          if (current) return Effect.succeed({ pause: current, changed: false })
-          const pause = { ...next, state: pauseState(input.sessionID) }
-          return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true }))
+          if (current && stays(current)) return Effect.succeed({ pause: current, changed: false, replaced: undefined })
+          const pause = current
+            ? { ...SessionPause.handOver(current, next), state: handedState(input.sessionID, current) }
+            : { ...next, state: pauseState(input.sessionID) }
+          return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true, replaced: current }))
         })
         .pipe(Effect.catchTag("PauseChangedError", Effect.die))
-      if (!written.changed) return { sessionID: input.sessionID, ...written }
+      const { replaced, ...result } = written
+      if (!result.changed) return { sessionID: input.sessionID, ...result }
       const expected = { sessionID: input.sessionID, expectedPauseAt: at, expectedPauseSource: source }
       const { error: _, ...inherited } = next
       yield* Effect.gen(function* () {
@@ -2245,9 +2256,16 @@ const layer = Layer.effect(
                 // Release and inheritance use the same write lock: neither a changed root nor a separately paused
                 // child can race this write. The run may also have finished while the mutation waited for the lock.
                 const child = yield* sessions.get(id).pipe(Effect.catchIf(NotFoundError.isInstance, () => Effect.void))
-                if (!child || SessionPause.read(child.metadata) || !(yield* canInheritPauseChange(id))) return
+                if (!child || !(yield* canInheritPauseChange(id))) return
+                const own = SessionPause.read(child.metadata)
+                // One that holds the pause taken over follows it, or the end of that one would set it free.
+                const follows = own && replaced && own.root === (replaced.root ?? input.sessionID) &&
+                  SessionPause.samePause(own, replaced)
+                if (own && !follows) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
-                yield* pauses.write(id, { ...inherited, state: pauseState(id), root: input.sessionID })
+                yield* pauses.write(id, own
+                  ? { ...SessionPause.handOver(own, { ...next, root: input.sessionID }), state: handedState(id, own) }
+                  : { ...inherited, state: pauseState(id), root: input.sessionID })
               }),
             ),
           )
@@ -2259,7 +2277,7 @@ const layer = Layer.effect(
           { action: "pause", source, at },
         )
       }).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-      return { sessionID: input.sessionID, ...written }
+      return { sessionID: input.sessionID, ...result }
     })
 
     const applyResumeSelection = Effect.fnUntraced(function* (
@@ -2399,19 +2417,12 @@ const layer = Layer.effect(
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
             if (current?.root !== sessionID) return undefined
-            if (current.at !== own.at || !SessionPause.sameSource(current.source, own.source)) return undefined
+            if (!SessionPause.samePause(current, own)) return undefined
             if (!(yield* canInheritPauseChange(id, guarded))) return undefined
             const again = yield* pauses.get(sessionID)
             if (again) {
               if (!lifted) return undefined
-              const { reason: _, ...rest } = current
-              yield* pauses.write(id, {
-                ...rest,
-                at: again.at,
-                source: again.source,
-                ...(again.reason !== undefined && { reason: again.reason }),
-                root: again.root ?? sessionID,
-              })
+              yield* pauses.write(id, SessionPause.handOver(current, { ...again, root: again.root ?? sessionID }))
               return undefined
             }
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&

@@ -1644,6 +1644,80 @@ it.instance("unpausing a root whose own pause is already gone releases the subag
   }),
 )
 
+const restartPause: SessionPause.Source = { kind: "tool", tool: "vibeterm_schedule_meridian_restart", machine: "mini" }
+
+for (const [who, source] of [
+  ["the TUI", { kind: "tui", machine: "mini" }],
+  ["Portal", { kind: "api", client: "portal", machine: "mini" }],
+  ["the pause command", { kind: "tool", tool: "vibeterm_pause_turn", machine: "mini" }],
+] satisfies [string, SessionPause.Source][]) {
+  it.instance(`a pause from ${who} takes over a restart's, whose release then frees neither it nor its subagents`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+      const separate = yield* ctx.sessions.create({ parentID: root, title: "Paused by a session" })
+      const agent: SessionPause.Source = { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_other" }
+      yield* ctx.prompt.pause({ sessionID: separate.id, source: agent })
+      const restart = (yield* ctx.prompt.pause({ sessionID: root, source: restartPause, reason: "restart" })).pause
+      const held = [{ messageID: MessageID.ascending(), at: 1 }]
+      yield* ctx.pauses.write(root, { ...restart, held, stoppedAt: 2, cutTurn: true })
+
+      const taken = yield* ctx.prompt.pause({ sessionID: root, source, reason: "mine" })
+      expect(taken.changed).toBe(true)
+      expect(taken.pause).toEqual({
+        at: taken.pause.at, mode: "soft", state: "paused", source, reason: "mine", held, stoppedAt: 2, cutTurn: true,
+      })
+      expect(yield* ctx.pauses.get(root)).toEqual(taken.pause)
+      expect(yield* ctx.pauses.get(child.id)).toEqual({
+        at: taken.pause.at, mode: "soft", state: "paused", source, reason: "mine", root,
+      })
+      expect((yield* ctx.pauses.get(separate.id))?.source).toEqual(agent)
+
+      const released = yield* ctx.prompt
+        .unpause({ sessionID: root, source: restartPause, expectedPauseAt: restart.at, expectedPauseSource: restart.source })
+        .pipe(Effect.flip)
+      expect(released).toBeInstanceOf(SessionPause.ChangedError)
+      // Neither the same person again, nor a program, changes it.
+      for (const later of [source, restartPause])
+        expect(yield* ctx.prompt.pause({ sessionID: root, source: later, reason: "later" })).toEqual({
+          sessionID: root, pause: taken.pause, changed: false,
+        })
+      expect((yield* ctx.pauses.get(child.id))?.at).toBe(taken.pause.at)
+
+      // Nothing to take up again: the held prompt above does not exist.
+      yield* ctx.pauses.write(root, { at: taken.pause.at, mode: "soft", state: "paused", source })
+      yield* ctx.prompt.unpause({ sessionID: root, source })
+      expect(yield* ctx.pauses.get(root)).toBeUndefined()
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+      expect(yield* ctx.pauses.get(separate.id)).toBeDefined()
+    }),
+  )
+}
+
+it.instance("a person's pause of a subagent holds it and those below it when the restart that paused its root ends", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+    const grandchild = yield* ctx.sessions.create({ parentID: child.id, title: "Grandchild" })
+    const sibling = yield* ctx.sessions.create({ parentID: root, title: "Sibling" })
+    yield* ctx.prompt.pause({ sessionID: root, source: restartPause })
+    expect((yield* ctx.prompt.pause({ sessionID: child.id, source: { kind: "tui" } })).changed).toBe(true)
+
+    yield* ctx.prompt.unpause({ sessionID: root, source: restartPause })
+    expect(yield* ctx.pauses.get(root)).toBeUndefined()
+    expect(yield* ctx.pauses.get(sibling.id)).toBeUndefined()
+    expect((yield* ctx.pauses.get(child.id))?.root).toBeUndefined()
+    expect((yield* ctx.pauses.get(child.id))?.source.kind).toBe("tui")
+    expect((yield* ctx.pauses.get(grandchild.id))?.root).toBe(child.id)
+
+    yield* ctx.prompt.unpause({ sessionID: child.id })
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    expect(yield* ctx.pauses.get(grandchild.id)).toBeUndefined()
+  }),
+)
+
 for (const difference of ["timestamp", "source"] as const) {
   for (const lift of ["unpause", "guarded unpause", "prompt on another model"] as const) {
     it.instance(`${lift} leaves a subagent held by a pause of the same root with another ${difference}`, () =>
@@ -2513,6 +2587,42 @@ const parkAndUnpause = Effect.fn("test.parkAndUnpause")(function* (first: Item) 
 it.instance(
   "a no-routable-account refusal before the stream parks the step without retrying; unpause sends the same request",
   () => parkAndUnpause(httpError(429, refusalBody)),
+  { git: true },
+  60_000,
+)
+
+it.instance(
+  "a person's pause that takes over a park holds every route, and lifting it runs the refused step again",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      yield* ctx.llm.push(httpError(429, refusalBody))
+      yield* ctx.prompt.prompt(text(ctx.chat.id, "do the work"))
+      const park = yield* ctx.pauses.get(ctx.chat.id)
+      expect(park?.error?.model).toBeDefined()
+
+      const taken = yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "api", client: "portal" } })
+      expect(taken.changed).toBe(true)
+      expect(taken.pause.reason).toBeUndefined()
+      expect(taken.pause.stoppedAt).toBe(park!.stoppedAt!)
+      // A prompt on another route lifts a park. It does not lift a person's pause.
+      yield* ctx.prompt.prompt(text(ctx.chat.id, "try elsewhere", { model: other }))
+      const pause = yield* ctx.pauses.get(ctx.chat.id)
+      expect(pause?.source).toEqual({ kind: "api", client: "portal" })
+      expect(pause?.held).toHaveLength(1)
+      expect(stepInputs(yield* ctx.llm.inputs)).toHaveLength(1)
+
+      yield* ctx.llm.text("answered the work")
+      yield* ctx.llm.text("answered elsewhere")
+      const calls = yield* ctx.llm.calls
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id, source: { kind: "api", client: "portal" } })
+      yield* ctx.llm.wait(calls + 1)
+      yield* idle(ctx.chat.id)
+      const inputs = stepInputs(yield* ctx.llm.inputs)
+      expect(inputs[1]?.model).toBe(inputs[0]?.model)
+      expect(inputs[1]?.messages).toEqual(inputs[0]?.messages)
+      expect(answerTexts(yield* ctx.sessions.messages({ sessionID: ctx.chat.id }))).toContain("answered the work")
+    }),
   { git: true },
   60_000,
 )

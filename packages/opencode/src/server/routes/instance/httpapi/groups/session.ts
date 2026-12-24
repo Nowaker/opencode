@@ -744,7 +744,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.pause",
             summary: "Pause after this step",
             description:
-              "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged; a pause never aborts.",
+              "Let the running tool and the current model response finish, record the tool calls the model asks for afterwards without running them, and stop at the step boundary. The session holds every prompt that does not ask to unpause, survives a restart, and pauses its subagent sessions too. A pause already in place is returned unchanged, except that a person's pause takes over one a program set; a pause never aborts.",
           }),
         ),
         HttpApiEndpoint.post("unpause", SessionPaths.unpause, {

@@ -157,3 +157,21 @@ describe("SessionPause.refusal", () => {
     expect(Option.isSome(Schema.decodeUnknownOption(SessionPause.Info)(pause))).toBe(true)
   })
 })
+
+test("only the TUI, Portal and the pause command outside a session pause for a person", () => {
+  const person: SessionPause.Source[] = [
+    { kind: "tui" },
+    { kind: "api", client: "portal", machine: "mini" },
+    { kind: "tool", tool: "vibeterm_pause_turn", machine: "mini" },
+  ]
+  const program: SessionPause.Source[] = [
+    { kind: "api" },
+    { kind: "api", client: SessionPause.REFUSAL_CODE },
+    { kind: "tool", tool: "vibeterm_schedule_meridian_restart", machine: "mini" },
+    { kind: "tool", tool: "vibeterm_schedule_tmux_restart", machine: "mini" },
+    { kind: "tool", tool: "vibeterm_pause_turn", sessionID: "ses_other" },
+    { kind: "tool", tool: "vibeterm_pause_turn", client: "vibeterm.session.transfer:job" },
+  ]
+  expect(person.filter(SessionPause.byPerson)).toEqual(person)
+  expect(program.filter(SessionPause.byPerson)).toEqual([])
+})

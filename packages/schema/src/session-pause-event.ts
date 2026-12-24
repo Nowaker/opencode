@@ -42,7 +42,8 @@ export const Refusal = Schema.Struct({
   /**
    * The route the refused step was sent on: what is refused is one provider and model (a pool, a CVP requirement,
    * a pinned account), not the session. A prompt naming another route is not held by the park. Absent in a park an
-   * older build wrote. Only a tier park names the variant, and omits it when the step had none.
+   * older build wrote, and once a person's pause took the park over: that one holds every route. Only a tier park
+   * names the variant, and omits it when the step had none.
    */
   model: optional(Schema.Struct({ providerID: Schema.String, modelID: Schema.String, variant: optional(Schema.String) })),
   /**

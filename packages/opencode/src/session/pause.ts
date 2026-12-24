@@ -68,6 +68,40 @@ export function sameSource(a: Source, b: Source) {
   return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
 }
 
+export function samePause(a: Pick<Info, "at" | "source">, b: Pick<Info, "at" | "source">) {
+  return a.at === b.at && sameSource(a.source, b.source)
+}
+
+/**
+ * Whether a person asked: in the TUI, in Portal, or with Vibeterm's pause command outside any session. A person's
+ * pause outranks one a program set, which the program would lift again once it is done.
+ */
+export function byPerson(source: Source) {
+  if (source.kind === "tui") return true
+  if (source.kind === "api") return source.client === "portal"
+  return source.tool === "vibeterm_pause_turn" && source.sessionID === undefined && source.client === undefined
+}
+
+/**
+ * `pause` handed to whoever set `by`: all that the stopped turn needs to go on stays, the refused step of a park and
+ * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
+ */
+export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root">): Info {
+  const { reason: _reason, root: _root, error, ...rest } = pause
+  return {
+    ...rest,
+    at: by.at,
+    source: by.source,
+    ...(by.reason !== undefined && { reason: by.reason }),
+    ...(by.root !== undefined && { root: by.root }),
+    ...(error && { error: withoutRoute(error) }),
+  }
+}
+
+function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
+  return refusal
+}
+
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
   return part.type === "tool" && part.state?.status === "pending" && !!part.state.metadata?.deferred
