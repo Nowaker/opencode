@@ -66,6 +66,7 @@ import { NpmTest } from "../fake/npm"
 import { Ripgrep } from "@opencode-ai/core/ripgrep"
 import { Format } from "../../src/format"
 import { TestInstance } from "../fixture/fixture"
+import { MeridianRouting } from "@/provider/meridian-routing"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer, raw } from "../lib/llm-server"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -5211,59 +5212,109 @@ it.instance("a turn parked for want of an account after its compaction failed is
 // Unpause pins the run to the parked prompt. The command stored behind it runs first and is then the newest input that run
 // sees, so the step that reads the prompt is stored under the command. It is still a step of the turn: taken for the
 // command's own, it left the prompt unread, and a summary moved it behind itself to be asked a second time.
-for (const full of [false, true]) {
-  it.instance(`a parked prompt with a command stored behind it is asked once after unpause${full ? ", also when its step fills the context" : ""}`, () =>
-    Effect.gen(function* () {
-      const { llm, chat, ask, messages } = yield* startLargeTurn()
-      const prompt = yield* SessionPrompt.Service
-      const gate = yield* Deferred.make<void>()
-      yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
-      yield* llm.textMatch(notSummaryHit, "an earlier answer")
-      yield* ask("the earlier work")
-      yield* llm.pushMatch(notSummaryHit, httpError(429, {
-        type: "error",
-        error: { type: "rate_limit_error", code: "no_routable_account", message: "No routable Claude account", profiles: [] },
-      }, deferredAsPromise(gate)))
-      const parkedID = MessageID.ascending()
-      const parked = yield* prompt.prompt(queuedPrompt(chat.id, parkedID, "the parked work")).pipe(Effect.forkChild)
-      yield* llm.wait(2)
-      const commandID = MessageID.ascending()
-      const command = yield* prompt.prompt({ sessionID: chat.id, messageID: commandID, agent: "build", model: ref,
-        parts: [{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model: ref }],
-      }).pipe(Effect.forkChild)
-      yield* stored(chat.id, commandID)
-      yield* Deferred.succeed(gate, undefined)
-      yield* waitForPause(chat.id)
-      yield* awaitWithTimeout(Fiber.await(parked), "the parked prompt's caller never returned", "10 seconds")
-      yield* awaitWithTimeout(Fiber.await(command), "the command's caller never returned", "10 seconds")
+const tierModel = { providerID: ProviderV2.ID.make("openai-unrestricted"), modelID: ModelV2.ID.make("gpt-tier") }
 
-      yield* llm.textMatch(notSummaryHit, "the command's result")
-      yield* llm.pushMatch(notSummaryHit, reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: full ? 97_000 : 100, output: 10 }))
-      yield* llm.textMatch(notSummaryHit, "the answer")
-      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
-      const before = yield* llm.calls
-      yield* prompt.unpause({ sessionID: chat.id })
-      yield* finalAnswer(messages, "the answer")
-
-      const all = yield* messages
-      expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([commandID])
-      // The step that read the prompt, stored under the command: without it this test would prove nothing.
-      const read = all.filter(({ info, parts }) => info.role === "assistant" && info.parentID === commandID &&
-        parts.some((part) => part.type === "tool" && part.tool === "glob"))
-      expect(read).toHaveLength(1)
-      const asked = all.filter(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "text" && part.text === "the parked work"))
-      expect(asked.map(({ info }): string => info.id)).toEqual([parkedID])
-      const sent = (yield* llm.hits).slice(before)
-      const summary = sent.findIndex(isSummaryHit)
-      expect(summary >= 0).toBe(full)
-      if (full) {
-        expect(JSON.stringify(sent[summary]?.body)).toContain("the parked work")
-        expect(sent.slice(summary + 1).filter((hit) => JSON.stringify(hit.body).includes("the parked work"))).toHaveLength(0)
-      }
+/** Meridian's address for a loaner tier: refuses the first request that holds `refused`, once let go, and passes on the rest. */
+const tierGateway = Effect.fn("test.tierGateway")(function* (refused: string) {
+  const { url } = yield* TestLLMServer
+  const arrived = defer<void>()
+  const release = defer<void>()
+  let done = false
+  const server = yield* Effect.acquireRelease(
+    Effect.sync(() => Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const body = await request.text()
+        if (done || !body.includes(refused))
+          return fetch(`${url}/responses`, { method: "POST", headers: { "content-type": "application/json" }, body })
+        done = true
+        arrived.resolve()
+        await release.promise
+        return Response.json({ error: { code: "loaner_tier_unavailable", reason: "tier_empty", message: "No eligible profile" } },
+          { status: 503, headers: { "x-meridian-loaner-tier-refusal": "tier_empty" } })
+      },
+    })),
+    (server) => Effect.promise(async () => {
+      release.resolve()
+      await server.stop(true)
     }),
-    { git: true },
-    30_000,
   )
+  return { origin: server.url.origin, arrived: Effect.promise(() => arrived.promise), refuse: Effect.sync(() => release.resolve()) }
+})
+
+for (const code of ["no_routable_account", "loaner_tier_unavailable"] as const) {
+  for (const full of [false, true]) {
+    it.instance(`a prompt parked by ${code} with a command stored behind it is asked once after unpause${full ? ", also when its step fills the context" : ""}`, () =>
+      Effect.gen(function* () {
+        const tier = code === "loaner_tier_unavailable"
+        const gateway = yield* tierGateway("the parked work")
+        const model = tier ? tierModel : ref
+        const scenario = Effect.gen(function* () {
+          const { llm } = yield* useServerConfig((url) => {
+            const base = providerCfg(url)
+            return { ...base, provider: { ...base.provider, [tierModel.providerID]: {
+              npm: "@ai-sdk/openai",
+              options: { apiKey: "test-key", baseURL: `${gateway.origin}/loaner-tiers/v1/v1`, headers: { "x-meridian-loaner-tier": "unrestricted" } },
+              models: { [tierModel.modelID]: { ...base.provider.test.models["test-model"], id: tierModel.modelID } },
+            } } }
+          })
+          const prompt = yield* SessionPrompt.Service
+          const sessions = yield* Session.Service
+          const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+          const messages = sessions.messages({ sessionID: chat.id })
+          const gate = yield* Deferred.make<void>()
+          yield* Effect.addFinalizer(() => Deferred.succeed(gate, undefined))
+          yield* llm.textMatch(notSummaryHit, "an earlier answer")
+          yield* prompt.prompt(typedInput(chat.id, "the earlier work", { model }))
+          if (!tier) yield* llm.pushMatch(notSummaryHit, httpError(429, {
+            type: "error",
+            error: { type: "rate_limit_error", code, message: "No routable Claude account", profiles: [] },
+          }, deferredAsPromise(gate)))
+          const parkedID = MessageID.ascending()
+          const parked = yield* prompt.prompt(typedInput(chat.id, "the parked work", { model, messageID: parkedID })).pipe(Effect.forkChild)
+          yield* awaitWithTimeout(tier ? gateway.arrived : llm.wait(2), "the prompt to park was never sent", "10 seconds")
+          const commandID = MessageID.ascending()
+          const command = yield* prompt.prompt({ sessionID: chat.id, messageID: commandID, agent: "build", model,
+            parts: [{ type: "subtask", agent: "general", description: "inspect", command: "inspect", prompt: "look into the cache key path", model }],
+          }).pipe(Effect.forkChild)
+          yield* stored(chat.id, commandID)
+          yield* Deferred.succeed(gate, undefined)
+          yield* gateway.refuse
+          yield* waitForPause(chat.id)
+          expect(yield* (yield* SessionStatus.Service).get(chat.id)).toMatchObject({ paused: { source: { kind: "api", client: code } } })
+          yield* awaitWithTimeout(Fiber.await(parked), "the parked prompt's caller never returned", "10 seconds")
+          yield* awaitWithTimeout(Fiber.await(command), "the command's caller never returned", "10 seconds")
+
+          yield* llm.textMatch(notSummaryHit, "the command's result")
+          yield* llm.pushMatch(notSummaryHit, reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: full ? 97_000 : 100, output: 10 }))
+          yield* llm.textMatch(notSummaryHit, "the answer")
+          yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+          const before = yield* llm.calls
+          yield* prompt.unpause({ sessionID: chat.id })
+          yield* finalAnswer(messages, "the answer")
+
+          const all = yield* messages
+          expect(subtaskSteps(all).map((step) => step.parentID)).toEqual([commandID])
+          // The step that read the prompt, stored under the command: without it this test would prove nothing.
+          const read = all.filter(({ info, parts }) => info.role === "assistant" && info.parentID === commandID &&
+            parts.some((part) => part.type === "tool" && part.tool === "glob"))
+          expect(read).toHaveLength(1)
+          const asked = all.filter(({ info, parts }) => info.role === "user" && parts.some((part) => part.type === "text" && part.text === "the parked work"))
+          expect(asked.map(({ info }): string => info.id)).toEqual([parkedID])
+          const sent = (yield* llm.hits).slice(before)
+          const summary = sent.findIndex(isSummaryHit)
+          expect(summary >= 0).toBe(full)
+          if (full) {
+            expect(JSON.stringify(sent[summary]?.body)).toContain("the parked work")
+            expect(sent.slice(summary + 1).filter((hit) => JSON.stringify(hit.body).includes("the parked work"))).toHaveLength(0)
+          }
+        })
+        yield* scenario.pipe(Effect.provideService(MeridianRouting.Trust, { chatgptBaseURL: `${gateway.origin}/v1` }))
+      }),
+      { git: true },
+      30_000,
+    )
+  }
 }
 
 it.instance("a loop with nothing new to read stays finished after a turn that went on without its compaction", () =>
