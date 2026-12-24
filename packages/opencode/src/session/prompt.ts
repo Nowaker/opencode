@@ -3996,7 +3996,7 @@ const layer = Layer.effect(
           const originalAgent = switchingAgent ? yield* agents.get(preferredRoute.agent) : selectedAgent
           // Only the model reads them in this order. A compaction cuts the history as it is stored, so it has to choose the
           // cut in that order too, or a prompt between the two places is in neither the summary nor what follows it.
-          const stepMessages = placeWhereRead(answerAfterTurn(msgs))
+          const stepMessages = MessageV2.withoutReplacedCompactions(placeWhereRead(answerAfterTurn(msgs)))
 
           const runAttempt = Effect.fnUntraced(function* (input: {
             readonly model: Provider.Model

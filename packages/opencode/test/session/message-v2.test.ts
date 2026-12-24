@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { createXai } from "@ai-sdk/xai"
 import { APICallError, generateText, type ModelMessage } from "ai"
+import { owedContinuation } from "../../src/session/compaction-continuation"
 import { MessageV2 } from "../../src/session/message-v2"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -2403,6 +2404,24 @@ describe("session.message-v2.latest", () => {
     // Without its summary the request would count as waiting and run again.
     test("the replaced summary stands behind its request when the tail keeps that", () => {
       expect(read(both("msg_2_command"))).toEqual(["R2", "S2", "command", "R1", "S1", "result", "C1", "C2"])
+    })
+
+    test("the model is sent neither the replaced summary nor its request", () => {
+      const sent = (stored: SessionV1.WithParts[]) => MessageV2.withoutReplacedCompactions(MessageV2.filterCompacted(stored.toReversed()))
+        .map((msg) => String(msg.info.id).slice(6))
+      expect(sent(both("msg_2_command"))).toEqual(["R2", "S2", "command", "result", "C1", "C2"])
+      // One that waits, failed or is the only one stays.
+      expect(sent([...both(), user("msg_a_R3", { type: "compaction", auto: false })])).toEqual(["R2", "S2", "C1", "C2", "R3"])
+      expect(sent(both().slice(0, 7))).toEqual(["R1", "S1", "result", "R2", "C1"])
+    })
+
+    // By position the older summary would be the last one, and the continuation behind it would bring the old work back.
+    test("a continuation the newest summary covers is not owed any more", () => {
+      const waiting = user("msg_7_C1", { type: "text", text: "go on", synthetic: true,
+        metadata: { compaction_continue: true, compaction_wait_for_prompt: true } })
+      const stored = both("msg_2_command").map((msg) => (msg.info.id === waiting.info.id ? waiting : msg))
+      expect(owedContinuation(MessageV2.filterCompacted(stored.slice(0, 7).toReversed()))).toBeDefined()
+      expect(owedContinuation(MessageV2.filterCompacted(stored.toReversed()))).toBeUndefined()
     })
 
     test("a replaced summary that stands in the tail without its request is left out", () => {

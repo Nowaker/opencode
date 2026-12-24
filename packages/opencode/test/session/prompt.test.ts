@@ -2565,18 +2565,29 @@ for (const cancelled of ["automatic", "manual"] as const) {
 // The automatic compaction a full step asked for waits behind a command, and the person types /compact while the command
 // runs. The person's request is newer, so it is not the automatic one's to serve: both run, and neither stays in the
 // history as a question no summary answered.
-it.instance("a /compact typed while a command runs, behind a waiting automatic compaction, runs too, and no request is left unanswered", () =>
+// Behind a step too large for the kept tail, the automatic one keeps the step after it, and the /compact's tail then starts
+// at the command, before the older request: that is kept with its summary, and the model is sent neither.
+for (const kept of [false, true]) it.instance(`a /compact typed while a command runs, behind a waiting automatic compaction${kept ? " its tail keeps" : ""}, runs too, and no request is left unanswered`, () =>
   Effect.gen(function* () {
     const { llm, prompt, chat, turn, command, compact, release, messages } =
-      yield* heldTurn(reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+      yield* heldTurn(kept ? reply().text(largeStep).tool("glob", { pattern: "**/*.txt" })
+        : reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 97_000, output: 10 }))
+    const full = yield* Deferred.make<void>()
+    yield* Effect.addFinalizer(() => Deferred.succeed(full, undefined))
+    if (kept) {
+      yield* llm.pushMatch(notSummaryHit, reply().tool("glob", { pattern: "**/*.md" }).usage({ input: 97_000, output: 10 }).wait(deferredAsPromise(full)))
+      yield* release
+      yield* llm.wait(2)
+    }
     const running = yield* Deferred.make<void>()
     yield* Effect.addFinalizer(() => Deferred.succeed(running, undefined))
-    yield* llm.pushMatch((hit) => notSummaryHit(hit) && hit.body.model === other.modelID, reply().wait(deferredAsPromise(running)).text("the subtask's answer"))
+    yield* llm.pushMatch((hit) => notSummaryHit(hit) && hit.body.model === other.modelID, reply().wait(deferredAsPromise(running)).text("the subtask's answer").stop())
     yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
     yield* llm.pushMatch(isSummaryHit, reply().text("the second summary"))
     for (const n of [1, 2, 3, 4, 5, 6]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
     const stored = yield* command(other)
     yield* release
+    yield* Deferred.succeed(full, undefined)
     yield* pollWithTimeout(llm.hits.pipe(Effect.map((hits) => hits.some((hit) => hit.body.model === other.modelID) ? true : undefined)),
       "the command never started")
     yield* compact
@@ -2595,15 +2606,20 @@ it.instance("a /compact typed while a command runs, behind a waiting automatic c
     for (const hit of (yield* llm.hits).filter(notSummaryHit))
       expect(askedSoFar(hit)).toBeLessThanOrEqual((JSON.stringify(hit.body).match(/the (second )?summary/g) ?? []).length)
     expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
-    // The first summary was written without the command's result. Read behind the second, it would have the command run again.
+    // The first summary was written without the command's result. Read at all, it would have the command run again.
     const hits = yield* llm.hits
     const after = hits.slice(hits.findLastIndex(isSummaryHit) + 1)
     expect(after.length).toBeGreaterThan(1)
     for (const hit of after) {
-      const [first, second] = readAt(hit, "the summary", "the second summary")
+      const [first, second, asked, result] = readAt(hit, "the summary", "the second summary", commandText, "the subtask's answer")
+      expect(first).toBe(-1)
+      expect(askedSoFar(hit)).toBe(1)
       expect(second).toBeGreaterThan(-1)
-      expect(first).toBeLessThan(second)
+      expect(asked > second).toBe(kept)
+      if (kept) expect(result).toBeGreaterThan(asked)
     }
+    expect((yield* MessageV2.filterCompactedEffect(chat.id)).filter(({ parts }) => parts.some((part) => part.type === "compaction")))
+      .toHaveLength(kept ? 2 : 1)
   }),
   { git: true },
   30_000,

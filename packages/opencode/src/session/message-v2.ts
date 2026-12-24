@@ -1248,6 +1248,20 @@ export function newestSummary(msgs: readonly WithParts[]) {
 }
 
 /**
+ * What the model is sent of a history that keeps older compactions: not their requests, nor their summaries. The newest
+ * summary was written from them, and what they call the next move may be done by now. The loop still needs them, to know
+ * that nothing waits.
+ */
+export function withoutReplacedCompactions(msgs: WithParts[]) {
+  const newest = newestSummary(msgs)?.info
+  const replaced = new Set(msgs.flatMap((msg) =>
+    isFinishedSummary(msg) && msg.info.role === "assistant" && newest?.role === "assistant" && msg.info.parentID !== newest.parentID
+      ? [msg.info.parentID] : []))
+  if (replaced.size === 0) return msgs
+  return msgs.filter(({ info }) => !replaced.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
+}
+
+/**
  * The order the model reads: the newest finished compaction's request and its summary, the tail kept from before the
  * request, then everything stored after the request. Some of that is older than the summary: the result of a command that
  * ran ahead of the waiting compaction, or a prompt sent while it summarized. The summary covers none of it. Before the
