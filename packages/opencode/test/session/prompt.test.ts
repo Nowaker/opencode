@@ -1898,6 +1898,61 @@ it.instance("an automatic compaction behind two commands with large answers stil
   30_000,
 )
 
+/** Where each text first stands in what the model reads, a message at a time; -1 when it is not there. */
+const readAt = (hit: { readonly body: Record<string, unknown> } | undefined, ...texts: string[]) => {
+  const messages = requestMessages(JSON.stringify(hit?.body)).map((message) => JSON.stringify(message))
+  return texts.map((text) => messages.findIndex((message) => message.includes(text)))
+}
+const commandText = "The following tool was executed by the user"
+const commandResult = "what the command found"
+const largeStep = "a finding of the large step. ".repeat(3_000)
+
+// A command that waited runs before the compaction behind it, so its result is stored between the request and the summary,
+// while the command itself can stay in the kept tail. The model has to read the command first and its result right behind
+// it: a command that stands behind its own result looks undone, and the model runs it a second time.
+for (const [name, options] of [
+  ["a /compact that summarizes the command", { manual: true, kept: false }],
+  ["a /compact that keeps the command", { manual: true, kept: true }],
+  ["an automatic compaction that summarizes the command", { manual: false, kept: false }],
+  ["an automatic compaction that keeps the command", { manual: false, kept: true }],
+] as const) {
+  it.instance(`the model reads a command before its result, and both behind the summary, after ${name}`, () =>
+    Effect.gen(function* () {
+      const step = reply()
+      // Too large for the kept tail, which then starts at the command. A history that fits is summarized whole.
+      if (options.kept) step.text(largeStep)
+      step.tool("glob", { pattern: "**/*.txt" })
+      if (!options.manual) step.usage({ input: 97_000, output: 10 })
+      const { llm, prompt, chat, turn, command, compact, release, messages } = yield* heldTurn(step)
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+      yield* llm.textMatch(notSummaryHit, commandResult)
+      for (const n of [1, 2, 3, 4]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      const stored = yield* command()
+      if (options.manual) yield* compact
+      yield* release
+      yield* awaitWithTimeout(Fiber.join(turn), "the running turn never answered", "20 seconds")
+      yield* awaitWithTimeout(Fiber.join(stored.fiber), "the subtask command's caller got no answer", "20 seconds")
+      yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "the next prompt")), "the next prompt was never answered", "20 seconds")
+      expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+      const hits = yield* llm.hits
+      const after = hits.slice(hits.findIndex(isSummaryHit) + 1)
+      expect(after.length).toBeGreaterThan(1)
+      for (const hit of after) {
+        const [summary, asked, result] = readAt(hit, "the summary", commandText, commandResult)
+        expect(result).toBeGreaterThan(summary)
+        if (!options.kept) expect(asked).toBe(-1)
+        else {
+          expect(asked).toBeGreaterThan(summary)
+          expect(result).toBeGreaterThan(asked)
+        }
+      }
+      expect(readAt(after.at(-1), "the next prompt")).toEqual([requestMessages(JSON.stringify(after.at(-1)?.body)).length - 1])
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 // The command runs before the automatic compaction its step asked for. Its step answers the command, not the turn: the
 // turn goes on after the summary on its own agent and model, not on the subtask's.
 it.instance("a command stored during a step that fills the context runs first, and the turn goes on after the summary on its own profile", () =>
@@ -2053,11 +2108,39 @@ for (const [name, input, model] of [["that waited behind the command", 97_000, r
       expect(sent.map(isSummaryHit)).toEqual([true, false])
       expect(JSON.stringify(sent[1]?.body)).toContain("do this instead")
       expect(JSON.stringify(sent[1]?.body)).not.toContain(goOn)
+      expect(readAt(sent[1], "do this instead")).toEqual([requestMessages(JSON.stringify(sent[1]?.body)).length - 1])
     }),
     { git: true },
     30_000,
   )
 }
+
+it.instance("a prompt after an ESC while a command ran, with a /compact waiting behind it, is what the model reads last", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat, turn, command, compact, release, messages } =
+      yield* heldTurn(reply().text(largeStep).tool("glob", { pattern: "**/*.txt" }))
+    yield* llm.pushMatch(notSummaryHit, reply().hang())
+    const stored = yield* command()
+    yield* compact
+    yield* release
+    yield* llm.wait(2)
+    yield* prompt.cancel(chat.id, { requester: "tui", endsTurn: true })
+    for (const fiber of [turn, stored.fiber]) yield* awaitWithTimeout(Fiber.await(fiber), "a stopped caller never returned", "10 seconds")
+    const before = yield* llm.calls
+    yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "do this instead")), "the prompt was never answered", "20 seconds")
+    expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([stored.messageID])
+    const sent = (yield* llm.hits).slice(before)
+    expect(sent.map(isSummaryHit)).toEqual([true, false])
+    const [summary, asked, next] = readAt(sent[1], "the summary", commandText, "do this instead")
+    expect(asked).toBeGreaterThan(summary)
+    expect(next).toBeGreaterThan(asked)
+    expect(next).toBe(requestMessages(JSON.stringify(sent[1]?.body)).length - 1)
+  }),
+  { git: true },
+  30_000,
+)
 
 // Nor does a /compact sent at rest after that ESC: the command was answered by its stopped step, so nothing waits.
 for (const compacted of ["fails", "cuts the history at the command"] as const) {

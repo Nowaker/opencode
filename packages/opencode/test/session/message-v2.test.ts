@@ -2349,6 +2349,50 @@ describe("session.message-v2.latest", () => {
     expect(state.tasks).toEqual([])
   })
 
+  // Stored: a prompt, a command, the compaction's request, a failed attempt, the command's result, the summary, a next prompt.
+  for (const [name, tail, order] of [
+    ["with the command in the kept tail", "msg_1_prompt", ["request", "failed", "summary", "prompt", "command", "result", "next"]],
+    ["with a kept tail that starts at the command", "msg_2_command", ["request", "failed", "summary", "command", "result", "next"]],
+    ["with a kept tail that starts behind the command", "msg_2b_note", ["request", "failed", "summary", "note", "result", "next"]],
+    ["without a kept tail", undefined, ["request", "failed", "summary", "result", "next"]],
+  ] as const) {
+    test(`what was stored between a compaction's request and its summary comes behind both, ${name}`, () => {
+      const user = (id: string, parts: Record<string, unknown>[]) => ({ info: userInfo(id),
+        parts: parts.map((part, index) => ({ ...basePart(id, `p${index}`), ...part })) }) as SessionV1.WithParts
+      const answer = (id: string, parentID: string, extra: Partial<SessionV1.Assistant>) => ({
+        info: { ...assistantInfo(id, parentID), finish: "stop", ...extra } as SessionV1.Assistant, parts: [] }) as SessionV1.WithParts
+      const stored = [
+        user("msg_1_prompt", [{ type: "text", text: "the prompt" }]),
+        user("msg_2_command", [{ type: "subtask", agent: "general", description: "inspect", prompt: "inspect" }]),
+        ...(tail === "msg_2b_note" ? [user("msg_2b_note", [{ type: "text", text: "a note" }])] : []),
+        user("msg_3_request", [{ type: "compaction", auto: false, tail_start_id: tail }]),
+        answer("msg_4_failed", "msg_3_request", { summary: true, finish: "error", error: { name: "UnknownError", data: { message: "refused" } } as SessionV1.Assistant["error"] }),
+        answer("msg_5_result", "msg_2_command", { finish: "tool-calls" }),
+        answer("msg_6_summary", "msg_3_request", { summary: true }),
+        user("msg_7_next", [{ type: "text", text: "the next prompt" }]),
+      ]
+      expect(MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id).split("_")[2])).toEqual([...order])
+    })
+  }
+
+  // The kept tail can start at something stored while an older compaction waited, whose summary then stands in it alone.
+  test("a kept tail leaves out the older summary the new one replaced", () => {
+    const user = (id: string, part: Record<string, unknown>) =>
+      ({ info: userInfo(id), parts: [{ ...basePart(id, "p"), ...part }] }) as SessionV1.WithParts
+    const answer = (id: string, parentID: string, extra: Partial<SessionV1.Assistant> = {}) =>
+      ({ info: { ...assistantInfo(id, parentID), finish: "stop", ...extra } as SessionV1.Assistant, parts: [] }) as SessionV1.WithParts
+    const stored = [
+      user("msg_1_request", { type: "compaction", auto: false }),
+      user("msg_2_prompt", { type: "text", text: "a prompt" }),
+      answer("msg_3_summary", "msg_1_request", { summary: true }),
+      answer("msg_4_answer", "msg_2_prompt"),
+      user("msg_5_request", { type: "compaction", auto: false, tail_start_id: "msg_2_prompt" }),
+      answer("msg_6_summary", "msg_5_request", { summary: true }),
+    ]
+    expect(MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id)))
+      .toEqual(["msg_5_request", "msg_6_summary", "msg_2_prompt", "msg_4_answer"])
+  })
+
   test("a fresh compaction-user newer than the latest summary surfaces in tasks", () => {
     const newCompactionUser: SessionV1.WithParts = {
       info: userInfo(NEW_COMPACTION_USER),

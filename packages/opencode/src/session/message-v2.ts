@@ -1237,31 +1237,34 @@ function compactionCut() {
   }
 }
 
+/**
+ * The order the model reads: the newest finished compaction's request and its summary, the tail kept from before the
+ * request, then everything stored after the request. Some of that is older than the summary: the result of a command that
+ * ran ahead of the waiting compaction, or a prompt sent while it summarized. The summary covers none of it. Before the
+ * summary it would stand ahead of the tail, and a command kept there would look as if nothing had run it. For the same
+ * reason the tail can start between an older request and its summary; that summary is part of the new one and stays out.
+ */
 function orderCompacted(result: WithParts[]) {
   result.reverse()
-  const compactionIndex = result.findLastIndex(
-    (msg) => msg.info.role === "user" && compactionTail(msg.parts) !== undefined,
-  )
-  const compaction = result[compactionIndex]
-  const tail = compaction && compactionTail(compaction.parts)
-  const summaryIndex = compaction
-    ? result.findIndex(
-        (msg, index) =>
-          index > compactionIndex &&
-          msg.info.role === "assistant" &&
-          msg.info.summary &&
-          msg.info.parentID === compaction.info.id,
-      )
-    : -1
-  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : -1
-  if (tailIndex >= 0 && tailIndex < compactionIndex && summaryIndex > compactionIndex) {
-    return [
-      ...result.slice(compactionIndex, summaryIndex + 1),
-      ...result.slice(tailIndex, compactionIndex),
-      ...result.slice(summaryIndex + 1),
-    ]
-  }
-  return result
+  const finished = new Set(result.flatMap(({ info }) =>
+    info.role === "assistant" && info.summary && info.finish && !info.error ? [info.parentID] : []))
+  const requestIndex = result.findLastIndex(({ info, parts }) =>
+    info.role === "user" && finished.has(info.id) && parts.some((part) => part.type === "compaction"))
+  if (requestIndex === -1) return result
+  const request = result[requestIndex]
+  const tail = compactionTail(request.parts)
+  const tailIndex = tail ? result.findIndex((msg) => msg.info.id === tail) : requestIndex
+  // A tail that is gone, or that an older engine started behind the request, was never cut: the history is whole.
+  if (tailIndex === -1 || tailIndex > requestIndex) return result
+  const isAttempt = ({ info }: WithParts) => info.role === "assistant" && info.summary === true && info.parentID === request.info.id
+  const kept = result.slice(tailIndex, requestIndex)
+  const later = result.slice(requestIndex + 1)
+  return [
+    request,
+    ...later.filter(isAttempt),
+    ...kept.filter(({ info }) => info.role !== "assistant" || !info.summary || kept.some((msg) => msg.info.id === info.parentID)),
+    ...later.filter((msg) => !isAttempt(msg)),
+  ]
 }
 
 // filterCompacted reorders messages for model consumption
