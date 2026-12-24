@@ -2077,17 +2077,19 @@ for (const compacted of ["fails", "cuts the history at the command"] as const) {
   )
 }
 
-/** Stores rows of a session as an engine left them, in the order they are added. */
-const storedRows = Effect.fn("test.storedRows")(function* (sessionID: SessionID) {
+/** Stores rows of a session as an engine left them some minutes ago, a second apart in the order they are added. */
+const leftRows = Effect.fn("test.leftRows")(function* (sessionID: SessionID) {
   const sessions = yield* Session.Service
   const { directory } = yield* TestInstance
-  const add = Effect.fn("test.storedRows.add")(function* (info: SessionV1.Info, parts: readonly Record<string, unknown>[]) {
+  let at = Date.now() - 600_000
+  const next = () => (at += 1_000)
+  const add = Effect.fn("test.leftRows.add")(function* (info: SessionV1.Info, parts: readonly Record<string, unknown>[]) {
     yield* sessions.createMessage(info)
     for (const part of parts) yield* sessions.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID, ...part } as SessionV1.Part)
     return info.id
   })
   const user = (parts: readonly Record<string, unknown>[]) => Effect.suspend(() => add({
-    id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+    id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: next() },
   }, parts))
   const task = (status: "completed" | "running", prompt: string) => ({ type: "tool", tool: "task", callID: `call_${prompt}`, state: {
     status, input: { prompt, description: "inspect", subagent_type: "general", command: "inspect" }, time: { start: 1, ...(status === "completed" && { end: 2 }) },
@@ -2104,7 +2106,7 @@ const storedRows = Effect.fn("test.storedRows")(function* (sessionID: SessionID)
     ]) => Effect.suspend(() => add({
       id: MessageID.ascending(), role: "assistant", parentID, sessionID, mode: "build", agent: "build", path: { cwd: directory, root: directory },
       cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, modelID: ref.modelID, providerID: ref.providerID,
-      time: { created: Date.now(), completed: Date.now() }, finish: "tool-calls", ...extra,
+      time: { created: next(), completed: at }, finish: "tool-calls", ...extra,
     }, parts)),
     task,
   }
@@ -2123,7 +2125,7 @@ for (const [how, ended] of [
       const prompt = yield* SessionPrompt.Service
       const sessions = yield* Session.Service
       const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
-      const rows = yield* storedRows(chat.id)
+      const rows = yield* leftRows(chat.id)
       const turnID = yield* rows.prompt("the ended work")
       yield* rows.step(turnID, ended)
       const commandID = yield* rows.command("look into the cache key path")
@@ -2144,6 +2146,151 @@ for (const [how, ended] of [
     30_000,
   )
 }
+
+// An older engine took the newest waiting task first and dropped what was stored before it. A command it dropped can still
+// look like one that waits. It must not suddenly run now: it gets an outcome of its own, and the person is told once.
+const lostSession = Effect.fn("test.lostSession")(function* () {
+  const { llm } = yield* useServerConfig(twoModelCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const chat = yield* sessions.create({ title: "Pinned", permission: allowAll })
+  const rows = yield* leftRows(chat.id)
+  const messages = sessions.messages({ sessionID: chat.id })
+  yield* rows.step(yield* rows.prompt("the work"))
+  /** What the outcome stored under a command says. */
+  const outcome = (commandID: MessageID) => messages.pipe(Effect.map((all) => all.flatMap(({ info, parts }) =>
+    info.role === "assistant" && info.parentID === commandID ? parts.flatMap((part) =>
+      part.type === "tool" ? [part.state.status === "error" ? part.state.error : part.state.status] : []) : [])))
+  const notices = messages.pipe(Effect.map((all) => all.flatMap((msg) => msg.parts.flatMap((part) =>
+    part.type === "text" && part.metadata?.lost_tasks !== undefined ? [{ ids: part.metadata.lost_tasks, text: part.text, hidden: MessageV2.isNotice(msg) }] : []))))
+  const ask = (text: string) => awaitWithTimeout(prompt.prompt(typedInput(chat.id, text)), "the prompt was never answered", "20 seconds")
+  return { llm, prompt, chat, rows, messages, outcome, notices, ask }
+})
+
+it.instance("of two commands an older engine left, the one stored before the one it ran is not run now", () =>
+  Effect.gen(function* () {
+    const { llm, rows, outcome, notices, ask } = yield* lostSession()
+    const lost = yield* rows.command("the dropped command")
+    const ran = yield* rows.command("the command that ran")
+    yield* rows.step(ran, {}, [rows.task("completed", "the command that ran")])
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* ask("go on")
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* outcome(lost)).toEqual([MessageV2.NEVER_RUN_COMMAND])
+    expect(yield* outcome(ran)).toEqual(["completed"])
+    const told = yield* notices
+    expect(told.map(({ ids, hidden }) => [ids, hidden])).toEqual([[[lost], true]])
+    expect(told[0]?.text).toContain("/inspect")
+    // The model must not take the dropped command for one that ran, and never sees the notice.
+    const body = JSON.stringify((yield* llm.hits)[0]?.body)
+    expect(body).toContain("Never run")
+    expect(body).not.toContain(told[0]?.text.split("\n")[0])
+  }),
+  { git: true },
+  30_000,
+)
+
+for (const summary of ["finished", "failed for good"] as const) {
+  it.instance(`a command stored before a /compact whose summary ${summary} in an older engine is not run now, and one behind it is`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, chat, rows, messages, outcome, notices } = yield* lostSession()
+      const lost = yield* rows.command("the dropped command")
+      const compactID = yield* rows.compact({ tail_start_id: lost })
+      const waits = yield* rows.command("the waiting command")
+      yield* rows.step(compactID, { summary: true, mode: "compaction", agent: "compaction", finish: summary === "finished" ? "stop" : "error",
+        ...(summary !== "finished" && { error: new SessionV1.APIError({ message: "summary refused", isRetryable: false }).toObject() }),
+      }, summary === "finished" ? [{ type: "text", text: "the summary" }] : [])
+      yield* llm.textMatch(notSummaryHit, "the waiting command's result")
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* awaitWithTimeout(prompt.loop({ sessionID: chat.id }), "the run never ended", "20 seconds")
+      expect(yield* outcome(lost)).toEqual([MessageV2.NEVER_RUN_COMMAND])
+      expect(yield* outcome(waits)).toEqual(["completed"])
+      expect(subtaskSteps(yield* messages).map((step) => step.parentID)).toEqual([lost, waits])
+      expect((yield* notices).map(({ ids }) => ids)).toEqual([[lost]])
+      expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(0)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+it.instance("a command an older engine was killed in, its step stored under a later prompt, may have run and is not run again", () =>
+  Effect.gen(function* () {
+    const { llm, rows, messages, outcome, notices, ask } = yield* lostSession()
+    const command = yield* rows.command("the killed command")
+    const later = yield* rows.prompt("a later prompt")
+    const step = yield* rows.step(later, { finish: undefined }, [rows.task("running", "the killed command")])
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* ask("go on")
+    expect(yield* llm.calls).toBe(1)
+    expect(yield* outcome(command)).toEqual([MessageV2.MAYBE_RUN_COMMAND])
+    const told = yield* notices
+    expect(told.map(({ ids }) => ids)).toEqual([[command]])
+    expect(told[0]?.text).toContain("may have run")
+    expect(told[0]?.text).not.toContain("never run")
+    // The call it left running is settled too, or the session would show it running for good.
+    const left = (yield* messages).find(({ info }) => info.id === step)
+    expect(left?.info).toMatchObject({ finish: "tool-calls" })
+    expect(left?.parts.find((part) => part.type === "tool")).toMatchObject({ state: { status: "error", error: MessageV2.INTERRUPTED_CALL } })
+  }),
+  { git: true },
+  30_000,
+)
+
+it.instance("a /compact an older engine dropped is not run now, and is mentioned only when no later summary covers it", () =>
+  Effect.gen(function* () {
+    const { llm, rows, notices, ask } = yield* lostSession()
+    const lost = yield* rows.compact()
+    const ran = yield* rows.command("the command that ran")
+    yield* rows.step(ran, {}, [rows.task("completed", "the command that ran")])
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* ask("go on")
+    const hits = yield* llm.hits
+    expect(hits.map(isSummaryHit)).toEqual([false])
+    expect(askedSoFar(hits[0]!)).toBe(0)
+    const told = yield* notices
+    expect(told.map(({ ids }) => ids)).toEqual([[lost]])
+    expect(told[0]?.text).toContain("/compact")
+  }),
+  { git: true },
+  30_000,
+)
+
+// A second start, and a second process that read the history before the first one settled it: both find nothing to do.
+it.instance("a dropped command is settled and told once, also for a run that still sees it waiting", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, chat, rows, outcome, notices, ask } = yield* lostSession()
+    const lost = yield* rows.command("the dropped command")
+    const ran = yield* rows.command("the command that ran")
+    yield* rows.step(ran, {}, [rows.task("completed", "the command that ran")])
+    const before = yield* MessageV2.filterCompactedEffect(chat.id)
+    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+    yield* ask("go on")
+    yield* prompt.loop({ sessionID: chat.id })
+    expect(yield* notices).toHaveLength(1)
+
+    const found = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "lostTasks")), (spy) => Effect.sync(() => spy.mockRestore()))
+    const original = MessageV2.filterCompactedEffect
+    let stale = true
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementation((id) => {
+        if (!stale) return original(id)
+        stale = false
+        return Effect.succeed(before)
+      })),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* prompt.loop({ sessionID: chat.id })
+    // The run saw the dropped command, and read again under the write lock that it is settled.
+    expect(found.mock.results.slice(0, 2).map((result) => (result.value as unknown[]).length)).toEqual([1, 0])
+    expect(yield* notices).toHaveLength(1)
+    expect(yield* outcome(lost)).toEqual([MessageV2.NEVER_RUN_COMMAND])
+    expect(yield* llm.calls).toBe(1)
+  }),
+  { git: true },
+  30_000,
+)
 
 // A subtask a killed engine left running may already have done its work: it is not run again. The next run settles its
 // call as interrupted, the model reads that, and the turn goes on; that run's caller gets its answer.

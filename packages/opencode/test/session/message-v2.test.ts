@@ -2442,6 +2442,63 @@ describe("session.message-v2.latest", () => {
     expect(MessageV2.latest([older, command, own, under("msg_d_model", 400, ["glob"], true)]).tasks).toEqual([])
   })
 
+  // The new engine runs waiting tasks oldest first, so a later task with a final outcome tells one an older engine dropped.
+  // What this engine is still going to run must never be taken for that.
+  describe("lost tasks", () => {
+    const command = (id: string, created: number, prompt = id): SessionV1.WithParts => ({
+      info: { ...userInfo(id), time: { created } },
+      parts: [{ ...basePart(id, "t"), type: "subtask", agent: "general", description: "inspect", prompt, command: "inspect" }] as SessionV1.Part[],
+    })
+    const prompt = (id: string, created: number): SessionV1.WithParts => ({
+      info: { ...userInfo(id), time: { created } }, parts: [{ ...basePart(id, "x"), type: "text", text: "a prompt" }] as SessionV1.Part[],
+    })
+    const ran = (id: string, parentID: string, created: number, input: string, finish: string | undefined = "tool-calls"): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, finish } as SessionV1.Assistant,
+      parts: [{ ...basePart(id, "t"), type: "tool", tool: "task", callID: `call_${id}`, state: {
+        status: finish ? "completed" : "running", input: { prompt: input, description: "inspect", subagent_type: "general", command: "inspect" }, time: { start: created } } }] as SessionV1.Part[],
+    })
+    const summary = (id: string, parentID: string, created: number, end: "finished" | "failed for good" | "cut off"): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, summary: true, ...(end !== "cut off" && { finish: end === "finished" ? "stop" : "error" }),
+        ...(end !== "finished" && { error: new SessionV1.AbortedError({ message: "Aborted", cause: "dispose" }).toObject() }) } as SessionV1.Assistant,
+      parts: [],
+    })
+    const lost = (...msgs: SessionV1.WithParts[]) => MessageV2.lostTasks([step, ...msgs])
+      .map(({ message, started, told }): readonly [string, string | undefined, boolean] => [message.info.id, started?.info.id, told])
+
+    test("a task stored before one with a final outcome is lost", () => {
+      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", undefined, true]])
+      for (const end of ["finished", "failed for good"] as const)
+        expect(lost(command("msg_b", 200), request("msg_c", 300, false), command("msg_d", 350), summary("msg_e", "msg_c", 400, end)))
+          .toEqual([["msg_b", undefined, true]])
+      // A /compact a later summary covers, and an automatic one nobody asked for, need no word to the person.
+      expect(lost(request("msg_b", 200, false), command("msg_c", 300), request("msg_d", 350, false), ran("msg_e", "msg_c", 400, "msg_c"), summary("msg_f", "msg_d", 500, "finished")))
+        .toEqual([["msg_b", undefined, false]])
+      expect(lost(request("msg_b", 200, true), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", undefined, false]])
+    })
+
+    test("a command whose step an older engine left under a later prompt was started", () => {
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", undefined))).toEqual([["msg_b", "msg_d", true]])
+      // It ran to its end: that step bounds the turn, and nothing waits.
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b"))).toEqual([])
+      // A summary moved the prompt away since.
+      expect(lost(command("msg_b", 200), request("msg_c", 250, false), ran("msg_d", "msg_gone", 400, "msg_b"), summary("msg_e", "msg_c", 500, "finished")))
+        .toEqual([["msg_b", "msg_d", true]])
+    })
+
+    test("what this engine still runs is not lost", () => {
+      // Nothing after it is final yet.
+      expect(lost(command("msg_b", 200), request("msg_c", 300, false), command("msg_d", 400))).toEqual([])
+      expect(lost(command("msg_b", 200), request("msg_c", 300, false), summary("msg_d", "msg_c", 400, "cut off"))).toEqual([])
+      // A person's /compact runs on its own once the automatic one that would have served it failed for good.
+      expect(lost(request("msg_b", 200, false), request("msg_c", 300, true), summary("msg_d", "msg_c", 400, "failed for good"))).toEqual([])
+      expect(lost(request("msg_b", 200, false), request("msg_c", 300, true), summary("msg_d", "msg_c", 400, "finished"))).toEqual([])
+      // The same command sent twice around a /compact, whose summary cut the first one away and left its step.
+      expect(lost(request("msg_b", 200, false), command("msg_c", 300, "same"), ran("msg_d", "msg_cut_away", 400, "same"), summary("msg_e", "msg_b", 500, "finished"))).toEqual([])
+      // Its own step, also one that failed.
+      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_b", 400, "msg_b"))).toEqual([])
+    })
+  })
+
   // Only a person's request stored directly before an automatic one is served by it; the other way round both run.
   test("a /compact directly before an automatic compaction is served by it, and one after it is not", () => {
     const served = MessageV2.latest([step, request("msg_b_typed", 200, false), request("msg_c_auto", 300, true)])
