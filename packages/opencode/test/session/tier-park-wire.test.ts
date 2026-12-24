@@ -14,7 +14,10 @@ const routes = [
 ] as const
 
 // A real server, because the tier's trusted address, the refusal and the stored pause only meet there.
-test.each(routes)("an empty tier parks the session and unpause sends the same step again: $providerID", async (route) => {
+test.each([
+  ...routes.map((route) => ({ ...route, name: `an empty tier parks the session: ${route.providerID}`, takenOver: false })),
+  { ...routes[0], name: "a person's pause takes over the park of an empty tier", takenOver: true },
+])("$name, and unpause sends the same step again", async ({ takenOver, ...route }) => {
   const fixture = createProviderFixture(route.modelID)
   const attempts: { path: string; tier: string | null; body: { model?: unknown } }[] = []
   await using gateway = Bun.serve({
@@ -120,6 +123,14 @@ test.each(routes)("an empty tier parks the session and unpause sends the same st
     const replies = async () => (await api.session.messages({ sessionID }, call)).data.filter((message) => message.info.role === "assistant")
     expect(await replies()).toEqual([])
     expect(attempts).toHaveLength(1)
+
+    if (takenOver) {
+      const source = { kind: "api", client: "portal" } as const
+      const taken = (await api.session.pause({ sessionID, source }, call)).data
+      expect(taken).toMatchObject({ changed: true, pause: { source, error: { code: "loaner_tier_unavailable" } } })
+      // Without the refused route, a prompt on another one does not lift the person's pause.
+      expect(taken.pause.error?.model).toBeUndefined()
+    }
 
     fixture.enqueue(route.wire, answer)
     const events = await api.event.subscribe({}, { signal: call.signal })
