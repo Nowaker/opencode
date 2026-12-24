@@ -823,6 +823,8 @@ const layer = Layer.effect(
     // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
     type Starting = { readonly sessionID: SessionID; stopped: boolean; idles: boolean }
     const starting = new Set<Starting>()
+    // When the last cancel came whose marks were stored, or at least tried, per session.
+    const marked = new Map<SessionID, number>()
 
     const cancel = Effect.fn("SessionPrompt.cancel")(function* (
       sessionID: SessionID,
@@ -842,6 +844,8 @@ const layer = Layer.effect(
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.length)) return
+      // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
+      if ((marked.get(sessionID) ?? 0) >= canceled.at) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
       yield* storeCanceled(sessionID, canceled).pipe(
         Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
@@ -2062,6 +2066,7 @@ const layer = Layer.effect(
       sessionID: SessionID,
       canceled: NonNullable<SessionAbort.State["canceled"]>,
     ) {
+      marked.set(sessionID, canceled.at)
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
       const history = stored.filter((msg) => msg.info.time.created <= canceled.at)

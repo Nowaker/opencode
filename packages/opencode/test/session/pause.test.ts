@@ -4207,6 +4207,46 @@ fileBacked.instance("a Stop while another process keeps a run from being recorde
   60_000,
 )
 
+fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at most for a writer that never comes free", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* ctx.pauses.write(sessionID, undefined)
+    const { writer, now, shifted } = yield* otherWriter()
+    const waiting = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "go on")).pipe(
+      Effect.provideService(BeforeRun, Effect.sync(() => {
+        writer.run("BEGIN IMMEDIATE")
+        const stop = DatabaseTransaction.observeWait(() => {
+          stop()
+          Effect.runSync(Deferred.succeed(waiting, undefined))
+          return () => {}
+        })
+      })),
+      Effect.provideService(Clock.Clock, shifted),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+    }))
+    yield* awaitWithTimeout(Deferred.await(waiting), "the run never waited for the writer", "15 seconds")
+    const stopped = now()
+    yield* awaitWithTimeout(
+      ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.provideService(Clock.Clock, shifted)),
+      "Stop waited for the writer",
+      "30 seconds",
+    )
+    expect(writer.inTransaction).toBe(true)
+    expect(now() - stopped).toBeGreaterThanOrEqual(60_000)
+    expect(now() - stopped).toBeLessThan(75_000)
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped prompt never returned", "15 seconds")
+    yield* idle(sessionID)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a Stop leaves the copy of a session that moved to another machine unmarked", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)
