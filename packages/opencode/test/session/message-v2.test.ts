@@ -2452,8 +2452,8 @@ describe("session.message-v2.latest", () => {
     const prompt = (id: string, created: number): SessionV1.WithParts => ({
       info: { ...userInfo(id), time: { created } }, parts: [{ ...basePart(id, "x"), type: "text", text: "a prompt" }] as SessionV1.Part[],
     })
-    const ran = (id: string, parentID: string, created: number, input: string, finish: string | undefined = "tool-calls"): SessionV1.WithParts => ({
-      info: { ...assistantInfo(id, parentID), time: { created }, finish } as SessionV1.Assistant,
+    const ran = (id: string, parentID: string, created: number, input: string, finish: string | null = "tool-calls"): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parentID), time: { created }, finish: finish ?? undefined } as SessionV1.Assistant,
       parts: [{ ...basePart(id, "t"), type: "tool", tool: "task", callID: `call_${id}`, state: {
         status: finish ? "completed" : "running", input: { prompt: input, description: "inspect", subagent_type: "general", command: "inspect" }, time: { start: created } } }] as SessionV1.Part[],
     })
@@ -2477,7 +2477,7 @@ describe("session.message-v2.latest", () => {
     })
 
     test("a command whose step an older engine left under a later prompt was started", () => {
-      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", undefined))).toEqual([["msg_b", "msg_d", true]])
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", null))).toEqual([["msg_b", "msg_d", true]])
       // It ran to its end: that step bounds the turn, and nothing waits.
       expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b"))).toEqual([])
       // A summary moved the prompt away since.

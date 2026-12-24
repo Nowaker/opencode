@@ -2184,7 +2184,8 @@ it.instance("of two commands an older engine left, the one stored before the one
     // The model must not take the dropped command for one that ran, and never sees the notice.
     const body = JSON.stringify((yield* llm.hits)[0]?.body)
     expect(body).toContain("Never run")
-    expect(body).not.toContain(told[0]?.text.split("\n")[0])
+    expect(body).not.toContain("An older version of OpenCode dropped work")
+    expect(told[0]?.text).toStartWith("An older version of OpenCode dropped work")
   }),
   { git: true },
   30_000,
