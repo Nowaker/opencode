@@ -1442,7 +1442,6 @@ it.instance("a /compact stored while a linked step runs compacts on the linked r
   })),
 )
 
-// A tool the person rejects ends the turn, a linked one too: the caller gets that step, and the child takes prompts again.
 // The order in which a request hands the model these texts, each as often as it stands there.
 const reads = (post: { readonly body: Record<string, unknown> } | undefined, texts: readonly string[]) => {
   const body = JSON.stringify(post?.body ?? {})
@@ -1594,6 +1593,7 @@ it.instance("a resubmitted message never passes for its original, also once a co
   })),
 )
 
+// A tool the person rejects ends the turn, a linked one too: the caller gets that step, and the child takes prompts again.
 it.instance("a linked child whose deferred tool is rejected ends its turn with that step, and its next prompt is answered", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
