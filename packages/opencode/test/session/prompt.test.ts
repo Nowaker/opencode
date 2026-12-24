@@ -2031,30 +2031,32 @@ for (const [name, model, config] of [
   )
 }
 
-// The stopped work stays stopped when the next prompt needs a compaction first: its summary goes without a continuation.
-it.instance("a compaction after an ESC while a command ran does not bring the stopped turn back", () =>
-  Effect.gen(function* () {
-    const { llm, prompt, chat, hitsSince } = yield* escDuringCommand(
-      reply().tool("glob", { pattern: "**/*.txt" }).usage({ input: 80_000, output: 10 }),
-      (url) => {
-        const config = twoModelCfg(url)
-        const models = config.provider.test.models
-        return { ...config, provider: { test: { ...config.provider.test, models: {
-          ...models, "other-model": { ...models["other-model"], limit: { context: 70_000, output: 10_000 } },
-        } } } }
-      },
-    )
-    yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
-    for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
-    yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "do this instead", { model: other })), "the prompt was never answered", "20 seconds")
-    const sent = yield* hitsSince
-    expect(sent.map(isSummaryHit)).toEqual([true, false])
-    expect(JSON.stringify(sent[1]?.body)).toContain("do this instead")
-    expect(JSON.stringify(sent[1]?.body)).not.toContain(goOn)
-  }),
-  { git: true },
-  30_000,
-)
+// The stopped work stays stopped when a compaction comes before the next prompt's answer: one the stopped turn had asked for
+// that waited behind the command, or one the prompt needs on a smaller model. Its summary goes without a continuation.
+const smallerOther = (url: string) => {
+  const config = twoModelCfg(url)
+  const models = config.provider.test.models
+  return { ...config, provider: { test: { ...config.provider.test, models: {
+    ...models, "other-model": { ...models["other-model"], limit: { context: 70_000, output: 10_000 } },
+  } } } }
+}
+for (const [name, input, model] of [["that waited behind the command", 97_000, ref], ["the next prompt needs", 80_000, other]] as const) {
+  it.instance(`a compaction ${name} after an ESC while a command ran does not bring the stopped turn back`, () =>
+    Effect.gen(function* () {
+      const { llm, prompt, chat, hitsSince } = yield* escDuringCommand(
+        reply().tool("glob", { pattern: "**/*.txt" }).usage({ input, output: 10 }), smallerOther)
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary"))
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* awaitWithTimeout(prompt.prompt(typedInput(chat.id, "do this instead", { model })), "the prompt was never answered", "20 seconds")
+      const sent = yield* hitsSince
+      expect(sent.map(isSummaryHit)).toEqual([true, false])
+      expect(JSON.stringify(sent[1]?.body)).toContain("do this instead")
+      expect(JSON.stringify(sent[1]?.body)).not.toContain(goOn)
+    }),
+    { git: true },
+    30_000,
+  )
+}
 
 // Nor does a /compact sent at rest after that ESC: the command was answered by its stopped step, so nothing waits.
 for (const compacted of ["fails", "cuts the history at the command"] as const) {
