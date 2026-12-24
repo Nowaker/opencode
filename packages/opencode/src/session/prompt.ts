@@ -869,14 +869,16 @@ const layer = Layer.effect(
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
       for (const start of starts) start.stopped = true
-      const run = runs.get(sessionID)
+      const current = runs.get(sessionID)
+      // One that is only finishing its snapshots stores no marks any more.
+      const run = current?.closing ? undefined : current
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
-      // Before the session is free. A run that is only finishing its snapshots stores no marks, and nobody waits for those.
+      // Before the session is free, and only when there may be marks to wait for.
       const entry: Marking = { sessionID, ...canceled, run, done, tried: false }
-      if (!run?.closing) marking.add(entry)
+      if (!current?.closing || pause || starts.length) marking.add(entry)
       yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
         Effect.ensuring(marksDone((open) => open === entry)),
       )

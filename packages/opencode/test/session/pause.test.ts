@@ -4265,6 +4265,63 @@ it.instance("an abort that does not end the turn leaves a person's Stop to store
   60_000,
 )
 
+it.instance("a Stop before a prompt's run stores its marks, though the run canceled before still saves its snapshots", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+    const [ready, go, reading, read] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* ctx.llm.hang
+    const first = yield* ctx.prompt.prompt(text(sessionID, "canceled work")).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    settleHold.current = hold
+    const abort = yield* ctx.prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkScoped)
+    const released = Effect.suspend(() => {
+      settleHold.current = undefined
+      return Effect.all([hold.release, go, read].map((gate) => Deferred.succeed(gate, undefined)))
+    })
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the canceled run never waited for its snapshots", "15 seconds")
+      yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+      const second = yield* ctx.prompt.prompt(text(sessionID, "stopped before its run")).pipe(
+        Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(ready), "the second prompt never reached its run", "15 seconds")
+      const original = MessageV2.filterCompactedEffect
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+          Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reading), "Stop never began to store its marks", "10 seconds")
+
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      expect(yield* ctx.llm.calls).toBe(calls)
+      yield* Deferred.succeed(read, undefined)
+      yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+      expect((yield* cancelMarks(ctx, sessionID)).compaction).toBe(true)
+      const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      yield* released
+      yield* awaitWithTimeout(
+        Effect.all([Fiber.join(abort), Fiber.await(first), Fiber.await(second)]), "the canceled work never ended", "15 seconds")
+    }).pipe(Effect.ensuring(released))
+  }),
+  { git: true },
+  60_000,
+)
+
 fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at most for a writer that never comes free", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)
