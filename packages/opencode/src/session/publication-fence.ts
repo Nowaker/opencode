@@ -1,4 +1,4 @@
-import { Context, Effect, Latch, Semaphore } from "effect"
+import { Context, Duration, Effect, Latch, Semaphore } from "effect"
 
 type Lease = { readonly fence: object; active: boolean; readonly parent?: Lease }
 const Current = Context.Reference<Lease | undefined>("opencode/PublicationLease", { defaultValue: () => undefined })
@@ -32,7 +32,12 @@ export function make() {
         )
       })
     },
-    snapshot<A, E, R>(work: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    /** Fails with `undrained` when the guarded work already running does not finish within `limit`. */
+    snapshot<A, E, R, E2>(
+      work: Effect.Effect<A, E, R>,
+      limit: Duration.Input,
+      undrained: () => E2,
+    ): Effect.Effect<A, E | E2, R> {
       return snapshots.withPermit(
         Effect.acquireUseRelease(
           Effect.sync(() => {
@@ -40,7 +45,11 @@ export function make() {
             drained = Latch.makeUnsafe(active === 0)
             return drained
           }),
-          (ready) => ready.await.pipe(Effect.andThen(work)),
+          (ready) =>
+            ready.await.pipe(
+              Effect.timeoutOrElse({ duration: limit, orElse: () => Effect.fail(undrained()) }),
+              Effect.andThen(work),
+            ),
           () =>
             Effect.sync(() => {
               const closed = gate

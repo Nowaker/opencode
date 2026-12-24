@@ -35,6 +35,7 @@ import { or } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProviderError } from "@/provider/error"
+import { upstreamProvider } from "@/provider/meridian-endpoints"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia, isTextAttachment } from "@/util/media"
@@ -169,6 +170,7 @@ function buildAssistantInfo(row: typeof MessageTable.$inferSelect): Info {
     structured: d.structured,
     variant: d.variant,
     finish: d.finish,
+    ...(d.ended !== undefined && { ended: d.ended }),
     ...(d.meridianRequestIDs !== undefined && { meridianRequestIDs: d.meridianRequestIDs }),
     id: row.id,
     sessionID: row.session_id,
@@ -539,6 +541,55 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+/** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
+export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
+
+/** What an interrupted call had put out so far, which alone would look like its whole result. */
+export function interruptedOutput(state: SessionV1.ToolStateError) {
+  const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
+  if (typeof output !== "string") return
+  return state.error === INTERRUPTED_CALL ? `${output}\n\n${INTERRUPTED_CALL}` : output
+}
+
+/** Whether the step ended before the model had finished it. */
+export function brokeOff({ info, parts }: WithParts) {
+  return info.role === "assistant" && (!info.finish || !!info.error || isRetried({ info, parts }))
+}
+
+/** Whether the step's stream broke after a tool was called, so that a new step went on instead of a second request. */
+export function isRetried({ parts }: WithParts) {
+  return parts.some((part) => part.type === "retry")
+}
+
+/*
+ * What the model still gets of a step that ended with an error. A tool that ran has done its work, whatever became of
+ * the step: without its call the model did not know and nearly sent two prompts to other sessions a second time
+ * (ses_db3847fb5ffejnoEK26vSvBe4c, 2026-12-23). A step without one stays out, so that a request the provider refused
+ * is not sent again with every later one. An aborted step also keeps its text, and so does one a killed engine left or
+ * whose stream broke after its tools were called.
+ *
+ * Reasoning with nothing after it was cut off or lost what it led to. Claude refuses it as the end of a message, and
+ * OpenAI refuses it without the item that followed.
+ */
+export function replayable({ info, parts }: WithParts) {
+  if (info.role !== "assistant" || !brokeOff({ info, parts })) return parts
+  const refused = info.error && !AbortedError.isInstance(info.error)
+  if (refused && !parts.some(mayHaveRun)) return []
+  const end = parts.findLastIndex((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
+  return parts.slice(0, end + 1)
+}
+
+// The processor settles a call whose input never arrived in full like one it interrupted, with no time between start
+// and end. One that was running had at least the grace period to finish in. A tool that may write notes when it starts,
+// which tells even when the stream broke before the processor got to its call.
+export function mayHaveRun(part: Part) {
+  if (part.type !== "tool") return false
+  if (part.state.status !== "completed" && part.state.metadata?.engine?.phase === "running") return true
+  if (part.state.status === "pending") return false
+  return !(part.state.status === "error" && part.state.metadata?.interrupted === true &&
+    part.state.time.start === part.state.time.end)
+}
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
@@ -687,18 +738,12 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     }
 
     if (msg.info.role === "assistant") {
-      const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
+      const differentModel =
+        model.id !== msg.info.modelID || upstreamProvider(model.providerID) !== upstreamProvider(msg.info.providerID)
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
-      if (
-        msg.info.error &&
-        !(
-          AbortedError.isInstance(msg.info.error) &&
-          msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
-        )
-      ) {
-        continue
-      }
+      const parts = replayable(msg)
+      if (parts.length === 0) continue
       const assistantMessage: UIMessage = {
         id: msg.info.id,
         role: "assistant",
@@ -715,11 +760,11 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
       // here is the only safe replay point we have.
       // Use a single space so the separator survives replay without changing
       // the neighboring signed reasoning blocks.
-      const hasSignedReasoning = msg.parts.some((part) => {
+      const hasSignedReasoning = parts.some((part) => {
         if (part.type !== "reasoning") return false
         return part.metadata?.anthropic?.signature != null
       })
-      for (const part of msg.parts) {
+      for (const part of parts) {
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({
@@ -784,8 +829,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
             })
           }
           if (part.state.status === "error") {
-            const output = part.state.metadata?.interrupted === true ? part.state.metadata.output : undefined
-            if (typeof output === "string") {
+            const output = interruptedOutput(part.state)
+            if (output !== undefined) {
               assistantMessage.parts.push({
                 type: ("tool-" + part.tool) as `tool-${string}`,
                 state: "output-available",

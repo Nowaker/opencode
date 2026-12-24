@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Part, Session } from "@opencode-ai/sdk/v2"
 import { createStore } from "solid-js/store"
-import { messagePrompt, revertChoices, revertSession, unrevertSession } from "../../../src/routes/session/revert"
+import { messagePrompt, promptTitle, revertChoices, revertSession, unrevertSession } from "../../../src/routes/session/revert"
 import { resolve, revertFiles } from "../../../src/config"
 
 const sessionID = "ses_test"
@@ -98,6 +98,55 @@ describe("messagePrompt", () => {
       { type: "file", path: "b.pdf", text: { start: 23, end: 30, value: "[PDF 1]" } },
     ] as never)
     expect(messagePrompt([part("prt_5", image)]).input).toBe("[Image 1] ")
+  })
+
+  test("puts each file on its label in the text that was sent, wherever its stored position points", () => {
+    const text = (value: string) => ({ id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: value }) as Part
+    const file = (value: string, start: number) => ({
+      id: `prt_${start}`, sessionID, messageID: "msg_1", type: "file", mime: "image/png", url: "data:image/png;base64,AA==",
+      source: { type: "file", path: "a.png", text: { start, end: start + value.length, value } },
+    }) as Part
+    const spans = (parts: Part[]) => messagePrompt(parts).parts.map((item) => item.type === "file" && item.source?.text)
+
+    // A pasted text was expanded on submit, which moved the label after the position was stored.
+    expect(spans([text("看 three pasted lines [Image 1] end"), file("[Image 1]", 4)])).toEqual([{ start: 22, end: 31, value: "[Image 1]" }])
+    // A stored position that is right decides between two places with the same text.
+    expect(spans([text("not @a.tsx but @a.ts"), file("@a.ts", 15)])).toEqual([{ start: 15, end: 20, value: "@a.ts" }])
+    // A tab before the label takes two cells, as in the composer that stored the position.
+    expect(spans([text("a\tb [Image 1]"), file("[Image 1]", 5)])).toEqual([{ start: 5, end: 14, value: "[Image 1]" }])
+    // An expanded paste moves a label to the right, so one typed by hand before the stored position is not it.
+    expect(spans([text("not [Image 1] but pasted lines [Image 1]"), file("[Image 1]", 18)])).toEqual([
+      { start: 31, end: 40, value: "[Image 1]" },
+    ])
+    // A paste that got shorter moves it to the left.
+    expect(spans([text("x [Image 1]"), file("[Image 1]", 9)])).toEqual([{ start: 2, end: 11, value: "[Image 1]" }])
+    // A mention is not part of a longer one, but a full stop may follow it.
+    expect(spans([text("pasted lines @a.tsx and @a.ts."), file("@a.ts", 9)])).toEqual([{ start: 24, end: 29, value: "@a.ts" }])
+    expect(spans([text("pasted lines @a.ts.bak and @a.ts"), file("@a.ts", 9)])).toEqual([{ start: 27, end: 32, value: "@a.ts" }])
+    // Two files never share one label.
+    const twice = [text("see [Image 1]"), file("[Image 1]", 4), file("[Image 1]", 0)]
+    expect(messagePrompt(twice).input).toBe("see [Image 1] [Image 2] ")
+    expect(spans(twice)).toEqual([{ start: 4, end: 13, value: "[Image 1]" }, { start: 14, end: 23, value: "[Image 2]" }])
+  })
+})
+
+describe("promptTitle", () => {
+  const text = (value: string) => ({ id: "prt_1", sessionID, messageID: "msg_1", type: "text", text: value }) as Part
+  const image = (filename: string | undefined, label?: string) => ({
+    id: `prt_${filename}`, sessionID, messageID: "msg_1", type: "file", mime: "image/png", filename, url: "data:image/png;base64,AA==",
+    ...(label && { source: { type: "file", path: "", text: { start: 0, end: label.length, value: label } } }),
+  }) as Part
+
+  test("names the files of a prompt that holds nothing else", () => {
+    expect(promptTitle([image("shot.png"), image("plan.png")])).toBe("shot.png, plan.png")
+    expect(promptTitle([text("[Image 1] "), image("shot.png", "[Image 1]")])).toBe("shot.png")
+    // A picture pasted from the clipboard has no name of its own.
+    expect(promptTitle([text("[Image 1] "), image("clipboard", "[Image 1]")])).toBe("[Image 1]")
+    expect(promptTitle([image(undefined)])).toBe("[Image 1]")
+  })
+
+  test("keeps what was typed, on one line", () => {
+    expect(promptTitle([text("look at\n[Image 1]"), image("shot.png", "[Image 1]")])).toBe("look at [Image 1]")
   })
 })
 

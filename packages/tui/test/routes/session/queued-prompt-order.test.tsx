@@ -22,7 +22,9 @@ function text(rig: Rig, messageID: string, body: string) {
   })
 }
 
-function prompt(rig: Rig, id: string, seconds: number, body: string) {
+const asked = { agent: "build", model: { providerID: "test", modelID: "model" } }
+
+function prompt(rig: Rig, id: string, seconds: number, body: string, profile: typeof asked = asked) {
   rig.emit({
     id: `evt_${id}`,
     type: "message.updated",
@@ -32,8 +34,7 @@ function prompt(rig: Rig, id: string, seconds: number, body: string) {
         id,
         sessionID,
         role: "user",
-        agent: "build",
-        model: { providerID: "test", modelID: "model" },
+        ...profile,
         time: { created: created + seconds * 1000 },
       },
     },
@@ -41,7 +42,7 @@ function prompt(rig: Rig, id: string, seconds: number, body: string) {
   text(rig, id, body)
 }
 
-function step(rig: Rig, id: string, parentID: string, seconds: number, body: string, finish?: "tool-calls" | "stop") {
+function step(rig: Rig, id: string, parentID: string, seconds: number, body: string, finish?: "tool-calls" | "stop", agent = "build") {
   const at = created + seconds * 1000
   rig.emit({
     id: `evt_${id}_${finish ?? "running"}`,
@@ -53,8 +54,8 @@ function step(rig: Rig, id: string, parentID: string, seconds: number, body: str
         sessionID,
         role: "assistant",
         parentID,
-        mode: "build",
-        agent: "build",
+        mode: agent,
+        agent,
         providerID: "test",
         modelID: "model",
         path: { cwd: directory, root: directory },
@@ -134,5 +135,47 @@ test("Find steps through a moved prompt where it is drawn, not where it is store
     await rig.until("the prompt's match after it", active("needle in the prompt"))
     await rig.click("Prev")
     await rig.until("the step's match before it", active("needle in the step"))
+  })
+})
+
+test("a prompt the turn answered on its own model crosses out the one it asked for", async () => {
+  await withApp({ width: 120, choices: true, config }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work")
+    busy(rig)
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "tool-calls")
+    prompt(rig, "msg_0012", 10, "try the other model", { agent: "plan", model: { providerID: "test", modelID: "other" } })
+    prompt(rig, "msg_0013", 12, "never mind")
+    const border = (row: string) => rig.fg("┃", row)
+    await rig.until("each prompt in the color of the agent it asked for", () => {
+      const colors = [border("try the other model"), border("never mind")]
+      return colors.every(Boolean) && !Bun.deepEquals(colors[0], colors[1])
+    })
+    step(rig, "msg_0014", "msg_0013", 20, "step two", "stop")
+    const footer = "Plan · Other → Build · Model · 2023-11-16 12:00:10 · read mid-turn 12:00:20"
+    await rig.until("both profiles in the footer", () => shownInOrder(rig, ["try the other model", footer, "never mind", "step two"]))
+    expect(rig.struck()).toEqual(["Plan · Other"])
+    expect(border("try the other model")).toEqual(border("never mind"))
+    await rig.evidence("queued-prompt-overruled")
+  })
+})
+
+const other = { providerID: "test", modelID: "other" }
+
+test.each([
+  { name: "full", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Hephaestus - Deep Agent · Other → Sisyphus - Ultraworker · Model" },
+  { name: "shortened", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Hephaestus · Other → Sisyphus · Model" },
+  { name: "none", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: other, footer: "Other → Model" },
+  // Names that come out alike would leave a line that shows no difference.
+  { name: "none", agent: "Hephaestus - Deep Agent", ran: "Sisyphus - ultraworker", model: asked.model, footer: "Hephaestus - Deep Agent · Model → Sisyphus - Ultraworker · Model" },
+  { name: "shortened", agent: "Foo - One", ran: "Foo - Two", model: asked.model, footer: "Foo - One · Model → Foo - Two · Model" },
+] as const)("agent_display.notices $name names what a prompt ran on: $footer", async ({ name, agent, ran, model, footer }) => {
+  await withApp({ width: 140, choices: true, config: { ...config, agent_display: { notices: { name } } } }, async (rig) => {
+    await rig.ready("second answer")
+    prompt(rig, "msg_0010", 0, "start work", { agent, model })
+    step(rig, "msg_0011", "msg_0010", 3, "step one", "stop", ran)
+    await rig.until("the footer", () => rig.frame().includes(" → "))
+    expect(rig.frame()).toContain(`  ${footer} · 2023-11-16`)
+    expect(rig.struck()).toEqual([footer.split(" → ")[0]])
   })
 })

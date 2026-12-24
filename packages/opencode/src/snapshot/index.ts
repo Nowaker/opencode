@@ -12,6 +12,7 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
+import { revertFiles, type Kept } from "./revert"
 import { snapshotWriters } from "./writers"
 
 export const Patch = Schema.Struct({
@@ -36,6 +37,9 @@ const backoffCap = Duration.toMillis(Duration.days(1))
 const CleanupPlan = Schema.Struct({ failures: Schema.Number, next: Schema.Number })
 const decodePlan = Schema.decodeUnknownOption(Schema.fromJsonString(CleanupPlan))
 const oversize = 50 * 1024 * 1024
+const contextLines = 3
+/** The patches of one diffFull result take at most this many bytes. A user message stores them, and so does its event. */
+export const maxPatchBytes = 1024 * 1024
 const topLimit = 10
 const core = ["-c", "core.longpaths=true", "-c", "core.symlinks=true"]
 const cfg = ["-c", "core.autocrlf=false", ...core]
@@ -72,8 +76,8 @@ export interface Interface {
   readonly track: (sessionID?: string) => Effect.Effect<string | undefined>
   readonly patch: (hash: string, sessionID?: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string) => Effect.Effect<void>
-  /** Returns the files it left as they are because the snapshot store no longer has their earlier content. */
-  readonly revert: (patches: Patch[]) => Effect.Effect<string[]>
+  /** Returns the files it left as they are, each with the reason. */
+  readonly revert: (patches: Patch[]) => Effect.Effect<Kept[]>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[], SnapshotDiffTimeout>
 }
@@ -169,7 +173,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
-        const ignore = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
+        // The files git ignores, or undefined when git cannot tell.
+        const ignored = Effect.fnUntraced(function* (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) {
           if (!files.length) return new Set<string>()
           // check-ignore treats a leading colon as pathspec magic but accepts and echoes a protective ./ prefix.
           const checkIgnorePaths = files.map((item) => (item.startsWith(":") ? `./${item}` : item))
@@ -191,7 +196,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               ...opts,
             },
           )
-          if (check.code !== 0 && check.code !== 1) return new Set<string>()
+          if (check.code !== 0 && check.code !== 1) return
           return new Set(
             check.text
               .split("\0")
@@ -199,6 +204,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               .map((item) => (item.startsWith("./:") ? item.slice(2) : item)),
           )
         })
+
+        const ignore = (files: string[], opts?: Pick<GitOptions, "forceKillAfter">) =>
+          ignored(files, opts).pipe(Effect.map((result) => result ?? new Set<string>()))
 
         const stage = Effect.fnUntraced(function* (files: string[], excludeConfig: string[]) {
           if (!files.length) return true
@@ -770,7 +778,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   hash,
                   files: files
                     .filter((item) => !ignored.has(item))
-                    .map((x) => path.join(state.worktree, x).replaceAll("\\", "/")),
+                    // Elsewhere than on Windows a backslash is part of the name.
+                    .map((x) => path.join(state.worktree, x).replaceAll(path.sep, "/")),
                 },
                 receipt: { added, ok: true },
               }
@@ -806,126 +815,12 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
 
         const revert = Effect.fnUntraced(function* (patches: Patch[]) {
           return yield* writeLocked(
-            Effect.gen(function* () {
-              const ops: { hash: string; file: string; rel: string }[] = []
-              const seen = new Set<string>()
-              for (const item of patches) {
-                for (const file of item.files) {
-                  if (seen.has(file)) continue
-                  seen.add(file)
-                  ops.push({
-                    hash: item.hash,
-                    file,
-                    rel: path.relative(state.worktree, file).replaceAll("\\", "/"),
-                  })
-                }
-              }
-
-              const kept: string[] = []
-
-              // A file is deleted only when the snapshot tree is readable and has no entry for it. A tree the
-              // store no longer has (pruned by cleanup, or a store recreated for a moved worktree) makes ls-tree
-              // fail, which says nothing about whether the file existed, so the file is left alone.
-              const single = Effect.fnUntraced(function* (op: (typeof ops)[number]) {
-                yield* Effect.logInfo("reverting", { file: op.file, hash: op.hash })
-                const result = yield* git([...core, ...args(["checkout", op.hash, "--", op.file])], {
-                  cwd: state.worktree,
-                })
-                if (result.code === 0) return
-                const tree = yield* git([...core, ...args(["ls-tree", op.hash, "--", op.rel])], {
-                  cwd: state.worktree,
-                })
-                if (tree.code !== 0 || tree.text.trim()) {
-                  yield* Effect.logWarning("earlier content is not in the snapshot store, keeping", {
-                    file: op.file,
-                    hash: op.hash,
-                    stderr: tree.code === 0 ? result.stderr : tree.stderr,
-                  })
-                  kept.push(op.file)
-                  return
-                }
-                yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                yield* remove(op.file)
-              })
-
-              const clash = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
-
-              for (let i = 0; i < ops.length; ) {
-                const first = ops[i]!
-                const run = [first]
-                let j = i + 1
-                // Only batch adjacent files when their paths cannot affect each other.
-                while (j < ops.length && run.length < 100) {
-                  const next = ops[j]!
-                  if (next.hash !== first.hash) break
-                  if (run.some((item) => clash(item.rel, next.rel))) break
-                  run.push(next)
-                  j += 1
-                }
-
-                if (run.length === 1) {
-                  yield* single(first)
-                  i = j
-                  continue
-                }
-
-                const tree = yield* git(
-                  [...core, ...args(["ls-tree", "--name-only", first.hash, "--", ...run.map((item) => item.rel)])],
-                  {
-                    cwd: state.worktree,
-                  },
-                )
-
-                if (tree.code !== 0) {
-                  yield* Effect.logInfo("batched ls-tree failed, falling back to single-file revert", {
-                    hash: first.hash,
-                    files: run.length,
-                  })
-                  for (const op of run) {
-                    yield* single(op)
-                  }
-                  i = j
-                  continue
-                }
-
-                const have = new Set(
-                  tree.text
-                    .trim()
-                    .split("\n")
-                    .map((item) => item.trim())
-                    .filter(Boolean),
-                )
-                const list = run.filter((item) => have.has(item.rel))
-                if (list.length) {
-                  yield* Effect.logInfo("reverting", { hash: first.hash, files: list.length })
-                  const result = yield* git(
-                    [...core, ...args(["checkout", first.hash, "--", ...list.map((item) => item.file)])],
-                    {
-                      cwd: state.worktree,
-                    },
-                  )
-                  if (result.code !== 0) {
-                    yield* Effect.logInfo("batched checkout failed, falling back to single-file revert", {
-                      hash: first.hash,
-                      files: list.length,
-                    })
-                    for (const op of run) {
-                      yield* single(op)
-                    }
-                    i = j
-                    continue
-                  }
-                }
-
-                for (const op of run) {
-                  if (have.has(op.rel)) continue
-                  yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: op.file, hash: op.hash })
-                  yield* remove(op.file)
-                }
-
-                i = j
-              }
-              return kept
+            revertFiles({
+              worktree: state.worktree,
+              patches,
+              git: (options, command, stdin) =>
+                git([...options, ...core, ...args(command)], { cwd: state.worktree, stdin }),
+              ignored,
             }),
             { unsafeOnInterrupt: true },
           )
@@ -1178,8 +1073,19 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               }
 
               const step = 100
-              const patch = (file: string, before: string, after: string) =>
-                formatPatch(structuredPatch(file, file, before, after, "", "", { context: Number.MAX_SAFE_INTEGER }))
+              let left = maxPatchBytes
+              const patch = (row: Row, before: string, after: string) => {
+                // An empty header writes a tab after the file name. The web app takes a patch with it for the whole
+                // file, which only an added or deleted file's patch is.
+                const header = row.status === "modified" ? undefined : ""
+                const text = formatPatch(
+                  structuredPatch(row.file, row.file, before, after, header, header, { context: contextLines }),
+                )
+                const bytes = Buffer.byteLength(text)
+                if (bytes > left) return ""
+                left -= bytes
+                return text
+              }
 
               for (let i = 0; i < rows.length; i += step) {
                 const run = rows.slice(i, i + step)
@@ -1190,7 +1096,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
                   const [before, after] = row.binary ? ["", ""] : text ? [hit.before, hit.after] : yield* show(row)
                   result.push({
                     file: row.file,
-                    patch: row.binary ? "" : patch(row.file, before, after),
+                    patch: row.binary ? "" : patch(row, before, after),
                     additions: row.additions,
                     deletions: row.deletions,
                     status: row.status,

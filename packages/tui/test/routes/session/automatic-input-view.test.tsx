@@ -254,9 +254,10 @@ test("/fork offers a prompt of only a file and leaves with the file in the promp
     await rig.until("the file prompt", () => rig.frame().includes("shot.png"))
     await rig.palette("Fork session", true)
     await rig.press(ENTER)
-    await rig.until("the timeline", () => rig.frame().includes("Full session") && rig.frame().includes("[Image 1]"))
+    await rig.until("the timeline", () => rig.frame().includes("Full session"))
     const forked = rig.gate(forkPath)
-    await rig.click("[Image 1]")
+    // By its name, as every prompt of one picture has the same label.
+    await rig.click("shot.png", "M ")
     await rig.until("the fork request", () => rig.bodies(forkPath).length === 1)
     expect(rig.bodies(forkPath)).toEqual([{ messageID: "msg_0101" }])
     forked.resolve(json({ ...session, id: forkID }))

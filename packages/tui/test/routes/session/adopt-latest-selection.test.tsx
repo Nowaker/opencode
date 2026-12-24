@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
-import { ENTER, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
+import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -231,3 +231,193 @@ test("an open dialog holds a bump until it closes", async () => {
     expect(await picked(rig, 2)).toEqual(bumped("high"))
   })
 })
+
+type Pending = "permission" | "question"
+
+/** A request of the running turn, which takes the prompt's place until it is answered. */
+async function ask(rig: Rig, kind: Pending) {
+  if (kind === "permission")
+    rig.emit({
+      id: "evt_asked",
+      type: "permission.asked",
+      properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
+    })
+  if (kind === "question")
+    rig.emit({
+      id: "evt_asked",
+      type: "question.asked",
+      properties: { id: "que_1", sessionID, questions: [{ question: "Which one?", header: "Pick", options: [{ label: "First", description: "" }] }] },
+    })
+  await rig.until(`the ${kind}`, () => rig.frame().includes(kind === "permission" ? "Permission required" : "Which one?"))
+}
+
+async function answer(rig: Rig, kind: Pending) {
+  if (kind === "permission")
+    rig.emit({ id: "evt_answered", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+  if (kind === "question")
+    rig.emit({ id: "evt_answered", type: "question.replied", properties: { sessionID, requestID: "que_1", answers: [["First"]] } })
+  await rig.until("the prompt again", () => rig.api.prompt.snapshot().ready && rig.api.prompt.snapshot().focused)
+}
+
+const byHand = {
+  agent: async (rig: Rig) => {
+    await rig.press("\t")
+    await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
+  },
+  model: async (rig: Rig) => {
+    rig.api.keymap.dispatchCommand("model.list")
+    await rig.until("the model dialog", () => rig.frame().includes("Select model") && rig.filterFocused())
+    await rig.press("Other")
+    await rig.until("the model filtered", () => rig.frame().includes("Other"))
+    await rig.press(ENTER)
+    // A model with variants asks for one next; closing that keeps its default.
+    await rig.until("the variant dialog", () => rig.frame().includes("Select variant"))
+    rig.api.ui.dialog.clear()
+    await rig.until("the model under the prompt", () => rig.frame().includes("Build · Other") && !rig.frame().includes("Select variant"))
+  },
+}
+
+test.each([
+  { choice: "agent", kind: "permission" },
+  { choice: "agent", kind: "question" },
+  { choice: "model", kind: "permission" },
+  { choice: "model", kind: "question" },
+] as const)("a $kind leaves the $choice picked by hand alone, and the next Enter sends on it", async ({ choice, kind }) => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand[choice](rig)
+    await ask(rig, kind)
+    await answer(rig, kind)
+    const sent = rig.gate(promptPath)
+    await rig.press("next")
+    await rig.press(ENTER)
+    await rig.until("the prompt to reach the server", () => rig.posts(promptPath) === 1)
+    sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
+    expect(rig.bodies(promptPath)[0]).toMatchObject(
+      choice === "agent" ? { agent: "plan", model: { modelID: "model" } } : { agent: "build", model: { modelID: "other" } },
+    )
+  })
+})
+
+test("a model bump during a permission moves the pick once it is answered", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await ask(rig, "permission")
+    bump(rig, "other", "max")
+    await answer(rig, "permission")
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+    // Followed, not picked by hand, so the next change during a permission is followed as well.
+    await ask(rig, "question")
+    bump(rig, "model")
+    await answer(rig, "question")
+    expect(await picked(rig, 2)).toEqual(initial)
+  })
+})
+
+test("a choice made by hand before a permission wins over a bump during it, and a later bump moves it", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    await ask(rig, "permission")
+    bump(rig, "other", "max")
+    await answer(rig, "permission")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+    bump(rig, "other", "high")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    expect(await picked(rig, 2)).toEqual(bumped("high"))
+  })
+})
+
+test.each(["another session", "the home screen"])("coming back from %s takes the session's own choice again", async (from) => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    await byHand.agent(rig)
+    if (from === "the home screen") rig.api.route.navigate("home")
+    if (from === "another session") {
+      rig.emit({
+        id: "evt_fork_row",
+        type: "session.updated",
+        properties: { sessionID: forkID, info: { ...session, id: forkID, agent: "plan", model: { id: "other", providerID: "test", variant: "high" } } },
+      })
+      rig.api.route.navigate("session", { sessionID: forkID })
+      await rig.until("the other session's choice", () => rig.frame().includes("Plan · Other"))
+    }
+    await rig.until("the other prompt", () => rig.api.prompt.snapshot().sessionID !== sessionID && rig.api.prompt.snapshot().ready)
+    rig.api.route.navigate("session", { sessionID })
+    await rig.until("this session's prompt", () => rig.api.prompt.snapshot().sessionID === sessionID && rig.api.prompt.snapshot().ready)
+    await rig.until("this session's choice", () => rig.frame().includes("Build · Model"))
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
+test.each([true, false])("leaving the session's screen and coming back keeps the pick, history dropped meanwhile: %p", async (bound) => {
+  const config = { transcript: { bound_offscreen_history: bound } }
+  await withApp({ width: 100, turns: true, choices: true, config }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "model")
+    await rig.until("the row to sync", () => rig.api.state.session.get(sessionID)?.model?.id === "model")
+    await byHand.agent(rig)
+    // A screen without a prompt of its own, as a subagent's session is.
+    rig.api.route.navigate("elsewhere")
+    await rig.until("the transcript to go", () => !rig.frame().includes("second answer"))
+    if (bound) await rig.until("the history to be dropped", () => rig.messageIDs().length === 0)
+    rig.api.route.navigate("session", { sessionID })
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+  })
+})
+
+const shows = (rig: Rig, id: string | null) =>
+  rig.until(`the prompt of ${id}`, () => rig.api.prompt.snapshot().sessionID === id && rig.api.prompt.snapshot().ready)
+
+test("a pick made in a fork without messages stays there", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    const forked = rig.gate(forkPath)
+    await rig.actions("first question")
+    await rig.click("Fork")
+    forked.resolve(json({ ...session, id: forkID }))
+    await shows(rig, forkID)
+    await byHand.agent(rig)
+    rig.api.route.navigate("session", { sessionID })
+    await shows(rig, sessionID)
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(initial)
+  })
+})
+
+const cycling: Record<string, (rig: Rig) => void | Promise<void>> = {
+  "Tab, the agent": (rig) => rig.press("\t"),
+  "Ctrl+T, the variant": (rig) => rig.press("\x14"),
+  "F2, the recent model": (rig) => void rig.api.keymap.dispatchCommand("model.cycle_recent"),
+}
+
+test.each(Object.keys(cycling).flatMap((key) => [[key, "permission"], [key, "subagent"]] as const))(
+  "what cycles the pick does nothing where no prompt shows it: %s, on the screen of a %s",
+  async (key, screen) => {
+    await withApp({ width: 100, turns: true, choices: true, subagent: true }, async (rig) => {
+      await rig.ready("second answer")
+      // On a model with variants, and with another recent one to move to.
+      for (const modelID of ["model", "other"])
+        expect(rig.api.prompt.setProfile?.({ sessionID, model: { providerID: "test", modelID } })?.status).toBe("applied")
+      const start = await picked(rig, 1)
+      expect(start).toEqual(bumped())
+      await cycling[key](rig)
+      const moved = await picked(rig, 2)
+      expect(moved).not.toEqual(start)
+
+      if (screen === "permission") await ask(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID: forkID })
+        await rig.until("the subagent's screen", () => rig.frame().includes("Parent") && !rig.frame().includes("second answer"))
+      }
+      await cycling[key](rig)
+      if (screen === "permission") await answer(rig, "permission")
+      if (screen === "subagent") {
+        rig.api.route.navigate("session", { sessionID })
+        await rig.ready("second answer")
+      }
+      expect(await picked(rig, 3)).toEqual(moved)
+    })
+  },
+)

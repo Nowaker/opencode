@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `async-snapshots` (upstreamable, on `github/v1`; pushed to `nowaker-github`), merged through `async-snapshots-merge`
 - First local commit: `5890ad1411`
-- Current local commit(s): `5890ad1411`, merge `6977deacde`
+- Current local commit(s): `5890ad1411`, merge `6977deacde`, `26a1bdae2e`
 - Upstream base when introduced: `006d837c50` (`v1.19.5`, `github/v1`)
 - Last checked against upstream: `006d837c50`
 
@@ -49,6 +49,7 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv`, which recorded the user
 | `5890ad1411` | 2026-11-01 | Tests | `test/session/async-snapshot.test.ts`, registry test `marks only read-only built-in tools as not waiting for snapshots` |
 | `6977deacde` | 2026-11-01 | Fork merge: `call.hold` around the wait, `sessionID` on snapshot calls | `beforeWrite(options, call)`, `snapshot.track(sessionID)` / `snapshot.patch(hash, sessionID)` in `processor.ts` |
 | `5bb04a7ecf` | 2026-11-27 | Share adjacent queued tracks with ordered fallback and independent cancellation | `snapshot/cohort.ts`, `snapshot/writers.ts`, `test/snapshot/track-cohorts.test.ts` |
+| `26a1bdae2e` | 2026-12-21 | `opencode run --format json` reports each step once. Since `5890ad1411` a step part is written when the step starts or ends and again with its snapshot hash, so every step came out as two `step_start` and two `step_finish` records | `steps` in `loop`, `packages/opencode/src/cli/cmd/run.ts`; three existing cases in `run-process.test.ts` |
 
 ## Verification
 
@@ -56,6 +57,7 @@ See [the session record](../sessions/2026-11-01-async-snapshots.md#verification)
 
 ## Timeline
 
+- 2026-12-21 [`ses_d6362f978ffemZ6vIGXk1wJroX`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6362f978ffemZ6vIGXk1wJroX) - fix of an interaction: duplicate step records in `run --format json` (`26a1bdae2e`).
 - 2026-11-27 [snapshot preflight verification](../sessions/2026-11-27-snapshot-preflight.md) - bound tool snapshot wait and refuse file undo across an explicit gap (`0518402385`, integration `fb97c606d4`).
 - 2026-11-27 [track coalescing verification](../sessions/2026-11-27-snapshot-preflight.md#follow-up-share-adjacent-queued-track-captures) - measured duplicate captures and verified sharing, restore order and independent cancellation (`5bb04a7ecf`).
 - 2026-11-01 [`ses_e6649eb52ffeWA5U81qVUQP5Td`](../sessions/2026-11-01-async-snapshots.md) - initial build on `github/v1`, merge into `dev-nowaker`, install on desktop and m4max. Evidence: `5890ad1411`, `6977deacde`.

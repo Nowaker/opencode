@@ -3,6 +3,7 @@
 This directory is the tracked source of truth for local OpenCode behavior on
 `dev-nowaker`. It answers two different questions through linked views:
 
+- [A session keeps its history when it moves between Meridian account pools](./features/2026-12-24-pool-move-keeps-history.md)
 - [`features/`](./features/) explains why each durable customization exists,
   where its stable seams live, and how its behavior changed over time.
 - [`sessions/`](./sessions/) records what one coding-agent session did to which
@@ -34,11 +35,31 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
+- [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
+- [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
+- [Stored session events count the excluded todo texts instead of repeating them](./features/2026-12-23-counted-todo-exclusions.md)
+- [Closing a tab ends its file watchers before the worker](./features/2026-12-23-watchers-end-first.md)
+- [Undo finds files under any spelling and keeps what it cannot place](./features/2026-12-23-undo-keeps-unclear-files.md)
+- [A turn's stored diff holds the lines around each change](./features/2026-12-23-bounded-turn-diffs.md)
+- [A returned prompt keeps its files, their labels and the caret in place](./features/2026-12-23-returned-prompt-files.md)
+- [A turn that grew too large is summarized with its tools](./features/2026-12-23-overflow-keeps-tools.md)
+- [An automatic switch carries failed and interrupted tool calls over](./features/2026-12-23-auto-switch-failed-calls.md)
+- [A retry after a tool ran goes on in a new step](./features/2026-12-23-retry-after-tool-ran.md)
+- [The model keeps the tool calls of a step that ended with an error](./features/2026-12-23-errored-step-tool-history.md)
+- [Work a person ended stays ended, and work a pause cut goes on](./features/2026-12-23-ended-and-cut-turns.md)
+- [An unpause releases only the subagents its own pause stopped](./features/2026-12-23-inherited-pause-identity.md)
+- [Canceled, held and interrupted turns keep their prompts in order](./features/2026-12-23-canceled-and-held-turns.md)
+- [A rejected permission ends the turn in a nearly full conversation](./features/2026-12-23-rejected-permission-ends-turn.md)
+- [A running turn reads queued prompts on its own model](./features/2026-12-22-queued-prompt-match.md)
+- [A route lists one MCP server's tools as opencode holds them](./features/2026-12-22-mcp-tools-route.md)
+- [The file finder scans when searched, not on every file change](./features/2026-12-22-file-finder-on-demand.md)
+- [Each directory's location services start once](./features/2026-12-22-location-services-once.md)
 - [A prompt sent around a compaction takes the interrupted work over](./features/2026-12-22-compaction-prompt-takeover.md)
 - [tui.json `agent_display` chooses how agent names draw](./features/2026-12-21-agent-display.md)
 - [Settled history leaves memory once nothing shows it](./features/2026-12-22-bounded-offscreen-history.md)
 - [Find goes to a message by its ID](./features/2026-12-22-find-message-id.md)
 - [A TUI plugin can observe the person's own typing and scrolling](./features/2026-12-21-native-activity-observer.md)
+- [Refreshing a project's worktrees writes only what changed](./features/2026-12-21-project-copy-refresh-writes.md)
 - [A waiting prompt stays at the bottom, and its footer says when it was read](./features/2026-12-22-queued-prompt-order.md)
 - [Open questions at the end of an answer are drawn as a list](./features/2026-12-22-open-question-list.md)
 - [A turn goes on when its compaction fails](./features/2026-12-21-failed-compaction-turn.md)
@@ -47,9 +68,13 @@ carries every feature forward unchanged. That commit includes the full
 - [A session's next-turn override runs the next prompt once on another profile](./features/2026-12-19-next-turn-override.md)
 - [A whole test suite waits on the user's own machine while they use it](./features/2026-12-19-test-preload-user-machine-wait.md)
 - [opencode reports its own errors to a Sentry-compatible DSN](./features/2026-12-20-error-report-dsn.md)
+- [The loading screen names the startup work that is running](./features/2026-12-20-startup-progress.md)
+- [Find in the current chat](./features/2026-12-19-chat-find.md)
+- [Chat visibility: compact entries, quick controls and saved choices](./features/2026-12-19-chat-visibility.md)
 - [A running TUI never writes outside its renderer](./features/2026-12-19-tui-stray-output.md)
 - [Plugin tool args are decoded through their Zod schema](./features/2026-12-19-plugin-tool-args-decode.md)
 - [A TUI plugin sets the composer's agent, model and variant](./features/2026-12-19-tui-set-profile.md)
+- [A burst of OMO background-task reminders reaches the model once](./features/2026-12-19-omo-reminder-bursts.md)
 - [A delivered prompt runs on its own or the session's profile](./features/2026-12-19-delivered-prompt-profile.md)
 - [The TUI shows the prompt an automatic compaction continues with](./features/2026-12-18-compaction-continue-visible.md)
 - [An instance boot finds global sessions to adopt before taking the write lock](./features/2026-12-18-project-boot-write-lock.md)
@@ -59,6 +84,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Copied TUI text matches the screen, and a drag selects from any cell](./features/2026-12-17-tui-copy-fidelity.md)
 - [Show and record what keeps a session busy, stage by stage](./features/2026-12-17-busy-stages.md)
 - [Plugin and config package installs skip npm's audit](./features/2026-12-17-npm-install-no-audit.md)
+- [build.sh builds one target from committed source without installing it](./features/2026-12-17-isolated-target-builds.md)
 - [Unpause and prompt admission hold the shared write lock for a bounded number of statements](./features/2026-12-17-pause-write-lock-bound.md)
 - [A prompt whose model cannot resolve fails visibly instead of wedging the session](./features/2026-12-17-unresolvable-prompt-model.md)
 - [Markdown list editing in the prompt: backspace, tab and shift+tab](./features/2026-12-15-prompt-list-editing.md)
@@ -69,6 +95,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Unconfirmed prompts in the transcript and a truthful provenance expander](./features/2026-12-02-tui-prompt-acceptance-provenance.md)
 - [Generated session titles: no leading label, no markup, the prompt as fallback](./features/2026-12-11-session-title-labels.md)
 - [Homebrew's SQLite on macOS](./features/2026-12-08-homebrew-sqlite.md)
+- [A running plugin tool shows its current phase](./features/2026-12-08-live-tool-progress.md)
 - [MCP sign-ins stay bound to their server URL](./features/2026-12-03-mcp-auth-url-binding.md)
 - [tool.definition can extend a built-in tool's JSON Schema](./features/2026-12-01-tool-definition-json-schema.md)
 - [MCP OAuth callbacks shared by every process on the machine](./features/2026-11-25-mcp-oauth-shared-callback.md)
@@ -189,7 +216,7 @@ carries every feature forward unchanged. That commit includes the full
 - [Prompt history scoped to the session](./features/2026-10-15-prompt-history-scope.md)
 - [ctrl+u deletes back to the line start, or the whole line](./features/2026-10-16-input-line-discard.md)
 - [A paste dialog with cleanup and wrap options on every paste](./features/2026-10-16-paste-dialog-mode.md)
-- [Transcript filter: choose which kinds of entries the transcript shows](./features/2026-10-16-transcript-filter.md)
+- [Transcript filter: choose which kinds of entries the transcript shows](./features/2026-10-16-transcript-filter.md) (hiding and remembered choices superseded by Chat visibility)
 - [Send a turn past the composer from a TUI plugin](./features/2026-10-16-tui-prompt-deliver.md)
 - [Record who requested a cancel on the aborted row](./features/2026-10-16-abort-requester.md)
 - [Concurrent first open of a fresh database](./features/2026-10-16-fresh-db-concurrent-init.md)
@@ -213,7 +240,13 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
-- [2026-12-19 the wait for a Meridian answer split into Meridian's stages and the model's](./sessions/2026-12-19-meridian-timing.md) - `f61f85b6e4` sends `x-request-id` on every Meridian request, records it as `requestID` on `llm.request` and in `meridianRequestIDs`, and turns Meridian's `Server-Timing` into `meridian.*` spans under `llm.wait` with `llm.model` and `llm.upstream.derived`; `e7697f15d5` reads a Claude stream's `: meridian-server-timing` comment; the TUI says `waiting for meridian`, then `waiting for model`. With Nowaker/meridian `cd507fc4`; in vt-1025/1027 on mini, hania-arch and m4max.
+- [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
+- [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.
+- [2026-12-23 closing a tab ends its file watchers first](./sessions/2026-12-23-watchers-end-first.md) - `ec175003dd` ends every `@parcel/watcher` subscription before the worker is terminated; a script that aborted in 26 of 60 runs no longer does.
+- [2026-12-23 undo keeps files it cannot place](./sessions/2026-12-23-undo-keeps-unclear-files.md) - `e44fcbc0ae` undoes files listed through a symlink; `943c64ae7f` keeps and reports every file undo cannot tell the session made. Real sessions on mini and m2pro: every file right. Not installed yet.
+- [2026-12-23 stored turn diffs stop holding whole files](./sessions/2026-12-23-bounded-turn-diffs.md) - `011457a5b2` stores 3 context lines instead of whole files on user messages and in their events, at most 1 MiB per message; a one-line change in a 2.8 MB file takes 1,055 bytes instead of 2.86 MB.
+- [2026-12-22 idle TUIs stop paying for fff's file watcher](./sessions/2026-12-22-file-finder-on-demand.md) - `41f825d4c2` turns fff's watcher off and rescans when a search finds the index over 2 s old; `45c170ae05` creates the finder on first search; `35c1e88150` starts each directory's location services once instead of twice. Idle CPU in opencode-tools on mini 5-10% of a core before, 3-6% after; pr-queue 19 not filed.
+- [2026-12-19 the wait for a Meridian answer split into Meridian's stages and the model's](./sessions/2026-12-19-meridian-timing.md) - `f61f85b6e4` sends `x-request-id` on every Meridian request, records it as `requestID` on `llm.request` and in `meridianRequestIDs`, and turns Meridian's `Server-Timing` into `meridian.*` spans under `llm.wait` with `llm.model` and `llm.upstream.derived`; `e7697f15d5` reads a Claude stream's `: meridian-server-timing` comment; the TUI says `waiting for meridian`, then `waiting for model`. With Nowaker/meridian `cd507fc4`; in vt-1025/1027 on mini, hania-arch and m4max. Follow-up 2026-12-22: `d40ccedef6` lays the header's and comments' stages end to end when they arrive together, `47db412ca7` makes the blocking-attribution tests independent of host speed.
 - [2026-12-21 opencode reports its own errors to GlitchTip](./sessions/2026-12-21-error-report-dsn.md) - `25903a3c70` reports opencode's uncaught exceptions and unhandled rejections to `OPENCODE_ERROR_REPORT_DSN` with the rules of Vibeterm's own reporter; `8926e29795` reports survived ones as errors; opencode-tools `88efae4` points managed tabs at the machine's GlitchTip. vt-1025 on mini, hania-arch and m4max; pr-queue 100 holding.
 - [2026-12-19 the session's next-turn override, engine to TUI and catalog](./sessions/2026-12-19-next-turn-override.md) - the authoring session: owner route and admission (`5adda46b22`, `f416177278`), the one-turn sticky fix (`668590b0fe`), the TUI wiring (`078e45c8ea`), the opencode-tools `session.nextTurn` catalog row and end-to-end test, and the review follow-ups up to `1db7f46a42`.
 - [2026-12-19 next-turn override, composer and carried branches landed](./sessions/2026-12-19-next-turn-landing.md) - reviewed and landed the re-ported composer (`5431bf25e8`) and `next-turn-admission` with the advanced options modal and one-turn profile it carried, plus the author's follow-ups and the queued-note ticket fix, as `8fd2416534`; fixed a turnless input using up the override (`dc716c2630`). vt-949 on hania-arch and mini; live demo on hania-arch.
@@ -1085,6 +1118,8 @@ Serve lifetime delivery by `ses_eeda1d251ffel81U5Y42j4kb33`, 2026-10-16:
 - Live `opencode-serve-tailscale.service` was not restarted and retains its
   vt305 inode. The CPU coordinator received installed version and operator
   restart requirements. No default Vibeterm server or Meridian restart occurred.
+
+December 23 catch-up audit: [session record](./sessions/fork-audit.md#december-23-catch-up-audit) and [canonical ledger](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-23-live-census). Covers `2ef919ec85..9a2637208f` (428 commits) and `de18d15df7..168e030634` (4 commits), with 78 record gaps; the next audit starts at `9a2637208f`.
 
 December 2 weekly audit: [session record](./sessions/fork-audit.md#december-2-weekly-audit) and [canonical ledger](https://gitlab.com/Nowaker/opencode-tools/-/blob/master/docs/opencode-patches/README.md#december-2-live-census). Verified closure of all 25 November 25 record gaps. The current audit maps 146 v1 and six v2 commits, including the paired duplicate gitlink fixes as one effort, and lists 11 new explanatory-record gaps.
 

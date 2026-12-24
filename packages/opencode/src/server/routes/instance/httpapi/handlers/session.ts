@@ -409,7 +409,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       query: typeof AbortQuery.Type
     }) {
-      yield* promptSvc.cancel(ctx.params.sessionID, { requester: ctx.query.requester ?? "api" })
+      const requester = ctx.query.requester ?? "api"
+      yield* promptSvc.cancel(ctx.params.sessionID, { requester, endsTurn: requester !== "api" || ctx.query.endsTurn === true })
       return true
     })
 
@@ -785,7 +786,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         }),
       )
       .handle("cybersecPreservationUpdate", (ctx) =>
-        AutoSwitch.withOwnerDispatch(
+        AutoSwitch.withOwnerDispatch(ctx.params.sessionID)(
           Effect.gen(function* () {
             const sessionID = ctx.params.sessionID
             const result = yield* SessionError.mapStorageNotFound(

@@ -11,6 +11,7 @@ import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
+import { LiveEvents } from "./live-events"
 
 /*
  * The durable pause of a session lives in `session.metadata.pause`: no column, so every existing copy of a session
@@ -63,6 +64,10 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
 }
 
+export function sameSource(a: Source, b: Source) {
+  return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
+}
+
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
   return part.type === "tool" && part.state?.status === "pending" && !!part.state.metadata?.deferred
@@ -99,13 +104,16 @@ export const REFUSAL_PREFIX = "No routable Claude account: "
  * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
  * trailing "(incident inc_...)" token from there.
  */
-export function parkReason(message: string) {
+export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE) {
+  if (code === "loaner_tier_unavailable") {
+    return `opencode paused this session because its Meridian routing tier had no eligible profile; it resumes when that route can run. ${message}`
+  }
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
 
 /** An automatic switch to another provider stopped the step for `cause`. */
 export function switchParkReason(cause: string) {
-  return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}.`
+  return `opencode paused this session because the automatic switch to another provider could not carry its step over: ${cause}. Send a new prompt to try again, or choose another model.`
 }
 
 /*
@@ -189,6 +197,8 @@ export function noticeText(input: {
   count?: number
   parked?: boolean
   preserved?: boolean
+  /** Subagents an unpause could not release. */
+  skipped?: number
 }) {
   const call = { pause: "/pause", unpause: "/unpause", discard: "/discard" }[input.action]
   const lines = [
@@ -214,7 +224,11 @@ export function noticeText(input: {
     unpause: `Unpaused by ${who}.`,
     discard: `${input.count ?? 0} deferred tool call${input.count === 1 ? "" : "s"} discarded by ${who}.`,
   }[input.action]
-  return `${lines.join("\n")}\n\n${text}`
+  return `${lines.join("\n")}\n\n${text}${input.skipped ? ` ${skippedText(input.skipped)}` : ""}`
+}
+
+export function skippedText(count: number) {
+  return `${count} subagent${count === 1 ? "" : "s"} could not be released and stay${count === 1 ? "s" : ""} paused: unpause this session once more.`
 }
 
 function describe(source: Source) {
@@ -236,8 +250,11 @@ export interface Interface {
   ) => Effect.Effect<A, E | ChangedError, R>
   /** Every paused session of this project, read from the database. */
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
-  /** The sessions below this one that hold a pause inherited from it, found in one indexed query. */
-  readonly inherited: (sessionID: SessionID) => Effect.Effect<SessionID[]>
+  /**
+   * The sessions below this one that hold a pause inherited from it, newest pause first, or only those as old as
+   * `pause`. One indexed query.
+   */
+  readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPause") {}
@@ -247,6 +264,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const sessions = yield* Session.Service
     const status = yield* SessionStatus.Service
+    const live = yield* LiveEvents.Service
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
 
@@ -265,21 +283,20 @@ const layer = Layer.effect(
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
+    // The session's publication lease comes before the write lock: taken inside it, by `write`, it would wait for a live
+    // view being attached, which waits for this very transaction to read the session.
     const mutate: Interface["mutate"] = (input, f) =>
-      DatabaseTransaction.boundedBatch(
+      live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
           const current = yield* get(input.sessionID)
           if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
             return yield* new ChangedError({ sessionID: input.sessionID })
-          if (input.expectedPauseSource !== undefined) {
-            const fields = ["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const
-            if (!current || fields.some((key) => current.source[key] !== input.expectedPauseSource?.[key]))
-              return yield* new ChangedError({ sessionID: input.sessionID })
-          }
+          if (input.expectedPauseSource !== undefined && !(current && sameSource(current.source, input.expectedPauseSource)))
+            return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
-      ).pipe(Effect.catchTag("SqlError", Effect.die))
+      )).pipe(Effect.catchTag("SqlError", Effect.die))
 
     /*
      * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
@@ -340,14 +357,16 @@ const layer = Layer.effect(
       return new Map(pauses)
     })
 
-    const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID) {
+    const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID, pause?: Info) {
       const rows = yield* db
         .all<{ id: string }>(sql`with recursive tree(id) as (
             select id from ${SessionTable} where parent_id = ${sessionID}
             union select child.id from ${SessionTable} as child join tree on child.parent_id = tree.id
           )
           select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
-          where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}`)
+          where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}
+            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}
+          order by json_extract(row.metadata, '$.pause.at') desc, tree.id`)
         .pipe(Effect.orDie)
       return rows.map((row) => SessionID.make(row.id))
     })
@@ -359,7 +378,7 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 export * as SessionPause from "./pause"

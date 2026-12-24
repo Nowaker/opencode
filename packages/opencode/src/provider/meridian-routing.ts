@@ -3,7 +3,7 @@ import { Clock, Context, Effect, Option, Schema } from "effect"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import type { CybersecPreservation } from "@/session/cybersec-preservation"
-import { matchesProvider, routeProvider, routeURLs, type Model, type RouteProvider } from "./meridian-endpoints"
+import { loanerTier, matchesProvider, routeProvider, routeURLs, type Model, type RouteProvider } from "./meridian-endpoints"
 import { MeridianRefusal } from "./meridian-refusal"
 import { MeridianAttribution } from "./meridian-attribution"
 
@@ -109,6 +109,21 @@ export const probe = Effect.fn("MeridianRouting.probe")(function* (input: Omit<T
   const variant = wireEffort({ ...input, provider })
   if (variant === undefined) return undefined
   const trust = yield* resolvedTrust()
+  if (loanerTier(input.model.providerID)) {
+    const endpoint = routeURLs(trust, provider, input)?.inference
+    if (!endpoint || !directIngress(endpoint) || !policyModule || !path.isAbsolute(policyModule)) return undefined
+    const requested = { providerID: input.model.providerID, modelID: input.model.api.id, variant }
+    const evidence = yield* Effect.tryPromise(async () => {
+      const mod: { readonly readAutoSwitchMeridianTierReadiness?: (input: typeof requested) => Promise<unknown> } =
+        await import(pathToFileURL(policyModule).href)
+      return Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Struct({ validUntil: Schema.Int }))(
+        await mod.readAutoSwitchMeridianTierReadiness?.(requested),
+      ))
+    }).pipe(Effect.timeoutOption(AVAILABILITY_TIMEOUT_MS), Effect.orElseSucceed(Option.none))
+    const now = yield* Clock.currentTimeMillis
+    const result = Option.getOrUndefined(evidence)
+    return result && result.validUntil >= now ? Math.min(now + AVAILABILITY_MAX_AGE_MS, result.validUntil) : undefined
+  }
   const url = routeURLs(trust, provider, input)?.availability
   if (!url || !directIngress(url)) return undefined
   const model = input.model.api.id
@@ -157,7 +172,7 @@ type Fence = {
   readonly dispatch: (send: () => Promise<Response>) => Promise<Response>
 }
 
-export type Transport = { readonly endpoint: URL; readonly wireModel: string; readonly restricted?: boolean } & (
+export type Transport = { readonly endpoint: URL; readonly wireModel: string; readonly restricted?: boolean; readonly tier?: ReturnType<typeof loanerTier> } & (
   | { readonly type: "claude"; readonly fence?: Fence }
   | { readonly type: "chatgpt"; readonly fence?: Fence }
 )
@@ -166,9 +181,15 @@ export function transportFor(trust: TrustConfig, model: Model, fence?: Fence, co
   const type = routeProvider(model.providerID)
   if (!type) return undefined
   const route = routeURLs(trust, type, { model, configuredBase })
-  if (!route?.inference || (fence && !route.availability)) return undefined
-  return { type, endpoint: route.inference, wireModel: model.api.id, fence, restricted: route.restricted } satisfies Transport
+  if (!route?.inference || (fence && !route.availability && !route.tier)) return undefined
+  return { type, endpoint: route.inference, wireModel: model.api.id, fence, restricted: route.restricted, tier: route.tier } satisfies Transport
 }
+
+const tierEmptyBody = Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({
+  code: Schema.Literal("loaner_tier_unavailable"), reason: Schema.Literal("tier_empty"), message: Schema.String,
+}) }))
+
+export class TierEmpty extends APICallError {}
 
 const requestBody = Schema.fromJsonString(Schema.Struct({
   model: Schema.String,
@@ -222,12 +243,13 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
     const effort = transport.type === "claude" ? body?.output_config?.effort : body?.reasoning?.effort
     const pinned = headers.has("x-meridian-profile")
     // The preservation allowlist alone says where the preference may go; matching the transport endpoint is not trust.
-    const canPreserve = () => transport.type === "claude" && !transport.restricted &&
+    const canPreserve = () => transport.type === "claude" && !transport.tier && !transport.restricted &&
       directPreservation(transport.endpoint, init) && MeridianAttribution.listsTransportEndpoint(transport.endpoint)
     const requiresPreservation = fence && (preservation === "on" || preservation === "off")
     if (requiresPreservation && (!canPreserve() || headers.has("x-meridian-require")))
       throw new DispatchBlocked()
-    if (fence && (pinned || !matches || body?.model !== transport.wireModel || effort !== fence.effort || !directIngress(transport.endpoint, init)))
+    if (fence && (pinned || !matches || body?.model !== transport.wireModel || effort !== fence.effort || !directIngress(transport.endpoint, init) ||
+      (transport.tier && headers.get("x-meridian-loaner-tier") !== transport.tier)))
       throw new DispatchBlocked()
 
     const send = async () => {
@@ -257,6 +279,17 @@ export function wrapFetch(fetch: Fetch, transport: Transport, preservation?: Cyb
           statusCode: response.status,
           isRetryable: false,
         })
+      }
+      if (transport.tier) {
+        if (requests !== 1 || pinned || headers.get("x-meridian-loaner-tier") !== transport.tier ||
+          body?.model !== transport.wireModel || !isJSONResponse(response, transport.endpoint, 503) ||
+          response.headers.get("x-meridian-loaner-tier-refusal") !== "tier_empty") return response
+        const text = await response.clone().text().catch(() => undefined)
+        const parsed = Option.getOrUndefined(Schema.decodeUnknownOption(tierEmptyBody)(text))
+        if (!parsed) return response
+        await response.body?.cancel()
+        throw new TierEmpty({ message: parsed.error.message, url: response.url, statusCode: 503,
+          requestBodyValues: undefined, isRetryable: false })
       }
       if (!refusable || requests !== 1 || body?.model !== transport.wireModel || !isJSONResponse(response, transport.endpoint, 429)) {
         return response
@@ -288,4 +321,4 @@ function isJSONResponse(response: Response, endpoint: URL, status: number) {
 }
 
 export * as MeridianRouting from "./meridian-routing"
-export { routeProvider } from "./meridian-endpoints"
+export { loanerTier, routeProvider } from "./meridian-endpoints"

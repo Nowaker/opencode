@@ -915,6 +915,61 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  const replayed = (from: { providerID: string; modelID: string }, to: { providerID: string; modelID: string }) => {
+    const npm = to.providerID.startsWith("openai") ? "@ai-sdk/openai" : "@ai-sdk/anthropic"
+    const key = npm === "@ai-sdk/openai" ? "openai" : "anthropic"
+    const target: Provider.Model = {
+      ...model,
+      id: ModelV2.ID.make(to.modelID),
+      providerID: ProviderV2.ID.make(to.providerID),
+      api: { id: to.modelID, url: "http://meridian-proxy.localhost:3450/v1", npm },
+      capabilities: { ...model.capabilities, reasoning: true },
+    }
+    const input: SessionV1.WithParts[] = [
+      { info: userInfo("m-user"), parts: [{ ...basePart("m-user", "u1"), type: "text", text: "run tool" }] as SessionV1.Part[] },
+      {
+        info: assistantInfo("m-assistant", "m-user", undefined, from),
+        parts: [
+          { ...basePart("m-assistant", "a1"), type: "reasoning", text: "thinking", metadata: { [key]: { signature: "sig" } }, time: { start: 0 } },
+          { ...basePart("m-assistant", "a2"), type: "text", text: "done", metadata: { [key]: { itemId: "item" } } },
+          {
+            ...basePart("m-assistant", "a3"),
+            type: "tool",
+            callID: "call-1",
+            tool: "bash",
+            state: { status: "completed", input: { cmd: "ls" }, output: "ok", title: "Bash", metadata: {}, time: { start: 0, end: 1 } },
+            metadata: { [key]: { itemId: "tool" } },
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+    return MessageV2.toModelMessages(input, target)
+  }
+
+  test.each([
+    ["anthropic", "claude-opus-5-6", ["anthropic-prioritized", "anthropic-unrestricted", "anthropic-cybersec", "anthropic-restricted"]],
+    ["openai", "gpt-6.2-sol", ["openai-prioritized", "openai-unrestricted"]],
+  ])("replays the history unchanged when a session moves between %s and its Meridian account pools", async (base, modelID, pools) => {
+    const plain = { providerID: base, modelID }
+    const unmoved = await replayed(plain, plain)
+    expect(JSON.stringify(unmoved)).toContain('"type":"reasoning"')
+    for (const providerID of pools) {
+      expect(await replayed(plain, { providerID, modelID })).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, plain)).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, { providerID: pools[0], modelID })).toStrictEqual(unmoved)
+    }
+  })
+
+  test.each([
+    ["another model of the same pool", { providerID: "anthropic", modelID: "claude-opus-5-5" }],
+    ["a provider with its own upstream", { providerID: "anthropic2", modelID: "claude-opus-5-6" }],
+    ["the other family", { providerID: "openai-unrestricted", modelID: "claude-opus-5-6" }],
+  ])("does not replay reasoning from %s", async (_, from) => {
+    const result = await replayed(from, { providerID: "anthropic-unrestricted", modelID: "claude-opus-5-6" })
+    expect(JSON.stringify(result)).not.toContain('"type":"reasoning"')
+    expect(JSON.stringify(result)).not.toContain("sig")
+  })
+
   test("omits provider metadata when assistant model differs", async () => {
     const userID = "m-user"
     const assistantID = "m-assistant"
@@ -1300,6 +1355,179 @@ describe("session.message-v2.toModelMessage", () => {
     ]
 
     expect(await MessageV2.toModelMessages(input, model)).toStrictEqual([])
+  })
+
+  describe("a step that ended with an error", () => {
+    const failed = new SessionV1.APIError({ message: "boom", isRetryable: false }).toObject() as SessionV1.APIError
+    const id = "m-assistant"
+    const step = (parts: object[], info: Partial<SessionV1.Assistant> = {}): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, "m-user", failed), ...info },
+      parts: parts.map((part, index) => ({ ...basePart(id, `a${index}`), ...part })) as SessionV1.Part[],
+    })
+    const tool = (callID: string, state: object) => ({ type: "tool", callID, tool: "bash", state })
+    const completed = tool("call-done", {
+      status: "completed", input: { command: "send" }, output: "sent", title: "", metadata: {}, time: { start: 1, end: 2 },
+    })
+    const call = (toolCallId: string, input: object) => ({
+      type: "tool-call", toolCallId, toolName: "bash", input, providerExecuted: undefined,
+    })
+    const result = (toolCallId: string, type: string, value: string) => ({
+      type: "tool-result", toolCallId, toolName: "bash", output: { type, value },
+    })
+
+    test("keeps its text and its calls, whether they completed, failed or were cut off", async () => {
+      const messages = await MessageV2.toModelMessages([step([
+        { type: "step-start" },
+        { type: "text", text: "sending" },
+        completed,
+        tool("call-failed", { status: "error", input: { command: "fail" }, error: "nope", time: { start: 1, end: 1 } }),
+        tool("call-cut", {
+          status: "error", input: { command: "slow" }, error: "Tool execution aborted",
+          metadata: { interrupted: true }, time: { start: 1, end: 400 },
+        }),
+        tool("call-running", { status: "running", input: { command: "killed" }, time: { start: 1 } }),
+      ])], model)
+
+      expect(messages).toEqual([
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "sending" },
+            call("call-done", { command: "send" }),
+            call("call-failed", { command: "fail" }),
+            call("call-cut", { command: "slow" }),
+            call("call-running", { command: "killed" }),
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            result("call-done", "text", "sent"),
+            result("call-failed", "error-text", "nope"),
+            result("call-cut", "error-text", "Tool execution aborted"),
+            result("call-running", "error-text", "[Tool execution was interrupted]"),
+          ],
+        },
+      ] as unknown as ModelMessage[])
+    })
+
+    test("stays out when none of its calls ever started", async () => {
+      const messages = await MessageV2.toModelMessages([step([
+        { type: "step-start" },
+        { type: "text", text: "about to" },
+        tool("call-pending", { status: "pending", input: {}, raw: "" }),
+        // What the processor makes of a call whose input was still streaming.
+        tool("call-unsent", {
+          status: "error", input: {}, error: "Tool execution aborted", metadata: { interrupted: true }, time: { start: 7, end: 7 },
+        }),
+      ])], model)
+      expect(messages).toEqual([])
+    })
+
+    for (const [name, state] of [
+      ["as its cleanup leaves it", {
+        status: "error", input: {}, error: "Tool execution aborted", time: { start: 7, end: 7 },
+        metadata: { interrupted: true, engine: { phase: "running", snapshotWaitMs: 0, executionStartedAt: 1 } },
+      }],
+      ["as a killed engine leaves it", {
+        status: "pending", input: {}, raw: "", metadata: { engine: { phase: "running", snapshotWaitMs: 0, executionStartedAt: 1 } },
+      }],
+    ] as const) {
+      test(`keeps a call that ran though its event was lost, ${name}`, async () => {
+        const messages = await MessageV2.toModelMessages([step([{ type: "step-start" }, tool("call-lost", state)])], model)
+        expect(messages.map((msg) => msg.role)).toEqual(["assistant", "tool"])
+      })
+    }
+
+    test("stays out while its only call still waited for the snapshot", async () => {
+      const messages = await MessageV2.toModelMessages([step([tool("call-waiting", {
+        status: "error", input: {}, error: "Tool execution aborted", time: { start: 7, end: 7 },
+        metadata: { interrupted: true, engine: { phase: "waiting-for-snapshot", snapshotWaitStartedAt: 1 } },
+      })])], model)
+      expect(messages).toEqual([])
+    })
+
+    test("stays out as a failed compaction, whatever it holds", async () => {
+      expect(await MessageV2.toModelMessages([step([completed], { summary: true })], model)).toEqual([])
+    })
+
+    for (const [provider, metadata] of [
+      ["Claude, before its signature", undefined],
+      ["Claude, with its signature", { anthropic: { signature: "sig" } }],
+      ["OpenAI", { openai: { itemId: "rs_1", reasoningEncryptedContent: "secret" } }],
+    ] as const) {
+      test(`loses reasoning nothing came after: ${provider}`, async () => {
+        const signed = { anthropic: { signature: "first" } }
+        const messages = await MessageV2.toModelMessages([step([
+          { type: "step-start" },
+          { type: "reasoning", text: "thinking", metadata: signed, time: { start: 0, end: 1 } },
+          completed,
+          { type: "reasoning", text: "cut off", metadata, time: { start: 2, end: 3 } },
+          { type: "text", text: "" },
+          { type: "patch", hash: "abc", files: ["notes.txt"] },
+        ])], model)
+        expect(messages).toEqual([
+          {
+            role: "assistant",
+            content: [
+              { type: "reasoning", text: "thinking", providerOptions: signed },
+              call("call-done", { command: "send" }),
+            ],
+          },
+          { role: "tool", content: [result("call-done", "text", "sent")] },
+        ] as unknown as ModelMessage[])
+      })
+    }
+  })
+
+  for (const [name, error, note] of [
+    ["stored now says that it may have run", MessageV2.INTERRUPTED_CALL, `\n\n${MessageV2.INTERRUPTED_CALL}`],
+    ["stored earlier reads as it always did", "Tool execution aborted", ""],
+  ]) {
+    test(`the output of an interrupted call ${name}`, async () => {
+      const id = "m-assistant"
+      const messages = await MessageV2.toModelMessages([{
+        info: { ...assistantInfo(id, "m-user"), finish: "tool-calls" },
+        parts: [{ ...basePart(id, "a1"), type: "tool", callID: "call-1", tool: "bash", state: {
+          status: "error", input: {}, error, metadata: { interrupted: true, output: "half of it" }, time: { start: 1, end: 400 },
+        } }] as SessionV1.Part[],
+      }], model)
+      expect(messages.at(-1)).toMatchObject({ content: [{ output: { type: "text", value: `half of it${note}` } }] })
+    })
+  }
+
+  for (const retried of [true, false]) {
+    test(`a step that ended without an error ${retried ? "loses" : "keeps"} its last reasoning when its stream ${retried ? "broke" : "ended"}`, async () => {
+      const id = "m-assistant"
+      const parts = [
+        { type: "tool", callID: "call-1", tool: "bash", state: {
+          status: "completed", input: {}, output: "sent", title: "", metadata: {}, time: { start: 1, end: 2 },
+        } },
+        { type: "reasoning", text: "cut off", metadata: {}, time: { start: 2, end: 3 } },
+        ...(retried ? [{ type: "retry", attempt: 1, error: new SessionV1.APIError({ message: "boom", isRetryable: true }).toObject(), time: { created: 3 } }] : []),
+      ]
+      const messages = await MessageV2.toModelMessages([{
+        info: { ...assistantInfo(id, "m-user"), finish: "tool-calls" },
+        parts: parts.map((part, index) => ({ ...basePart(id, `a${index}`), ...part })) as SessionV1.Part[],
+      }], model)
+      expect(JSON.stringify(messages).includes("cut off")).toBe(!retried)
+      expect(JSON.stringify(messages)).toContain("sent")
+    })
+  }
+
+  test("a step a killed engine left loses reasoning nothing came after and keeps the rest", async () => {
+    const step = (id: string, parts: object[]): SessionV1.WithParts => ({
+      info: assistantInfo(id, "m-user"),
+      parts: parts.map((part, index) => ({ ...basePart(id, `${id}-${index}`), ...part })) as SessionV1.Part[],
+    })
+    const cutOff = { type: "reasoning", text: "cut off", metadata: {}, time: { start: 2 } }
+    const messages = await MessageV2.toModelMessages([
+      step("m-text", [{ type: "step-start" }, { type: "text", text: "about to" }, cutOff]),
+      step("m-reasoning", [{ type: "step-start" }, cutOff]),
+    ], model)
+    expect(messages).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "about to" }] },
+    ] as unknown as ModelMessage[])
   })
 
   test("includes aborted assistant messages only when they have non-step-start/reasoning content", async () => {

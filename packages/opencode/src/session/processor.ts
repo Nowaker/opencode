@@ -32,6 +32,7 @@ import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { TransactionDiagnostic } from "@opencode-ai/core/database/transaction-diagnostic"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { textStop } from "./text-stop"
@@ -72,16 +73,30 @@ type SnapshotSkip = {
   readonly unmark: Effect.Effect<void>
 }
 
+export interface ProcessOptions {
+  readonly draft?: boolean
+  readonly dropped?: Effect.Effect<boolean>
+}
+
 export interface Handle {
   readonly message: SessionV1.Assistant
   /**
    * Meridian's no-routable-account refusal that ended the step, which `process` answers with `stop`. The step is
-   * not failed: the caller drops it and pauses the session, so unpause runs it again.
+   * not failed: the caller pauses the session and unpause runs the step again. A step without `toolCalled` is dropped
+   * for that; one with it ended like one that asked for its tools, and a new step goes on from it.
    */
   readonly refusal: SessionPause.Refusal | undefined
   readonly routeRefusal: MeridianRouting.Refusal | undefined
+  readonly tierRefusedBeforeInference: boolean
   readonly hasEffects: boolean
   readonly dispatchBlocked: boolean
+  /** Whether a tool was called. `hasEffects` says so too, but also of text and reasoning. */
+  readonly toolCalled: boolean
+  /**
+   * The stream broke after a tool of the step was called. Sending the request again would run the tool again, so the
+   * step ended there like one that asked for its tools, and the caller goes on with a new step after the wait.
+   */
+  readonly retry: SessionRetry.Retry | undefined
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -105,7 +120,14 @@ export interface Handle {
     readonly stage: (output: ToolOutput) => void
     readonly completeUnclaimed: (output: ToolOutput) => Effect.Effect<void>
   }
-  readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
+  /** What the provider said when it refused the request for its size, which `process` answers with `compact`. */
+  readonly overflow?: string | undefined
+  /**
+   * A `draft` leaves the message unfinished and its text to the caller: one part of a summary that others follow. Plugins
+   * get to complete only the text that stays. Once `dropped` holds, an interruption is the caller's own doing, which then
+   * says on the message why it ended. A cancel still counts as one.
+   */
+  readonly process: (streamInput: LLM.StreamInput, options?: ProcessOptions) => Effect.Effect<Result>
   /**
    * Waits for every file snapshot this session has started so far. Tools that may modify the worktree call
    * this before executing, so their changes always land after the step's "before" snapshot and after the
@@ -124,6 +146,8 @@ type Input = {
   sessionID: SessionID
   model: Provider.Model
   stopSequences?: readonly string[]
+  /** Failures in a row that ended the steps before this one. They count towards its retries. */
+  failures?: number
 }
 
 export interface Interface {
@@ -166,6 +190,7 @@ interface ProcessorContext extends Input {
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   refusal: SessionPause.Refusal | undefined
+  retry: SessionRetry.Retry | undefined
 }
 
 type StreamEvent = LLMEvent
@@ -244,23 +269,53 @@ const layer = Layer.effect(
 
     const create = Effect.fn("SessionProcessor.create")(function* (input: Input) {
       const stopSequences = input.stopSequences?.length ? input.stopSequences : undefined
+      const failures = input.failures ?? 0
       let boundary = stopSequences && textStop(stopSequences)
       let stopped: number | undefined
       let acceptedNarrative = false
       let completingText = false
+      let draft = false
+      let overflow: string | undefined
       let hasEffects = false
       let dispatchBlocked = false
       let routeRefusal: MeridianRouting.Refusal | undefined
+      let tierRefusedBeforeInference = false
       let attempts = 0
+      let singleDispatch = false
+      let toolCalled = false
       let streamAttempt: object | undefined
       // The model request of the current attempt and what it is doing: waiting for its first byte, reasoning, text.
       let request: Busy.Span | undefined
       let phase: Busy.Span | undefined
       let retryWait: Busy.Span | undefined
       // When the current attempt's request left for Meridian, and what Meridian said it spent on its own stages.
-      let meridian: { sent: number; ms?: number } | undefined
+      let meridian: { sent: number; ms?: number; batches: { at: number; timing: MeridianTiming.Timing }[] } | undefined
+      // Server-Timing carries durations only, and a batch ended when it arrived, unless it arrived together with the
+      // next one (a proxy holding the headers back until the first body chunk): then it ended where the next began.
+      // So the batches are laid out backward from the last, once the wait is over.
+      const layMeridian = (wait: Busy.Span | undefined) => {
+        if (!meridian?.batches.length || !wait || wait.closed) return
+        const ends: number[] = []
+        meridian.batches.reduceRight((limit, batch, index) => {
+          ends[index] = Math.min(batch.at, limit)
+          return ends[index] - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
+        }, Infinity)
+        // Recorded in the order Meridian sent them, so the log reads header first.
+        meridian.batches.forEach((batch, index) => {
+          const end = ends[index]
+          batch.timing.stages.reduce((start, stage) => {
+            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
+            return start + stage.ms
+          }, end - batch.timing.stages.reduce((sum, stage) => sum + stage.ms, 0))
+          for (const info of batch.timing.info)
+            if (info.ms !== undefined)
+              Busy.record(info.name, { parent: wait, start: Math.round(end - info.ms), end: Math.round(end), detail: info.desc })
+        })
+        meridian.batches = []
+      }
       const setPhase = (name: string | undefined, detail?: string) => {
         if (!request || request.closed) return
+        if (phase?.name === "llm.wait") layMeridian(phase)
         if (phase?.name === "llm.wait" && !phase.closed && meridian?.ms !== undefined) {
           // From the request leaving to its first content, what Meridian's stages do not cover was the network's and
           // the model's: opencode's own derivation, not a Meridian stage.
@@ -298,11 +353,11 @@ const layer = Layer.effect(
         currentText: undefined,
         reasoningMap: {},
         refusal: undefined,
+        retry: undefined,
       }
-      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in a body comment
-      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait,
-      // each batch laid end to end up to its arrival (Server-Timing carries durations only). Once Meridian has said
-      // all it will, the rest of the wait after a 2xx is the model's.
+      // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
+      // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
+      // (laid out by `layMeridian`). Once Meridian has said all it will, the rest of the wait after a 2xx is the model's.
       const observeMeridian = (
         span: Busy.Span | undefined,
         wait: Busy.Span | undefined,
@@ -314,16 +369,9 @@ const layer = Layer.effect(
         let ok = false
         const take = (timing: MeridianTiming.Timing) => {
           ignored.push(...timing.ignored)
-          if (!wait || wait.closed) return false
-          const end = Date.now()
-          const total = timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
-          timing.stages.reduce((start, stage) => {
-            Busy.record(stage.name, { parent: wait, start: Math.round(start), end: Math.round(start + stage.ms) })
-            return start + stage.ms
-          }, end - total)
-          for (const info of timing.info)
-            if (info.ms !== undefined) Busy.record(info.name, { parent: wait, start: end - Math.round(info.ms), end, detail: info.desc })
-          if (timing.stages.length && meridian) meridian.ms = (meridian.ms ?? 0) + total
+          if (!wait || wait.closed || !meridian) return false
+          meridian.batches.push({ at: Date.now(), timing })
+          if (timing.stages.length) meridian.ms = (meridian.ms ?? 0) + timing.stages.reduce((sum, stage) => sum + stage.ms, 0)
           notes.push(...timing.info.flatMap((info) => (info.ms === undefined ? [`${info.name}=${info.desc ?? ""}`] : [])))
           return true
         }
@@ -334,7 +382,7 @@ const layer = Layer.effect(
         }
         return {
           sent: () => {
-            meridian = { sent: Date.now() }
+            meridian = { sent: Date.now(), batches: [] }
             if (span) span.requestID = requestID
             Busy.describe(wait, "meridian")
           },
@@ -470,7 +518,12 @@ const layer = Layer.effect(
         )
       const summarizeSnapshots = summary
         .summarize({ sessionID: ctx.sessionID, messageID: ctx.assistantMessage.parentID })
-        .pipe(Effect.ignore, Effect.forkIn(scope))
+        .pipe(
+          Effect.ignore,
+          // Nothing waits for it, so it does not share the closing minute of a stopped run.
+          Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.patient),
+          Effect.forkIn(scope),
+        )
       const clearRaw = () => {
         for (const call of Object.values(ctx.toolcalls)) {
           call.raw = ""
@@ -602,6 +655,7 @@ const layer = Layer.effect(
         toolCallID: string,
         output: ToolOutput,
         publication?: ForegroundPublication,
+        write: (part: SessionV1.ToolPart) => Effect.Effect<unknown> = session.updatePart,
       ) {
         const match = yield* readToolCall(toolCallID)
         if (!match) return
@@ -624,7 +678,7 @@ const layer = Layer.effect(
           : undefined)
         if (!execution) return
         const engine = state.metadata?.engine
-        yield* session.updatePart({
+        yield* write({
           ...match.part,
           tool: publication ? ShellID.ToolID : match.part.tool,
           state: {
@@ -732,6 +786,8 @@ const layer = Layer.effect(
         })
         if (error instanceof PermissionV1.RejectedError || error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
+          // A shutdown fails an open permission or question the same way, and nobody rejected anything.
+          if (ctx.blocked && (yield* SessionAbort.Current)?.metadata?.cause !== "dispose") ctx.assistantMessage.ended = "reject"
         }
         yield* settleToolCall(toolCallID)
         return true
@@ -832,8 +888,8 @@ const layer = Layer.effect(
             throw new Error("Compaction produced no accepted narrative")
           }
         }
-        completingText = true
-        const text = (
+        completingText = !draft
+        const text = draft ? ctx.currentText.text : (
           yield* plugin.trigger(
             "experimental.text.complete",
             {
@@ -871,7 +927,7 @@ const layer = Layer.effect(
           ...localStop,
         })
         yield* finishText()
-        ctx.assistantMessage.finish = "stop"
+        if (!draft) ctx.assistantMessage.finish = "stop"
       })
 
       const toolResultOutput = (
@@ -1170,7 +1226,7 @@ const layer = Layer.effect(
               usage: value.usage ?? new Usage({}),
               metadata: value.providerMetadata,
             })
-            ctx.assistantMessage.finish = value.reason
+            if (!draft) ctx.assistantMessage.finish = value.reason
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             const finish = {
@@ -1255,6 +1311,10 @@ const layer = Layer.effect(
           ctx.snapshot = undefined
         }
 
+        // Every part this closes is written with the step's completion, in one transaction: one wait for SQLite's
+        // writer, and no part that gives up on it can leave the step without its completion.
+        const closing: SessionV1.Part[] = []
+        const close = (part: SessionV1.Part) => Effect.sync(() => closing.push(part))
         yield* mutateTool(
           Effect.gen(function* () {
             acceptingToolCalls = false
@@ -1262,13 +1322,13 @@ const layer = Layer.effect(
             if (ctx.currentText) {
               const end = Date.now()
               ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }
-              yield* session.updatePart(ctx.currentText)
+              yield* close(ctx.currentText)
               ctx.currentText = undefined
             }
 
             for (const part of Object.values(ctx.reasoningMap)) {
               const end = Date.now()
-              yield* session.updatePart({
+              yield* close({
                 ...part,
                 time: { start: part.time.start ?? end, end },
               })
@@ -1300,7 +1360,7 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 if (ctx.toolcalls[toolCallID]?.done !== call.done) return
                 if (output && owner && foreground.get(call.done) === owner) {
-                  yield* completeToolCallNow(toolCallID, output, owner)
+                  yield* completeToolCallNow(toolCallID, output, owner, close)
                   return
                 }
                 const match = yield* readToolCall(toolCallID)
@@ -1309,12 +1369,14 @@ const layer = Layer.effect(
                 if (part.state.status !== "pending" && part.state.status !== "running") return
                 const end = Date.now()
                 const metadata = isRecord(part.state.metadata) ? part.state.metadata : {}
-                yield* session.updatePart({
+                const started = part.state.status === "running" ||
+                  (isRecord(metadata.engine) && metadata.engine.phase === "running")
+                yield* close({
                   ...part,
                   state: {
                     ...part.state,
                     status: "error",
-                    error: "Tool execution aborted",
+                    error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
                     metadata: { ...metadata, interrupted: true },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
@@ -1332,7 +1394,18 @@ const layer = Layer.effect(
           }),
         )
         ctx.assistantMessage.time.completed = Date.now()
-        yield* recordCompletion(session.updateMessage(ctx.assistantMessage), ctx.sessionID, ctx.assistantMessage.id)
+        yield* recordCompletion(
+          mutate(
+            DatabaseTransaction.boundedBatch(
+              database.db,
+              Effect.forEach(closing, session.updatePart, { discard: true }).pipe(
+                Effect.andThen(session.updateMessage(ctx.assistantMessage)),
+              ),
+            ),
+          ).pipe(Effect.catchTag("SqlError", Effect.die), Effect.withSpan("SessionProcessor.closeStep")),
+          ctx.sessionID,
+          ctx.assistantMessage.id,
+        )
         if (snapshotSkipped) yield* summarizeSnapshots
       })
 
@@ -1360,14 +1433,44 @@ const layer = Layer.effect(
             return
           }
           ctx.needsCompaction = true
-          yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
+          overflow = [error.data.message, error.data.responseBody].filter(Boolean).join("\n")
+          // A summary is asked for again in a smaller request. If that fails too, the compaction says so.
+          if (!ctx.assistantMessage.summary)
+            yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
         // A compaction's summary is not a step to run again later, so its refusal fails it as before.
-        const refusal = ctx.assistantMessage.summary ? undefined : SessionPause.refusal(error)
+        const refusal = ctx.assistantMessage.summary ? undefined : e instanceof MeridianRouting.TierEmpty ? {
+          code: "loaner_tier_unavailable" as const,
+          message: e.message,
+          api_error: { name: error.name, statusCode: e.statusCode },
+        } : MeridianRouting.loanerTier(input.model.providerID) ? undefined : SessionPause.refusal(error)
+        const attempt = failures + attempts
+        const retry = toolCalled && !singleDispatch && !refusal
+          ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
+          : undefined
+        if (toolCalled && (retry || refusal)) {
+          ctx.assistantMessage.finish = "tool-calls"
+          // A rejected permission ends the turn, whatever became of the stream.
+          if (ctx.blocked) return
+          yield* session.updatePart({
+            ...SessionRetry.stored({ attempt, error, message: errorMessage(e) }),
+            id: PartID.ascending(),
+            messageID: ctx.assistantMessage.id,
+            sessionID: ctx.sessionID,
+            time: { created: Date.now() },
+          })
+        }
         if (refusal) {
           ctx.refusal = refusal
-          if (attempts === 1) routeRefusal = MeridianRouting.refusalOf(e)
+          if (attempts === 1) {
+            routeRefusal = MeridianRouting.refusalOf(e)
+            tierRefusedBeforeInference = e instanceof MeridianRouting.TierEmpty
+          }
+          return
+        }
+        if (retry) {
+          ctx.retry = retry
           return
         }
         ctx.assistantMessage.error = error
@@ -1377,18 +1480,26 @@ const layer = Layer.effect(
         yield* status.set(ctx.sessionID, { type: "idle" })
       })
 
-      const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
+      const process = Effect.fn("SessionProcessor.process")(function* (
+        streamInput: LLM.StreamInput,
+        options?: ProcessOptions,
+      ) {
         yield* Effect.logInfo("process", {
           "session.id": input.sessionID,
           messageID: input.assistantMessage.id,
         })
+        draft = options?.draft === true
+        overflow = undefined
         ctx.needsCompaction = false
         ctx.refusal = undefined
+        ctx.retry = undefined
         routeRefusal = undefined
+        tierRefusedBeforeInference = false
         hasEffects = false
+        toolCalled = false
         dispatchBlocked = false
         attempts = 0
-        const singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
+        singleDispatch = !!streamInput.beforeDispatch && streamInput.retries === 0
         const replacement = singleDispatch && !streamInput.preferredReturn
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
         const tools = Object.fromEntries(Object.entries(streamInput.tools).map(([name, tool]) => {
@@ -1396,6 +1507,7 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              toolCalled = true
               return Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
               )
@@ -1417,8 +1529,11 @@ const layer = Layer.effect(
             const requestID = crypto.randomUUID()
             const ignored: string[] = []
             yield* Effect.acquireRelease(
-              Effect.sync(() => MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored))),
-              (unwatch) => Effect.sync(unwatch).pipe(
+              Effect.sync(() => ({ wait: phase, unwatch: MeridianTiming.watch(requestID, observeMeridian(request, phase, requestID, ignored)) })),
+              (watched) => Effect.sync(() => {
+                watched.unwatch()
+                layMeridian(watched.wait)
+              }).pipe(
                 Effect.andThen(() => ignored.length
                   ? Effect.logWarning("ignored Server-Timing entries", { requestID, entries: ignored.join(", ") })
                   : Effect.void),
@@ -1485,6 +1600,14 @@ const layer = Layer.effect(
             Effect.retry({
               schedule: SessionRetry.policy({
                 provider: input.model.providerID,
+                failures,
+                // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
+                while: (error) =>
+                  !singleDispatch &&
+                  !toolCalled &&
+                  !(error instanceof MeridianRouting.DispatchBlocked) &&
+                  !(error instanceof MeridianRouting.TierEmpty) &&
+                  !SessionPause.refusal(parse(error)),
                 parse,
                 set: (info) => {
                   retryWait = Busy.swap(retryWait, "retry.wait", {
@@ -1501,11 +1624,6 @@ const layer = Layer.effect(
                   })
                 },
               }),
-              // Meridian has already tried every account; retrying cannot help, and the step is parked instead.
-              while: (error) =>
-                !singleDispatch &&
-                !(error instanceof MeridianRouting.DispatchBlocked) &&
-                !SessionPause.refusal(parse(error)),
             }),
             Effect.andThen(() =>
               Effect.gen(function* () {
@@ -1520,7 +1638,8 @@ const layer = Layer.effect(
               Effect.gen(function* () {
                 aborted = true
                 abort = yield* SessionAbort.metadata
-                if (!ctx.assistantMessage.error) {
+                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+                if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
                 }
               }),
@@ -1537,8 +1656,10 @@ const layer = Layer.effect(
           )
 
           if (ctx.refusal || dispatchBlocked) return "stop"
+          // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
+          if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"
-          if (ctx.blocked || ctx.assistantMessage.error) return "stop"
+          if (ctx.assistantMessage.error) return "stop"
           return "continue"
         })
       }, (work) => work.pipe(Effect.ensuring(Effect.sync(() => {
@@ -1547,6 +1668,9 @@ const layer = Layer.effect(
       }))))
 
       return {
+        get overflow() {
+          return overflow
+        },
         get message() {
           return ctx.assistantMessage
         },
@@ -1556,11 +1680,20 @@ const layer = Layer.effect(
         get routeRefusal() {
           return hasEffects ? undefined : routeRefusal
         },
+        get tierRefusedBeforeInference() {
+          return !hasEffects && tierRefusedBeforeInference
+        },
         get hasEffects() {
           return hasEffects
         },
         get dispatchBlocked() {
           return dispatchBlocked
+        },
+        get toolCalled() {
+          return toolCalled
+        },
+        get retry() {
+          return ctx.retry
         },
         updateToolCall,
         completeToolCall,
@@ -1575,7 +1708,7 @@ const layer = Layer.effect(
   }),
 )
 
-// A transaction gives up acquiring SQLite's writer after 60 s. The step's completion write runs as a finalizer, where
+// A transaction gives up acquiring SQLite's writer after 60 s. The write that closes a step runs as a finalizer, where
 // that defect would end the run and fail every prompt waiting on it, so a writer another process holds longer is
 // waited out: retried with backoff for about ten more minutes, and finally logged with the step left uncompleted.
 // Only an acquisition timeout is retried; it wrote nothing. The retries run interruptible, so a Stop lands in a
@@ -1586,7 +1719,15 @@ const COMPLETION_RETRY = Schedule.exponential("1 second").pipe(
 )
 
 function recordCompletion(write: Effect.Effect<unknown>, sessionID: SessionID, messageID: MessageID) {
-  const attempt = write.pipe(
+  const attempt = DatabaseTransaction.Deadline.use((deadline) =>
+    write.pipe(
+      // One minute an attempt, as COMPLETION_RETRY assumes, and less once the run was stopped.
+      Effect.provideService(DatabaseTransaction.Deadline, {
+        ...deadline,
+        until: (started, now) => Math.min(started + 60_000, deadline.until(started, now)),
+      }),
+    ),
+  ).pipe(
     Effect.catchDefect((defect) => {
       const sqlite = TransactionDiagnostic.get(defect)
       return sqlite?.phase === "acquire" && sqlite.retryAcquisition ? Effect.fail(defect) : Effect.die(defect)

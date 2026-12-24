@@ -59,6 +59,52 @@ test("runs onDispose callbacks with aborted signal and is idempotent", async () 
   }
 })
 
+test("stops a plugin's activity observer on dispose and accepts none afterwards", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      const file = path.join(dir, "plugin.ts")
+      await Bun.write(
+        file,
+        `export default {
+  id: "demo.activity",
+  tui: async (api) => {
+    api.activity.observe(() => {})
+    api.lifecycle.onDispose(() => { api.activity.observe(() => {}) })
+  },
+}
+`,
+      )
+      return pathToFileURL(file).href
+    },
+  })
+  const { config, restore } = mockTuiRuntime(tmp.path, [tmp.extra])
+  const listeners = new Set<unknown>()
+  const observed: unknown[] = []
+
+  try {
+    await TuiPluginRuntime.init({
+      api: {
+        ...createTuiPluginApi(),
+        activity: {
+          observe(listener) {
+            observed.push(listener)
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+        },
+      },
+      config,
+    })
+    expect(listeners.size).toBe(1)
+    await TuiPluginRuntime.dispose()
+    expect(listeners.size).toBe(0)
+    expect(observed).toHaveLength(1)
+  } finally {
+    await TuiPluginRuntime.dispose()
+    restore()
+  }
+})
+
 test("rolls back failed plugin and continues loading next", async () => {
   await using tmp = await tmpdir({
     init: async (dir) => {

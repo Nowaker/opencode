@@ -1,9 +1,9 @@
-import type { AssistantMessage, Message, Part } from "@opencode-ai/sdk/v2"
+import type { AssistantMessage, Message, Part, UserMessage } from "@opencode-ai/sdk/v2"
 import { splitVibetermHead } from "@opencode-ai/core/util/vibeterm-head"
 
 export type PromptDelivery =
   | { state: "queued" | "paused" | "inbox"; wakesAt?: number }
-  | { state: "started" | "mid-turn"; readAt: number }
+  | { state: "started" | "mid-turn"; step: AssistantMessage }
 
 /** How a delivery that starts no turn by itself gets read: `later` also arms one fallback wake. */
 export type InboxWake = "later" | "never"
@@ -102,7 +102,7 @@ export function transcriptOrder(
 
 /*
  * Where each user message stands with the turn it arrived during, keyed by message ID. One a step has read is
- * "mid-turn" or, when the turn began with it, "started", with the time that step began. Until then:
+ * "mid-turn" or, when the turn began with it, "started", with that step. Until then:
  * - a delivery that starts no turn by itself is "inbox" whatever the session does, since the next turn reads it; a
  *   wake=later one carries the time its fallback wake starts that turn, unless the session is paused, which holds
  *   that wake too;
@@ -126,7 +126,7 @@ export function promptDeliveries(
     }
     if (reads.has(message.id)) {
       const read = reads.get(message.id)
-      if (read) result.set(message.id, { state: read.midTurn ? "mid-turn" : "started", readAt: read.step.time.created })
+      if (read) result.set(message.id, { state: read.midTurn ? "mid-turn" : "started", step: read.step })
       continue
     }
     const wake = input.inbox(message.id)
@@ -179,8 +179,36 @@ export function inboxWake(parts: readonly Part[]): InboxWake | undefined {
 
 // The badge a delivery shows, or none once it was read.
 export function deliveryBadge(delivery: PromptDelivery, time: (at: number) => string) {
-  if ("readAt" in delivery) return
+  if ("step" in delivery) return
   if (delivery.state === "inbox" && delivery.wakesAt !== undefined)
     return `${DeliveryLabel.inbox} - wakes ${time(delivery.wakesAt)}`
   return DeliveryLabel[delivery.state]
+}
+
+type Profile = { agent: string; providerID: string; modelID: string; variant?: string }
+
+// The profile a prompt asked for and the one the step that read it ran on, when they differ: a turn that kept its own
+// model for a prompt sent on another one, or a turn moved to another model. Neither names an unset variant.
+export function overruledProfile(
+  message: UserMessage,
+  step: AssistantMessage,
+): { asked: Profile; ran: Profile } | undefined {
+  // An unset variant arrives as null.
+  const variant = (value: string | null | undefined) => (!value || value === "default" ? undefined : value)
+  const { providerID, modelID } = message.model
+  const asked = { agent: message.agent, providerID, modelID, variant: variant(message.model.variant) }
+  const ran = {
+    agent: step.agent,
+    providerID: step.providerID,
+    modelID: step.modelID,
+    variant: variant(step.variant),
+  }
+  if (
+    asked.agent === ran.agent &&
+    asked.providerID === ran.providerID &&
+    asked.modelID === ran.modelID &&
+    asked.variant === ran.variant
+  )
+    return
+  return { asked, ran }
 }

@@ -1,3 +1,4 @@
+import { parseProvenanceBlock } from "@opencode-ai/tui/util/vibeterm-provenance"
 import { afterEach, describe, expect, mock, test } from "bun:test"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
@@ -271,8 +272,11 @@ function fake(
     },
     refusal: undefined,
     routeRefusal: undefined,
+    tierRefusedBeforeInference: false,
     hasEffects: false,
     dispatchBlocked: false,
+    toolCalled: false,
+    retry: undefined,
     updateToolCall: Effect.fn("TestSessionProcessor.updateToolCall")(() => Effect.succeed(undefined)),
     completeToolCall: Effect.fn("TestSessionProcessor.completeToolCall")(() => Effect.void),
     process: Effect.fn("TestSessionProcessor.process")(() => Effect.succeed(result)),
@@ -1511,32 +1515,40 @@ describe("session.compaction.process", () => {
     }),
   )
 
-  it.instance(
-    "falls back to overflow guidance when no replayable turn exists",
-    Effect.gen(function* () {
-      const ssn = yield* SessionNs.Service
-      const session = yield* ssn.create({})
-      yield* createUserMessage(session.id, "earlier")
-      const msg = yield* createUserMessage(session.id, "current")
-      const msgs = yield* ssn.messages({ sessionID: session.id })
+  for (const [name, image, text, media] of [
+    ["explains the missing media", 3_000, "earlier", true],
+    ["does not blame media", 0, "earlier", false],
+    ["does not blame a small image among much text", 300, "earlier ".repeat(1_000), false],
+  ] as const) {
+    it.instance(
+      `an overflow without a replayable turn ${name}`,
+      Effect.gen(function* () {
+        const ssn = yield* SessionNs.Service
+        const session = yield* ssn.create({})
+        const earlier = yield* createUserMessage(session.id, text)
+        if (image) yield* ssn.updatePart({
+          id: PartID.ascending(), messageID: earlier.id, sessionID: session.id,
+          type: "file", mime: "image/png", filename: "cat.png", url: `data:image/png;base64,${"A".repeat(image)}`,
+        })
+        const msg = yield* createUserMessage(session.id, "current")
 
-      const result = yield* SessionCompaction.use.process({
-        parentID: msg.id,
-        messages: msgs,
-        sessionID: session.id,
-        auto: true,
-        overflow: true,
-      })
+        const result = yield* SessionCompaction.use.process({
+          parentID: msg.id,
+          messages: yield* ssn.messages({ sessionID: session.id }),
+          sessionID: session.id,
+          auto: true,
+          overflow: true,
+        })
 
-      const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
-
-      expect(result).toBe("continue")
-      expect(last?.info.role).toBe("user")
-      if (last?.parts[0]?.type === "text") {
-        expect(last.parts[0].text).toContain("previous request exceeded the provider's size limit")
-      }
-    }),
-  )
+        const last = (yield* ssn.messages({ sessionID: session.id })).at(-1)
+        const continuation = last?.parts[0]?.type === "text" ? last.parts[0].text : ""
+        expect(result).toBe("continue")
+        expect(last?.info.role).toBe("user")
+        expect(continuation).toContain("Continue if you have next steps")
+        expect(continuation.includes("previous request exceeded the provider's size limit")).toBe(media)
+      }),
+    )
+  }
 
   itCompaction.instance(
     "stops quickly when aborted during retry backoff",
@@ -2087,6 +2099,229 @@ describe("session.compaction.process", () => {
       expect(part?.tail_start_id).toBe(keep.id)
     }).pipe(withCompaction({ config: cfg({ tail_turns: 2, preserve_recent_tokens: 500 }) })),
   )
+})
+
+describe("session.compaction of a conversation larger than the model", () => {
+  // 32,000 tokens are left for the request, at two bytes each.
+  const limit = 64_000
+  const small = () => ProviderTest.fake({ model: createModel({ context: 40_000, output: 8_000 }) })
+  const bytes = (text: string) => Buffer.byteLength(text)
+  const refuse = (sent: string[], message = "Prompt is too long") => (input: LLM.StreamInput) => {
+    sent.push(promptText(input))
+    return Stream.fail(new APICallError({
+      message, url: "https://example.com", requestBodyValues: {}, statusCode: 400, isRetryable: false,
+      responseBody: JSON.stringify({ error: { type: "invalid_request_error", message } }),
+    }))
+  }
+  const addSteps = Effect.fnUntraced(function* (sessionID: SessionID, parentID: MessageID, count: number) {
+    const ssn = yield* SessionNs.Service
+    for (let i = 0; i < count; i++) {
+      const step = yield* createAssistantMessage(sessionID, parentID, "/")
+      yield* ssn.updatePart({
+        id: PartID.ascending(), messageID: step.id, sessionID, type: "tool", callID: `call-${i}`, tool: "bash",
+        state: {
+          status: "completed", input: { command: `command ${i} ${"i".repeat(1_500)}` }, output: `output ${i} ${"o".repeat(3_000)}`,
+          title: "", metadata: {}, time: { start: 1, end: 2 },
+        },
+      })
+    }
+  })
+  const run = Effect.fnUntraced(function* (sessionID: SessionID, auto = false, needed = false) {
+    const ssn = yield* SessionNs.Service
+    yield* SessionCompaction.use.create({ sessionID, agent: "build", model: ref, auto })
+    const messages = yield* ssn.messages({ sessionID })
+    return yield* SessionCompaction.use.process({ parentID: messages.at(-1)!.info.id, messages, sessionID, auto, needed })
+  })
+  const answer = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const ssn = yield* SessionNs.Service
+    const block = "[vibeterm_metadata]\ncall: vibeterm_async_question\n[/vibeterm_metadata]"
+    const text = `${block}\n\n---\n\nComment: wait`
+    const message = yield* ssn.updateMessage({
+      id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: message.id, sessionID, type: "text", text,
+      metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
+    })
+  })
+  const summaries = (sessionID: SessionID) => SessionNs.use.messages({ sessionID }).pipe(
+    Effect.map((all) => all.filter((msg) => msg.info.role === "assistant" && msg.info.summary)),
+  )
+  const texts = (msg: SessionV1.WithParts) => msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : []))
+
+  itCompaction.instance("is summarized from a request that fits, with every word a person wrote", () => {
+    const stub = llm()
+    const sent: string[] = []
+    stub.push(reply("the summary", (input) => sent.push(promptText(input))))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const words = `do the work ${"w".repeat(5_000)}`
+      const prompt = yield* createUserMessage(session.id, words)
+      yield* addSteps(session.id, prompt.id, 60)
+
+      expect(yield* run(session.id)).toBe("continue")
+      expect(sent).toHaveLength(1)
+      expect(bytes(sent[0])).toBeLessThanOrEqual(limit)
+      expect(sent[0]).toContain(words)
+      expect(sent[0]).toContain("command 0 ")
+      const [stored, ...others] = yield* summaries(session.id)
+      expect(others).toEqual([])
+      expect(texts(stored)).toEqual(["the summary", expect.stringMatching(/shortened conversation.*tool results.*Oldest message affected: msg_/)])
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
+
+  itCompaction.instance("is summarized in parts, and only the last one leaves a finished summary", () => {
+    const stub = llm()
+    const sent: string[] = []
+    const started = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    const completed: string[] = []
+    stub.push(reply("summary of part one", (input) => sent.push(promptText(input))))
+    stub.push((input) => Stream.unwrap(Effect.gen(function* () {
+      yield* Deferred.succeed(started, undefined)
+      yield* Deferred.await(release)
+      return reply("summary of both", (input) => sent.push(promptText(input)))(input)
+    })))
+    const hooks = Layer.mock(Plugin.Service)({
+      trigger: <Name extends string, Input, Output>(name: Name, _input: Input, output: Output) => Effect.sync(() => {
+        if (name === "experimental.text.complete") completed.push((output as { text: string }).text)
+        return output
+      }),
+      list: () => Effect.succeed([]),
+      init: () => Effect.void,
+    })
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      yield* createUserMessage(session.id, `pasted ${"p".repeat(90_000)} end of the paste`)
+      const fiber = yield* run(session.id).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+
+      // What a kill here would leave behind: no finish and no text, so the compaction still is to be done.
+      const [between] = yield* summaries(session.id)
+      expect(between.info).toMatchObject({ role: "assistant", finish: undefined, error: undefined })
+      expect(texts(between)).toEqual([])
+
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Fiber.join(fiber)).toBe("continue")
+      expect(sent).toHaveLength(2)
+      for (const text of sent) expect(bytes(text)).toBeLessThanOrEqual(limit)
+      expect(sent[1]).toContain("<prior-summary>\nsummary of part one\n</prior-summary>")
+      expect(sent[1]).toContain("end of the paste")
+      expect((yield* summaries(session.id)).map(texts)).toEqual([["summary of both"]])
+      // A plugin that adds to the finished summary adds to that one alone.
+      expect(completed).toEqual(["summary of both"])
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small(), plugin: hooks }))
+  })
+
+  itCompaction.instance("is asked for in a smaller request when the model refuses it", () => {
+    const stub = llm()
+    const sent: string[] = []
+    stub.push(refuse(sent, "prompt is too long: 64000 tokens > 32000 maximum"))
+    stub.push(reply("the summary", (input) => sent.push(promptText(input))))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 30)
+      const errors: string[] = []
+      const events = yield* EventV2Bridge.Service
+      const off = yield* events.listen((event) => Effect.sync(() => { if (event.type === SessionNs.Event.Error.type) errors.push(event.type) }))
+      yield* Effect.addFinalizer(() => off)
+
+      expect(yield* run(session.id)).toBe("continue")
+      expect(sent).toHaveLength(2)
+      expect(bytes(sent[1])).toBeLessThanOrEqual(bytes(sent[0]) * 0.45)
+      const [stored, ...others] = yield* summaries(session.id)
+      expect(others).toEqual([])
+      expect(stored.info).toMatchObject({ finish: "stop", error: undefined })
+      expect(texts(stored)[0]).toBe("the summary")
+      expect(errors).toEqual([])
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
+
+  itCompaction.instance("fails after three smaller requests were refused as well", () => {
+    const stub = llm()
+    const sent: string[] = []
+    for (let i = 0; i < 6; i++) stub.push(refuse(sent))
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 60)
+
+      expect(yield* run(session.id)).toBe("stop")
+      expect(sent).toHaveLength(4)
+      const [stored] = yield* summaries(session.id)
+      expect(stored.info).toMatchObject({ finish: "error", error: { name: "ContextOverflowError" } })
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: ProviderTest.fake({ model: createModel({ context: 400_000, output: 8_000 }) }) }))
+  })
+
+  for (const [name, { auto, needed, write, stops }] of Object.entries({
+    "is put off once a person sends a prompt": { auto: true, needed: false, write: undefined, stops: true },
+    "is put off once a person's answer is delivered": { auto: true, needed: false, write: answer, stops: true },
+    "goes on being asked for after a prompt when the turn needs it": { auto: true, needed: true, write: undefined, stops: false },
+    "goes on being asked for after a prompt when a person wanted it": { auto: false, needed: false, write: undefined, stops: false },
+  })) itCompaction.instance(
+    name,
+    () => {
+      const stub = llm()
+      const sent: string[] = []
+      const started = Deferred.makeUnsafe<void>()
+      const release = Deferred.makeUnsafe<void>()
+      stub.push(refuse(sent))
+      stub.push((input) => {
+        sent.push(promptText(input))
+        return Stream.unwrap(Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)), Effect.as(reply("the summary")(input)),
+        ))
+      })
+      return Effect.gen(function* () {
+        const session = yield* SessionNs.use.create({})
+        const prompt = yield* createUserMessage(session.id, "do the work")
+        yield* addSteps(session.id, prompt.id, 30)
+        const errors: unknown[] = []
+        const events = yield* EventV2Bridge.Service
+        const off = yield* events.listen((event) => Effect.sync(() => { if (event.type === SessionNs.Event.Error.type) errors.push(event.data) }))
+        yield* Effect.addFinalizer(() => off)
+        const fiber = yield* run(session.id, auto, needed).pipe(Effect.forkChild)
+        yield* Deferred.await(started)
+        yield* write ? write(session.id) : createUserMessage(session.id, "wait, one more thing")
+        if (!stops) yield* Deferred.succeed(release, undefined)
+
+        expect(yield* Fiber.join(fiber)).toBe(stops ? "stop" : "continue")
+        expect(sent).toHaveLength(2)
+        const [stored] = yield* summaries(session.id)
+        // It says why it stopped, and nothing announces an abort or a failure.
+        if (stops) expect(stored.info).toMatchObject({
+          finish: "error", error: { data: { message: expect.stringContaining("put off because you sent a message") } },
+        })
+        expect(errors).toEqual([])
+      }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+    },
+    10_000,
+  )
+
+  itCompaction.instance("is not asked for again after an interruption", () => {
+    const stub = llm()
+    const sent: string[] = []
+    const started = Deferred.makeUnsafe<void>()
+    stub.push(refuse(sent))
+    stub.push((input) => {
+      sent.push(promptText(input))
+      return Stream.unwrap(Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)))
+    })
+    return Effect.gen(function* () {
+      const session = yield* SessionNs.use.create({})
+      const prompt = yield* createUserMessage(session.id, "do the work")
+      yield* addSteps(session.id, prompt.id, 30)
+      const fiber = yield* run(session.id, true).pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+
+      expect(sent).toHaveLength(2)
+      const [stored] = yield* summaries(session.id)
+      expect(stored.info).toMatchObject({ error: { name: "MessageAbortedError" } })
+      expect(texts(stored)).toEqual([])
+    }).pipe(withCompaction({ llm: stub.llmLayer, provider: small() }))
+  })
 })
 
 describe("session.compaction with a chosen cut", () => {

@@ -149,33 +149,39 @@ export async function withPrompt(
       await Bun.sleep(30)
       await render()
     }
-    // The prompt keeps its text across a remount, and so across the tests in this file.
-    if (api.prompt.read().input) await press("\x03")
-    await body({
-      api,
-      renderer: setup.renderer,
-      press,
-      async click(x, y) {
-        await setup.mockMouse.click(x, y)
-        await Bun.sleep(30)
-        await render()
-      },
-      frame: () => setup.captureCharFrame(),
-      async settle() {
-        let last = ""
-        for (let attempt = 0; attempt < 50; attempt++) {
-          await Bun.sleep(10)
+    try {
+      await body({
+        api,
+        renderer: setup.renderer,
+        press,
+        async click(x, y) {
+          await setup.mockMouse.click(x, y)
+          await Bun.sleep(30)
           await render()
-          const frame = setup.captureCharFrame()
-          if (frame === last) return frame
-          last = frame
-        }
-        return last
-      },
-      text: () => api.prompt.read().input,
-      parts: () => JSON.parse(JSON.stringify(api.prompt.read().parts)),
-      paths,
-    })
+        },
+        frame: () => setup.captureCharFrame(),
+        async settle() {
+          let last = ""
+          for (let attempt = 0; attempt < 50; attempt++) {
+            await Bun.sleep(10)
+            await render()
+            const frame = setup.captureCharFrame()
+            if (frame === last) return frame
+            last = frame
+          }
+          return last
+        },
+        text: () => api.prompt.read().input,
+        parts: () => JSON.parse(JSON.stringify(api.prompt.read().parts)),
+        paths,
+      })
+    } finally {
+      // A prompt that unmounts with text hands it to the next one mounted in this process, in any test file.
+      for (let attempt = 0; api.prompt.read().input; attempt++) {
+        if (attempt === 5) throw new Error("the prompt kept its text")
+        await press("\x03")
+      }
+    }
     api.keymap.dispatchCommand("app.exit")
     await task
   } finally {

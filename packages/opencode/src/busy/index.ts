@@ -4,6 +4,7 @@ import { threadId } from "node:worker_threads"
 import { Cause, Context, Effect, Exit } from "effect"
 import { Global } from "@opencode-ai/core/global"
 import { SlowStatement } from "@opencode-ai/core/database/slow-statement"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import type { SessionStatusEvent } from "@opencode-ai/schema/session-status-event"
 import { samplingProfilerStackTraces, startSamplingProfiler } from "bun:jsc"
 
@@ -219,6 +220,13 @@ SlowStatement.observe((slow) => {
   })
   slowRing.push({ span, end: slow.started + slow.ms })
   if (slowRing.length > RING) slowRing.shift()
+})
+
+// A transaction waiting for SQLite's writer, which another process or connection holds: shown as what the turn waits on.
+DatabaseTransaction.observeWait((context) => {
+  const current = Context.get(context, Current)
+  const span = enter("sqlite.wait", { parent: live(current?.cursor) ?? live(current) })
+  return () => exit(span)
 })
 
 /** The work that held the event loop from `from` to `to`, and what it was done for. */

@@ -32,7 +32,7 @@ export const Held = Schema.Struct({
  */
 export interface Refusal extends Schema.Schema.Type<typeof Refusal> {}
 export const Refusal = Schema.Struct({
-  code: Schema.Literal("no_routable_account"),
+  code: Schema.Literals(["no_routable_account", "loaner_tier_unavailable"]),
   message: Schema.String,
   incident_id: optional(Schema.String),
   request_id: optional(Schema.String),
@@ -42,9 +42,9 @@ export const Refusal = Schema.Struct({
   /**
    * The route the refused step was sent on: what is refused is one provider and model (a pool, a CVP requirement,
    * a pinned account), not the session. A prompt naming another route is not held by the park. Absent in a park an
-   * older build wrote.
+   * older build wrote. Only a tier park names the variant, and omits it when the step had none.
    */
-  model: optional(Schema.Struct({ providerID: Schema.String, modelID: Schema.String })),
+  model: optional(Schema.Struct({ providerID: Schema.String, modelID: Schema.String, variant: optional(Schema.String) })),
   /**
    * The provider error opencode recorded for the failed step, before the step was dropped: its name and HTTP status.
    * A park an older build wrote holds the whole error, response body and headers included.
@@ -64,6 +64,8 @@ export const Info = Schema.Struct({
   source: Source,
   reason: optional(Schema.String),
   stoppedAt: optional(NonNegativeInt),
+  /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
+  cutTurn: optional(Schema.Boolean),
   /** The ancestor session whose pause this one inherited. */
   root: optional(Schema.String),
   held: optional(Schema.Array(Held)),

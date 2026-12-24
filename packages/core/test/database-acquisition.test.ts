@@ -56,6 +56,7 @@ it.effect("retries every few milliseconds with jitter and returns the last origi
       nativeCode: "SQLITE_BUSY",
     })
   }),
+  30_000,
 )
 
 it.effect("clamps the final sleep to the time left after acquisition", () =>
@@ -142,7 +143,7 @@ it.effect("allocates entry and deadline state per execution of the same effect",
   }),
 )
 
-it.effect("a writer that comes free late in the wait runs the body once", () =>
+it.effect("a caller's own deadline outlasts the default one, and a late acquisition runs the body once", () =>
   Effect.gen(function* () {
     const db = (yield* Database.Service).db
     yield* db.run("create table late (x integer)")
@@ -150,17 +151,75 @@ it.effect("a writer that comes free late in the wait runs the body once", () =>
     const wrapped = yield* transactionClient(db, (statement) =>
       held && statement === "begin immediate" ? Effect.fail(busy()) : Effect.void,
     )
+    const waits: string[] = []
+    const stop = DatabaseTransaction.observeWait(() => {
+      waits.push("open")
+      return () => waits.push("closed")
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
     let bodies = 0
     const fiber = yield* DatabaseTransaction.immediate(wrapped, () =>
       Effect.sync(() => bodies++).pipe(Effect.andThen(wrapped.run("insert into late (x) values (1)"))),
-    ).pipe(Effect.forkScoped)
-    yield* TestClock.adjust(59_000)
+    ).pipe(
+      Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.patient),
+      Effect.forkScoped,
+    )
+    yield* TestClock.adjust(300_000)
     expect(fiber.pollUnsafe()).toBeUndefined()
     expect(bodies).toBe(0)
+    expect(waits).toEqual(["open"])
     held = false
-    yield* TestClock.adjust(10)
+    yield* TestClock.adjust(40)
     yield* Fiber.join(fiber)
     expect(bodies).toBe(1)
+    expect(waits).toEqual(["open", "closed"])
     expect(yield* db.all("select x from late")).toEqual([{ x: 1 }])
   }),
+  60_000,
+)
+
+it.effect("a patient wait ends after ten minutes, and at once when interrupted", () =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const wrapped = yield* transactionClient(db, () => Effect.fail(busy()))
+    let open = 0
+    const stop = DatabaseTransaction.observeWait(() => {
+      open++
+      return () => open--
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
+    const clock = yield* Clock.Clock
+    const waits: { readonly at: number; readonly ms: number }[] = []
+    const wait = DatabaseTransaction.immediate(wrapped, () => Effect.die("body must not run")).pipe(
+      Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.patient),
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        sleep: (duration) => {
+          waits.push({ at: clock.currentTimeMillisUnsafe(), ms: Duration.toMillis(duration) })
+          return clock.sleep(duration)
+        },
+      }),
+    )
+    const stuck = yield* wait.pipe(Effect.forkScoped)
+    const stopped = yield* wait.pipe(Effect.forkScoped)
+    yield* TestClock.adjust(30_000)
+    expect(open).toBe(2)
+    yield* Fiber.interrupt(stopped)
+    expect(open).toBe(1)
+    yield* TestClock.adjust(569_000)
+    expect(stuck.pollUnsafe()).toBeUndefined()
+    yield* TestClock.adjust(1_000)
+    const exit = yield* Fiber.await(stuck)
+    expect(Exit.isFailure(exit) ? TransactionDiagnostic.get(Cause.squash(exit.cause)) : undefined).toMatchObject({
+      phase: "acquire",
+      nativeCode: "SQLITE_BUSY",
+    })
+    expect(open).toBe(0)
+    // Waiting costs less once the first minute has passed.
+    const late = waits.filter((item) => item.at >= 60_000 && item.at < 599_000)
+    expect(Math.max(...waits.filter((item) => item.at < 60_000).map((item) => item.ms))).toBeLessThanOrEqual(8)
+    expect(Math.min(...late.map((item) => item.ms))).toBeGreaterThanOrEqual(10)
+    expect(Math.max(...late.map((item) => item.ms))).toBeLessThanOrEqual(40)
+  }),
+  60_000,
 )

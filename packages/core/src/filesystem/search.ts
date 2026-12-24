@@ -2,7 +2,7 @@ export * as FileSystemSearch from "./search"
 
 import { makeLocationNode } from "../effect/app-node"
 import path from "path"
-import { Context, Effect, Layer, Scope } from "effect"
+import { Clock, Context, Duration, Effect, Layer, Scope, Semaphore } from "effect"
 import { Fff } from "#fff"
 import fuzzysort from "fuzzysort"
 import { Entry, Match } from "@opencode-ai/schema/filesystem"
@@ -126,36 +126,87 @@ export const ripgrepLayer = Layer.effect(
   }),
 )
 
+// fff's file watcher made every idle tab re-walk the tree and recompute git status after each change under it, about a
+// tenth to a fifth of a core per tab in a repository other agents keep writing into. Without the watcher the index is
+// rebuilt when a search finds that its last scan finished longer ago than this, so results are at most this old plus
+// the time a scan takes, or up to twice this when no search saw that scan finish. The one exception is a scan that
+// outlasts the wait for it: the next search takes its index at any age. Two seconds lets one rescan serve a burst of
+// file-completion keystrokes: for 15,000 files the scan answers in about 50 ms, but with its git status and post-scan
+// pass it uses about 1 s of CPU over the next 2 s.
+export const indexMaxAge = Duration.seconds(2)
+
 export const fffLayer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const location = yield* Location.Service
-    const result = yield* Effect.try({
-      try: () =>
-        Fff.create({
-          basePath: location.directory,
-          aiMode: true,
-          disableMmapCache: true,
-          disableContentIndexing: true,
+    const scope = yield* Scope.Scope
+    const rescan = yield* Semaphore.make(1)
+    // When the last scan started, and when a search saw it finish: undefined until one has.
+    const index: { startedAt: number; scannedAt?: number } = { startedAt: 0 }
+    const acquire = yield* Effect.cached(
+      Effect.acquireRelease(
+        Effect.try({
+          try: () =>
+            Fff.create({
+              basePath: location.directory,
+              aiMode: true,
+              disableMmapCache: true,
+              disableContentIndexing: true,
+              disableWatch: true,
+            }),
+          catch: (cause) => cause,
         }),
-      catch: (cause) => cause,
-    }).pipe(
-      Effect.catch((error) => Effect.logWarning("failed to initialize fff", { error }).pipe(Effect.as(undefined))),
+        (result) => (result.ok ? Effect.sync(() => result.value.destroy()).pipe(Effect.ignore) : Effect.void),
+      ).pipe(
+        Effect.provideService(Scope.Scope, scope),
+        Effect.flatMap((result) => (result.ok ? Effect.succeed(result.value) : Effect.fail(result.error))),
+        Effect.tap(() => Clock.currentTimeMillis.pipe(Effect.map((now) => (index.startedAt = now)))),
+        Effect.catch((error) => Effect.logWarning("failed to initialize fff", { error }).pipe(Effect.as(undefined))),
+      ),
     )
-    if (!result?.ok) {
-      if (result) yield* Effect.logWarning("failed to initialize fff", { error: result.error })
-      return Service.of({
-        find: () => Effect.succeed([]),
-        glob: () => Effect.succeed([]),
-        grep: () => Effect.succeed([]),
+    const search = <A>(run: (finder: Fff.Picker) => A[]) =>
+      Effect.gen(function* () {
+        const finder = yield* acquire
+        if (!finder) return []
+        yield* rescan.withPermits(1)(
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis
+            // A scan can finish with nobody waiting, once its search was aborted. Its index is then as old as the scan's
+            // start says, however late the next search comes.
+            const running = index.scannedAt === undefined && finder.isScanning()
+            if (!running && now - (index.scannedAt ?? index.startedAt) >= Duration.toMillis(indexMaxAge)) {
+              // reindex swaps in a new index already marked as scanning. scanFiles is no use here: while the last
+              // scan's post-scan pass still runs, it defers the rescan without ever reporting it as scanning.
+              const reindexed = finder.reindex(location.directory)
+              if (reindexed.ok) {
+                index.scannedAt = undefined
+                index.startedAt = now
+              } else yield* Effect.logWarning("failed to rescan fff", { error: reindexed.error })
+            }
+            if (index.scannedAt !== undefined) return
+            // Native searches return a partial index while a scan is in flight. The wait gives up after 5 s; the scan
+            // then stays unfinished here, so the next search waits for it again instead of restarting it.
+            const scan = yield* Effect.promise(() => finder.waitForScan())
+            if (scan.ok && scan.value) {
+              index.scannedAt = yield* Clock.currentTimeMillis
+              return
+            }
+            // Rescanning a tree that takes longer than the wait would only time out again, so the next search uses this
+            // scan's index whatever its age.
+            if (scan.ok) index.startedAt = Infinity
+            yield* Effect.logWarning("gave up waiting for the fff scan, so this search can miss files", {
+              directory: location.directory,
+              error: scan.ok ? undefined : scan.error,
+            })
+          }),
+        )
+        return run(finder)
       })
-    }
-    yield* Effect.addFinalizer(() => Effect.sync(() => result.value.destroy()).pipe(Effect.ignore))
     return Service.of({
       glob: (input) =>
-        Effect.sync(() => {
+        search((finder) => {
           const prefix = input.path?.replaceAll("\\", "/").replace(/\/$/, "")
-          const found = result.value.glob(prefix ? `${prefix}/${input.pattern}` : input.pattern, {
+          const found = finder.glob(prefix ? `${prefix}/${input.pattern}` : input.pattern, {
             pageIndex: 0,
             pageSize: input.limit,
           })
@@ -168,9 +219,9 @@ export const fffLayer = Layer.effect(
           )
         }),
       grep: (input) =>
-        Effect.sync(() => {
+        search((finder) => {
           const prefix = input.path?.replaceAll("\\", "/").replace(/\/$/, "")
-          const found = result.value.grep(
+          const found = finder.grep(
             [prefix ? `${prefix}/**` : undefined, input.include, input.pattern]
               .filter((value) => value !== undefined)
               .join(" "),
@@ -196,11 +247,11 @@ export const fffLayer = Layer.effect(
           })
         }),
       find: (input) =>
-        Effect.sync(() => {
+        search((finder) => {
           const options = { pageIndex: 0, pageSize: input.limit ?? 50 }
           const items = (() => {
             if (input.type === "file") {
-              const found = result.value.fileSearch(input.query.trim(), options)
+              const found = finder.fileSearch(input.query.trim(), options)
               if (!found.ok) throw found.error
               return found.value.items.map((item, index) => ({
                 path: item.relativePath,
@@ -209,7 +260,7 @@ export const fffLayer = Layer.effect(
               }))
             }
             if (input.type === "directory") {
-              const found = result.value.directorySearch(input.query.trim(), options)
+              const found = finder.directorySearch(input.query.trim(), options)
               if (!found.ok) throw found.error
               return found.value.items.map((item, index) => ({
                 path: item.relativePath,
@@ -217,7 +268,7 @@ export const fffLayer = Layer.effect(
                 score: found.value.scores[index]?.total ?? 0,
               }))
             }
-            const found = result.value.mixedSearch(input.query.trim(), options)
+            const found = finder.mixedSearch(input.query.trim(), options)
             if (!found.ok) throw found.error
             return found.value.items.map((item, index) => ({
               path: item.item.relativePath,

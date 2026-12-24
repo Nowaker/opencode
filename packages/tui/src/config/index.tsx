@@ -427,7 +427,7 @@ export const ToolOutput = Schema.Struct({
         }),
         generic: Schema.optional(CollapseLimit).annotate({
           description:
-            "Lines of output of plugin, MCP and other tools without their own view shown before 'Click to expand': a number of lines, 0 to hide it until clicked, or 'never' to always show all of it. Set, it also shows that output on every start, whatever 'Show/Hide generic tool output' remembered (default: 3)",
+            "Lines of output of plugin, MCP and other tools without their own view shown before 'Click to expand': a number of lines, 0 to hide it until clicked, or 'never' to always show all of it. Set, it also shows that output on every start; 'Show/Hide generic tool output' then lasts until the TUI exits (default: 3)",
         }),
         write: Schema.optional(CollapseLimit).annotate({
           description:
@@ -452,7 +452,7 @@ export const ToolOutput = Schema.Struct({
       "A tool name, such as 'vibeterm_prompt_session', overrides its group.",
       "A number of lines; 0 hides the output entirely until clicked, whatever tail and head say; 'never' always shows all of it.",
       "Setting 'generic' or a plugin or MCP tool's name also shows that output on every start, collapsed to",
-      "its limit, whatever 'Show/Hide generic tool output' last remembered; that command then lasts until the TUI exits.",
+      "its limit. The 'Show/Hide generic tool output' command always lasts until the TUI exits.",
       "Long lines count too: the preview is capped at that many lines' worth of characters.",
     ].join(" "),
   }),
@@ -575,7 +575,7 @@ export function toolOutputYamlLimit(config: ToolOutput | undefined, tool: string
 // Whether a plugin or MCP tool's output shows. `tool_output.collapse` naming the tool or 'generic'
 // (or `tool_output.collapse_yaml` naming the tool)
 // decides on every start, showing it collapsed to its limit, and the "Show/Hide generic tool output"
-// command (`toggled`) then lasts until exit; otherwise that command's remembered choice (`saved`).
+// command (`toggled`) then lasts until exit; otherwise a choice an older version remembered (`saved`).
 export function genericToolOutputShown(input: {
   config: ToolOutput | undefined
   tool?: string

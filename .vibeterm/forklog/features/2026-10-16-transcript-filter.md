@@ -72,5 +72,6 @@ Relayed by coordinator `ses_ef8235798ffejGr4sa22eXmVNv` as item 42, quoting the 
 
 ## Current maintenance notes
 
+- Since `115f768f23` (see [Chat visibility](./2026-12-19-chat-visibility.md)) an unticked kind leaves a one-line label instead of nothing, choices are no longer written to `kv.json`, and the export dialog no longer follows the dialog.
 - A new transcript entry kind needs a `Kinds` row, a `TranscriptShow` key, a branch in `count`/`anyShown` and the renderer's `visible`, and a `KV_TOGGLES` entry in opencode-tools.
 - `transcript.show.tools` and `.file_actions` take a boolean or a list, which the opencode-tools catalog does not model; they stay tui.json-only.

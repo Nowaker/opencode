@@ -1,7 +1,7 @@
 import { expect, mock } from "bun:test"
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { GlobalEvent, Session } from "@opencode-ai/sdk/v2"
-import { InputRenderable } from "@opentui/core"
+import { InputRenderable, TextAttributes } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { Effect } from "effect"
 import { Global } from "@opencode-ai/core/global"
@@ -85,6 +85,8 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
+    subagent?: boolean
     /** Answers `GET /session/{id}/auto-switch`; without it the engine is an older one that does not advertise it. */
     autoSwitch?: () => Response
     /** Answers `GET /session/{id}/cybersec-preservation`; without it the engine does not advertise it. */
@@ -132,7 +134,7 @@ export async function withApp(
     if (url.pathname === "/session") return json([server.session])
     if (url.pathname === `/session/${sessionID}`) return json(server.session)
     // The empty session a fork leaves for.
-    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID })
+    if (url.pathname === `/session/${forkID}`) return json({ ...server.session, id: forkID, ...(options.subagent ? { parentID: sessionID } : {}) })
     if (url.pathname === `/session/${forkID}/message` || url.pathname === `/session/${forkID}/todo` || url.pathname === `/session/${forkID}/diff`) return json([])
     if (url.pathname === `/session/${sessionID}/message`) return options.history?.(url, server.messages) ?? json(server.messages)
     if (url.pathname.startsWith(`/session/${sessionID}/message/`)) {
@@ -262,6 +264,9 @@ export async function withApp(
       api.event.on(type, () => queueMicrotask(check))
     const rig = createRig({ api, setup, server, requests, gates, checks, copied, emit: events.emit })
     await body(rig)
+    // A prompt closed with text in it hands that text to the next one mounted, which is the next test's.
+    const { generation, sha256, partsSha256 } = api.prompt.snapshot()
+    api.prompt.replace({ generation, sha256, partsSha256, correlationId: "empty", text: "" })
     api.keymap.dispatchCommand("app.exit")
     await task
     setup.renderer.off("frame", check)
@@ -451,6 +456,13 @@ function createRig(input: {
       const span = line?.spans.find((item) => item.text.includes(text))
       return span && rgb(span.fg)
     },
+    /** The text of every crossed-out span on screen. */
+    struck: () =>
+      input.setup
+        .captureSpans()
+        .lines.flatMap((line) => line.spans)
+        .filter((span) => (span.attributes & TextAttributes.STRIKETHROUGH) !== 0)
+        .map((span) => span.text),
     theme: () => input.api.theme.current,
     async evidence(name: string) {
       if (!evidenceDir) return

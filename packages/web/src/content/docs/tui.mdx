@@ -76,7 +76,7 @@ The two Compact actions show only for messages the model still sees in full, and
 
 The two Revert actions are listed with [`revert.files`](#options)'s choice first. The conversation shows the revert at once; if the server refuses it, for example because a turn is running, it comes back and a notice says why.
 
-A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. While it waits it stays at the bottom of the conversation, below the steps that run without it. Once read, it sits just before the step that read it, and stays there after a restart. Reverting still follows the order messages were sent: reverting from such a prompt also removes the steps drawn above it that ran while it waited. By default a prompt using the same agent, model and variant can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**, with the time it was read when prompt times are [shown](#footer). A prompt using a different selection waits for its own turn. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Open a queued prompt's actions and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
+A prompt sent while a turn is running waits, marked **QUEUED**, until the turn reads it. While it waits it stays at the bottom of the conversation, below the steps that run without it. Once read, it sits just before the step that read it, and stays there after a restart. Reverting still follows the order messages were sent: reverting from such a prompt also removes the steps drawn above it that ran while it waited. By default a prompt on the turn's model can be read before the next model request, after the running tool calls finish. It is then marked **read mid-turn**, with the time it was read when prompt times are [shown](#footer). A prompt on another model waits for its own turn, unless you send one on the turn's model after it: then the turn reads both on its own model, and the first one's footer crosses out the agent and model it asked for and names the ones it ran on. [`queued_prompts_match`](/docs/config#queued-prompts) can require the same agent and variant too. With [`queued_prompts`](/docs/config#queued-prompts) set to `"turn_end"`, every queued prompt waits for the current turn to end. Open a queued prompt's actions and choose **Unqueue** to take it back: its text and attachments return to the prompt box, above anything typed there since. The running turn keeps going. If the turn has already picked the prompt up, nothing changes and a notice says so.
 
 A note delivered without starting a turn, such as a background task update or a message from another session, waits until something starts one. Open its actions and choose **Send now** to start that turn yourself: the turn reads every such note at once, and the notes stay as they were. **Send now** shows only while no turn is running.
 
@@ -463,6 +463,8 @@ This command only controls whether thinking blocks are **displayed** - it does n
 
 Undo last message in the conversation. Removes the most recent user message and all subsequent responses. Files stay as they are unless [`revert.files`](#options) is `true`, which also reverts the file changes those messages made.
 
+The undone prompt goes back into the prompt box. So that one Enter too many does not send it again, Enter does nothing there until you press another key or change the text.
+
 :::tip
 `/undo-messages` always keeps the files and `/undo-files` always reverts them, whatever `revert.files` says.
 :::
@@ -729,7 +731,7 @@ You can also drag a sidebar section by its header to a new place with the mouse.
 Several settings can also be flipped while OpenCode runs, from the command palette, a slash command, a click or a drag. tui.json and the toggle never fight over the same setting:
 
 - **Set in tui.json**, the setting decides on every start. The toggle lasts until OpenCode exits, and a toast says so. Toggling back to the tui.json value clears it.
-- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory.
+- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`.
 
 | Setting | Toggle |
 | --- | --- |
@@ -842,7 +844,7 @@ Each message ID appears once. A tool call belongs to its assistant message, so t
 
 While a tool call runs, its footer shows when it started and a stopwatch that ticks every second in whole seconds: `16:25:29 · 37s`, `16:25:29 · 2m 5s`. Once it finishes, the footer shows when it finished and how long it ran, with tenths of a second up to 11 minutes: `4.8s`, `2m 5.3s`, then `11m 0s`. One clock drives every running call, and it stops when none is running.
 
-A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. The second time leaves out the date when it is the same day.
+A prompt's `time` shows when it was sent and, once the model read it, when the step that read it began: `16:25:29 · turn started 16:25:31`, or `16:25:29 · read mid-turn 16:27:04` for one a running turn took in. While it waits, the footer shows its badge and the time it was sent: `QUEUED 16:25:29`. A prompt that ran on another agent, model or variant than it asked for shows both first, the one it asked for crossed out, and its left border takes the color of the agent that ran. The second time leaves out the date when it is the same day.
 
 A prompt's footer sits one blank line below the prompt's text, unless the text already ends with a blank line or file chips sit between them.
 
@@ -867,7 +869,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------- |
 | `prompt`  | The row under the prompt with the agent, model and variant, on the instant startup screen too                                                         | `"full"`       | A `■` in the agent's colour before its name. Default `false`     |
 | `footer`  | Assistant message footers, and the turn summary line in `opencode --mini`. [`footer.agent`](#footer) still decides which footers name the agent                                                       | `"full"`       | The footer's `▣` in the agent's colour. Default `true`           |
-| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
+| `notices` | Subagent task cards and task permission prompts (`Explore Task — ...`), the subagent session footer, the next-turn override notice, the prompt's `Advanced: next turn ...` summary, the auto-switch route line, a prompt's footer when it ran on something else than it asked for, and the `automatic · after compaction` label; in `opencode --mini`, task cards, task permission prompts and the open subagent's header | `"full"`       | None                                                             |
 
 ```json title="tui.json"
 {
@@ -881,7 +883,7 @@ The `/timestamps`, `/turn-times` and `/turn-durations` commands flip prompt time
 
 The subagent session footer takes the agent from the end of the session title, `(@<agent> subagent)`, so agent names with spaces or dashes show there too; a session without that ending shows `Subagent`.
 
-With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`.
+With `notices.name` set to `"none"`, a notice still reads as a whole sentence: a task card says `Subagent Task — ...`, the subagent footer says `Subagent`, an agent in the next-turn override shows as `Agent changed`, and an auto-switch route that differs only in its agent ends in `with another agent`. A prompt's footer names both agents in full when it would otherwise show the same text twice.
 
 A click on the agent's name or square in the prompt's row opens the agent list. With `prompt.name` `"none"` and `square` `false` nothing is drawn to click, and the agent list stays one key away: `agent_list` (<kbd>leader a</kbd> by default) opens it and <kbd>tab</kbd> / <kbd>shift+tab</kbd> cycle agents.
 
@@ -1351,7 +1353,9 @@ OpenCode paints its home screen, with a working prompt, as soon as you run `open
 
 Opening an existing session with `--session` or `--continue` shows the session screen the same way: the prompt at the bottom, a loading line in the transcript, and the sidebar (when the terminal is wide enough) with the session's last known title, or its ID until it has one. With `--continue` the session is not known until OpenCode loads, so the title appears then.
 
-The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it.
+The agent, model, variant and colors come from the previous run in the same directory, or in the same session. If you press Enter before OpenCode has loaded, the line below the prompt reads "OpenCode still loading, will submit shortly" and the prompt is sent once loading finishes. If the agent, model or variant that loads differs from the one shown, the prompt is not sent and the line reads "Not submitted: agent/model/variant changed". Press Enter again to send it. Escape takes back an Enter that is still waiting. If a permission or question takes the place of the prompt while an Enter is waiting, the text comes back afterwards and the line reads "Not submitted: press Enter to send it". Text that ends up in another prompt than the one it was typed for, for example because the session could not be loaded, is not sent either: the line reads "Typed for another session, not submitted", and Enter sends it where it is now. If Vibeterm hands over a draft with an agent, model or variant that is not available, the line reads "Agent/model you chose is not available here", and the prompt stays on the agent and model it shows. That line stays while you type, until the prompt is sent.
+
+A slash command typed before OpenCode has loaded runs once it has, without opening the command list. If the project's commands do not arrive, the line reads "Not submitted: commands did not load", and Enter tries again. A name that is no command there is not sent either: the line reads "Not run: no such command here" until you edit it. A draft that carries its own prompt options, such as a priority, does not run a command: the line reads "Not run: commands can't take prompt options" and the draft stays as it was.
 
 Clicking the agent, model, variant, `tab agents` or `ctrl+p commands` below the prompt, or the session title in the sidebar, before OpenCode has loaded shows the clicked text highlighted, and runs its [action](#clickable-elements) once loading finishes. Only the latest click is kept; Escape cancels it.
 

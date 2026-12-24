@@ -318,6 +318,7 @@ export const TaskTool = Tool.define(
 
       const runCancel = yield* EffectBridge.make()
       const cancel = ops.cancel(nextSession.id)
+      const stop = Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
 
       function onAbort() {
         runCancel.fork(cancel)
@@ -329,6 +330,8 @@ export const TaskTool = Tool.define(
         }),
         () =>
           Effect.gen(function* () {
+            // A turn stopped before the listener was added sent its abort already, and found no job to cancel.
+            if (ctx.abort.aborted) yield* stop
             const result = yield* Effect.raceFirst(
               background.wait({ id: nextSession.id }).pipe(Effect.map((waited) => waited.info)),
               background.waitForPromotion(nextSession.id),
@@ -344,8 +347,7 @@ export const TaskTool = Tool.define(
           }),
         (_, exit) =>
           Effect.gen(function* () {
-            if (Exit.hasInterrupts(exit))
-              yield* Effect.all([cancel, background.cancel(nextSession.id)], { discard: true })
+            if (Exit.hasInterrupts(exit)) yield* stop
           }).pipe(
             Effect.ensuring(
               Effect.sync(() => {
