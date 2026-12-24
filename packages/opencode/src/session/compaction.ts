@@ -504,8 +504,11 @@ const layer = Layer.effect(
       const visible = history.filter((_, index) => !hidden.has(index))
       // A command can be stored, and have run, behind a request that still waits. The history is cut at the request, so
       // what is newer stays as it is: it is neither summarized nor a place where the kept tail can start.
-      const newer = compactionPart ? visible.filter((msg) => MessageV2.isAfter(msg.info, parent.info)) : []
-      const older = newer.length ? visible.filter((msg) => !newer.includes(msg)) : visible
+      const behind = (msg: SessionV1.WithParts) => compactionPart !== undefined && MessageV2.isAfter(msg.info, parent.info)
+      const older = visible.filter((msg) => !behind(msg))
+      // An overflow replay takes its messages from before the request only.
+      const newer = (replay ? MessageV2.withoutFailedCompactions(input.messages).filter((msg) => !deferred.has(msg.info.id)) : visible)
+        .filter(behind)
       // `cut` checked the message; a revert or removal since then leaves nothing to cut at, so the usual tail applies.
       const cutIndex = visible.findIndex((msg) => msg.info.id === compactionPart?.cut)
       const cut = cutIndex > 0 ? compactionPart?.cut : undefined
