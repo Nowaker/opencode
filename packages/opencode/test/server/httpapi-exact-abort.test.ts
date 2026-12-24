@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test"
-import { NodeHttpServer } from "@effect/platform-node"
 import { Database } from "@opencode-ai/core/database/database"
 import { WorkspaceTable } from "@opencode-ai/core/control-plane/workspace.sql"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -26,6 +25,7 @@ import { tmpdir } from "../fixture/fixture"
 import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer } from "../lib/llm-server"
 import { testProviderConfig } from "../lib/test-provider"
+import { testHttpServer } from "../lib/http-server"
 
 const OpenApiNode = Schema.Record(Schema.String, Schema.Unknown)
 const openApiNode = Schema.decodeUnknownSync(OpenApiNode)
@@ -109,7 +109,7 @@ test("generated exact-abort client sends the named payload as the root JSON body
 })
 
 const it = testEffect(TestLLMServer.layer)
-const routing = testEffect(NodeHttpServer.layerTest)
+const routing = testEffect(testHttpServer)
 
 routing.live("exact paths do not look up the requested workspace, but legacy settlement does", () =>
   Effect.gen(function* () {
