@@ -542,11 +542,6 @@ function providerMeta(metadata: Record<string, any> | undefined) {
 /** What the model reads of a call that was stopped after it had started. Calls stored before 2026-12-23 say less. */
 export const INTERRUPTED_CALL = "Tool execution aborted. It may have run: check before repeating it."
 
-/** The outcomes of tasks an older engine dropped (`lostTasks`), for the model and for the person. */
-export const NEVER_RUN_COMMAND = "Never run: an older OpenCode dropped this command. It has to be sent again to run."
-export const MAYBE_RUN_COMMAND = "An older OpenCode started this command and lost track of it. It may have run: check before sending it again."
-export const NEVER_RUN_COMPACTION = "Not run: an older OpenCode dropped this compaction."
-
 /** What an interrupted call had put out so far, which alone would look like its whole result. */
 export function interruptedOutput(state: SessionV1.ToolStateError) {
   const output: unknown = state.metadata?.interrupted === true ? state.metadata.output : undefined
@@ -1169,8 +1164,7 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
  * Drops every compaction the conversation went on without: its newest attempt failed and is over, having ended with a
  * finish or been followed by a step that did. Left in, its request would read as the newest prompt and the failed attempt
  * as its answer. One whose newest attempt is running or can still be repeated stays, as does one that ever succeeded, and
- * one a person canceled: that one still owes the work it interrupted. A person's request an automatic one's summary served
- * (`servedCompactions`) is dropped too.
+ * one a person canceled: that one still owes the work it interrupted.
  */
 export function withoutSettledCompactions(msgs: WithParts[]) {
   let finished: Info | undefined
@@ -1193,8 +1187,6 @@ export function withoutSettledCompactions(msgs: WithParts[]) {
         : [],
     ),
   )
-  // A person's request an automatic one's summary served was answered by it: left in, it would read as a question.
-  for (const [request, done] of servedCompactions(msgs)) if (done) settled.add(request)
   if (settled.size === 0) return msgs
   return msgs.filter(({ info }) => !settled.has(info.role === "assistant" && info.summary ? info.parentID : info.id))
 }
@@ -1278,169 +1270,14 @@ export function latest(msgs: WithParts[]) {
     if (info.role === "assistant" && isAfter(info, assistant)) assistant = info
     if (info.role === "assistant" && info.finish && isAfter(info, finished)) finished = info
   }
-  return { user, assistant, finished, tasks: waitingTasks(msgs) }
-}
-
-/*
- * The stored tasks no step has answered yet, oldest first: a subtask command until a step of its own replies to it (one a
- * killed engine left running too, since it may have done its work), a compaction until a summary of it finished. A summary
- * that failed for good gets its finish when the turn goes on without it; one a shutdown, a cancel or a killed engine cut
- * off has none, so its request is taken up again, as is one that failed at rest. Only tasks stored after the newest
- * finished step that answers no task count, so nothing from before the running turn starts; a summary or a subtask's step
- * does not move that bound, or a task stored beside it would be dropped. A cancelled compaction keeps its stamp, and the
- * stamp keeps it out. A person's request that an automatic one serves (`servedCompactions`) does not run.
- */
-function waitingTasks(msgs: WithParts[]) {
-  const byID = new Map<string, WithParts>(msgs.map((msg) => [msg.info.id, msg]))
-  const answered = new Set<string>()
-  let bound: Assistant | undefined
-  for (const { info, parts } of msgs) {
-    if (info.role !== "assistant") continue
-    const ofSubtask = ranSubtask({ info, parts }, msgs, (id) => byID.get(id))
-    if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
-    if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
-  }
-  const served = servedCompactions(msgs)
-  return msgs
-    .filter(({ info, parts }) => info.role === "user" && !answered.has(info.id) && !served.has(info.id) &&
-      (!bound || isAfter(info, bound)) && !compactionCanceled(parts))
-    .toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))
-    .flatMap((m) => {
-      const owner = ownedCompactionPart(m.parts)
-      return m.parts.filter((p): p is CompactionPart | SubtaskPart =>
-        p.type === "subtask" || (p.type === "compaction" && (!owner || p === owner)),
-      )
-    })
-}
-
-function compactionCanceled(parts: Part[]) {
-  return parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)
-}
-
-/*
- * A person's /compact stored while a step ran, directly before the automatic compaction that step asked for: one summary
- * serves both, and the automatic one runs, since it carries the turn's continuation or a refused prompt. "Directly" means
- * no command, no step and no finished summary between them; a plain prompt, a cancelled request and an attempt that was cut
- * off do not part them, and a cancelled request serves nothing. Every other pair runs both, a summary too many rather than
- * a request lost. Maps each served request to whether its automatic one has a summary yet; one whose summary failed for
- * good serves nothing, and the person's request runs on its own.
- */
-export function servedCompactions(msgs: readonly WithParts[]) {
-  const served = new Map<MessageID, boolean>()
-  for (const [request, { attempts }] of pairedCompactions(msgs))
-    if (!attempts.some((attempt) => attempt.finish && attempt.error))
-      served.set(request, attempts.some((attempt) => attempt.finish && !attempt.error))
-  return served
-}
-
-/** Each person's request with the automatic one directly behind it, and the summaries that one got. */
-function pairedCompactions(msgs: readonly WithParts[]) {
-  const summaries = new Map<string, Assistant[]>()
-  for (const { info } of msgs)
-    if (info.role === "assistant" && info.summary) summaries.set(info.parentID, [...(summaries.get(info.parentID) ?? []), info])
-  const pairs = new Map<MessageID, { readonly automatic: MessageID; readonly attempts: readonly Assistant[] }>()
-  let waiting: MessageID | undefined
-  for (const { info, parts } of msgs.toSorted((left, right) => (isAfter(left.info, right.info) ? 1 : -1))) {
-    const request = parts.find((part): part is CompactionPart => part.type === "compaction")
-    if (info.role === "user" && request && compactionCanceled(parts)) continue
-    if (info.role === "user" && request) {
-      if (waiting && request.auto) pairs.set(waiting, { automatic: info.id, attempts: summaries.get(info.id) ?? [] })
-      waiting = request.auto ? undefined : info.id
-      continue
-    }
-    if (info.role === "user" && !parts.some((part) => part.type === "subtask")) continue
-    if (info.role === "assistant" && info.summary && !info.finish) continue
-    waiting = undefined
-  }
-  return pairs
-}
-
-export type LostTask = {
-  readonly message: WithParts
-  readonly part: CompactionPart | SubtaskPart
-  /** The steps an older engine started this command with, one for each time it was killed in it. */
-  readonly started: readonly WithParts[]
-  /** Whether the person has to hear of it. */
-  readonly told: boolean
-}
-
-/*
- * The waiting tasks an older engine dropped. It took the newest one first, and its finished step or summary hid what was
- * stored before it. This engine runs the oldest first, so it never leaves a task without an outcome before one that has a
- * final one: finished, or failed for good. The one exception is a person's request whose automatic one, directly behind it,
- * failed for good: that request still runs.
- *
- * An older engine also stored a command's step under the newest prompt. Killed there, the command still looks like one that
- * waits, though it was started. Its step is found by the command it names. Once a summary moved that prompt, the step answers
- * nothing in the history. So does the step of a command a summary cut away, which says nothing about another command, so
- * such a step only counts for a command that is lost anyway.
- *
- * A started step whose message is still there becomes the turn's newest finished step once it is settled, and hides every
- * task stored before it. Those are lost with its command.
- */
-export function lostTasks(msgs: WithParts[]): LostTask[] {
-  const waiting = waitingTasks(withoutSettledCompactions(msgs))
-  if (waiting.length === 0) return []
-  const byID = new Map<string, WithParts>(msgs.map((msg) => [msg.info.id, msg]))
-  const final = new Set<string>(msgs.flatMap((msg) => msg.info.role === "assistant" && msg.info.finish &&
-    (msg.info.summary || ranSubtask(msg, msgs, (id) => byID.get(id))) ? [msg.info.parentID] : []))
-  const later = msgs.filter(({ info }) => final.has(info.id))
-  const pairs = pairedCompactions(msgs)
-  const starts = new Map<string, WithParts[]>()
-  for (const part of waiting) {
-    const message = byID.get(part.messageID)
-    if (part.type !== "subtask" || !message) continue
-    const steps = msgs.filter((msg) => isAfter(msg.info, message.info) && startedElsewhere(msg, part, byID))
-    starts.set(part.messageID, [...(starts.get(part.messageID) ?? []), ...steps])
-  }
-  const hiding = [...starts.values()].flat().filter(({ info }) => info.role === "assistant" && byID.has(info.parentID))
-  const seen = new Set<string>()
-  return waiting.flatMap((part): LostTask[] => {
-    const message = byID.get(part.messageID)
-    if (!message || seen.has(part.messageID)) return []
-    seen.add(part.messageID)
-    const after = later.filter(({ info }) => isAfter(info, message.info) && pairs.get(part.messageID)?.automatic !== info.id)
-    if (after.length === 0 && !hiding.some((step) => isAfter(step.info, message.info))) return []
-    if (part.type === "compaction") {
-      const covered = msgs.some(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error &&
-        after.some((task) => task.info.id === info.parentID))
-      return [{ message, part, started: [], told: !part.auto && !covered }]
-    }
-    return [{ message, part, started: starts.get(part.messageID) ?? [], told: true }]
+  const tasks = msgs.flatMap((m) => {
+    if (finished && !isAfter(m.info, finished)) return []
+    const owner = ownedCompactionPart(m.parts)
+    return m.parts.filter((p): p is CompactionPart | SubtaskPart =>
+      p.type === "subtask" || (p.type === "compaction" && (!owner || p === owner)),
+    )
   })
-}
-
-/** Whether a step is one an older engine started `command` with, stored under a message that is no command. */
-function startedElsewhere({ info, parts }: WithParts, command: SubtaskPart, byID: ReadonlyMap<string, WithParts>) {
-  if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
-  if (byID.get(info.parentID)?.parts.some((part) => part.type === "subtask")) return false
-  const tools = parts.filter((part) => part.type === "tool")
-  const input = tools[0]?.state.input
-  return tools.length === 1 && tools[0]?.tool === "task" && input?.prompt === command.prompt &&
-    input.description === command.description && input.subagent_type === command.agent
-}
-
-/** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
-export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
-  return ranSubtask(step, msgs, (id) => msgs.find((msg) => msg.info.id === id))
-}
-
-/*
- * The loop stores the step that runs a command under it, with the `task` call as its one tool part and no step-start, which
- * a model step writes before any call. A model step can be stored under a command too: the newest input its run sees can be
- * a command that has run. While the answered message is in the history it has to be a command; a summary that kept no tail
- * cuts one out while its step, stored later, stays, and then the parts alone tell. A step killed before its tool part was
- * stored has none: it is the command's when it is the first one under it, since nothing else is stored there before that.
- */
-function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find: (id: MessageID) => WithParts | undefined) {
-  // Nearly every step of a long history ends here, before the lookup.
-  if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
-  const answered = find(info.parentID)
-  if (answered && !answered.parts.some((part) => part.type === "subtask")) return false
-  const tools = parts.filter((part) => part.type === "tool")
-  if (tools.length > 0) return tools.length === 1 && tools[0]?.tool === "task"
-  return answered !== undefined && !msgs.some((msg) =>
-    msg.info.role === "assistant" && msg.info.parentID === info.parentID && isAfter(info, msg.info))
+  return { user, assistant, finished, tasks }
 }
 
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
