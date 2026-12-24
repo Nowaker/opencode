@@ -54,6 +54,7 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 
 - After a finished compaction: its request, the summary, the kept tail, then everything stored after the request, also what is older than the summary (`orderCompacted`). The summary of an older request stands right behind that request, and is left out when the request is not kept: the newest one covers it. Read last, it would take back what came since (`d0f1d55cf2`, found by the review of `f5e38ee502`).
 - An older request that is kept, and its summary, are not sent to the model (`withoutReplacedCompactions`, `0af06812b1`): only the loop needs them, to know that nothing waits.
+- Limit, only for histories an older engine stored: it could write a third summary from the first instead of the second when three kept tails overlap. The second summary is then the only place that holds what lies between the first two tails, and the model no longer gets it. The rows stay stored.
 - The newest summary is told by its time (`MessageV2.newestSummary`), never by its position: the next compaction, a cancelled compaction's debts and the size since the last summary all use it.
 - In a session that already has something stored between a request and its summary, the first request on this version is ordered anew, so its cached prefix is written once more.
 
