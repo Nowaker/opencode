@@ -158,10 +158,11 @@ describe("SessionPause.refusal", () => {
   })
 })
 
-test("only the TUI, Portal and the pause command outside a session pause for a person", () => {
+test("only the TUI, Portal, voice and the pause command outside a session pause for a person", () => {
   const person: SessionPause.Source[] = [
     { kind: "tui" },
     { kind: "api", client: "portal", machine: "mini" },
+    { kind: "api", tool: "voice", client: "phone" },
     { kind: "tool", tool: "vibeterm_pause_turn", machine: "mini" },
   ]
   const program: SessionPause.Source[] = [

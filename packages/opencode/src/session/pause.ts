@@ -73,12 +73,13 @@ export function samePause(a: Pick<Info, "at" | "source">, b: Pick<Info, "at" | "
 }
 
 /**
- * Whether a person asked: in the TUI, in Portal, or with Vibeterm's pause command outside any session. A person's
- * pause outranks one a program set, which the program would lift again once it is done.
+ * Whether a person asked: in the TUI, in Portal, by voice, or with Vibeterm's pause command outside any session. A
+ * person's pause outranks one a program set, which the program would lift again once it is done.
  */
 export function byPerson(source: Source) {
   if (source.kind === "tui") return true
-  if (source.kind === "api") return source.client === "portal"
+  // Vibeterm's voice API names the tool; its client is the name of the paired device.
+  if (source.kind === "api") return source.client === "portal" || source.tool === "voice"
   return source.tool === "vibeterm_pause_turn" && source.sessionID === undefined && source.client === undefined
 }
 
