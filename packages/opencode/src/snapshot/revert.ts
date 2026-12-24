@@ -2,6 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Effect } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { fingerprint, parents } from "./removed"
 
 /** Why undo left a file as it is. */
 export type KeptReason =
@@ -18,6 +19,9 @@ export type KeptReason =
   | "folder"
   | "file"
   | "unreadable"
+  | "unsaved"
+  | "written"
+  | "original"
   | "failed"
 /** What a failed restore did to a file, which is then not as it was. */
 export type Damage = "lost" | "changed"
@@ -39,6 +43,9 @@ export const keptReasons: Record<KeptReason, string> = {
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
+  unsaved: "a copy to bring it back later could not be made",
+  written: "it was changed during the undo",
+  original: "it was moved here, and undo could not bring it back to its old place",
   failed: "the change failed",
 }
 
@@ -94,6 +101,8 @@ interface Input {
   readonly indexed: () => Effect.Effect<string[] | undefined>
   /** Whether git's own ignore files, which no snapshot has, may have changed since then. */
   readonly excludesChanged: (since: number) => Effect.Effect<boolean>
+  /** Saves files so that they can be brought back, and returns those it saved, each with its fingerprint from then. */
+  readonly save: (files: string[]) => Effect.Effect<ReadonlyMap<string, string>>
 }
 
 const batch = 100
@@ -105,7 +114,8 @@ const literal = ["--literal-pathspecs", "-c", "core.precomposeunicode=false"]
 
 /**
  * Puts files back to the version each patch names, the earliest patch first. It deletes a file only when the snapshot is
- * readable and has no such file. Whatever it cannot read or tell apart stays as it is and is returned with the reason.
+ * readable and has no such file, and only after it was saved. Whatever it cannot read or tell apart stays as it is and is
+ * returned with the reason.
  */
 export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const kept: Kept[] = []
@@ -337,7 +347,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
       if (!ready.length) continue
       yield* Effect.logInfo("reverting", { hash: ready[0]!.hash, files: ready.length })
       const before = new Map<Op, string>()
-      for (const op of ready) before.set(op, yield* fingerprint(at(op.rel)))
+      for (const op of ready) before.set(op, yield* Effect.promise(() => fingerprint(at(op.rel))))
       const all = yield* checkout(ready)
       for (const op of ready) {
         const result = all.code === 0 || ready.length === 1 ? all : yield* checkout([op])
@@ -346,8 +356,8 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
           continue
         }
         // git removes the current file before it writes the earlier one, so a failure can leave neither.
-        const after = yield* fingerprint(at(op.rel))
-        const reason = after === before.get(op) ? "failed" : after === "missing" ? "lost" : "changed"
+        const after = yield* Effect.promise(() => fingerprint(at(op.rel)))
+        const reason = after === "missing" ? "lost" : after === before.get(op) ? "failed" : "changed"
         yield* keep(at(op.rel), reason, { hash: op.hash, stderr: result.stderr })
       }
     }
@@ -356,6 +366,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
   const createdPaths = new Set(created.map((op) => op.rel))
   // Folders whose earlier ignore rules are unknown.
   const unruled: string[] = []
+  const removed = new Set<string>()
   const remove = Effect.fnUntraced(function* (list: Op[]) {
     const removable: Op[] = []
     for (const op of list) {
@@ -378,20 +389,30 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
     }
     if (!removable.length) return
     const ignored = yield* input.ignored(removable.map((op) => op.rel))
+    const unwanted: Op[] = []
     for (const op of removable) {
-      if (!ignored || ignored.has(op.rel)) {
-        yield* keep(at(op.rel), ignored ? "ignored" : "unreadable", { hash: op.hash })
+      if (ignored && !ignored.has(op.rel)) unwanted.push(op)
+      else yield* keep(at(op.rel), ignored ? "ignored" : "unreadable", { hash: op.hash })
+    }
+    if (!unwanted.length) return
+    const saved = yield* input.save(unwanted.map((op) => op.rel))
+    for (const op of unwanted) {
+      const now = yield* Effect.promise(() => fingerprint(at(op.rel)))
+      if (now === "missing") continue
+      if (now !== saved.get(op.rel)) {
+        yield* keep(at(op.rel), saved.has(op.rel) ? "written" : "unsaved", { hash: op.hash })
         continue
       }
       yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: at(op.rel), hash: op.hash })
       const failed = yield* attempt(() => fs.unlink(at(op.rel)))
+      if (!(failed instanceof Error)) removed.add(op.rel)
       if (failed instanceof Error && !gone(failed)) yield* keep(at(op.rel), "failed", { error: failed.message })
     }
   })
 
   // The earlier .gitignore files come first. A file they ignore was there unseen before the session listed it, so the
   // session need not have made it.
-  yield* remove(created.filter((op) => isRule(op.rel)))
+  yield* remove(created.filter((op) => isRule(op.rel) && !moved.has(op)))
   const ruleOps: Op[] = []
   for (const op of restorable.filter((op) => isRule(op.rel))) {
     if (!(yield* restoreBlocked(input.worktree, op.rel, restored))) ruleOps.push(op)
@@ -407,13 +428,21 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
       .filter((item) => isRule(item.rel))
       .map((item) => path.posix.dirname(item.rel)),
   )
-  yield* remove(created.filter((op) => !isRule(op.rel)))
+  yield* remove(created.filter((op) => !isRule(op.rel) && !moved.has(op)))
   yield* restore(restorable.filter((op) => !ruleOps.includes(op)))
-  return kept
+  // A moved file goes only when its original is back.
+  const copies: Op[] = []
+  for (const [op, original] of moved) {
+    if (restored.has(original.rel)) copies.push(op)
+    else yield* keep(at(op.rel), "original", { hash: op.hash })
+  }
+  yield* remove(copies.filter((op) => isRule(op.rel)))
+  yield* remove(copies.filter((op) => !isRule(op.rel)))
+  return { kept, removed }
 })
 
 /**
- * The files of folders that were moved within the worktree, which undo brings back at their old place. A moved folder is
+ * The files of folders that were moved within the worktree, each with the original at its old place. A moved folder is
  * one that its step's snapshot lacks, while exactly one folder that is gone from disk had all these files at the same
  * paths below it. Empty files alone prove nothing.
  */
@@ -427,7 +456,7 @@ const movedFiles = Effect.fnUntraced(function* (
   },
   fold: Fold,
 ) {
-  const result = new Set<Op>()
+  const result = new Map<Op, Op>()
   if (!old.size || !restorable.length) return result
   // These files have not changed since the undone part began, so the index has their content.
   const index = yield* input.git([], ["ls-files", "--stage", "-z"])
@@ -438,7 +467,7 @@ const movedFiles = Effect.fnUntraced(function* (
       return match ? [[match[2]!, match[1]!] as const] : []
     }),
   )
-  const originals = new Map(restorable.map((op) => [fold(op.rel), op.id]))
+  const originals = new Map(restorable.map((op) => [fold(op.rel), op]))
   const name = (rel: string, id: string | undefined) => `${id} ${path.posix.basename(fold(rel))}`
   const named = Map.groupBy(restorable, (op) => name(op.rel, op.id))
   const missing = new Map<string, boolean>()
@@ -463,10 +492,11 @@ const movedFiles = Effect.fnUntraced(function* (
           for (const { rel } of candidates(probe)) {
             const source = rel.slice(0, -below(probe).length)
             if (!source || fold(source + below(probe)) !== fold(rel) || !(yield* gone(source))) continue
-            if (list.every((op) => originals.get(fold(source + below(op))) === ids.get(op.rel))) sources.add(source)
+            if (list.every((op) => originals.get(fold(source + below(op)))?.id === ids.get(op.rel))) sources.add(source)
           }
         }
-        if (sources.size === 1) for (const op of list) result.add(op)
+        if (sources.size === 1)
+          for (const op of list) result.set(op, originals.get(fold([...sources][0] + op.rel.slice(folder.length)))!)
         if (!sources.size) next.push({ depth: depth + 1, ops: list })
       }
     }
@@ -729,19 +759,6 @@ const kind = Effect.fnUntraced(function* (file: string) {
   if (stat.isSymbolicLink()) return "symlink"
   return stat.isDirectory() ? "folder" : "file"
 })
-
-/** Differs when a file was replaced or written, and is "missing" when there is none. */
-const fingerprint = Effect.fnUntraced(function* (file: string) {
-  const stat = yield* attempt(() => fs.lstat(file, { bigint: true }))
-  if (stat instanceof Error) return gone(stat) ? "missing" : "unreadable"
-  return [stat.ino, stat.mode, stat.size, stat.mtimeNs].join(":")
-})
-
-const parents = (rel: string) =>
-  rel
-    .split("/")
-    .slice(0, -1)
-    .map((_, index, all) => all.slice(0, index + 1).join("/"))
 
 /** git tracks nothing behind a symlink or in another repository, so a path there now names somebody else's file. */
 const removeBlocked = Effect.fnUntraced(function* (worktree: string, rel: string) {

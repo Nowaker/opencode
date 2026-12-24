@@ -407,6 +407,38 @@ This starts an HTTP server that provides API access to opencode functionality wi
 
 ---
 
+### recover
+
+Bring back files that an undo removed.
+
+```bash
+opencode recover [id] [paths..]
+```
+
+When an undo that reverts files removes the ones it takes for new, OpenCode first saves a copy of each. It keeps the copies for 30 days, and its message names the undo. A file that cannot be saved is not removed.
+
+```bash
+opencode recover                              # list the undos of this project
+opencode recover u-1a2b3c4d --list            # list the files of one undo
+opencode recover u-1a2b3c4d                   # bring all of them back
+opencode recover u-1a2b3c4d docs report.csv   # only a folder and a file
+opencode recover u-1a2b3c4d --to ~/recovered  # into another folder
+```
+
+Files come back byte for byte, with their permissions and modification time. An existing file is never overwritten: the recovered one goes beside it, such as `report.recovered.csv`, and the output says so. The command exits with an error when a file could not be brought back. It needs no running session, and the copies stay until they expire.
+
+The copies are in the `undo` folder of OpenCode's data directory, `~/.local/share/opencode/undo`, readable only by you. They can contain secrets if a removed file did. Files that an undo changed back to an earlier version are not saved here. Use `/redo` before the next prompt to get their newer content back.
+
+#### Flags
+
+| Flag                                  | Description                                            |
+| ------------------------------------- | ------------------------------------------------------ |
+| <nobr><code>{"--all"}</code></nobr>  | List the undos of all projects                         |
+| <nobr><code>{"--list"}</code></nobr> | Only list the files of the undo                        |
+| <nobr><code>{"--to"}</code></nobr>   | Restore below this folder instead of the project       |
+
+---
+
 ### session
 
 Manage OpenCode sessions.

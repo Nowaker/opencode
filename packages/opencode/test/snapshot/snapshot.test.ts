@@ -12,6 +12,7 @@ import { TestClock } from "effect/testing"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { Config } from "../../src/config/config"
 import { Snapshot } from "../../src/snapshot"
+import { keepRemoved } from "../../src/snapshot/removed"
 import { revertFiles, type KeptReason } from "../../src/snapshot/revert"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -151,7 +152,7 @@ it.instance(
 
       const patch = yield* snapshot.patch(before)
       expect(patch.files.toSorted()).toEqual([from, to])
-      expect(yield* snapshot.revert([patch])).toEqual([])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([])
       expect(yield* readText(from)).toBe(tmp.extra.aContent)
       expect(yield* exists(to)).toBe(false)
     }),
@@ -766,7 +767,7 @@ it.instance(
       const patch = yield* snapshot.patch(before)
       yield* pruneSnapshotStore(tmp.path)
 
-      const kept = yield* snapshot.revert([patch])
+      const { kept } = yield* snapshot.revert([patch])
 
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe("edited after the snapshot")
       expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
@@ -785,7 +786,7 @@ it.instance(
     Effect.gen(function* () {
       yield* write(`${tmp.path}/new.txt`, "NEW")
       yield* write(`${tmp.path}/a.txt`, "edited")
-      expect(yield* snapshot.revert([yield* snapshot.patch(before)])).toEqual([])
+      expect((yield* snapshot.revert([yield* snapshot.patch(before)])).kept).toEqual([])
       expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
     }),
@@ -818,7 +819,7 @@ it.instance(
       const files = patch.files.map((file) => file.replace(fwd(tmp.path), fwd(alias)))
       expect(files).toContain(fwd(alias, "new.txt"))
 
-      expect(yield* snapshot.revert([{ hash: before, files }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before, files }])).kept).toEqual([])
 
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
       expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
@@ -845,10 +846,10 @@ for (const aliasFirst of [true, false])
         const [first, second] = aliasFirst ? spelled : spelled.toReversed()
 
         expect(
-          yield* snapshot.revert([
+          (yield* snapshot.revert([
             { hash: before, files: [first!] },
             { hash: middle!, files: [second!] },
-          ]),
+          ])).kept,
         ).toEqual([])
         expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
       }),
@@ -868,9 +869,9 @@ it.instance(
     yield* rm(`${tmp.path}/gone`)
 
     expect(
-      yield* snapshot.revert([
+      (yield* snapshot.revert([
         { hash: before!, files: [fwd(alias, "gone/deep/file.txt"), fwd(alias, "never/there.txt")] },
-      ]),
+      ])).kept,
     ).toEqual([])
     expect(yield* readText(`${tmp.path}/gone/deep/file.txt`)).toBe("ORIGINAL")
   }),
@@ -885,7 +886,7 @@ it.instance(
       yield* write(target, "OUTSIDE")
       yield* Effect.promise(() => fs.symlink(target, `${tmp.path}/link.txt`, "file"))
 
-      expect(yield* snapshot.revert([{ hash: before, files: [fwd(alias, "link.txt")] }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before, files: [fwd(alias, "link.txt")] }])).kept).toEqual([])
       expect(yield* Effect.promise(() => fs.readdir(tmp.path))).not.toContain("link.txt")
       expect(yield* readText(target)).toBe("OUTSIDE")
     }),
@@ -902,7 +903,7 @@ it.instance(
       yield* write(`${tmp.path}/new.txt`, "NEW")
       const files = [fwd(outside, "a.txt"), fwd(outside, "gone/b.txt"), fwd(tmp.path, "new.txt")]
 
-      expect(yield* snapshot.revert([{ hash: before, files }])).toEqual(
+      expect((yield* snapshot.revert([{ hash: before, files }])).kept).toEqual(
         files.slice(0, 2).map((file) => ({ file, reason: "outside" })),
       )
       expect(yield* readText(`${outside}/a.txt`)).toBe("OUTSIDE")
@@ -928,12 +929,12 @@ it.instance(
     yield* Effect.promise(() => fs.symlink(`${tmp.path}/other`, `${tmp.path}/inner`, "dir"))
 
     const reached = [fwd(tmp.path, "dir/created.txt"), fwd(tmp.path, "inner/created.txt")]
-    expect(yield* snapshot.revert([{ hash: before!, files: reached }])).toEqual(
+    expect((yield* snapshot.revert([{ hash: before!, files: reached }])).kept).toEqual(
       reached.map((file) => ({ file: path.normalize(file), reason: "symlink" })),
     )
     expect(yield* readText(`${tmp.path}/other/created.txt`)).toBe("OTHER")
 
-    expect(yield* snapshot.revert([{ hash: before!, files: [fwd(tmp.path, "dir/tracked.txt")] }])).toEqual([])
+    expect((yield* snapshot.revert([{ hash: before!, files: [fwd(tmp.path, "dir/tracked.txt")] }])).kept).toEqual([])
     expect(yield* readText(`${tmp.path}/dir/tracked.txt`)).toBe("TRACKED")
     expect(yield* readText(`${outside}/tracked.txt`)).toBe("OUTSIDE")
     expect(yield* readText(`${outside}/created.txt`)).toBe("OUTSIDE")
@@ -953,7 +954,7 @@ it.instance(
     const before = yield* snapshot.track()
     for (const name of names) yield* write(`${tmp.path}/${name}`, "CHANGED")
 
-    expect(yield* snapshot.revert([{ hash: before!, files: names.map((name) => fwd(tmp.path, name)) }])).toEqual([])
+    expect((yield* snapshot.revert([{ hash: before!, files: names.map((name) => fwd(tmp.path, name)) }])).kept).toEqual([])
     expect(yield* Effect.forEach(names, (name) => readText(`${tmp.path}/${name}`))).toEqual(
       names.map((name) => `was ${name}`),
     )
@@ -971,7 +972,7 @@ it.instance(
       yield* rm(original)
 
       expect(
-        yield* snapshot.revert([{ hash: before, files: [fwd(tmp.path, "a.txt"), fwd(tmp.path, "b.txt")] }]),
+        (yield* snapshot.revert([{ hash: before, files: [fwd(tmp.path, "a.txt"), fwd(tmp.path, "b.txt")] }])).kept,
       ).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "missing" }])
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe("CURRENT")
       expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)
@@ -996,14 +997,14 @@ nonWindowsIt(
       yield* write(`${tmp.path}/app/d/page.tsx`, "THE USER'S")
 
       const files = [":a.txt", "b.txt", "app/[id]/page.tsx"].map((name) => fwd(tmp.path, name))
-      expect(yield* snapshot.revert([{ hash: before!, files }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before!, files }])).kept).toEqual([])
       expect(yield* readText(`${tmp.path}/:a.txt`)).toBe("COLON")
       expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)
       expect(yield* readText(`${tmp.path}/app/[id]/page.tsx`)).toBe("ID")
       expect(yield* readText(`${tmp.path}/app/d/page.tsx`)).toBe("THE USER'S")
 
       yield* write(`${tmp.path}/app/[id]/page.tsx`, "CHANGED")
-      expect(yield* snapshot.revert([{ hash: before!, files: files.slice(2) }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before!, files: files.slice(2) }])).kept).toEqual([])
       expect(yield* readText(`${tmp.path}/app/d/page.tsx`)).toBe("THE USER'S")
     }).pipe(provideInstance(tmp.path))
   }),
@@ -1031,10 +1032,10 @@ const foldsCase = await (async () => {
     const at = (...names: string[]) => names.map((name) => fwd(tmp.path, name))
 
     expect(
-      yield* snapshot.revert([
+      (yield* snapshot.revert([
         { hash: first!, files: at("Readme.md", "tmp.md") },
         { hash: second!, files: at("tmp.md", "README.md") },
-      ]),
+      ])).kept,
     ).toEqual([])
     expect(yield* readText(`${tmp.path}/Readme.md`)).toBe("ORIGINAL")
     expect(yield* exists(`${tmp.path}/tmp.md`)).toBe(false)
@@ -1042,7 +1043,7 @@ const foldsCase = await (async () => {
     // One rename, listed by its new spelling only.
     yield* rm(`${tmp.path}/Readme.md`)
     yield* write(`${tmp.path}/README.md`, "CHANGED")
-    expect(yield* snapshot.revert([{ hash: first!, files: at("README.md") }])).toEqual([])
+    expect((yield* snapshot.revert([{ hash: first!, files: at("README.md") }])).kept).toEqual([])
     expect(yield* readText(`${tmp.path}/Readme.md`)).toBe("ORIGINAL")
   }),
   { git: true },
@@ -1071,7 +1072,7 @@ const foldsCase = await (async () => {
 
     for (const files of [[decomposed], [composed], [composed, decomposed], [decomposed, "a.txt"]]) {
       yield* write(`${tmp.path}/${decomposed}`, "CHANGED")
-      expect(yield* snapshot.revert([{ hash: before!, files: files.map((name) => fwd(tmp.path, name)) }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before!, files: files.map((name) => fwd(tmp.path, name)) }])).kept).toEqual([])
       expect(yield* readText(`${tmp.path}/${decomposed}`)).toBe("ORIGINAL")
     }
   }),
@@ -1096,10 +1097,10 @@ for (const other of [true, false])
 
       const later = ["dir", "dir/a", ...(other ? ["dir/b"] : [])].map((name) => fwd(tmp.path, name))
       expect(
-        yield* snapshot.revert([
+        (yield* snapshot.revert([
           { hash: first!, files: [fwd(tmp.path, "dir/a")] },
           { hash: second!, files: later },
-        ]),
+        ])).kept,
       ).toEqual([])
       expect(yield* readText(`${tmp.path}/dir/a`)).toBe("v0")
       if (other) expect(yield* readText(`${tmp.path}/dir/b`)).toBe("v0")
@@ -1128,7 +1129,7 @@ it.live(
     yield* Effect.gen(function* () {
       const snapshot = yield* Snapshot.Service
       yield* snapshot.track()
-      expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(nested, "a.txt"), reason: "repository" }])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(nested, "a.txt"), reason: "repository" }])
     }).pipe(provideInstance(tmp.path))
     expect(yield* readText(`${nested}/a.txt`)).toBe("CHANGED THERE")
   }),
@@ -1147,7 +1148,7 @@ it.instance(
     const patch = yield* snapshot.patch(before!)
     expect(patch.files).toContain(fwd(tmp.path, ".env"))
 
-    expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, ".env"), reason: "ignored" }])
+    expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(tmp.path, ".env"), reason: "ignored" }])
     expect(yield* readText(`${tmp.path}/.env`)).toBe("SECRET")
     expect(yield* readText(`${tmp.path}/.gitignore`)).toBe(".env\n")
     expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
@@ -1181,7 +1182,7 @@ for (const damage of ["gone", "cut off"])
       expect(patch.files).toContain(fwd(tmp.path, "sub/.env"))
       yield* damage === "gone" ? rm(object) : cutObject(object)
 
-      const kept = yield* snapshot.revert([patch])
+      const { kept } = yield* snapshot.revert([patch])
 
       expect(kept.toSorted((a, b) => a.file.localeCompare(b.file))).toEqual(
         [
@@ -1212,7 +1213,7 @@ nonWindowsIt(
         () => Effect.promise(() => fs.chmod(`${tmp.path}/sub`, 0o755)),
       )
 
-      expect(yield* snapshot.revert([patch])).toEqual([
+      expect((yield* snapshot.revert([patch])).kept).toEqual([
         { file: path.join(tmp.path, "sub/.gitignore"), reason: "failed" },
         { file: path.join(tmp.path, "sub/deep/new.txt"), reason: "rules" },
       ])
@@ -1234,7 +1235,7 @@ it.instance(
     const patch = yield* snapshot.patch(before!)
     yield* cutObject(object)
 
-    expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, "big.txt"), reason: "lost" }])
+    expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(tmp.path, "big.txt"), reason: "lost" }])
     expect(yield* exists(`${tmp.path}/big.txt`)).toBe(false)
     expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
   }),
@@ -1249,7 +1250,7 @@ for (const wrote of [true, false])
       yield* write(`${dir}/a.txt`, "CURRENT")
       const id = "a".repeat(40)
       const result = (code: number, text = "") => ({ code, text, stdout: Buffer.from(text), stderr: "" })
-      const kept = yield* revertFiles({
+      const { kept } = yield* revertFiles({
         worktree: dir,
         patches: [{ hash: "b".repeat(40), files: [fwd(dir, "a.txt")] }],
         earlier: { starts: [], steps: [] },
@@ -1264,6 +1265,7 @@ for (const wrote of [true, false])
         ignored: () => Effect.succeed(new Set<string>()),
         indexed: () => Effect.succeed([]),
         excludesChanged: () => Effect.succeed(false),
+        save: () => Effect.succeed(new Map()),
       })
       expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: wrote ? "changed" : "failed" }])
     }),
@@ -1283,7 +1285,7 @@ nonWindowsIt(
       expect(patch.files.toSorted()).toEqual([`${tmp.path}/dir/x.txt`, `${tmp.path}/dir\\x.txt`])
 
       const files = patch.files.filter((file) => file.includes("\\"))
-      expect(yield* snapshot.revert([{ hash: before!, files }])).toEqual([])
+      expect((yield* snapshot.revert([{ hash: before!, files }])).kept).toEqual([])
       expect(yield* exists(`${tmp.path}/dir\\x.txt`)).toBe(false)
       expect(yield* readText(`${tmp.path}/dir/x.txt`)).toBe("THE USER'S")
     }).pipe(provideInstance(tmp.path))
@@ -1303,7 +1305,7 @@ it.instance(
       const second = yield* snapshot.patch(middle!)
       expect(second.files).toEqual([fwd(tmp.path, "a.txt")])
 
-      expect(yield* snapshot.revert([first, second])).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "hidden" }])
+      expect((yield* snapshot.revert([first, second])).kept).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "hidden" }])
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
       expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
     }),
@@ -1320,7 +1322,7 @@ for (const listed of [".gitignore", "other.txt"])
         const patch = yield* snapshot.patch(before)
         const gone = { hash: "0".repeat(39) + "1", files: [fwd(tmp.path, listed)] }
 
-        expect(yield* snapshot.revert([gone, patch])).toContainEqual({
+        expect((yield* snapshot.revert([gone, patch])).kept).toContainEqual({
           file: path.join(tmp.path, "new.txt"),
           reason: "missing",
         })
@@ -1347,7 +1349,7 @@ for (const [name, end] of [
         const patch = yield* snapshot.patch(hash)
         expect(patch.files).toEqual([fwd(tmp.path, "a.txt")])
 
-        expect(yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).toEqual([
+        expect((yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).kept).toEqual([
           { file: path.join(tmp.path, "a.txt"), reason: "hidden" },
         ])
         expect(yield* readText(`${tmp.path}/a.txt`)).toBe("CHANGED")
@@ -1375,7 +1377,7 @@ it.instance(
       yield* cutObject(object)
 
       const steps = [damaged, whole].map((start) => ({ start, files: [] }))
-      expect(yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).toEqual([
+      expect((yield* snapshot.revert([patch], { starts: [{ hash, step: 0 }], steps })).kept).toEqual([
         { file: path.join(tmp.path, "notes.txt"), reason: "hidden" },
       ])
       expect(yield* readText(`${tmp.path}/notes.txt`)).toBe("THE USER'S")
@@ -1398,7 +1400,7 @@ for (const [name, offset, kept] of [
         // Stored times are whole milliseconds, change times are finer.
         const since = Math.floor((yield* Effect.promise(() => fs.lstat(file))).ctimeMs) + offset
 
-        expect(yield* snapshot.revert([patch], { starts: [], steps: [], since })).toEqual(
+        expect((yield* snapshot.revert([patch], { starts: [], steps: [], since })).kept).toEqual(
           kept ? [{ file, reason: "older" }] : [],
         )
         expect(yield* exists(file)).toBe(kept)
@@ -1418,7 +1420,7 @@ it.instance(
       const patch = yield* snapshot.patch(before)
       expect(patch.files).toEqual([fwd(tmp.path, "in/a.txt")])
 
-      expect(yield* snapshot.revert([patch], { starts: [], steps: [], since })).toEqual([
+      expect((yield* snapshot.revert([patch], { starts: [], steps: [], since })).kept).toEqual([
         { file: path.join(tmp.path, "in/a.txt"), reason: "older" },
       ])
       expect(yield* exists(`${tmp.path}/in/a.txt`)).toBe(true)
@@ -1447,7 +1449,7 @@ for (const [name, from, left] of [
       const patch = yield* snapshot.patch(before)
       expect(patch.files.toSorted()).toEqual([fwd(tmp.path, "app/x.txt"), fwd(tmp.path, from)])
 
-      expect(yield* snapshot.revert([patch], { starts: [], steps: [], since })).toEqual([
+      expect((yield* snapshot.revert([patch], { starts: [], steps: [], since })).kept).toEqual([
         { file: path.join(tmp.path, "app/x.txt"), reason: "older" },
       ])
       expect(yield* readText(`${tmp.path}/app/x.txt`)).toBe("SAME")
@@ -1550,7 +1552,7 @@ for (const { name, files, hidden, change, gone, kept } of [
       yield* Effect.promise(() => change(tmp.path))
       const patch = yield* snapshot.patch(before)
 
-      const result = yield* snapshot.revert([patch], { starts: [], steps: [], since })
+      const { kept: result } = yield* snapshot.revert([patch], { starts: [], steps: [], since })
       expect(Object.fromEntries(result.map((item) => [fwd(path.relative(tmp.path, item.file)), item.reason]))).toEqual(kept)
       for (const file of gone) expect(yield* exists(`${tmp.path}/${file}`)).toBe(false)
       for (const [file, content] of Object.entries({ ...files, ...hidden }))
@@ -1575,7 +1577,7 @@ it.instance(
     yield* rm(`${tmp.path}/other`)
     const patch = yield* snapshot.patch(before)
 
-    expect(yield* snapshot.revert([patch], { starts: [], steps: [], since })).toEqual([
+    expect((yield* snapshot.revert([patch], { starts: [], steps: [], since })).kept).toEqual([
       { file: path.join(tmp.path, "app/f.ts"), reason: "repository" },
     ])
     expect(yield* readText(`${tmp.path}/app/f.ts`)).toBe("SAME")
@@ -1601,7 +1603,7 @@ it.instance(
     const patch = yield* snapshot.patch(hash)
     expect(patch.files).toEqual([fwd(tmp.path, "app/f.ts")])
 
-    expect(yield* snapshot.revert([patch], { starts: [], steps: [{ start: linked, files: [] }] })).toEqual([
+    expect((yield* snapshot.revert([patch], { starts: [], steps: [{ start: linked, files: [] }] })).kept).toEqual([
       { file: path.join(tmp.path, "app/f.ts"), reason: "repository" },
     ])
     expect(yield* readText(`${tmp.path}/app/f.ts`)).toBe("F")
@@ -1623,12 +1625,91 @@ it.instance(
       const third = (yield* snapshot.track())!
       yield* write(`${tmp.path}/.git/info/exclude`, "")
 
-      expect(yield* snapshot.revert([first, patch, yield* snapshot.patch(third)])).toEqual([
+      expect((yield* snapshot.revert([first, patch, yield* snapshot.patch(third)])).kept).toEqual([
         { file: path.join(tmp.path, "notes.txt"), reason: "hidden" },
       ])
       expect(yield* readText(`${tmp.path}/notes.txt`)).toBe("THE USER'S")
     }),
   ),
+  { git: true },
+)
+
+it.instance(
+  "revert keeps created files when no copy of them can be made",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      const patch = yield* snapshot.patch(before)
+      const store = path.join(Global.Path.data, "undo")
+      yield* rm(store)
+      yield* write(store, "in the way")
+
+      const result = yield* snapshot.revert([patch]).pipe(Effect.ensuring(rm(store)))
+      expect(result).toEqual({ kept: [{ file: path.join(tmp.path, "new.txt"), reason: "unsaved" }] })
+      expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
+    }),
+  ),
+  { git: true },
+)
+
+it.live(
+  "revert keeps a file that was written to after its copy was made",
+  Effect.gen(function* () {
+    const dir = yield* scopedTmpdir()
+    yield* write(`${dir}/new.txt`, "NEW")
+    yield* write(`${dir}/other.txt`, "OTHER")
+    const copies = keepRemoved({ worktree: dir })
+    const hash = "b".repeat(40)
+    const { kept, removed } = yield* revertFiles({
+      worktree: dir,
+      patches: [{ hash, files: [fwd(dir, "new.txt"), fwd(dir, "other.txt")] }],
+      earlier: { starts: [], steps: [] },
+      // The earlier snapshot is an empty folder.
+      git: (_, command) => {
+        const text = command[0] === "cat-file" ? `${hash} tree 0\n\n` : ""
+        return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
+      },
+      ignored: () => Effect.succeed(new Set<string>()),
+      indexed: () => Effect.succeed([]),
+      excludesChanged: () => Effect.succeed(false),
+      save: (files) =>
+        Effect.promise(async () => {
+          const saved = await copies.save(files)
+          await fs.appendFile(path.join(dir, "new.txt"), " AND MORE")
+          return saved
+        }),
+    })
+    yield* Effect.promise(() => copies.finish(new Set()))
+    expect(kept).toEqual([{ file: path.join(dir, "new.txt"), reason: "written" }])
+    expect([...removed]).toEqual(["other.txt"])
+    expect(yield* readText(`${dir}/new.txt`)).toBe("NEW AND MORE")
+  }),
+)
+
+it.instance(
+  "revert keeps moved files whose originals cannot be brought back",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    const snapshot = yield* Snapshot.Service
+    yield* write(`${tmp.path}/old/big.txt`, incompressible())
+    yield* write(`${tmp.path}/old/small.txt`, "SMALL")
+    const before = (yield* snapshot.track())!
+    const object = yield* looseObject(yield* snapshotStore(tmp.path), "old/big.txt")
+    const since = Date.now() + 1
+    while (Date.now() <= since) yield* Effect.yieldNow
+    yield* Effect.promise(() => fs.rename(`${tmp.path}/old`, `${tmp.path}/new`))
+    const patch = yield* snapshot.patch(before)
+    yield* cutObject(object)
+
+    const { kept } = yield* snapshot.revert([patch], { starts: [], steps: [], since })
+    expect(kept.toSorted((a, b) => a.file.localeCompare(b.file))).toEqual([
+      { file: path.join(tmp.path, "new/big.txt"), reason: "original" },
+      { file: path.join(tmp.path, "old/big.txt"), reason: "lost" },
+    ])
+    expect(yield* exists(`${tmp.path}/new/big.txt`)).toBe(true)
+    expect(yield* exists(`${tmp.path}/new/small.txt`)).toBe(false)
+    expect(yield* readText(`${tmp.path}/old/small.txt`)).toBe("SMALL")
+  }),
   { git: true },
 )
 
@@ -1640,7 +1721,7 @@ it.instance(
       const patch = yield* snapshot.patch(before)
       yield* write(`${tmp.path}/.git/index`, "damaged")
 
-      expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "unreadable" }])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "unreadable" }])
       expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
     }),
   ),
@@ -1655,7 +1736,7 @@ it.instance(
       yield* write(`${tmp.path}/a.txt`, "CHANGED")
       const patch = yield* snapshot.patch(before)
 
-      expect(yield* snapshot.revert([patch], { first: "", starts: [], steps: [] })).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "missing" }])
+      expect((yield* snapshot.revert([patch], { first: "", starts: [], steps: [] })).kept).toEqual([{ file: path.join(tmp.path, "new.txt"), reason: "missing" }])
       expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
       expect(yield* readText(`${tmp.path}/a.txt`)).toBe(tmp.extra.aContent)
     }),
@@ -1673,7 +1754,7 @@ it.instance(
       yield* write(`${tmp.path}/.gitignore`, "other\n")
       const second = yield* snapshot.patch(middle!)
 
-      expect(yield* snapshot.revert([first, second])).toEqual([])
+      expect((yield* snapshot.revert([first, second])).kept).toEqual([])
       expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
     }),
   ),
@@ -1690,7 +1771,7 @@ it.instance(
       yield* write(`${tmp.path}/.gitignore`, "log.txt\n")
       const second = yield* snapshot.patch(middle!)
 
-      expect(yield* snapshot.revert([first, second])).toEqual([])
+      expect((yield* snapshot.revert([first, second])).kept).toEqual([])
       expect(yield* exists(`${tmp.path}/log.txt`)).toBe(false)
       expect(yield* exists(`${tmp.path}/.gitignore`)).toBe(false)
     }),
@@ -1709,7 +1790,7 @@ it.instance(
       const patch = yield* snapshot.patch(before)
       yield* write(`${tmp.path}/a.txt/user.txt`, "THE USER'S")
 
-      expect(yield* snapshot.revert([patch])).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "folder" }])
+      expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(tmp.path, "a.txt"), reason: "folder" }])
       expect(yield* readText(`${tmp.path}/a.txt/user.txt`)).toBe("THE USER'S")
       expect(yield* exists(`${tmp.path}/a.txt/made.txt`)).toBe(false)
       expect(yield* readText(`${tmp.path}/b.txt`)).toBe(tmp.extra.bContent)

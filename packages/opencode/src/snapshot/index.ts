@@ -13,6 +13,7 @@ import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import { Info } from "@opencode-ai/schema/file-diff"
 import { makeSnapshotStore, type CohortStats } from "./cohort"
+import { expireRemoved, keepRemoved, type Undo } from "./removed"
 import { revertFiles, type Earlier, type Kept } from "./revert"
 import { snapshotWriters } from "./writers"
 
@@ -79,9 +80,13 @@ export interface Interface {
   readonly restore: (snapshot: string) => Effect.Effect<void>
   /**
    * Returns the files it left as they are, each with the reason. `earlier` tells which files were there before these
-   * patches; without it, only the patches' own snapshots do.
+   * patches; without it, only the patches' own snapshots do. `undo` names the copies of the files it removed.
    */
-  readonly revert: (patches: Patch[], earlier?: Earlier) => Effect.Effect<Kept[]>
+  readonly revert: (
+    patches: Patch[],
+    earlier?: Earlier,
+    session?: Undo["session"],
+  ) => Effect.Effect<{ readonly kept: Kept[]; readonly undo?: { readonly id: string; readonly files: number } }>
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[], SnapshotDiffTimeout>
 }
@@ -853,8 +858,13 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        const revert = Effect.fnUntraced(function* (patches: Patch[], earlier: Earlier = { starts: [], steps: [] }) {
-          return yield* writeLocked(
+        const revert = Effect.fnUntraced(function* (
+          patches: Patch[],
+          earlier: Earlier = { starts: [], steps: [] },
+          session?: Undo["session"],
+        ) {
+          const copies = keepRemoved({ worktree: state.worktree, session })
+          const { kept, removed } = yield* writeLocked(
             revertFiles({
               worktree: state.worktree,
               patches,
@@ -864,9 +874,15 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               ignored,
               indexed,
               excludesChanged,
+              save: (files) => Effect.promise(() => copies.save(files)),
             }),
             { unsafeOnInterrupt: true },
           )
+          // When this fails, the record also names files that are still there, which does no harm.
+          yield* Effect.tryPromise(() => copies.finish(removed)).pipe(
+            Effect.catch((error) => Effect.logWarning("failed to tidy up an undo", { undo: copies.id, error })),
+          )
+          return { kept, ...(removed.size && { undo: { id: copies.id, files: removed.size } }) }
         })
 
         const diff = Effect.fnUntraced(function* (hash: string) {
@@ -1157,7 +1173,9 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           )
         })
 
-        yield* cleanup().pipe(
+        yield* Effect.tryPromise(() => expireRemoved()).pipe(
+          Effect.catch((error) => Effect.logWarning("failed to expire undos", { error })),
+          Effect.andThen(cleanup()),
           Effect.catchCause((cause) => Effect.logError("cleanup loop failed", { cause: Cause.pretty(cause) })),
           Effect.repeat(Schedule.spaced(Duration.hours(1))),
           Effect.delay(Duration.minutes(1)),
@@ -1185,8 +1203,8 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
       restore: Effect.fn("Snapshot.restore")(function* (snapshot: string) {
         return yield* InstanceState.useEffect(state, (s) => s.restore(snapshot))
       }),
-      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], earlier?: Earlier) {
-        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, earlier))
+      revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[], earlier?: Earlier, session?: Undo["session"]) {
+        return yield* InstanceState.useEffect(state, (s) => s.revert(patches, earlier, session))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))

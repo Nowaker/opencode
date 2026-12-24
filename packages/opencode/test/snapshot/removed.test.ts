@@ -1,0 +1,138 @@
+import { afterEach, expect, test } from "bun:test"
+import { existsSync } from "fs"
+import fs from "fs/promises"
+import path from "path"
+import { Global } from "@opencode-ai/core/global"
+import { expireRemoved, keepRemoved, listRemoved, recoverDays, recoverRemoved } from "../../src/snapshot/removed"
+import { tmpdir } from "../fixture/fixture"
+
+const store = path.join(Global.Path.data, "undo")
+const day = 24 * 60 * 60 * 1000
+const posix = process.platform === "win32" ? test.skip : test
+
+afterEach(async () => {
+  await fs.chmod(store, 0o700).catch(() => undefined)
+  await fs.rm(store, { recursive: true, force: true })
+})
+
+async function removeFiles(dir: string, files: Record<string, string>) {
+  for (const [name, content] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(dir, name)), { recursive: true })
+    await fs.writeFile(path.join(dir, name), content)
+  }
+  const copies = keepRemoved({ worktree: dir })
+  const names = Object.keys(files)
+  expect([...(await copies.save(names)).keys()].toSorted()).toEqual(names.toSorted())
+  for (const name of names) await fs.rm(path.join(dir, name))
+  await copies.finish(new Set(names))
+  return (await listRemoved()).find((undo) => undo.id === copies.id)!
+}
+
+test("a file whose place is taken comes back beside it, once", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "a/x.txt": "OLD", "a/.env": "OLD", "a/y.txt": "SAME" })
+  await fs.writeFile(path.join(tmp.path, "a/x.txt"), "THE USER'S")
+  await fs.writeFile(path.join(tmp.path, "a/x.recovered.txt"), "THE USER'S TOO")
+  await fs.writeFile(path.join(tmp.path, "a/.env"), "NEW")
+  await fs.writeFile(path.join(tmp.path, "a/y.txt"), "SAME")
+  const targets = { "a/x.txt": "a/x.recovered-2.txt", "a/.env": "a/.env.recovered", "a/y.txt": "a/y.txt" }
+
+  for (const beside of ["beside", "present"] as const) {
+    const result = await recoverRemoved(undo, undo.files)
+    for (const [name, target] of Object.entries(targets))
+      expect(result.find((item) => item.path === name)).toEqual({
+        path: name,
+        target: path.join(tmp.path, target),
+        result: name === "a/y.txt" ? "present" : beside,
+      })
+    expect(await fs.readdir(path.join(tmp.path, "a"))).toHaveLength(6)
+  }
+  expect(await fs.readFile(path.join(tmp.path, "a/x.txt"), "utf8")).toBe("THE USER'S")
+  expect(await fs.readFile(path.join(tmp.path, "a/x.recovered.txt"), "utf8")).toBe("THE USER'S TOO")
+  expect(await fs.readFile(path.join(tmp.path, "a/x.recovered-2.txt"), "utf8")).toBe("OLD")
+  expect(await fs.readFile(path.join(tmp.path, "a/.env.recovered"), "utf8")).toBe("OLD")
+})
+
+posix("a file never goes through a link that took its folder's place, but another folder can take it", async () => {
+  await using tmp = await tmpdir()
+  const dir = path.join(tmp.path, "project")
+  const undo = await removeFiles(dir, { "a/x.txt": "OLD", "b.txt": "B" })
+  await fs.rm(path.join(dir, "a"), { recursive: true })
+  await fs.mkdir(path.join(tmp.path, "elsewhere"))
+  await fs.symlink(path.join(tmp.path, "elsewhere"), path.join(dir, "a"))
+
+  expect(await recoverRemoved(undo, undo.files)).toEqual([
+    { path: "a/x.txt", result: "failed", error: "a is not a folder now" },
+    { path: "b.txt", target: path.join(dir, "b.txt"), result: "restored" },
+  ])
+  expect(await fs.readdir(path.join(tmp.path, "elsewhere"))).toEqual([])
+  const other = path.join(tmp.path, "other")
+  expect((await recoverRemoved(undo, undo.files, other)).map((item) => item.result)).toEqual(["restored", "restored"])
+  expect(await fs.readFile(path.join(other, "a/x.txt"), "utf8")).toBe("OLD")
+})
+
+test("files come back when the project folder is gone", async () => {
+  await using tmp = await tmpdir()
+  const dir = path.join(tmp.path, "project")
+  const undo = await removeFiles(dir, { "a/x.txt": "OLD" })
+  await fs.rm(dir, { recursive: true })
+
+  expect((await recoverRemoved(undo, undo.files)).map((item) => item.result)).toEqual(["restored"])
+  expect(await fs.readFile(path.join(dir, "a/x.txt"), "utf8")).toBe("OLD")
+})
+
+test("a damaged copy is reported and leaves nothing behind", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
+  await fs.truncate(path.join(store, undo.id, undo.files[0]!.copy!), 1)
+
+  expect(await recoverRemoved(undo, undo.files)).toEqual([
+    { path: "x.txt", result: "failed", error: "the saved copy is damaged" },
+  ])
+  expect(existsSync(path.join(tmp.path, "x.txt"))).toBe(false)
+})
+
+test("copies go with their record after their time, and not before", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
+  // Left by an undo that was killed before it wrote its record.
+  const partial = path.join(store, "u-00000000")
+  await fs.mkdir(partial)
+  await fs.writeFile(path.join(partial, "0"), "PART")
+  const end = undo.time + recoverDays * day
+
+  await expireRemoved(end - day)
+  expect((await fs.readdir(store)).toSorted()).toEqual([undo.id, "u-00000000"].toSorted())
+  await expireRemoved(end + day)
+  expect(await fs.readdir(store)).toEqual([])
+  expect(await listRemoved()).toEqual([])
+})
+
+test("an undo that removed nothing leaves no copies, and one that removed a part keeps only that", async () => {
+  await using tmp = await tmpdir()
+  await fs.writeFile(path.join(tmp.path, "x.txt"), "X")
+  await fs.writeFile(path.join(tmp.path, "y.txt"), "Y")
+  const none = keepRemoved({ worktree: tmp.path })
+  await none.save(["x.txt"])
+  await none.finish(new Set())
+  expect(await fs.readdir(store)).toEqual([])
+
+  const part = keepRemoved({ worktree: tmp.path })
+  await part.save(["x.txt"])
+  await part.save(["y.txt"])
+  // Before it is finished, a crash still leaves everything named.
+  expect((await listRemoved())[0]!.files.map((file) => file.path)).toEqual(["x.txt", "y.txt"])
+  await part.finish(new Set(["y.txt"]))
+  const [undo] = await listRemoved()
+  expect(undo!.files.map((file) => file.path)).toEqual(["y.txt"])
+  expect((await fs.readdir(path.join(store, part.id))).toSorted()).toEqual([undo!.files[0]!.copy!, "undo.json"])
+})
+
+posix("nobody else can read the copies", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "SECRET" })
+  const mode = async (file: string) => (await fs.stat(path.join(store, undo.id, file))).mode & 0o777
+  expect(await mode(".")).toBe(0o700)
+  expect(await mode("undo.json")).toBe(0o600)
+  expect(await mode(undo.files[0]!.copy!)).toBe(0o600)
+})

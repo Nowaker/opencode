@@ -17,6 +17,7 @@ import { existsSync } from "fs"
 import { $ } from "bun"
 import { MessageV2 } from "../../src/session/message-v2"
 import { Snapshot } from "../../src/snapshot"
+import { listRemoved, recoverRemoved } from "../../src/snapshot/removed"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -1663,6 +1664,158 @@ describe("revert + compact workflow", () => {
 
           for (const name of ["two.txt", ".gitignore"]) expect(existsSync(path.join(dir, name))).toBe(false)
           for (const name of ["notes.txt", "one.txt"]) expect(existsSync(path.join(dir, name))).toBe(true)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "files that a revert removed come back byte for byte after the next prompt and every cleanup",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const notices: string[] = []
+          const off = yield* events.listen((evt) => {
+            if (evt.type === "tui.toast.show") notices.push((evt.data as { message: string }).message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          const outside = `${dir}-outside`
+          yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(outside, { recursive: true, force: true })))
+          const files = {
+            "report.csv": { content: "a;b\r\n1;2\n", mode: 0o644 },
+            "run.sh": { content: "#!/bin/sh\n", mode: 0o755 },
+            "secret key.pem": { content: "KEY", mode: 0o600 },
+            "Maße für Größe.txt": { content: Buffer.from([0, 255, 10, 13, 10]), mode: 0o640 },
+            // Attributes make git store something else for these two.
+            "win.crlf": { content: "one\ntwo\r\n", mode: 0o644 },
+            "big.lfs": { content: "THE REAL CONTENT", mode: 0o644 },
+          }
+          yield* write(path.join(dir, ".gitattributes"), "*.crlf text eol=crlf\n*.lfs filter=pointer\n")
+          yield* Effect.promise(async () => {
+            await $`git config filter.pointer.clean ${"echo pointer"}`.cwd(dir).quiet()
+            await fs.mkdir(outside)
+            for (const [name, file] of Object.entries(files)) {
+              await fs.writeFile(path.join(outside, name), file.content)
+              await fs.chmod(path.join(outside, name), file.mode)
+              await fs.utimes(path.join(outside, name), 1_600_000_000, 1_600_000_000)
+            }
+            await fs.symlink("no/such place", path.join(outside, "link"))
+          })
+          const sid = (yield* session.create({ title: "Move the report" })).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "new.txt"), {
+            next: "NEW",
+            also: async () => {
+              await fs.rename(outside, path.join(dir, "docs"))
+              await fs.mkdir(outside)
+              // Single files, moved like with mv. Their change time is new.
+              for (const name of [...Object.keys(files), "link"]) {
+                await fs.rename(path.join(dir, "docs", name), path.join(dir, name))
+              }
+              await fs.rmdir(path.join(dir, "docs"))
+              // Its content is then in the project's git, which drops it again.
+              await $`git add report.csv && git rm -q --cached report.csv`.cwd(dir).quiet()
+            },
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+          for (const name of [...Object.keys(files), "link", "new.txt"]) {
+            expect(yield* Effect.promise(() => fs.readlink(path.join(dir, name)).catch(() => ""))).toBe("")
+            expect(existsSync(path.join(dir, name))).toBe(false)
+          }
+          // The next prompt makes the revert final.
+          yield* revert.apply({ sessionID: sid })
+          const root = path.join(Global.Path.data, "snapshot")
+          const store = (yield* Effect.promise(() => fs.readdir(root)))
+            .map((project) => path.join(root, project, Hash.fast(dir)))
+            .find((candidate) => existsSync(candidate))!
+          yield* Effect.promise(() => $`git gc --quiet --prune=now`.cwd(dir).quiet())
+          yield* Effect.promise(() => $`git --git-dir ${store} gc --quiet --prune=now`.quiet())
+
+          const undo = (yield* Effect.promise(() => listRemoved())).find((item) => item.session?.id === sid)!
+          expect(undo.session?.title).toBe("Move the report")
+          expect(notices).toEqual([`Undo removed 8 files. Get them back within 30 days: opencode recover ${undo.id}`])
+          const result = yield* Effect.promise(() => recoverRemoved(undo, undo.files))
+          expect(result.map((item) => item.result)).toEqual(Array(8).fill("restored"))
+          for (const [name, file] of Object.entries(files)) {
+            const target = path.join(dir, name)
+            expect(yield* Effect.promise(() => fs.readFile(target))).toEqual(Buffer.from(file.content))
+            const stat = yield* Effect.promise(() => fs.stat(target))
+            expect(stat.mtimeMs).toBe(1_600_000_000_000)
+            if (process.platform !== "win32") expect(stat.mode & 0o7777).toBe(file.mode)
+          }
+          expect(yield* Effect.promise(() => fs.readlink(path.join(dir, "link")))).toBe("no/such place")
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "a revert that keeps one file and removes another tells both in one message",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const events = yield* EventV2Bridge.Service
+          const messages: string[] = []
+          const off = yield* events.listen((evt) => {
+            const data = evt.data as { message?: string; error?: { data: { message: string } } }
+            if (evt.type === "tui.toast.show") messages.push(data.message!)
+            if (evt.type === Session.Event.Error.type) messages.push(data.error!.data.message)
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() => off)
+          yield* write(path.join(dir, "old.txt"), "THE USER'S")
+          yield* write(path.join(dir, ".git", "info", "exclude"), "old.txt\n")
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "new.txt"), {
+            next: "NEW",
+            also: () => fs.writeFile(path.join(dir, ".git", "info", "exclude"), ""),
+          })
+
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          const undo = (yield* Effect.promise(() => listRemoved())).find((item) => item.session?.id === sid)!
+          expect(messages).toEqual([
+            "Revert kept 1 file as is because it is older than the undone steps: old.txt\n" +
+              `Undo removed 1 file. Get it back within 30 days: opencode recover ${undo.id}`,
+          ])
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live(
+    "two reverts in a row each keep the files they removed",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const sid = (yield* session.create({})).id
+          const one = yield* prompt(sid, dir)
+          yield* fileStep(one.a, path.join(dir, "one.txt"), { next: "ONE" })
+          const two = yield* prompt(sid, dir)
+          yield* fileStep(two.a, path.join(dir, "two.txt"), { next: "TWO" })
+
+          yield* revert.revert({ sessionID: sid, messageID: two.u.id })
+          // The second revert first puts back what the first one removed, without this change.
+          yield* write(path.join(dir, "two.txt"), "THE USER'S")
+          yield* revert.revert({ sessionID: sid, messageID: one.u.id })
+
+          const undos = (yield* Effect.promise(() => listRemoved())).filter((item) => item.session?.id === sid)
+          expect(undos.map((undo) => undo.files.map((file) => file.path).toSorted())).toEqual([
+            ["one.txt", "two.txt"],
+            ["two.txt"],
+          ])
+          expect((yield* Effect.promise(() => recoverRemoved(undos[1]!, undos[1]!.files))).map((x) => x.result)).toEqual(["restored"])
+          expect(yield* read(path.join(dir, "two.txt"))).toBe("TWO")
         }),
       { git: true },
     ),

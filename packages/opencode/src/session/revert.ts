@@ -8,7 +8,9 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { Snapshot } from "../snapshot"
+import { recoverDays } from "../snapshot/removed"
 import { keptReasons, type Kept, type Step } from "../snapshot/revert"
+import { TuiEvent } from "@/server/tui-event"
 import { Storage } from "@/storage/storage"
 import { Session } from "./session"
 import { MessageV2 } from "./message-v2"
@@ -192,8 +194,18 @@ const layer = Layer.effect(
       if (session.revert?.snapshot) yield* snap.restore(session.revert.snapshot)
       const last: Step | undefined = steps.at(-1)
       if (outside) starts.push({ hash: last?.end ?? last?.start ?? "", step: 0 })
-      const kept = yield* snap.revert(patches, { first: first?.snapshot ?? "", starts, steps, since })
-      if (kept.length) yield* reportKept(input.sessionID, kept)
+      const { kept, undo } = yield* snap.revert(
+        patches,
+        { first: first?.snapshot ?? "", starts, steps, since },
+        { id: input.sessionID, title: session.title },
+      )
+      const notice =
+        undo &&
+        `Undo removed ${undo.files === 1 ? "1 file. Get it" : `${undo.files} files. Get them`} back within ${recoverDays} days: opencode recover ${undo.id}`
+      // One message, because the TUI shows only the last.
+      if (kept.length) yield* reportKept(input.sessionID, kept, notice)
+      if (!kept.length && notice)
+        yield* events.publish(TuiEvent.ToastShow, { message: notice, variant: "info", duration: 10_000 })
       if (rev.snapshot) rev.diff = yield* snap.diff(rev.snapshot)
       const index = all.findIndex((msg) => msg.info.id === rev.messageID)
       const range = index < 0 ? [] : all.slice(index)
@@ -217,9 +229,9 @@ const layer = Layer.effect(
       return yield* sessions.get(input.sessionID).pipe(Effect.orDie)
     })
 
-    const reportKept = Effect.fnUntraced(function* (sessionID: SessionID, kept: Kept[]) {
+    const reportKept = Effect.fnUntraced(function* (sessionID: SessionID, kept: Kept[], notice?: string) {
       const ctx = yield* InstanceState.context
-      const message = [...Map.groupBy(kept, (item) => item.reason)]
+      const lines = [...Map.groupBy(kept, (item) => item.reason)]
         .map(([reason, items]) => {
           const names = items.map((item) =>
             reason === "outside" ? item.file : path.relative(ctx.worktree, item.file).replaceAll(path.sep, "/"),
@@ -230,7 +242,7 @@ const layer = Layer.effect(
           if (reason === "changed") return `Revert failed on ${count} and changed the content: ${listed}`
           return `Revert kept ${count} as is because ${keptReasons[reason]}: ${listed}`
         })
-        .join("\n")
+      const message = [...lines, ...(notice ? [notice] : [])].join("\n")
       yield* events.publish(Session.Event.Error, {
         sessionID,
         error: new NamedError.Unknown({ message }).toObject(),
