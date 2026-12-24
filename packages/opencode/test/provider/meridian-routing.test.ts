@@ -79,6 +79,28 @@ describe("managed proxy route binding", () => {
   )
 })
 
+test.each([true, false])("only attests a tier-empty wire response with the local marker: %s", async (marked) => {
+  const origin = "http://meridian-proxy.localhost:3450"
+  const mount = `${origin}/loaner-tiers/v1/v1`
+  const endpoint = `${mount}/messages`
+  const tierModel = model("anthropic-prioritized", "@ai-sdk/anthropic", mount)
+  const transport = MeridianRouting.transportFor({ claudeBaseURL: `${origin}/v1`, dataProxy: { version: 1, origin, inferencePaths: {} } }, tierModel)
+  if (!transport) throw new Error("Expected trusted exact-tier transport")
+  const response = Response.json({ error: { code: "loaner_tier_unavailable", reason: "tier_empty", message: "Tier empty" } }, {
+    status: 503,
+    headers: marked ? { "x-meridian-loaner-tier-refusal": "tier_empty" } : {},
+  })
+  Object.defineProperty(response, "url", { value: endpoint })
+  const send = MeridianRouting.wrapFetch(async () => response, transport)
+  const result = send(endpoint, {
+    method: "POST",
+    headers: { "x-meridian-loaner-tier": "prioritized" },
+    body: JSON.stringify({ model: tierModel.api.id, output_config: { effort: "high" } }),
+  })
+  if (marked) await expect(result).rejects.toMatchObject({ statusCode: 503, isRetryable: false })
+  else await expect(result).resolves.toBe(response)
+})
+
 for (const row of [
   { providerID: "anthropic", provider: "claude", preference: "on", expected: "on" },
   { providerID: "anthropic", provider: "claude", preference: "off", expected: "off" },

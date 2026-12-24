@@ -915,6 +915,61 @@ describe("session.message-v2.toModelMessage", () => {
     ])
   })
 
+  const replayed = (from: { providerID: string; modelID: string }, to: { providerID: string; modelID: string }) => {
+    const npm = to.providerID.startsWith("openai") ? "@ai-sdk/openai" : "@ai-sdk/anthropic"
+    const key = npm === "@ai-sdk/openai" ? "openai" : "anthropic"
+    const target: Provider.Model = {
+      ...model,
+      id: ModelV2.ID.make(to.modelID),
+      providerID: ProviderV2.ID.make(to.providerID),
+      api: { id: to.modelID, url: "http://meridian-proxy.localhost:3450/v1", npm },
+      capabilities: { ...model.capabilities, reasoning: true },
+    }
+    const input: SessionV1.WithParts[] = [
+      { info: userInfo("m-user"), parts: [{ ...basePart("m-user", "u1"), type: "text", text: "run tool" }] as SessionV1.Part[] },
+      {
+        info: assistantInfo("m-assistant", "m-user", undefined, from),
+        parts: [
+          { ...basePart("m-assistant", "a1"), type: "reasoning", text: "thinking", metadata: { [key]: { signature: "sig" } }, time: { start: 0 } },
+          { ...basePart("m-assistant", "a2"), type: "text", text: "done", metadata: { [key]: { itemId: "item" } } },
+          {
+            ...basePart("m-assistant", "a3"),
+            type: "tool",
+            callID: "call-1",
+            tool: "bash",
+            state: { status: "completed", input: { cmd: "ls" }, output: "ok", title: "Bash", metadata: {}, time: { start: 0, end: 1 } },
+            metadata: { [key]: { itemId: "tool" } },
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+    return MessageV2.toModelMessages(input, target)
+  }
+
+  test.each([
+    ["anthropic", "claude-opus-5-6", ["anthropic-prioritized", "anthropic-unrestricted", "anthropic-cybersec", "anthropic-restricted"]],
+    ["openai", "gpt-6.2-sol", ["openai-prioritized", "openai-unrestricted"]],
+  ])("replays the history unchanged when a session moves between %s and its Meridian account pools", async (base, modelID, pools) => {
+    const plain = { providerID: base, modelID }
+    const unmoved = await replayed(plain, plain)
+    expect(JSON.stringify(unmoved)).toContain('"type":"reasoning"')
+    for (const providerID of pools) {
+      expect(await replayed(plain, { providerID, modelID })).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, plain)).toStrictEqual(unmoved)
+      expect(await replayed({ providerID, modelID }, { providerID: pools[0], modelID })).toStrictEqual(unmoved)
+    }
+  })
+
+  test.each([
+    ["another model of the same pool", { providerID: "anthropic", modelID: "claude-opus-5-5" }],
+    ["a provider with its own upstream", { providerID: "anthropic2", modelID: "claude-opus-5-6" }],
+    ["the other family", { providerID: "openai-unrestricted", modelID: "claude-opus-5-6" }],
+  ])("does not replay reasoning from %s", async (_, from) => {
+    const result = await replayed(from, { providerID: "anthropic-unrestricted", modelID: "claude-opus-5-6" })
+    expect(JSON.stringify(result)).not.toContain('"type":"reasoning"')
+    expect(JSON.stringify(result)).not.toContain("sig")
+  })
+
   test("omits provider metadata when assistant model differs", async () => {
     const userID = "m-user"
     const assistantID = "m-assistant"

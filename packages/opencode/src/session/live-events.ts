@@ -33,7 +33,7 @@ export interface Interface {
   readonly open: <E, R>(
     input: { sessionID: string; signal?: AbortSignal },
     read: Effect.Effect<Snapshot, E, R>,
-  ) => Effect.Effect<Attachment, E | DOMException, R>
+  ) => Effect.Effect<Attachment, E | DOMException | BusyError, R>
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/LiveEvents") {}
 export class Overflow extends Error {
@@ -46,6 +46,17 @@ export class DirectoryError extends Error {
   constructor(readonly status: 404 | 409, message: string) {
     super(message)
     this.name = "LiveEventsDirectoryError"
+  }
+}
+// Attaching holds back every new write of the session until the ones already running are done, which normally takes
+// milliseconds. One that waits for SQLite's writer can take minutes, and Stop would have to wait with it.
+// Below the 10 seconds Vibeterm gives an owner to answer, so it gets this refusal rather than its own timeout.
+const DRAIN_LIMIT = "5 seconds"
+export class BusyError extends Error {
+  readonly status = 503
+  constructor() {
+    super("The session is waiting for the database; try again shortly")
+    this.name = "LiveEventsBusyError"
   }
 }
 const generation = randomUUID()
@@ -195,7 +206,7 @@ export const layer = Layer.effect(Service, Effect.gen(function* () {
       })
       entry.subscribers.add(sub)
       return { frames, close: () => close() }
-    })).pipe(
+    }), DRAIN_LIMIT, () => new BusyError()).pipe(
       Effect.raceFirst(cancelled),
       Effect.onError(() => Effect.sync(() => close())),
       Effect.ensuring(Effect.sync(() => {

@@ -4416,6 +4416,103 @@ it.instance("a turn goes on when its automatic compaction fails", () =>
   30_000,
 )
 
+// 90,000 tokens at three bytes each is the most a request for a summary takes here.
+const summaryLimit = 270_000
+const longText = (bytes: number) => "work ".repeat(bytes / 5)
+
+it.instance("a conversation is compacted once its summary would need too large a request, however few tokens a step counts", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().text(longText(summaryLimit + 20_000)).tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
+    // The conversation is one part of text that has to be split: two requests, one summary.
+    yield* llm.text("summary of part one")
+    yield* llm.text("summary of the work")
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    const summaries = (yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)
+    expect(summaries.map((msg) => msg.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])))).toEqual([["summary of the work"]])
+    expect(yield* llm.hits).toHaveLength(5)
+  }),
+  30_000,
+)
+
+it.instance("a summary that is itself large does not start the next compaction", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.text(longText(summaryLimit + 20_000))
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("a conversation too large for its summary goes on when that compaction fails, without trying at every step", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().text(longText(summaryLimit + 20_000)).tool("first", { value: "first" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 5_000, output: 10 }))
+    yield* llm.text("the answer", { usage: { input: 5_000, output: 10 } })
+
+    const result = yield* ask("do the work")
+
+    expect(result.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    expect((yield* messages).filter((msg) => msg.info.role === "assistant" && msg.info.summary)).toHaveLength(1)
+  }),
+  30_000,
+)
+
+it.instance("the next prompt does not try a compaction again that failed before it, until the conversation has grown", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(413, tooLarge)
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("the second answer", { usage: { input: 96_000, output: 10 } })
+    yield* ask("and this")
+
+    const attempts = messages.pipe(Effect.map((all) =>
+      all.flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))))
+    expect(yield* attempts).toEqual([true])
+    expect(yield* llm.hits).toHaveLength(4)
+
+    yield* llm.push(reply().tool("second", { value: "second" }).usage({ input: 98_000, output: 10 }))
+    yield* llm.text("summary of the work")
+    yield* llm.text("the third answer")
+    yield* ask("and that")
+    expect(yield* attempts).toEqual([true, false])
+  }),
+  30_000,
+)
+
+it.instance("the next prompt tries a compaction again that failed for another reason than its size", () =>
+  Effect.gen(function* () {
+    const { llm, ask, messages } = yield* startLargeTurn()
+    yield* llm.push(reply().tool("first", { value: "first" }).usage({ input: 95_000, output: 10 }))
+    yield* llm.error(400, { error: { message: "invalid request" } })
+    yield* llm.text("the first answer", { usage: { input: 95_500, output: 10 } })
+    yield* ask("do the work")
+    yield* llm.text("summary of the work")
+    yield* llm.text("the second answer")
+    yield* ask("and this")
+
+    const attempts = (yield* messages).flatMap(({ info }) => (info.role === "assistant" && info.summary ? [!!info.error] : []))
+    expect(attempts).toEqual([true, false])
+  }),
+  30_000,
+)
+
 it.instance("a failed automatic compaction is tried again once the conversation has grown", () =>
   Effect.gen(function* () {
     const { llm, ask, messages } = yield* startLargeTurn()

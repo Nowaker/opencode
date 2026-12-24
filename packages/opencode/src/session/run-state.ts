@@ -1,8 +1,10 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { InstanceState } from "@/effect/instance-state"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
+import { Busy } from "@/busy"
 import { BackgroundJob } from "@/background/job"
 import { ShellID } from "@/tool/shell/id"
 import type { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
@@ -37,6 +39,10 @@ export interface Interface {
     work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     again?: () => boolean,
     executionRecorded?: boolean,
+    /** Asked as each run begins, before anything is recorded. When it holds, the run ends at once with `onInterrupt`. */
+    stopped?: () => boolean,
+    /** Runs when a run is interrupted while it is still being recorded, so before `work` can tidy up after itself. */
+    unrecorded?: Effect.Effect<void, MachineProvenance.ExecutionError>,
   ) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>
   readonly startShell: (
     sessionID: SessionID,
@@ -94,7 +100,10 @@ const layer = Layer.effect(
       const next = Runner.make<SessionV1.WithParts, MachineProvenance.ExecutionError>(data.scope, {
         prepare: (work) => {
           abort = { metadata: data.disposal.metadata }
-          return work.pipe(Effect.provideService(SessionAbort.Current, abort))
+          return work.pipe(
+            Effect.provideService(SessionAbort.Current, abort),
+            Effect.provideService(DatabaseTransaction.Deadline, runDeadline(() => abort.metadata !== undefined)),
+          )
         },
         onIdle: Effect.gen(function* () {
           const current = data.runners.get(sessionID)
@@ -192,16 +201,27 @@ const layer = Layer.effect(
       work: Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
       again?: () => boolean,
       executionRecorded = false,
+      stopped: () => boolean = () => false,
+      unrecorded: Effect.Effect<void, MachineProvenance.ExecutionError> = Effect.void,
     ) {
       yield* sessions.requireExecutionHome(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
       let recorded = executionRecorded
+      // Shown as busy from here on: recording the run can wait minutes for SQLite's writer.
       const record = Effect.suspend(() => {
-        if (!recorded) return sessions.recordExecution(sessionID).pipe(Effect.asVoid)
+        if (!recorded)
+          return status.set(sessionID, { type: "busy" }).pipe(
+            Effect.andThen(sessions.recordExecution(sessionID)),
+            Busy.track("session.start", { session: sessionID, root: true }),
+            Effect.asVoid,
+          )
         recorded = false
         return Effect.void
       })
-      return yield* entry.runner.ensureRunning(Effect.andThen(record, work), again)
+      return yield* entry.runner.ensureRunning(
+        Effect.suspend(() => (stopped() ? onInterrupt : record.pipe(Effect.onInterrupt(() => unrecorded), Effect.andThen(work)))),
+        again,
+      )
     })
 
     const startShell = Effect.fn("SessionRunState.startShell")(function* (
@@ -230,6 +250,36 @@ const layer = Layer.effect(
     })
   }),
 )
+
+const CLOSING_WAIT_MS = 60_000
+const CLOSING_ATTEMPT_MS = 5_000
+
+/*
+ * A run waits long for SQLite's writer rather than die of it. Once it was stopped, only the writes that close it are
+ * left: they share one minute, so a writer that is truly stuck cannot keep the session busy for as long again with
+ * each of them. A write that gave up usually ends the run too, so the writes right after it get the same minute. But
+ * a run can survive that (a tool call that fails): it waits as before once a write got the writer, or once a minute
+ * passed without another one giving up.
+ */
+export function runDeadline(isStopped: () => boolean): DatabaseTransaction.Deadline {
+  const closing = (since: number, started: number) =>
+    Math.max(since + CLOSING_WAIT_MS, started + CLOSING_ATTEMPT_MS)
+  let stopped: number | undefined
+  let gaveUp: { readonly first: number; readonly last: number } | undefined
+  return {
+    until: (started, now) => {
+      if (isStopped()) return closing((stopped ??= now), started)
+      if (gaveUp && started > gaveUp.last + CLOSING_WAIT_MS) gaveUp = undefined
+      const limit = gaveUp ? closing(gaveUp.first, started) : DatabaseTransaction.patient.until(started, now)
+      if (now >= limit) gaveUp = { first: gaveUp?.first ?? now, last: now }
+      return limit
+    },
+    acquired: () => {
+      gaveUp = undefined
+    },
+    detached: DatabaseTransaction.patient,
+  }
+}
 
 const cancelBackgroundJobs = Effect.fn("SessionRunState.cancelBackgroundJobs")(function* (
   background: BackgroundJob.Interface,

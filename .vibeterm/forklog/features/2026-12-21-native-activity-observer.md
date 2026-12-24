@@ -60,6 +60,7 @@ The first prompt that asked for it was not looked up. Reconstructed goal: scroll
 
 - 2026-12-22 [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu) - reviewed and landed.
 - 2026-12-22 [`ses_d6eb0a726ffeq6i2hMgTnqvLtl`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d6eb0a726ffeq6i2hMgTnqvLtl) - counted transcript jumps, closed the test and documentation gaps found in review.
+- 2026-12-22 [`ses_d63b75b4fffe55RYk6tGVpL6ds`](https://portal.vibeterm.m4max.ts.nowaker.net/session/ses_d63b75b4fffe55RYk6tGVpL6ds) - `0ad19fb81e`, test only: three type errors in `native-activity-runtime.test.ts` failed the pre-push typecheck of every branch cut from `dev-nowaker`.
 
 ## Current maintenance notes
 

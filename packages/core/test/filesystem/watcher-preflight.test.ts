@@ -37,7 +37,15 @@ const WARNING = "watcher unavailable, continuing without it"
 // faked, so the only thing under test is what the preflight decides. The
 // backend is pinned to inotify because that is the only platform where the
 // kernel can refuse the resource.
-function build(probe: () => ReturnType<NonNullable<Watcher.LayerOptions["probe"]>>) {
+function build(
+  probe: () => ReturnType<NonNullable<Watcher.LayerOptions["probe"]>>,
+  options: {
+    readonly registry?: ReturnType<typeof Watcher.registry>
+    readonly starting?: Promise<void>
+    readonly unsubscribe?: () => Promise<void>
+    readonly use?: Effect.Effect<void>
+  } = {},
+) {
   return Effect.gen(function* () {
     const tmp = yield* Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -49,15 +57,18 @@ function build(probe: () => ReturnType<NonNullable<Watcher.LayerOptions["probe"]
     const directories: string[] = []
 
     yield* Effect.asVoid(Watcher.Service).pipe(
+      Effect.andThen(options.use ?? Effect.void),
       Effect.provide(
         AppNodeBuilder.build(
           Watcher.nodeWith({
             backend: "inotify",
             probe,
+            registry: options.registry,
             watcher: () => ({
               subscribe: async (directory: string) => {
                 directories.push(directory)
-                return { unsubscribe: async () => {} }
+                await options.starting
+                return { unsubscribe: options.unsubscribe ?? (async () => {}) }
               },
             }),
           }),
@@ -119,6 +130,71 @@ describe("Watcher preflight", () => {
 
       expect(result.directories.length).toBeGreaterThan(0)
       expect(result.messages.filter((item) => Array.isArray(item) && item[0] === WARNING)).toEqual([])
+    }),
+  )
+})
+
+describe("Watcher.registry", () => {
+  it.live("waits for the watchers of a location still in use, and ends each once", () =>
+    Effect.gen(function* () {
+      const registry = Watcher.registry()
+      const state = { calls: 0, closed: false }
+      const called = Promise.withResolvers<void>()
+      const ended = Promise.withResolvers<void>()
+      const result = yield* build(() => undefined, {
+        registry,
+        unsubscribe: () => {
+          state.calls++
+          called.resolve()
+          return ended.promise
+        },
+        use: Effect.promise(async () => {
+          const closing = registry.closeAll(60_000).then(() => (state.closed = true))
+          await called.promise
+          expect(state.closed).toBe(false)
+          ended.resolve()
+          await closing
+        }),
+      })
+
+      expect(state.calls).toBe(result.directories.length)
+    }),
+  )
+
+  it.live("stops waiting for a watcher that never ends", () =>
+    Effect.gen(function* () {
+      const registry = Watcher.registry()
+      const hanging = Promise.withResolvers<void>()
+      yield* build(() => undefined, {
+        registry,
+        unsubscribe: () => hanging.promise,
+        use: Effect.promise(async () => {
+          await registry.closeAll(1)
+          hanging.resolve()
+        }),
+      })
+    }),
+  )
+
+  it.live("starts no watcher once closing began", () =>
+    Effect.gen(function* () {
+      const registry = Watcher.registry()
+      yield* Effect.promise(() => registry.closeAll(60_000))
+
+      expect((yield* build(() => undefined, { registry })).directories).toEqual([])
+    }),
+  )
+
+  it.live("ends a watcher whose location closed before it had started", () =>
+    Effect.gen(function* () {
+      const starting = Promise.withResolvers<void>()
+      const ended = Promise.withResolvers<void>()
+      yield* build(() => undefined, {
+        starting: starting.promise,
+        unsubscribe: async () => ended.resolve(),
+      })
+      starting.resolve()
+      yield* Effect.promise(() => ended.promise)
     }),
   )
 })

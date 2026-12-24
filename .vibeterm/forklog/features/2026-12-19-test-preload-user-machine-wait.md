@@ -5,8 +5,8 @@
 - Status: active
 - Integration branch: `dev-nowaker`
 - Development branch(es): `test-preload-user-machine-wait`
-- First local commit: `6aca4d75ec`
-- Current local commit(s): `6aca4d75ec`
+- First local commit: `c44b43ad8f`
+- Current local commit(s): `c44b43ad8f`
 - Upstream base when introduced: `006d837c50` (v1.19.5)
 - Last checked against upstream: `006d837c50`
 
@@ -37,7 +37,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`, relayed by the fo
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| `6aca4d75ec` | 2026-12-19 | the preload runs `vibeterm-user-machine-wait --for-test-run` and exits 75 when it does | `packages/opencode/test/preload.ts` |
+| `c44b43ad8f` | 2026-12-19 | the preload runs `vibeterm-user-machine-wait --for-test-run` and exits 75 when it does | `packages/opencode/test/preload.ts` |
 
 ## Verification
 
@@ -46,7 +46,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`, relayed by the fo
 
 ## Timeline
 
-- 2026-12-19 [`ses_d6ffdd3f4ffewe4ox6S6GnehwJ`](../sessions/2026-12-19-test-preload-user-machine-wait.md) - initial build. Evidence: `6aca4d75ec`.
+- 2026-12-19 [`ses_d6ffdd3f4ffewe4ox6S6GnehwJ`](../sessions/2026-12-19-test-preload-user-machine-wait.md) - initial build. Evidence: `c44b43ad8f`.
 
 ## Current maintenance notes
 

@@ -2,10 +2,10 @@
 
 ## Identity
 
-- Status: verified on the development branch; not integrated or installed
+- Status: active
 - Integration branch: `dev-nowaker`
 - Development branch: `fix/unpause-refuses-archived`
-- First and current local commit: this record's introducing commit
+- First and current local commit: `3d9fac879f`
 - Upstream base: `006d837c50` (`v1.19.5`); development starts at `a493f103a5`
 - Last checked against upstream: `006d837c50` (`v1.19.5`)
 
@@ -39,3 +39,4 @@
 ## Timeline
 
 - 2026-12-17: [`ses_d776ee17cffe6XL5C6Gjpe95j2`](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d776ee17cffe6XL5C6Gjpe95j2) implements and verifies the guard in a fork worktree. No binary built or installed.
+- 2026-12-21: [`ses_d890e5061ffexOLcrUo9Q5ZafO`](https://portal.vibeterm.m2pro.ts.nowaker.net/session/ses_d890e5061ffexOLcrUo9Q5ZafO) - `16e3e18afe`, test only: the guarded-unpause cases in `httpapi-session.test.ts` get 15 s instead of Bun's default 5 s, because one of them waits up to 15 s for a parked child.

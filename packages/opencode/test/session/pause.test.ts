@@ -9,8 +9,10 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, spyOn } from "bun:test"
-import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schedule, Tracer } from "effect"
 import path from "path"
+import { Busy } from "@/busy"
+import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import os from "os"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
@@ -240,7 +242,7 @@ const gatedPause = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(SessionPause.node.implementation as Layer.Layer<SessionPause.Service>)),
-  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 /*
@@ -289,13 +291,16 @@ const flakyPlugin = LayerNode.make({
   deps: [EventV2Bridge.node, Config.node, RuntimeFlags.node, Session.node, LiveEvents.node, SessionStatus.node, Database.node],
 })
 
-const BeforeTouch = Context.Reference("test/BeforeTouch", {
+const BeforeRun = Context.Reference("test/BeforeRun", {
   defaultValue: () => Effect.void,
 })
 const BeforeChildren = Context.Reference<(sessionID: SessionID) => Effect.Effect<void>>("test/BeforeChildren", {
   defaultValue: () => () => Effect.void,
 })
-const heldTouch = LayerNode.make({
+const BeforeFindMessage = Context.Reference("test/BeforeFindMessage", {
+  defaultValue: () => Effect.void,
+})
+const heldReads = LayerNode.make({
   service: Session.Service,
   layer: Layer.effect(
     Session.Service,
@@ -303,20 +308,35 @@ const heldTouch = LayerNode.make({
       const real = yield* Session.Service
       return Session.Service.of({
         ...real,
-        touch: (sessionID) =>
-          Effect.gen(function* () {
-            const beforeTouch = yield* BeforeTouch
-            yield* beforeTouch
-            yield* real.touch(sessionID)
-          }),
         children: (sessionID) =>
           Effect.flatMap(BeforeChildren, (beforeChildren) => beforeChildren(sessionID)).pipe(
             Effect.andThen(real.children(sessionID)),
+          ),
+        findMessage: (...args) =>
+          Effect.flatMap(BeforeFindMessage, (beforeFindMessage) => beforeFindMessage).pipe(
+            Effect.andThen(real.findMessage(...args)),
           ),
       })
     }),
   ).pipe(Layer.provide(Session.node.implementation as Layer.Layer<Session.Service>)),
   deps: [BackgroundJob.node, RuntimeFlags.node, Database.node, EventV2Bridge.node, LiveEvents.node],
+})
+
+// Holds a prompt that was admitted right before its run starts.
+const heldRun = LayerNode.make({
+  service: SessionRunState.Service,
+  layer: Layer.effect(
+    SessionRunState.Service,
+    Effect.gen(function* () {
+      const real = yield* SessionRunState.Service
+      return SessionRunState.Service.of({
+        ...real,
+        ensureRunning: (...args) =>
+          Effect.flatMap(BeforeRun, (beforeRun) => beforeRun).pipe(Effect.andThen(real.ensureRunning(...args))),
+      })
+    }),
+  ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
+  deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node],
 })
 
 const root = LayerNode.group([
@@ -339,6 +359,7 @@ const root = LayerNode.group([
   BackgroundJob.node,
   SessionStatus.node,
   SessionRunState.node,
+  LiveEvents.node,
   Database.node,
   EventV2Bridge.node,
   Question.node,
@@ -368,8 +389,9 @@ const replacements = [
   [SessionProcessor.node, heldSettle],
   [Snapshot.node, gatedSnapshot],
   [Plugin.node, flakyPlugin],
-  [Session.node, heldTouch],
+  [Session.node, heldReads],
   [SessionPause.node, gatedPause],
+  [SessionRunState.node, heldRun],
 ] as const
 const it = testEffect(LayerNode.compile(root, replacements))
 const fileBacked = testEffect(LayerNode.compile(root, [
@@ -1419,7 +1441,7 @@ for (const guarded of [false, true]) {
 }
 
 it.instance(
-  "unpause at async admission answers the held prompt even before its activity update",
+  "unpause at async admission answers the held prompt",
   () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
@@ -1427,29 +1449,10 @@ it.instance(
       yield* ctx.llm.text("answer to the admitted prompt")
       const input = text(ctx.chat.id, "admitted while paused")
       const admission = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
-      const touching = yield* Deferred.make<void>()
-      const resume = yield* Deferred.make<void>()
-      const turn = yield* ctx.prompt
-        .prompt(input, admission)
-        .pipe(
-          Effect.provideService(
-            BeforeTouch,
-            Deferred.succeed(touching, undefined).pipe(Effect.andThen(Deferred.await(resume))),
-          ),
-          Effect.forkChild,
-        )
-      yield* awaitWithTimeout(
-        Effect.raceFirst(
-          Deferred.await(touching),
-          Fiber.join(turn).pipe(Effect.andThen(Effect.die(new Error("prompt ended before its activity update")))),
-        ),
-        "prompt did not reach its activity update",
-        "15 seconds",
-      )
-      yield* awaitWithTimeout(Deferred.await(admission), "prompt did not acknowledge admission")
+      const turn = yield* ctx.prompt.prompt(input, admission).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(admission), "prompt did not acknowledge admission", "15 seconds")
 
       yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
-      yield* Deferred.succeed(resume, undefined)
       yield* Fiber.join(turn)
       yield* awaitWithTimeout(ctx.llm.wait(1), "unpause stranded the acknowledged prompt", "10 seconds")
       yield* idle(ctx.chat.id)
@@ -1522,7 +1525,7 @@ it.instance("a transfer after the prompt commits refuses its runner without undo
     }).pipe(Effect.provideService(Database.Service, yield* Database.Service))
 
     const result = yield* ctx.prompt.prompt(input, accepted).pipe(
-      Effect.provideService(BeforeTouch, transfer),
+      Effect.provideService(BeforeRun, transfer),
       Effect.result,
     )
 
@@ -2160,7 +2163,7 @@ it.instance("a wire inbox route guard is ignored and stripped before persistence
   }),
 )
 
-for (const scenario of ["exact park", "released park", "another message", "absent pause", "explicitly cleared"] as const) {
+for (const scenario of ["exact park", "tier park", "released park", "another message", "absent pause", "explicitly cleared"] as const) {
   it.instance(`a trusted inbox route guard checks ${scenario} before admitting the receipt`, () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
@@ -2168,9 +2171,10 @@ for (const scenario of ["exact park", "released park", "another message", "absen
       const messageID = MessageID.ascending()
       const partID = PartID.ascending()
       const receiptID = PartID.ascending()
+      const code = scenario === "tier park" ? "loaner_tier_unavailable" : "no_routable_account"
       const pause: SessionPause.Info = {
-        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: "no_routable_account" },
-        error: { code: "no_routable_account", message: refusalMessage, model: ref, api_error: {} },
+        at: Date.now(), mode: "soft", state: "paused", source: { kind: "api", client: code },
+        error: { code, message: refusalMessage, model: scenario === "tier park" ? { ...ref, variant: "high" } : ref, api_error: {} },
       }
       const parked = scenario !== "absent pause" && scenario !== "explicitly cleared"
       if (parked) yield* ctx.pauses.write(ctx.chat.id, pause)
@@ -2182,7 +2186,7 @@ for (const scenario of ["exact park", "released park", "another message", "absen
           vibetermInboxRouteGuard: {
             version: 1, sessionID: ctx.chat.id, messageID: scenario === "another message" ? MessageID.ascending() : messageID,
             expected: parked
-              ? { kind: "park", at: pause.at, source: { client: "no_routable_account", kind: "api" }, refusedRoute: ref }
+              ? { kind: "park", at: pause.at, source: { client: code, kind: "api" }, refusedRoute: ref }
               : { kind: "cleared" },
           },
         },
@@ -2199,7 +2203,7 @@ for (const scenario of ["exact park", "released park", "another message", "absen
       )
       const accepted = yield* Deferred.await(admission).pipe(Effect.result)
       const history = yield* ctx.sessions.messages({ sessionID: ctx.chat.id })
-      if (scenario === "exact park" || scenario === "explicitly cleared") {
+      if (scenario === "exact park" || scenario === "tier park" || scenario === "explicitly cleared") {
         expect(result._tag).toBe("Success")
         expect(accepted._tag).toBe("Success")
         expect(history.map(({ info }) => info.id)).toEqual([messageID])
@@ -3332,4 +3336,478 @@ fileBacked.instance("unpause rereads a history that changed while it waited for 
     })
   }),
   120_000,
+)
+
+const databaseFile = Effect.gen(function* () {
+  const { db } = yield* Database.Service
+  const paths = yield* db.all<{ name: string; file: string }>(sql`PRAGMA database_list`)
+  const filename = paths.find((entry) => entry.name === "main")?.file
+  if (!filename) throw new Error("expected a file-backed database")
+  return filename
+})
+
+/*
+ * Another process that can hold SQLite's writer, and a shifted clock for work that waits for it: every retry of a
+ * refused BEGIN (2-40 ms) moves it on by a second, so minutes of waiting pass in as many real milliseconds. The pauses
+ * between two attempts to record a step's completion move it on by their length. Nothing else does: a background loop
+ * started under this clock would run round and round and carry it past every limit, so its sleeps only follow.
+ */
+const otherWriter = Effect.fnUntraced(function* () {
+  const writer = yield* newSqlite(yield* databaseFile)
+  const clock = yield* Clock.Clock
+  let shift = 0
+  const now = () => clock.currentTimeMillisUnsafe() + shift
+  const follow = (duration: Duration.Duration) =>
+    Effect.suspend(() => {
+      const due = now() + Duration.toMillis(duration)
+      return clock.sleep(Duration.millis(1)).pipe(Effect.repeat({ until: () => now() >= due }), Effect.asVoid)
+    })
+  const shifted = {
+    currentTimeMillis: Effect.sync(now),
+    currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+    currentTimeMillisUnsafe: now,
+    currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+    sleep: (duration: Duration.Duration) =>
+      Effect.gen(function* () {
+        const ms = Duration.toMillis(duration)
+        if (!writer.inTransaction) return yield* clock.sleep(duration)
+        if (ms > 40 && !(yield* insideCleanup)) return yield* follow(duration)
+        shift += Math.max(ms, 1000)
+        yield* clock.sleep(Duration.millis(1))
+      }),
+  }
+  return { writer, now, shifted, follow }
+})
+
+const insideCleanup = Effect.currentSpan.pipe(
+  Effect.map((span) => {
+    for (let current: Tracer.AnySpan | undefined = span; current?._tag === "Span"; current = Option.getOrUndefined(current.parent))
+      if (current.name === "SessionProcessor.cleanup") return true
+    return false
+  }),
+  Effect.orElseSucceed(() => false),
+)
+
+// A turn whose answer arrives while another process holds SQLite's writer.
+const turnWithoutWriter = Effect.gen(function* () {
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  const { writer, now, shifted, follow } = yield* otherWriter()
+  // For work beside the turn: it sleeps until the turn's retries have moved time that far.
+  const following = { ...shifted, sleep: follow }
+  const gate = yield* Deferred.make<void>()
+  yield* ctx.llm.hold("answered once", Effect.runPromise(Deferred.await(gate)))
+  const turn = yield* ctx.prompt
+    .prompt(text(sessionID, "do the work"))
+    .pipe(Effect.provideService(Clock.Clock, shifted), Effect.forkScoped)
+  yield* awaitWithTimeout(ctx.llm.wait(1), "the turn never reached the model", "60 seconds")
+  const waiting = yield* Deferred.make<void>()
+  const stop = DatabaseTransaction.observeWait(() => {
+    Effect.runSync(Deferred.succeed(waiting, undefined))
+    return () => {}
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(stop))
+  writer.run("BEGIN IMMEDIATE")
+  yield* Deferred.succeed(gate, undefined)
+  yield* awaitWithTimeout(Deferred.await(waiting), "the turn never waited for the writer", "30 seconds")
+  const began = now()
+  const waitedFor = (ms: number) =>
+    pollWithTimeout(Effect.sync(() => (now() - began >= ms ? true : undefined)), "time never moved on", "60 seconds")
+  return { ...ctx, sessionID, writer, turn, shifted, following, now, waitedFor }
+})
+
+const answers = (ctx: { sessions: Session.Interface }, sessionID: SessionID) =>
+  ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) => messages.filter((msg) => msg.info.role === "assistant")))
+
+fileBacked.instance(
+  "a turn that waits minutes for SQLite's writer shows it and then finishes once",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(300_000)
+      expect(Busy.stage(ctx.sessionID)?.path.at(-1)?.name).toBe("sqlite.wait")
+      expect(ctx.turn.pollUnsafe()).toBeUndefined()
+
+      ctx.writer.run("ROLLBACK")
+      const answer = yield* awaitWithTimeout(Fiber.join(ctx.turn), "the turn never finished", "30 seconds")
+
+      expect(answer.info.role === "assistant" && answer.info.error).toBeUndefined()
+      const stored = yield* answers(ctx, ctx.sessionID)
+      expect(stored).toHaveLength(1)
+      expect(stored[0].parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["answered once"])
+      expect(stored[0].parts.filter((part) => part.type === "step-finish")).toHaveLength(1)
+      expect(yield* ctx.llm.calls).toBe(1)
+      yield* idle(ctx.sessionID)
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "Stop ends a turn that waits for SQLite's writer within a minute, though the writer never comes free",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(120_000)
+      const stopped = ctx.now()
+      yield* awaitWithTimeout(ctx.prompt.cancel(ctx.sessionID), "Stop waited for the writer", "30 seconds")
+      yield* idle(ctx.sessionID)
+      expect(ctx.writer.inTransaction).toBe(true)
+      expect(ctx.now() - stopped).toBeLessThan(75_000)
+      ctx.writer.run("ROLLBACK")
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "a pause asked for while a turn waits for SQLite's writer stops it at its step boundary",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      yield* ctx.waitedFor(30_000)
+      const pausing = yield* Deferred.make<void>()
+      const stop = DatabaseTransaction.observeWait(() => {
+        Effect.runSync(Deferred.succeed(pausing, undefined))
+        return () => {}
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(stop))
+      const pause = yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(pausing), "the pause never waited for the writer", "30 seconds")
+      expect(pause.pollUnsafe()).toBeUndefined()
+      ctx.writer.run("ROLLBACK")
+      expect(yield* awaitWithTimeout(Fiber.join(pause), "the pause never landed", "30 seconds")).toMatchObject({ changed: true })
+      yield* awaitWithTimeout(Fiber.join(ctx.turn), "the turn never ended", "30 seconds")
+      expect((yield* ctx.pauses.get(ctx.sessionID))?.state).toBe("paused")
+      expect(yield* ctx.llm.calls).toBe(1)
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "a turn that never gets SQLite's writer ends with an error after ten minutes",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* turnWithoutWriter
+      const errors: string[] = []
+      const listener = (event: GlobalEvent) => {
+        if (event.payload?.type === "session.error") errors.push(JSON.stringify(event.payload.properties))
+      }
+      GlobalBus.on("event", listener)
+      yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", listener)))
+      const began = ctx.now()
+      yield* ctx.waitedFor(590_000)
+      expect(ctx.turn.pollUnsafe()).toBeUndefined()
+      yield* awaitWithTimeout(Fiber.await(ctx.turn), "the turn never gave up", "60 seconds")
+      yield* idle(ctx.sessionID)
+      // Ten minutes for the write that gave up, one for the writes that close the turn, and the completion retries.
+      expect(ctx.now() - began).toBeLessThan(16 * 60_000)
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toContain("database is locked")
+      ctx.writer.run("ROLLBACK")
+    }),
+  120_000,
+)
+
+const newSqlite = (filename: string) =>
+  Effect.acquireRelease(
+    Effect.promise(() => import("bun:sqlite")).pipe(Effect.map((sqlite) => new sqlite.Database(filename, { create: false }))),
+    (writer) => Effect.sync(() => writer.close()),
+  )
+
+const isUnpauseNotice = (parts: unknown[]) => JSON.stringify(parts).includes('"action":"unpause"')
+
+fileBacked.instance(
+  "a prompt that lifts a pause gives up on a locked subagent after a minute, though it waits longer for itself",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const { writer, now, shifted } = yield* otherWriter()
+      const children = yield* Effect.forEach(["First", "Second"], (title) => ctx.sessions.create({ parentID: sessionID, title }))
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      yield* ctx.llm.text("answered")
+      let began = 0
+      let released = 0
+      yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+        Effect.provideService(BeforeRelease, () => Effect.sync(() => {
+          began = now()
+          writer.run("BEGIN IMMEDIATE")
+        })),
+        // The notice comes right after the subagents.
+        Effect.provideService(ChatMessageFixture, (parts) => Effect.sync(() => {
+          if (!isUnpauseNotice(parts)) return
+          released = now()
+          writer.run("ROLLBACK")
+        })),
+        Effect.provideService(Clock.Clock, shifted),
+      )
+      expect(released - began).toBeGreaterThanOrEqual(60_000)
+      expect(released - began).toBeLessThan(75_000)
+      expect([...(yield* ctx.pauses.list()).keys()].toSorted()).toEqual(children.map((child) => child.id).toSorted())
+      expect(yield* ctx.llm.calls).toBe(1)
+    }),
+  120_000,
+)
+
+fileBacked.instance(
+  "Stop ends a prompt that waits for SQLite's writer to lift a pause within a minute",
+  () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const { writer, now, shifted } = yield* otherWriter()
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      let began = 0
+      const turn = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+        Effect.provideService(ChatMessageFixture, (parts) => Effect.sync(() => {
+          if (!isUnpauseNotice(parts)) return
+          began = now()
+          writer.run("BEGIN IMMEDIATE")
+        })),
+        Effect.provideService(Clock.Clock, shifted),
+        Effect.forkScoped,
+      )
+      yield* pollWithTimeout(
+        Effect.sync(() => (began > 0 && now() - began >= 120_000 ? true : undefined)),
+        "the prompt never waited two minutes",
+        "60 seconds",
+      )
+      expect(turn.pollUnsafe()).toBeUndefined()
+      const stopped = now()
+      yield* awaitWithTimeout(ctx.prompt.cancel(sessionID), "Stop waited for the writer", "30 seconds")
+      yield* awaitWithTimeout(Fiber.await(turn), "the stopped prompt never ended", "30 seconds")
+      expect(now() - stopped).toBeLessThan(75_000)
+      expect(writer.inTransaction).toBe(true)
+      writer.run("ROLLBACK")
+      yield* idle(sessionID)
+      expect(yield* ctx.llm.calls).toBe(0)
+    }),
+  120_000,
+)
+
+for (const operation of ["Stop", "a rename", "a prompt"] as const)
+  fileBacked.instance(
+    `attaching to a turn that waits for SQLite's writer does not add the attach's wait to ${operation}`,
+    () =>
+      Effect.gen(function* () {
+        const ctx = yield* turnWithoutWriter
+        const live = yield* LiveEvents.Service
+        const attach = yield* live
+          .open({ sessionID: ctx.sessionID }, Effect.succeed({ messages: [], status: { type: "busy" as const } }))
+          .pipe(Effect.provideService(Clock.Clock, ctx.following), Effect.result, Effect.forkScoped({ startImmediately: true }))
+        const began = ctx.now()
+        const work: Effect.Effect<unknown, unknown, never> =
+          operation === "Stop"
+            ? ctx.prompt.cancel(ctx.sessionID)
+            : operation === "a rename"
+              ? ctx.sessions.setTitle({ sessionID: ctx.sessionID, title: "Renamed" })
+              : ctx.prompt.prompt(text(ctx.sessionID, "another"))
+        yield* awaitWithTimeout(
+          work.pipe(Effect.exit, Effect.provideService(Clock.Clock, ctx.shifted)),
+          `${operation} waited for the attach`,
+          "30 seconds",
+        )
+        // The attach's own limit, the minute each of them waits by itself, and the retries' one-second steps.
+        expect(ctx.now() - began).toBeLessThan(100_000)
+        const attached = yield* awaitWithTimeout(Fiber.join(attach), "the attach never ended", "30 seconds")
+        // Stop also ends the write the attach waited for, so that attach may get through.
+        if (operation !== "Stop")
+          expect(attached).toMatchObject({ _tag: "Failure", failure: { name: "LiveEventsBusyError", status: 503 } })
+        ctx.writer.run("ROLLBACK")
+      }),
+    120_000,
+  )
+
+it.instance("Stop between a prompt's admission and its run ends it without a model call", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const reached = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "never run")).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(reached), "the prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.cancel(ctx.chat.id)
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(turn), "the stopped prompt never returned", "15 seconds")
+    yield* idle(ctx.chat.id)
+    expect(yield* ctx.llm.calls).toBe(0)
+
+    yield* ctx.llm.text("answered")
+    yield* ctx.prompt.prompt(text(ctx.chat.id, "run this"))
+    expect(yield* ctx.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a prompt that joins the run a Stop ended before it began is answered", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const [ready, go, ending, end, joining] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    let armed = false
+    const stopped = yield* ctx.prompt.prompt(text(sessionID, "never run")).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      // The stopped run's only read: the message it answers its caller with.
+      Effect.provideService(BeforeFindMessage, Effect.suspend(() => {
+        if (!armed) return Effect.void
+        armed = false
+        return Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))
+      })),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(ready), "the first prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.cancel(sessionID)
+    armed = true
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Deferred.await(ending), "the stopped run never began", "15 seconds")
+
+    yield* ctx.llm.text("answered")
+    const input = text(sessionID, "run this")
+    const next = yield* ctx.prompt.prompt(input).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(joining, undefined).pipe(Effect.asVoid)),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(joining), "the next prompt never reached a run", "15 seconds")
+    // Lets it join. If it came later it would start a run of its own, which has to answer it just the same.
+    for (let turn = 0; turn < 50; turn++) yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    yield* Deferred.succeed(end, undefined)
+
+    const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: input.messageID })
+    yield* awaitWithTimeout(Fiber.join(stopped), "the stopped prompt never returned", "15 seconds")
+    expect(yield* ctx.llm.calls).toBe(1)
+    yield* idle(sessionID)
+  }),
+)
+
+it.instance("a Stop before the runs of two prompts ends both, though one joins the other", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const go = yield* Deferred.make<void>()
+    const turns = yield* Effect.forEach(["first", "second"], (body) =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>()
+        const turn = yield* ctx.prompt.prompt(text(sessionID, body)).pipe(
+          Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+          Effect.forkScoped,
+        )
+        yield* awaitWithTimeout(Deferred.await(ready), `the ${body} prompt never reached its run`, "15 seconds")
+        return turn
+      }))
+    yield* ctx.prompt.cancel(sessionID)
+    yield* Deferred.succeed(go, undefined)
+    for (const turn of turns) yield* awaitWithTimeout(Fiber.join(turn), "a stopped prompt never returned", "15 seconds")
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+fileBacked.instance("a prompt stopped before its run does not wait for SQLite's writer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const writer = yield* newSqlite(yield* databaseFile)
+    const ready = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(ctx.chat.id, "never run")).pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(ready, undefined).pipe(Effect.andThen(Deferred.await(go)))),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(ready), "the prompt never reached its run", "15 seconds")
+    yield* ctx.prompt.cancel(ctx.chat.id)
+    writer.run("BEGIN IMMEDIATE")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(turn), "the stopped prompt waited for the writer", "15 seconds")
+    expect(writer.inTransaction).toBe(true)
+    writer.run("ROLLBACK")
+    yield* idle(ctx.chat.id)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+it.instance("a prompt that lifted a pause and then cannot run leaves the session idle", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const statuses = yield* SessionStatus.Service
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    let before: string | undefined
+    const result = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(BeforeRun, Effect.gen(function* () {
+        before = (yield* statuses.get(sessionID)).type
+        yield* moveHome(sessionID)
+      }).pipe(Effect.provideService(Database.Service, yield* Database.Service))),
+      Effect.result,
+    )
+    expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "ExecutionHomeChangedAfterAdmission" } })
+    expect(before).toBe("busy")
+    expect((yield* statuses.get(sessionID)).type).toBe("idle")
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        // The unpause notice, written after the prompt was admitted.
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(releasing), "the prompt never released the pause", "15 seconds")
+    expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("busy")
+    yield* ctx.prompt.cancel(sessionID)
+    expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("idle")
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(turn), "the stopped prompt never returned", "15 seconds")
+    expect((yield* (yield* SessionStatus.Service).get(sessionID)).type).toBe("idle")
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
+fileBacked.instance("a pause changed while a live view attaches waits for the attach without holding the writer", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const { db } = yield* Database.Service
+    const probe = yield* newSqlite(yield* databaseFile)
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const held = Effect.sync(() => {
+      try {
+        probe.run("BEGIN IMMEDIATE")
+        probe.run("ROLLBACK")
+        return false
+      } catch {
+        return true
+      }
+    })
+    const live = yield* LiveEvents.Service
+    const attach = live.open(
+      { sessionID },
+      Effect.gen(function* () {
+        const unpause = yield* ctx.prompt.unpause({ sessionID }).pipe(Effect.forkScoped({ startImmediately: true }))
+        // The unpause gets every chance to take the writer; the read below then needs the same connection.
+        yield* held.pipe(Effect.repeat({ until: (value) => value, schedule: Schedule.spaced("10 millis"), times: 50 }))
+        yield* db.run("SELECT 1")
+        return { unpause, messages: [], status: { type: "idle" as const } }
+      }),
+    )
+    const attachment = yield* awaitWithTimeout(attach, "the attach and the unpause waited for each other", "15 seconds")
+    attachment.close()
+    yield* pollWithTimeout(
+      ctx.pauses.get(sessionID).pipe(Effect.map((pause) => (pause ? undefined : true))),
+      "the unpause never landed",
+      "15 seconds",
+    )
+  }),
 )

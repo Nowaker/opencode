@@ -14,8 +14,16 @@ import { Effect, Option, type Context, type Fiber, type Tracer } from "effect"
 // open across async work is reported while it is still held. A single
 // autocommit statement runs synchronously and blocks the event loop, so it
 // can only be reported after it returns, and its time includes any busy wait.
+//
+// Many holds under the threshold starve other processes just as well as one long
+// hold, so each connection also sums its holds and logs a minute whose total
+// reaches the threshold, with the operations that held the most. Only this
+// connection's transactions count: a plugin that opens the database itself is
+// not seen here.
 
 const DEFAULT_THRESHOLD_MS = 5000
+const WINDOW_MS = 60_000
+const OPERATIONS_LOGGED = 5
 
 // The only argv word logged; anything else (project paths, prompts) is "default".
 const COMMANDS = new Set([
@@ -88,7 +96,20 @@ export function observe(observer: (hold: Released) => void) {
   }
 }
 
-export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
+export function make(
+  inTransaction: () => boolean,
+  options: {
+    readonly thresholdMs?: number
+    readonly windowMs?: number
+    readonly now?: () => number
+    readonly onWindow?: () => void
+  } = {},
+) {
+  const thresholdMs = options.thresholdMs ?? threshold()
+  const now = options.now ?? Date.now
+  let window:
+    | { readonly started: number; context: Context.Context<never>; readonly holds: { operation: string; ms: number }[] }
+    | undefined
   let hold:
     | {
         readonly started: number
@@ -104,11 +125,11 @@ export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
   return function run<T>(fiber: Fiber.Fiber<unknown, unknown>, query: string, write: () => T): T {
     if (thresholdMs <= 0) return write()
     const statement = classify(query)
-    const began = Date.now()
+    const began = now()
     const settle = (failed: boolean) => {
       const open = inTransaction()
       if (!hold && statement.writes && open) {
-        const started = Date.now()
+        const started = now()
         const origin = describe(fiber.currentSpan)
         const context = fiber.context
         const next = {
@@ -124,7 +145,7 @@ export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
               ...origin,
               statement: next.statement,
               since: started,
-              holdMs: Date.now() - started,
+              holdMs: now() - started,
             })
           }, thresholdMs),
         }
@@ -133,18 +154,20 @@ export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
       }
       if (hold) hold.statements++
       // A failed statement, such as a BEGIN that timed out on busy_timeout, waited and never held the lock.
-      if (!hold && !failed && statement.writes && !open && Date.now() - began >= thresholdMs)
+      if (!hold && !failed && statement.writes && !open && now() - began >= thresholdMs)
         log(fiber.context, "statement", {
           ...describe(fiber.currentSpan),
           statement: statement.kind,
           since: began,
-          holdMs: Date.now() - began,
+          holdMs: now() - began,
         })
       if (hold && !open) {
         const ended = hold
         hold = undefined
         clearTimeout(ended.timer)
-        const holdMs = Date.now() - ended.started
+        // A clock set back meanwhile must not take time off the total.
+        const holdMs = Math.max(0, now() - ended.started)
+        count(ended.context, ended.origin.operation ?? ended.statement, holdMs)
         for (const observer of observers)
           observer({ ...ended.origin, statement: ended.statement, statements: ended.statements, holdMs })
         if (ended.crossed || holdMs >= thresholdMs)
@@ -165,6 +188,48 @@ export function make(inTransaction: () => boolean, thresholdMs = threshold()) {
       settle(true)
       throw error
     }
+  }
+
+  function count(context: Context.Context<never>, operation: string, ms: number) {
+    if (!window) {
+      window = { started: now() - ms, context, holds: [] }
+      setTimeout(total, options.windowMs ?? WINDOW_MS).unref?.()
+    }
+    window.context = context
+    window.holds.push({ operation, ms })
+  }
+
+  function total() {
+    const ended = window
+    window = undefined
+    if (!ended) return
+    const heldMs = ended.holds.reduce((sum, hold) => sum + hold.ms, 0)
+    if (heldMs >= thresholdMs) {
+      const operations = new Map<string, { count: number; ms: number }>()
+      for (const hold of ended.holds) {
+        const seen = operations.get(hold.operation)
+        operations.set(hold.operation, { count: (seen?.count ?? 0) + 1, ms: (seen?.ms ?? 0) + hold.ms })
+      }
+      Effect.runForkWith(ended.context)(
+        Effect.logWarning("sqlite write lock time", {
+          "sqlite.lock": {
+            ...identity(),
+            since: new Date(ended.started).toISOString(),
+            // Longer than asked for when the event loop was blocked as the timer came due.
+            windowMs: Math.max(0, now() - ended.started),
+            holds: ended.holds.length,
+            heldMs,
+            longestMs: Math.max(...ended.holds.map((hold) => hold.ms)),
+            operations: [...operations]
+              .toSorted((a, b) => b[1].ms - a[1].ms)
+              .slice(0, OPERATIONS_LOGGED)
+              .map(([operation, sum]) => `${operation} ${sum.count}x ${sum.ms}ms`)
+              .join(", "),
+          },
+        }),
+      )
+    }
+    options.onWindow?.()
   }
 
   function log(

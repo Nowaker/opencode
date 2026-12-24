@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `footer-elements` (worktree off `dev-nowaker`); upstream branch `tui-footer-elements` (`3bd1b72349`, stacked on the #53195, #53654, #53639, #53848 and #53333 commits over upstream `v1` `dfb56f76c7`)
 - First local commit: `1ca196f2b2`
-- Current local commit(s): `1ca196f2b2`, `efc7b3db27`, `4c6be131b4`, `42ce3944c3`, `ea714f8a10`, `c6420431f8`
+- Current local commit(s): `1ca196f2b2`, `efc7b3db27`, `4c6be131b4`, `42ce3944c3`, `ea714f8a10`, `c6420431f8`, `29d378f2ca`
 - Upstream base when introduced: `907b3bc518` (upstream `dev`, contains `v1.18.34`)
 - Last checked against upstream: `dfb56f76c7` (upstream `v1`, contains `v1.19.0`)
 - Upstream: PR [#53877](https://github.com/anomalyco/opencode/pull/53877), closed by opencode-agent[bot] within a minute (v1 takes critical fixes only); kept current for others. Comment on [#50891](https://github.com/anomalyco/opencode/issues/50891#issuecomment-6053344669). **Needs a v2 port later.**
@@ -115,6 +115,7 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
 | `42ce3944c3` | 2026-10-08 | `datetime_format`; message ID once per message; hint and footer on one line | `DateTimeFormat`, `toolFooterShowsMessageID` in `config/index.tsx`; `Locale.time`/`date`/`todayTimeOrDateFirst` format argument and `pattern` in `util/locale.ts`; `toolFooter`, `expandHint`, `BlockTool.hint` in `routes/session/index.tsx`; `test/util/locale.test.ts`, `test/config.test.tsx` |
 | `ea714f8a10` | 2026-10-08 | Running tool call start time and stopwatch; tenths up to 11m on finished calls; Task spinner footer; blank line before a prompt's footer | `createTicker`/`secondTicker` in `util/ticker.ts`; `Locale.stopwatch`, `Locale.duration(_, tenths)`; `toolFooter`, `formatToolTimestamp`, `InlineToolRow` spinner branch, `userFooterGap` in `routes/session/index.tsx`; `test/util/ticker.test.ts`, `test/util/locale.test.ts`, `test/cli/tui/inline-tool-wrap-snapshot.test.tsx` |
 | `c6420431f8` | 2026-10-11 | Today decisions read a shared local-day signal and flip at midnight | `createDayClock`/`localDay` in `packages/tui/src/util/day.ts`; `isToday` in `util/locale.ts`; `test/util/day.test.tsx` |
+| `29d378f2ca` | 2026-12-19 | `footer.machine`: the Vibeterm machine that wrote a message, dim, as `@mini` after the variant. Default `assistant`; it can also be chosen for prompts. A message without Vibeterm's stamp shows nothing, and an unnamed machine shows the start of its ID. The stamp is not sent to the model | `messageMachine` in `packages/tui/src/util/message-machine.ts`; `machine` in `Footer` and `footerSelections` in `packages/tui/src/config/index.tsx`; `test/routes/session/machine-footer.test.tsx`; "the machine stamp the TUI footer shows never reaches the model" in `packages/opencode/test/session/message-v2.test.ts` |
 
 ## Verification
 
@@ -190,6 +191,7 @@ On 2026-10-11, looking at `Click to expand · 22:01:28 · 464ms`:
 - 2026-10-12 [`ses_ecd4cb9a4ffexYnAMRzHjPZDUp`](../sessions/2026-10-12-tui-config-precedence.md) -
   [tui.json over remembered toggles](./2026-10-12-tui-config-toggle-precedence.md): `footerConfigured` answers per element and entry type, so legacy `turn_timing` claims turn toggles; footer toggles toast and outlive a session switch.
   Evidence: `e64c11cd60`; branch `tui-footer-elements` `18bd0ca06f`.
+- 2026-12-19 [`ses_d6f3cb000ffeNoixBIG0Hi9LeH`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d6f3cb000ffeNoixBIG0Hi9LeH) - `29d378f2ca`: `footer.machine`, from the stamp described in [machine provenance](./2026-10-10-machine-provenance.md).
 
 ## Current maintenance notes
 

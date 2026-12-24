@@ -1,7 +1,7 @@
 # 2026-12-18 GPT primary-agent enforcement
 
 - Session: [`ses_d779a933cffeIyhodehBhjwq11`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d779a933cffeIyhodehBhjwq11)
-- Integration: `dev-nowaker`; worktree: `fix/gpt-turns-run-as-hephaestus`; upstream merge base: `006d837c5022ea5278162307c04c78412cfae9f3`.
+- Integration: `dev-nowaker`; worktree: `fix/gpt-turns-run-as-hephaestus`; upstream merge base: `006d837c5022ea5278162307c04c78412cfae9f3`. Source: `8bb0d55fc4`.
 - Feature: [GPT turns requested as Sisyphus run as Hephaestus](../features/gpt-primary-agent.md).
 
 > and every time gpt model is used, agent shoild be hephaestus, not sisyphu.

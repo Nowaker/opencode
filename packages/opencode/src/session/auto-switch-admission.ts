@@ -94,7 +94,10 @@ export function routeMatches(expected: typeof RouteGuard.Type.expected, metadata
     case "park": {
       const pause = SessionPause.read(metadata)
       return pause?.at === expected.at && pause.root === undefined &&
-        isDeepStrictEqual(pause.source, expected.source) && isDeepStrictEqual(pause.error?.model, expected.refusedRoute)
+        isDeepStrictEqual(pause.source, expected.source) &&
+        // A tier park also records the variant, which the inbox's guard does not name.
+        pause.error?.model?.providerID === expected.refusedRoute.providerID &&
+        pause.error.model.modelID === expected.refusedRoute.modelID
     }
   }
 }

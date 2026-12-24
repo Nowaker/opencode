@@ -386,7 +386,7 @@ Open or close the [delivery provenance](#delivery-provenance) of every prompt in
 Redo a previously undone message. Only available after using `/undo`.
 
 :::tip
-If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. An undo that kept the files restores only the messages.
+If the undo reverted files, they are restored too, to how they were at the undo, overwriting any change made since. Such changes are saved first, and [`opencode recover`](/docs/cli#recover) brings them back. An undo that kept the files restores only the messages.
 :::
 
 Internally, this uses Git to manage the file changes. So your project **needs to
@@ -487,6 +487,8 @@ be a Git repository**.
 ### undo-files
 
 Undo last message and the file changes it made.
+
+Files that the undone messages created are removed and others are changed back, after a copy of each was saved. [`opencode recover`](/docs/cli#recover) brings them back within 30 days.
 
 ```bash frame="none"
 /undo-files
@@ -731,7 +733,7 @@ You can also drag a sidebar section by its header to a new place with the mouse.
 Several settings can also be flipped while OpenCode runs, from the command palette, a slash command, a click or a drag. tui.json and the toggle never fight over the same setting:
 
 - **Set in tui.json**, the setting decides on every start. The toggle lasts until OpenCode exits, and a toast says so. Toggling back to the tui.json value clears it.
-- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory.
+- **Left unset**, the toggle is remembered across restarts, in `kv.json` in OpenCode's state directory. **Show generic tool output** is the exception: it always lasts until OpenCode exits. To show that output on every start, set `tool_output.collapse.generic`.
 
 | Setting | Toggle |
 | --- | --- |

@@ -11,6 +11,7 @@ import { isRecord } from "@/util/record"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
+import { LiveEvents } from "./live-events"
 
 /*
  * The durable pause of a session lives in `session.metadata.pause`: no column, so every existing copy of a session
@@ -103,7 +104,10 @@ export const REFUSAL_PREFIX = "No routable Claude account: "
  * A park keeps Meridian's own message at the end: Vibeterm reads its "No routable Claude account: " prefix and its
  * trailing "(incident inc_...)" token from there.
  */
-export function parkReason(message: string) {
+export function parkReason(message: string, code: Refusal["code"] = REFUSAL_CODE) {
+  if (code === "loaner_tier_unavailable") {
+    return `opencode paused this session because its Meridian routing tier had no eligible profile; it resumes when that route can run. ${message}`
+  }
   return `opencode paused this session because Meridian had no account that could run its step; it resumes once one can. ${message}`
 }
 
@@ -260,6 +264,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const sessions = yield* Session.Service
     const status = yield* SessionStatus.Service
+    const live = yield* LiveEvents.Service
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
 
@@ -278,8 +283,10 @@ const layer = Layer.effect(
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
+    // The session's publication lease comes before the write lock: taken inside it, by `write`, it would wait for a live
+    // view being attached, which waits for this very transaction to read the session.
     const mutate: Interface["mutate"] = (input, f) =>
-      DatabaseTransaction.boundedBatch(
+      live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
           const current = yield* get(input.sessionID)
@@ -289,7 +296,7 @@ const layer = Layer.effect(
             return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
-      ).pipe(Effect.catchTag("SqlError", Effect.die))
+      )).pipe(Effect.catchTag("SqlError", Effect.die))
 
     /*
      * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
@@ -371,7 +378,7 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [Session.node, SessionStatus.node, EventV2Bridge.node, Database.node],
+  deps: [Session.node, SessionStatus.node, LiveEvents.node, EventV2Bridge.node, Database.node],
 })
 
 export * as SessionPause from "./pause"

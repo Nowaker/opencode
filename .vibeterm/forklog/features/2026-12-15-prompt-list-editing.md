@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/composer-lists-and-options`
 - First local commit: `bac5fbe3db` (newline and code fence); `2147e4b273` (backspace, tab and shift+tab)
-- Current local commit(s): `bac5fbe3db`, `2147e4b273`, re-port commit `fix(tui): re-port the reviewed list-editing rules (opencode-tools 4ebf47b)`
+- Current local commit(s): `bac5fbe3db`, `2147e4b273` (rebased as `0f96532c75`), `cc3f030722`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
 - Last checked against upstream: `006d837c50`
 - Upstream: no PR or queue entry is recorded for `bac5fbe3db`
@@ -72,8 +72,8 @@ Backspace, tab and shift+tab, 2026-12-15:
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `bac5fbe3db` | 2026-11-26 | a newline continues or ends a list and closes a code fence; first port of `markdownNewline` (opencode-tools `95f75e76f`); docs in `tui.mdx` | `PromptTextareaRenderable.newLine` in `component/prompt/textarea.ts`; `markdownNewline` in `packages/tui/src/util/markdown-continuation.ts`; `test/cli/tui/prompt-newline.test.tsx`, `test/util/markdown-continuation.test.ts` |
-| `2147e4b273` | 2026-12-15 | port of `markdownBackspace`/`markdownIndent`/`markdownIndentApplies`; textarea fresh-marker backspace and `indentLines`; prompt-scoped tab/shift+tab with fallthrough; `prompt.lists`, `prompt.indent_width`; keybinds `prompt_indent`, `prompt_outdent`; docs | `packages/tui/src/util/markdown-continuation.ts`; `PromptTextareaRenderable.indentLines`, `.deleteCharBackward`, `.cellAt` in `component/prompt/textarea.ts`; the `prompt.lists` `useBindings` layer in `component/prompt/index.tsx`; `test/component/prompt-lists.test.tsx` |
-| re-port (`fix(tui): re-port the reviewed list-editing rules`) | 2026-12-15 | verbatim port of the reviewed module: offset 0, `[ \t]`-only indent grammar, fence character and length, column levels, caret in a renumbered number, whitespace-only lines skipped in a selection, CRLF fences, no numbering across a code block | `packages/tui/src/util/markdown-continuation.ts`; `test/util/markdown-continuation.test.ts` (47) |
+| `2147e4b273`, rebased `0f96532c75` | 2026-12-15 | port of `markdownBackspace`/`markdownIndent`/`markdownIndentApplies`; textarea fresh-marker backspace and `indentLines`; prompt-scoped tab/shift+tab with fallthrough; `prompt.lists`, `prompt.indent_width`; keybinds `prompt_indent`, `prompt_outdent`; docs | `packages/tui/src/util/markdown-continuation.ts`; `PromptTextareaRenderable.indentLines`, `.deleteCharBackward`, `.cellAt` in `component/prompt/textarea.ts`; the `prompt.lists` `useBindings` layer in `component/prompt/index.tsx`; `test/component/prompt-lists.test.tsx` |
+| `cc3f030722` | 2026-12-15 | verbatim port of the reviewed module: offset 0, `[ \t]`-only indent grammar, fence character and length, column levels, caret in a renumbered number, whitespace-only lines skipped in a selection, CRLF fences, no numbering across a code block | `packages/tui/src/util/markdown-continuation.ts`; `test/util/markdown-continuation.test.ts` (47) |
 
 ## Verification
 

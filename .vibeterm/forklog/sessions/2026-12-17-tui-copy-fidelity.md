@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `copy-fidelity`; OpenTUI `copy-blank-rows`
 - Upstream base: `006d837c50` (`v1.19.5`)
-- Source result commit(s): `d5fc6a33ff`, `0fdb726376`
+- Source result commit(s): `178e17c706`, `45f50a011c`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -70,8 +70,8 @@ Quoted verbatim in the [feature record](../features/2026-12-17-tui-copy-fidelity
 
 ## Commit provenance
 
-- `d5fc6a33ff` - copy fidelity and sidebar headings.
-- `0fdb726376` - drag selection from any cell.
+- `178e17c706` - copy fidelity and sidebar headings.
+- `45f50a011c` - drag selection from any cell.
 - Required trailer: `AI-Session-ID: ses_d791365deffeT35uCSpY321Hcb`
 
 ```sh

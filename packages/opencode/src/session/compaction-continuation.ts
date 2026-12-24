@@ -12,6 +12,7 @@ import { MessageV2 } from "./message-v2"
 import { SessionPause } from "./pause"
 import { compareMessageTime, isMachineInput, readsMidTurn, sameProfile, takerOf, type Profile, type QueueRule } from "./prompt-profile"
 import { MessageID, PartID, type SessionID } from "./schema"
+import { senderOf } from "./sender"
 import { Session } from "./session"
 import { ApprovedActionReceiptPart } from "./approved-action-receipt"
 import { SessionAbort } from "./abort"
@@ -34,6 +35,13 @@ export function isRequeueable(msg: SessionV1.WithParts): msg is UserMessage {
 
 export function isExplicitInput(msg: SessionV1.WithParts): msg is UserMessage {
   return isQueuedInput(msg) && !isMachineInput(msg)
+}
+
+/** Also a person's words that Vibeterm delivered, whose profile was not their choice. */
+export function isPersonsInput(msg: SessionV1.WithParts) {
+  return isExplicitInput(msg) || (isQueuedInput(msg) && msg.parts.some((part) =>
+    part.type === "text" && !part.ignored && !part.synthetic && senderOf(part).kind === "person",
+  ))
 }
 
 export function continuationPart(msg: SessionV1.WithParts) {

@@ -1,6 +1,6 @@
 export * as ProjectDirectories from "./directories"
 
-import { and, asc, desc, eq, isNotNull, isNull, ne, or } from "drizzle-orm"
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Database } from "../database/database"
 import { makeGlobalNode } from "../effect/app-node"
@@ -49,6 +49,11 @@ export interface Interface {
   readonly contains: (input: { projectID: ProjectSchema.ID; directory: AbsolutePath }) => Effect.Effect<boolean>
   readonly create: (input: CreateInput) => Effect.Effect<boolean>
   readonly remove: (input: RemoveInput) => Effect.Effect<boolean>
+  /** Removes many rows in one statement and returns the directories that were still stored. */
+  readonly removeMany: (input: {
+    projectID: ProjectSchema.ID
+    directories: ReadonlyArray<AbsolutePath>
+  }) => Effect.Effect<ReadonlyArray<AbsolutePath>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ProjectDirectories") {}
@@ -91,6 +96,24 @@ const layer = Layer.effect(
           .get()
           .pipe(Effect.orDie)) !== undefined
       )
+    })
+
+    const removeMany = Effect.fn("ProjectDirectories.removeMany")(function* (input: {
+      projectID: ProjectSchema.ID
+      directories: ReadonlyArray<AbsolutePath>
+    }) {
+      const rows = yield* db
+        .delete(ProjectDirectoryTable)
+        .where(
+          and(
+            eq(ProjectDirectoryTable.project_id, input.projectID),
+            inArray(ProjectDirectoryTable.directory, sql`(select value from json_each(${JSON.stringify(input.directories)}))`),
+          ),
+        )
+        .returning({ directory: ProjectDirectoryTable.directory })
+        .all()
+        .pipe(Effect.orDie)
+      return rows.map((row) => row.directory)
     })
 
     const list = Effect.fn("ProjectDirectories.list")(function* (projectID: ProjectSchema.ID) {
@@ -147,6 +170,7 @@ const layer = Layer.effect(
       contains,
       create,
       remove,
+      removeMany,
     })
   }),
 )

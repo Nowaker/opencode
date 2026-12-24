@@ -35,6 +35,7 @@ import { or } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { MessageTable, PartTable, SessionTable } from "@opencode-ai/core/session/sql"
 import { ProviderError } from "@/provider/error"
+import { upstreamProvider } from "@/provider/meridian-endpoints"
 import { iife } from "@/util/iife"
 import { errorMessage } from "@/util/error"
 import { isMedia, isTextAttachment } from "@/util/media"
@@ -740,7 +741,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     }
 
     if (msg.info.role === "assistant") {
-      const differentModel = `${model.providerID}/${model.id}` !== `${msg.info.providerID}/${msg.info.modelID}`
+      const differentModel =
+        model.id !== msg.info.modelID || upstreamProvider(model.providerID) !== upstreamProvider(msg.info.providerID)
       const media: Array<{ mime: string; url: string; filename?: string }> = []
 
       const parts = replayable(msg)
