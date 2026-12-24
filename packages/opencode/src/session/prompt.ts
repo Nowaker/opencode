@@ -849,7 +849,9 @@ const layer = Layer.effect(
     const marksStored = Effect.fnUntraced(function* (sessionID: SessionID) {
       const open = [...marking].filter((entry) => entry.sessionID === sessionID)
       if (!open.length) return
-      const left = Math.max(...open.map((entry) => entry.at)) + MARKS_WAIT_MS - (yield* Clock.currentTimeMillis)
+      const now = yield* Clock.currentTimeMillis
+      // A clock that was set back since the cancel does not make the wait longer.
+      const left = Math.min(MARKS_WAIT_MS, Math.max(...open.map((entry) => entry.at)) + MARKS_WAIT_MS - now)
       yield* Effect.forEach(open, (entry) => Deferred.await(entry.done), { discard: true }).pipe(
         Effect.timeoutOrElse({
           duration: Math.max(0, left),

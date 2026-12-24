@@ -8186,6 +8186,7 @@ for (const [name, options, ended] of [
 for (const [name, mode] of [
   ["a prompt sent while a cancel still stores its marks waits for them, and its turn is not marked", "wait"],
   ["a prompt sent while a cancel still stores its marks goes on after a minute, and its turn is not marked", "expired"],
+  ["a prompt sent while a cancel still stores its marks waits a minute at most, though the clock was set back", "set back"],
   ["Stop ends a prompt that waits for the marks of the cancel before it", "stop"],
 ] as const) it.instance(name, () =>
   Effect.gen(function* () {
@@ -8212,19 +8213,21 @@ for (const [name, mode] of [
     yield* llm.push(reply().tool("first", { value: "b" }))
     yield* llm.push(reply().text("the answer").wait(deferredAsPromise(gate)).stop())
     const clock = yield* Clock.Clock
-    const now = () => clock.currentTimeMillisUnsafe() + (mode === "expired" ? 61_000 : 0)
+    const now = () => clock.currentTimeMillisUnsafe() + (mode === "expired" ? 61_000 : mode === "set back" ? -3_600_000 : 0)
     const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(
       Effect.provideService(Clock.Clock, {
         currentTimeMillis: Effect.sync(now),
         currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
         currentTimeMillisUnsafe: now,
         currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
-        sleep: (duration) => clock.sleep(duration),
+        // With the clock set back, the minute of that wait passes at once. Any longer one does not.
+        sleep: (duration) =>
+          mode === "set back" && Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration),
       }),
       Effect.forkChild,
     )
     yield* Effect.gen(function* () {
-      if (mode !== "expired") {
+      if (mode === "wait" || mode === "stop") {
         yield* pollWithTimeout(
           Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
           "the next run never waited for the marks",
@@ -8244,7 +8247,7 @@ for (const [name, mode] of [
       }
       // One that waited goes on only once the marks are stored; one whose wait expired goes on without them.
       if (mode === "wait") yield* Deferred.succeed(read, undefined)
-      yield* llm.wait(3)
+      yield* awaitWithTimeout(llm.wait(3), "the next run waited on for the marks", "10 seconds")
       yield* Deferred.succeed(read, undefined)
       yield* Fiber.join(cancel)
       yield* Fiber.await(turn)
