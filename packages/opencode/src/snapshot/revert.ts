@@ -378,7 +378,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
     }
   })
 
-  const createdPaths = new Set(created.map((op) => op.rel))
+  const createdPaths = new Set(created.map((op) => fold(op.rel)))
   // Folders whose earlier ignore rules are unknown.
   const unruled: string[] = []
   const remove = Effect.fnUntraced(function* (list: Op[]) {
@@ -397,7 +397,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
       }
       const blocked = yield* removeBlocked(input.worktree, op.rel)
       // Removing the link takes this path away with it.
-      if (blocked?.reason === "symlink" && createdPaths.has(blocked.folder)) continue
+      if (blocked?.reason === "symlink" && createdPaths.has(fold(blocked.folder))) continue
       if (blocked) yield* keep(at(op.rel), blocked.reason, { hash: op.hash })
       if (!blocked) removable.push(op)
     }
@@ -963,13 +963,13 @@ const removeBlocked = Effect.fnUntraced(function* (worktree: string, rel: string
   }
 })
 
-/** git replaces whatever is in the way of a checkout, a folder with everything in it. */
+/** git replaces whatever is in the way of a checkout: a link, a file, or a folder with everything in it. */
 const restoreBlocked = Effect.fnUntraced(function* (worktree: string, rel: string, restored: Set<string>) {
   for (const folder of parents(rel)) {
     const state = yield* kind(path.join(worktree, folder))
     if (state === "missing") break
     if (state === "unreadable") return state
-    if (state === "file" && !restored.has(folder)) return state
+    if ((state === "file" || state === "symlink") && !restored.has(folder)) return state
   }
   const state = yield* kind(path.join(worktree, rel))
   if (state === "unreadable") return state
