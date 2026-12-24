@@ -35,7 +35,7 @@ The Meridian coordinator `ses_fe8a27c6effe6KEx3TRNvOLgUo` moved `ses_e50750571ff
 
 - `message-v2.test.ts`: every pool in both directions; another model, `anthropic2` and the other family stay different.
 - The request bodies the Anthropic and OpenAI SDKs send for a history with reasoning, text and tools were compared once: identical for all six pools.
-- Not tried on a real session yet.
+- On a real session of 189 messages with reasoning (m4max, 2026-12-23, same account before and after): the first turn after the move to `anthropic-unrestricted` read 517,543 tokens from cache and wrote 3,952, and Meridian logged no "modified-history".
 
 ## Timeline
 
