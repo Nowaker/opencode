@@ -2375,22 +2375,69 @@ describe("session.message-v2.latest", () => {
     })
   }
 
-  // The kept tail can start at something stored while an older compaction waited, whose summary then stands in it alone.
-  test("a kept tail leaves out the older summary the new one replaced", () => {
+  // Two compactions can wait together: the automatic one behind a command (R1) and a /compact typed while it runs (R2).
+  describe("a newer compaction next to an older one", () => {
     const user = (id: string, part: Record<string, unknown>) =>
       ({ info: userInfo(id), parts: [{ ...basePart(id, "p"), ...part }] }) as SessionV1.WithParts
     const answer = (id: string, parentID: string, extra: Partial<SessionV1.Assistant> = {}) =>
       ({ info: { ...assistantInfo(id, parentID), finish: "stop", ...extra } as SessionV1.Assistant, parts: [] }) as SessionV1.WithParts
-    const stored = [
-      user("msg_1_request", { type: "compaction", auto: false }),
-      user("msg_2_prompt", { type: "text", text: "a prompt" }),
-      answer("msg_3_summary", "msg_1_request", { summary: true }),
-      answer("msg_4_answer", "msg_2_prompt"),
-      user("msg_5_request", { type: "compaction", auto: false, tail_start_id: "msg_2_prompt" }),
-      answer("msg_6_summary", "msg_5_request", { summary: true }),
+    const read = (stored: SessionV1.WithParts[]) => MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id).slice(6))
+    const both = (tail?: string) => [
+      user("msg_1_work", { type: "text", text: "the work" }),
+      user("msg_2_command", { type: "subtask", agent: "general", description: "inspect", prompt: "inspect" }),
+      user("msg_3_R1", { type: "compaction", auto: true }),
+      answer("msg_4_result", "msg_2_command", { finish: "tool-calls" }),
+      user("msg_5_R2", { type: "compaction", auto: false, tail_start_id: tail }),
+      answer("msg_6_S1", "msg_3_R1", { summary: true }),
+      user("msg_7_C1", { type: "text", text: "go on" }),
+      answer("msg_8_S2", "msg_5_R2", { summary: true }),
+      user("msg_9_C2", { type: "text", text: "go on" }),
     ]
-    expect(MessageV2.filterCompacted(stored.toReversed()).map((msg) => String(msg.info.id)))
-      .toEqual(["msg_5_request", "msg_6_summary", "msg_2_prompt", "msg_4_answer"])
+
+    // S1 was written without the command's result, so read after S2 it would list the command as still to do.
+    test("the replaced summary is left out when its request is", () => {
+      expect(read(both())).toEqual(["R2", "S2", "C1", "C2"])
+      expect(read(both("msg_4_result"))).toEqual(["R2", "S2", "result", "C1", "C2"])
+    })
+
+    // Without its summary the request would count as waiting and run again.
+    test("the replaced summary stands behind its request when the tail keeps that", () => {
+      expect(read(both("msg_2_command"))).toEqual(["R2", "S2", "command", "R1", "S1", "result", "C1", "C2"])
+    })
+
+    test("a replaced summary that stands in the tail without its request is left out", () => {
+      expect(read([
+        user("msg_1_R1", { type: "compaction", auto: false }),
+        user("msg_2_prompt", { type: "text", text: "a prompt" }),
+        answer("msg_3_S1", "msg_1_R1", { summary: true }),
+        answer("msg_4_answer", "msg_2_prompt"),
+        user("msg_5_R2", { type: "compaction", auto: false, tail_start_id: "msg_2_prompt" }),
+        answer("msg_6_S2", "msg_5_R2", { summary: true }),
+      ])).toEqual(["R2", "S2", "prompt", "answer"])
+    })
+
+    test("a newer request that still waits, and its cut-off attempt, stay where they are stored", () => {
+      const stored = [...both(), user("msg_a_R3", { type: "compaction", auto: false }), user("msg_b_prompt", { type: "text", text: "a prompt" }),
+        answer("msg_c_cut", "msg_a_R3", { summary: true, finish: undefined })]
+      expect(read(stored)).toEqual(["R2", "S2", "C1", "C2", "R3", "prompt", "cut"])
+    })
+
+    test("the newest summary is told by time, not by where it is read", () => {
+      const history = MessageV2.filterCompacted(both("msg_2_command").toReversed())
+      expect(history.findLast(({ info }) => info.role === "assistant" && info.summary)?.info.id).toBe(MessageID.make("msg_6_S1"))
+      expect(MessageV2.newestSummary(history)?.info.id).toBe(MessageID.make("msg_8_S2"))
+    })
+
+    // A machine whose clock is behind can date a summary before its request. The history is not cut there.
+    test("a summary stored before its request leaves the history whole", () => {
+      expect(read([
+        user("msg_1_work", { type: "text", text: "the work" }),
+        answer("msg_2_step", "msg_1_work"),
+        answer("msg_3_S1", "msg_4_R1", { summary: true }),
+        user("msg_4_R1", { type: "compaction", auto: false }),
+        user("msg_5_next", { type: "text", text: "next" }),
+      ])).toEqual(["work", "step", "S1", "R1", "next"])
+    })
   })
 
   test("a fresh compaction-user newer than the latest summary surfaces in tasks", () => {

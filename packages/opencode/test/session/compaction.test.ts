@@ -2041,6 +2041,36 @@ describe("session.compaction.process", () => {
     { git: true },
   )
 
+  // Two compactions waited together and the newer one's tail starts before the older one's request, which is then read
+  // behind the newer summary. A third one builds on the newest: what lies between the two tails is in no other place.
+  itCompaction.instance("builds on the newest summary when an older one is read behind it", () => {
+    const stub = llm()
+    let captured = ""
+    stub.push(reply("summary three", (input) => { captured = JSON.stringify(input.messages) }))
+    return Effect.gen(function* () {
+      const ssn = yield* SessionNs.Service
+      const test = yield* TestInstance
+      const session = yield* ssn.create({})
+      yield* createUserMessage(session.id, "older work")
+      const kept = yield* createUserMessage(session.id, "a kept prompt")
+      const request = (tail?: MessageID) => Effect.gen(function* () {
+        const info = yield* ssn.updateMessage({ id: MessageID.ascending(), role: "user", model: ref, sessionID: session.id, agent: "build", time: { created: Date.now() } })
+        yield* ssn.updatePart({ id: PartID.ascending(), messageID: info.id, sessionID: session.id, type: "compaction", auto: false, tail_start_id: tail })
+        return info.id
+      })
+      const first = yield* request()
+      const second = yield* request(kept.id)
+      yield* createSummaryAssistantMessage(session.id, first, test.directory, "summary one")
+      yield* createSummaryAssistantMessage(session.id, second, test.directory, "summary two")
+      yield* createUserMessage(session.id, "latest turn")
+      yield* createCompactionMarker(session.id)
+      const msgs = MessageV2.filterCompacted(yield* MessageV2.stream(session.id))
+      yield* SessionCompaction.use.process({ parentID: msgs.at(-1)!.info.id, messages: msgs, sessionID: session.id, auto: false })
+      expect(captured).toContain("summary two")
+      expect(captured).not.toContain("summary one")
+    }).pipe(withCompaction({ llm: stub.llmLayer }))
+  }, { git: true })
+
   itCompaction.instance("keeps recent pre-compaction turns across repeated compactions", () => {
     const stub = llm()
     stub.push(reply("summary one"))

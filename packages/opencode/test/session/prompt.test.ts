@@ -2595,6 +2595,15 @@ it.instance("a /compact typed while a command runs, behind a waiting automatic c
     for (const hit of (yield* llm.hits).filter(notSummaryHit))
       expect(askedSoFar(hit)).toBeLessThanOrEqual((JSON.stringify(hit.body).match(/the (second )?summary/g) ?? []).length)
     expect((yield* llm.hits).filter(isSummaryHit)).toHaveLength(2)
+    // The first summary was written without the command's result. Read behind the second, it would have the command run again.
+    const hits = yield* llm.hits
+    const after = hits.slice(hits.findLastIndex(isSummaryHit) + 1)
+    expect(after.length).toBeGreaterThan(1)
+    for (const hit of after) {
+      const [first, second] = readAt(hit, "the summary", "the second summary")
+      expect(second).toBeGreaterThan(-1)
+      expect(first).toBeLessThan(second)
+    }
   }),
   { git: true },
   30_000,

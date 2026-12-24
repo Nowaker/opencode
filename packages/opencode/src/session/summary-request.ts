@@ -1,5 +1,6 @@
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Effect } from "effect"
+import { MessageV2 } from "./message-v2"
 import type { MessageID } from "./schema"
 import type { Provider } from "@/provider/provider"
 import { senderOf } from "./sender"
@@ -272,7 +273,7 @@ export type Sizes = Map<string, { readonly bytes: number; readonly state: unknow
  * came after the last summary. Sizes of parts that no longer change are kept in `sizes`, so a step pays only for what is new.
  */
 export function measure(messages: readonly SessionV1.WithParts[], sizes: Sizes) {
-  const summary = messages.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
+  const summary = MessageV2.newestSummary(messages)?.info
   let total = 0
   let grown = 0
   for (const message of messages) {

@@ -119,7 +119,7 @@ export type Owed = {
  * settles these debts with a continuation of its own, which waits for that prompt too.
  */
 export function owedContinuation(messages: SessionV1.WithParts[]): Owed | undefined {
-  const summary = messages.findLast(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error)?.info
+  const summary = MessageV2.newestSummary(messages)?.info
   const last = MessageV2.latest(messages).assistant
   const canceled = canceledBy(messages, last)
   const debts = messages.flatMap((msg): Debt[] => {

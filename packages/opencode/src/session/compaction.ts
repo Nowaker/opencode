@@ -56,7 +56,6 @@ type Tail = {
 type CompletedCompaction = {
   userIndex: number
   assistantIndex: number
-  summary: string | undefined
 }
 
 /** An instant in this machine's own time, in the form Vibeterm's metadata gives every datetime beside its UTC one. */
@@ -125,7 +124,7 @@ function completedCompactions(messages: SessionV1.WithParts[]) {
     if (!msg.info.summary || !msg.info.finish || msg.info.error) return []
     const userIndex = users.get(msg.info.parentID)
     if (userIndex === undefined) return []
-    return [{ userIndex, assistantIndex, summary: summaryText(msg) }]
+    return [{ userIndex, assistantIndex }]
   })
 }
 
@@ -500,7 +499,8 @@ const layer = Layer.effect(
       )
       const prior = completedCompactions(history)
       const hidden = new Set(prior.flatMap((item) => [item.userIndex, item.assistantIndex]))
-      const previousSummary = prior.at(-1)?.summary
+      const newest = MessageV2.newestSummary(prior.map((item) => history[item.assistantIndex]))
+      const previousSummary = newest && summaryText(newest)
       const visible = history.filter((_, index) => !hidden.has(index))
       // A command can be stored, and have run, behind a request that still waits. The history is cut at the request, so
       // what is newer stays as it is: it is neither summarized nor a place where the kept tail can start.

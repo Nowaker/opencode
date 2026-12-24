@@ -263,3 +263,12 @@ test("measures the request before anything is shortened, and what came since the
   Object.assign((cleared[3].parts[0] as SessionV1.ToolPart).state, { time: { compacted: 5 } })
   expect(SummaryRequest.measure(cleared, sizes).total).toBeLessThan(first.total - 1_900)
 })
+
+test("counts what came since the newest summary, also when an older one is read behind it", () => {
+  const request = (created: number) => message("user", [{ type: "compaction" }], { time: { created } })
+  const summary = (created: number) => message("assistant", [{ type: "text", text: "s".repeat(500) }], { summary: true, finish: "stop", time: { created } })
+  const grown = message("user", [{ type: "text", text: "since then" }], { time: { created: 9 } })
+  const between = message("user", [{ type: "text", text: "covered by the newest" }], { time: { created: 7 } })
+  const read = [request(6), summary(8), request(4), summary(5), between, grown]
+  expect(SummaryRequest.measure(read, new Map()).grown).toBe(SummaryRequest.segments([grown]).reduce((sum, piece) => sum + piece.bytes + 2, 0))
+})
