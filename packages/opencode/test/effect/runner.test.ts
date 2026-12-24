@@ -626,6 +626,33 @@ describe("Runner", () => {
   )
 
   it.live(
+    "a run that waited behind a shell runs again for the check of a caller that joined it there",
+    Effect.gen(function* () {
+      const s = yield* Scope.Scope
+      const runner = Runner.make<number>(s)
+      const calls = yield* Ref.make(0)
+      const gate = yield* Deferred.make<void>()
+      const work = Ref.updateAndGet(calls, (n) => n + 1)
+
+      const sh = yield* runner.startShell(Deferred.await(gate).pipe(Effect.as(0))).pipe(Effect.forkChild)
+      yield* waitForState(runner, "Shell")
+      const first = yield* runner.ensureRunning(work).pipe(Effect.forkChild)
+      yield* waitForState(runner, "ShellThenRun")
+      const joined = yield* runner.ensureRunning(work, () => true).pipe(Effect.forkChild)
+      yield* Effect.gen(function* () {
+        while (runner.state._tag !== "ShellThenRun" || runner.state.run.again.length === 0) yield* Effect.yieldNow
+      }).pipe(Effect.timeout("1 second"))
+
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(sh)
+      expect(yield* Fiber.join(first)).toBe(2)
+      expect(yield* Fiber.join(joined)).toBe(2)
+      expect(yield* Ref.get(calls)).toBe(2)
+      expect(runner.state._tag).toBe("Idle")
+    }),
+  )
+
+  it.live(
     "cancel during shell_then_run cancels both",
     Effect.gen(function* () {
       const s = yield* Scope.Scope

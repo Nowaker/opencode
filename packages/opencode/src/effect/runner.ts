@@ -97,6 +97,8 @@ interface PendingHandle<A, E> {
   id: number
   done: Deferred.Deferred<A, E | Cancelled>
   work: Effect.Effect<A, E>
+  // As for a running run. One that waits can still end without reading what a joined caller brought: a Stop had come first.
+  again: ReadonlyArray<() => boolean>
 }
 
 export type State<A, E> =
@@ -203,7 +205,7 @@ export const make = <A, E = never>(
         }
         if (st._tag === "ShellThenRun" && st.shell.id === id) {
           const run = yield* startRun(st.run.work, st.run.done)
-          return [Effect.void, { _tag: "Running", run }] as const
+          return [Effect.void, { _tag: "Running", run: { ...run, again: st.run.again } }] as const
         }
         return [Effect.void, st] as const
       }),
@@ -228,12 +230,14 @@ export const make = <A, E = never>(
               { _tag: "Running", run: { ...st.run, again: [...st.run.again, again] } },
             ] as const
           case "ShellThenRun":
-            return [awaitDone(st.run.done), st] as const
+            if (!again) return [awaitDone(st.run.done), st] as const
+            return [awaitDone(st.run.done), { ...st, run: { ...st.run, again: [...st.run.again, again] } }] as const
           case "Shell": {
             const run = {
               id: next(),
               done: yield* Deferred.make<A, E | Cancelled>(),
               work,
+              again: [],
             } satisfies PendingHandle<A, E>
             return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run }] as const
           }
