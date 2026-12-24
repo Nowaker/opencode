@@ -35,7 +35,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Active features
 
-- [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md)
+- [A stored command or /compact waits until a step answers it](./features/2026-12-23-stored-tasks-wait.md) (reverted by `3efec95ac5`)
 - [An agent or model picked by hand stays until a prompt is sent on it](./features/2026-12-24-hand-pick-stays.md)
 - [A very long session can be compacted](./features/2026-12-23-summary-request-fits.md)
 - [A session back from an automatic switch is ordinary again](./features/2026-12-23-switched-session-home.md)
@@ -243,7 +243,7 @@ carries every feature forward unchanged. That commit includes the full
 
 ## Session records
 
-- [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Not installed yet.
+- [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`: the model could run such a command twice.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.
 - [2026-12-23 stored session events stop repeating the excluded todo texts](./sessions/2026-12-23-counted-todo-exclusions.md) - `b2c932fe8f` stores a count instead of Vibeterm's list of excluded todo texts in `session.updated` events; 20 updates of real coordinator sessions take 0.59 MB instead of 5.84 MB.

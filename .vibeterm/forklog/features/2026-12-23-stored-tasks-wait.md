@@ -2,7 +2,7 @@
 
 ## Identity
 
-- Status: active
+- Status: reverted by `3efec95ac5` on 2026-12-24 until the fault below is fixed
 - Integration branch: `dev-nowaker`
 - Development branch(es): `stored-tasks-wait` (on `87e4caa472`)
 - First local commit: `367590b02d`
@@ -49,6 +49,12 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - ESC while a command runs: its step gets `ended: "cancel"`, as the newest step. The next prompt is answered at once, also on another model or with `turn_end`, and a later compaction does not bring the stopped turn back.
 - Revert removes a command together with its step.
 - Fork: a copy that kept a command but not its step has it waiting only if it is newer than the copy's newest finished step, as before, and only a prompt starts that run.
+
+## Why it was reverted
+
+- When a command runs ahead of a waiting compaction, its result is stored between the compaction's request and its summary. `orderCompacted` in `packages/opencode/src/session/message-v2.ts` puts everything between those two before the summary and the kept tail after it, so a command kept in the tail stands behind its own result and looks undone. The model can run it a second time, and a new prompt can end up before the old command.
+- Seen in the real-tab trial of `e1a8480d1c` on m4max (`1.19.6-vt-1387-f5019b302d`, installed there from 17:28Z to 17:44Z on 2026-12-24): the model started a finished `/one` again, and did not answer the prompt sent after an ESC.
+- The tests checked what is stored and what runs, not the order in which the model gets to read it.
 
 ## Known limits
 
