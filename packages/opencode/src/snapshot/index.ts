@@ -881,6 +881,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
               patches,
               git: inStore,
               save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
+              refused: copies.refused,
             }),
           )
           return yield* undone(copies, kept, used)
@@ -898,6 +899,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             patches,
             git: inStore,
             save: (files: string[], kind?: Item["kind"]) => Effect.promise(() => copies.save(files, kind)),
+            refused: copies.refused,
           }
           const before = previous
             ? yield* writeLocked(restoreFiles({ ...input, ...previous }))

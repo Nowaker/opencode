@@ -1267,6 +1267,7 @@ for (const wrote of [true, false])
         ignored: () => Effect.succeed(new Set<string>()),
         indexed: () => Effect.succeed([]),
         excludesChanged: () => Effect.succeed(false),
+        refused: copies.refused,
         save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
       })
       expect(kept).toEqual([{ file: path.join(dir, "a.txt"), reason: wrote ? "changed" : "failed" }])
@@ -1656,6 +1657,36 @@ it.instance(
   { git: true },
 )
 
+it.instance(
+  "revert and restore keep files that there is no room to save",
+  withTrackedSnapshot(({ tmp, snapshot, before }) =>
+    Effect.gen(function* () {
+      yield* write(`${tmp.path}/new.txt`, "NEW")
+      yield* write(`${tmp.path}/a.txt`, "CHANGED")
+      const patch = yield* snapshot.patch(before)
+      const store = path.join(Global.Path.data, "undo", "u-00000000")
+      yield* write(`${store}/0`, "")
+      yield* Effect.promise(() => fs.truncate(`${store}/0`, 2 * 1024 ** 3))
+
+      const results = yield* Effect.all([
+        snapshot.revert([patch]),
+        snapshot.restore(before),
+        // A second undo comes across the same file twice.
+        snapshot.revert([patch], undefined, undefined, { snapshot: before, patches: [] }),
+      ]).pipe(Effect.ensuring(rm(store)))
+      const kept = (names: string[]) => names.map((name) => ({ file: path.join(tmp.path, name), reason: "space" as const }))
+      expect(results.map((item) => item.kept.toSorted((a, b) => a.file.localeCompare(b.file)))).toEqual([
+        kept(["a.txt", "new.txt"]),
+        kept(["a.txt"]),
+        kept(["a.txt", "new.txt"]),
+      ])
+      expect(yield* readText(`${tmp.path}/new.txt`)).toBe("NEW")
+      expect(yield* readText(`${tmp.path}/a.txt`)).toBe("CHANGED")
+    }),
+  ),
+  { git: true },
+)
+
 it.live(
   "revert keeps a file that was written to after its copy was made",
   Effect.gen(function* () {
@@ -1676,6 +1707,7 @@ it.live(
       ignored: () => Effect.succeed(new Set<string>()),
       indexed: () => Effect.succeed([]),
       excludesChanged: () => Effect.succeed(false),
+      refused: copies.refused,
       save: (files, kind) =>
         Effect.promise(async () => {
           const saved = await copies.save(files, kind)
@@ -1746,6 +1778,7 @@ for (const action of ["revert", "restore"] as const)
                   : ""
           return Effect.succeed({ code: 0, text, stdout: Buffer.from(text), stderr: "" })
         },
+        refused: copies.refused,
         save: (files: string[], kind?: "changed" | "overwritten") =>
           Effect.promise(async () => {
             const saved = await copies.save(files, kind)

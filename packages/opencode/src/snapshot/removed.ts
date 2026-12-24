@@ -52,7 +52,9 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   const undo = { ...input, id: `u-${randomBytes(4).toString("hex")}`, time: Date.now() }
   const folder = path.join(base(), undo.id)
   const items = new Set<Item>()
+  const refused = new Set<string>()
   let next = 0
+  let room = 0
   // The record appears whole or not at all, and only after the copies it names.
   const write = async (files: Item[]) => {
     const file = path.join(folder, record)
@@ -76,6 +78,11 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
       return { print: print(before), item: { ...item, link } }
     }
     if (!before.isFile()) return
+    if (item.size > room) {
+      refused.add(rel)
+      return
+    }
+    room -= item.size
     const target = path.join(folder, name)
     await fs.copyFile(file, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
     await fs.chmod(target, 0o600)
@@ -85,6 +92,8 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
   }
   return {
     id: undo.id,
+    /** The files that were not saved because the copies would take too much space. */
+    refused,
     /**
      * Returns the files it saved. When one has another fingerprint than its copy by now, the copy may be half old, half
      * new.
@@ -94,6 +103,7 @@ export function keepRemoved(input: Pick<Undo, "worktree" | "session">) {
       try {
         await fs.mkdir(folder, { recursive: true, mode: 0o700 })
         await syncFolder(base())
+        room = (await spaceLimit()) - (await usedSpace())
         await each([...files], async (rel) => {
           const saved = await copy(rel, String(next++), kind).catch(() => undefined)
           if (!saved) return
@@ -122,6 +132,37 @@ const read = async (id: string) =>
   Option.getOrUndefined(decode(await fs.readFile(path.join(base(), id, record), "utf8").catch(() => "")))
 
 const folders = async () => (await fs.readdir(base()).catch(() => [])).filter((name) => /^u-[0-9a-f]+$/.test(name))
+
+/**
+ * An undo of 200 files took 10 MB, so 2 GiB hold the copies of hundreds. A disk that is nearly full gives less, because
+ * undo also needs room for the files it brings back.
+ */
+export const copyLimit = (free: number, used: number) => Math.min(2 * 1024 ** 3, (free + used) / 10)
+
+export const spaceLimit = async () => {
+  const disk = await fs.statfs(await existing(base()))
+  return copyLimit(disk.bavail * disk.bsize, await usedSpace())
+}
+
+/** What the copies of all undos take, also of those without a readable record. */
+export async function usedSpace() {
+  const sizes = await Promise.all((await folders()).map(folderSize))
+  return sizes.reduce((sum, size) => sum + size, 0)
+}
+
+async function folderSize(id: string) {
+  const undo = await read(id)
+  if (undo) return undoSize(undo)
+  const folder = path.join(base(), id)
+  const names = await fs.readdir(folder).catch(() => [])
+  const sizes = await Promise.all(names.map((name) => fs.stat(path.join(folder, name)).then((stat) => stat.size, () => 0)))
+  return sizes.reduce((sum, size) => sum + size, 0)
+}
+
+export const undoSize = (undo: Undo) => undo.files.reduce((sum, item) => sum + (item.copy === undefined ? 0 : item.size), 0)
+
+const existing = async (folder: string): Promise<string> =>
+  (await lstat(folder)) || path.dirname(folder) === folder ? folder : existing(path.dirname(folder))
 
 /** All undos that can still be brought back, the newest first. */
 export async function listRemoved() {

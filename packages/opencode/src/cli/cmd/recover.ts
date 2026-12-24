@@ -1,7 +1,16 @@
 import { Effect } from "effect"
 import fs from "fs/promises"
 import path from "path"
-import { listRemoved, recoverDays, recoverRemoved, type Recovered, type Undo } from "@/snapshot/removed"
+import {
+  listRemoved,
+  recoverDays,
+  recoverRemoved,
+  spaceLimit,
+  undoSize,
+  usedSpace,
+  type Recovered,
+  type Undo,
+} from "@/snapshot/removed"
 import { Locale } from "@/util/locale"
 import { Process } from "@/util/process"
 import { effectCmd, fail } from "../effect-cmd"
@@ -33,7 +42,12 @@ export const RecoverCommand = effectCmd({
       if (args.list || args.to !== undefined) return yield* fail(`missing required argument: id (needed by --${args.list ? "list" : "to"})`)
       const shown = args.all ? undos : yield* Effect.promise(() => ofProject(undos))
       for (const undo of shown) console.log(describe(undo, args.all))
-      if (shown.length) return
+      const used = yield* Effect.promise(() => usedSpace())
+      const limit = yield* Effect.promise(() => spaceLimit())
+      if (shown.length) {
+        console.log(`All copies take ${size(used)}, at most ${size(limit)}.`)
+        return
+      }
       const other = undos.length ? ` There are ${undos.length} in other folders: opencode recover --all` : ""
       console.log(`No undo took files away here in the last ${recoverDays} days.${other}`)
       return
@@ -75,6 +89,12 @@ async function ofProject(undos: Undo[]) {
   return undos.filter((_, index) => folders[index] === project)
 }
 
+function size(bytes: number) {
+  const units = ["B", "kB", "MB", "GB"]
+  const index = Math.min(Math.floor(Math.log10(Math.max(bytes, 1)) / 3), units.length - 1)
+  return `${index ? (bytes / 1000 ** index).toFixed(1) : Math.round(bytes)} ${units[index]}`
+}
+
 const kinds = { changed: "changed back", overwritten: "edits overwritten" }
 
 function describe(undo: Undo, folder: boolean) {
@@ -84,7 +104,7 @@ function describe(undo: Undo, folder: boolean) {
     ...(other ? [other === 1 ? "1 file" : `${other} files`] : []),
     ...(changed ? [`${changed} changed back`] : []),
   ].join(", ")
-  const text = [undo.id, Locale.datetime(undo.time), count, undo.session?.title ?? ""]
+  const text = [undo.id, Locale.datetime(undo.time), count, size(undoSize(undo)), undo.session?.title ?? ""]
   return [...text, ...(folder ? [undo.worktree] : [])].join("  ")
 }
 

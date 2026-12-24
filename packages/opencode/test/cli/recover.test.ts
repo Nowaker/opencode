@@ -35,9 +35,10 @@ cliIt.live(
 
       const list = yield* run()
       opencode.expectExit(list, 0, "recover")
-      expect(list.stdout.trim().split("\n")).toHaveLength(1)
+      expect(list.stdout.trim().split("\n")).toHaveLength(2)
       expect(list.stdout).toContain(undo)
-      expect(list.stdout).toContain("4 files, 1 changed back  Tidy up")
+      expect(list.stdout).toContain("4 files, 1 changed back  8 B  Tidy up")
+      expect(list.stdout).toMatch(/All copies take 8 B, at most [\d.]+ [MG]B\.\n$/)
       expect((yield* run("--all")).stdout).toContain(real)
       expect((yield* run(undo, "--list")).stdout.trim().split("\n").toSorted()).toEqual(
         [...Object.keys(files), "a.txt  (changed back)"].toSorted(),

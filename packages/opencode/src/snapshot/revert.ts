@@ -20,6 +20,7 @@ export type KeptReason =
   | "file"
   | "unreadable"
   | "unsaved"
+  | "space"
   | "written"
   | "original"
   | "failed"
@@ -44,6 +45,7 @@ export const keptReasons: Record<KeptReason, string> = {
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
   unsaved: "a copy to bring it back later could not be made",
+  space: "there is no room for a copy to bring it back later",
   written: "it was changed during the undo",
   original: "it was moved here, and undo could not bring it back to its old place",
   failed: "the change failed",
@@ -103,6 +105,8 @@ interface Input {
   readonly excludesChanged: (since: number) => Effect.Effect<boolean>
   /** Saves files so that they can be brought back, and returns those it saved. */
   readonly save: (files: string[], kind?: Item["kind"]) => Effect.Effect<ReadonlyMap<string, Saved>>
+  /** The files that `save` left out so far for lack of space. */
+  readonly refused: ReadonlySet<string>
 }
 
 const batch = 100
@@ -349,7 +353,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
         const now = yield* Effect.promise(() => fingerprint(at(op.rel)))
         // What is there now and was not saved is an empty folder.
         const there = now !== "missing" && (yield* kind(at(op.rel))) !== "folder"
-        const reason = blocked ?? (there && now !== saved.get(op.rel)?.print ? (saved.has(op.rel) ? "written" : "unsaved") : undefined)
+        const reason = blocked ?? (there && now !== saved.get(op.rel)?.print ? (saved.has(op.rel) ? "written" : unsaved(input, op.rel)) : undefined)
         if (reason) yield* keep(at(op.rel), reason, { hash: op.hash })
         if (reason) continue
         before.set(op, now)
@@ -411,7 +415,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
       if (now === "missing") continue
       const copy = saved.get(op.rel)
       if (now !== copy?.print) {
-        yield* keep(at(op.rel), copy ? "written" : "unsaved", { hash: op.hash })
+        yield* keep(at(op.rel), copy ? "written" : unsaved(input, op.rel), { hash: op.hash })
         continue
       }
       yield* Effect.logInfo("file did not exist in snapshot, deleting", { file: at(op.rel), hash: op.hash })
@@ -457,7 +461,7 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
  * the undone ones, say undo wrote itself is simply overwritten. Anything else was edited since and is saved before.
  */
 export const restoreFiles = Effect.fnUntraced(function* (
-  input: Pick<Input, "worktree" | "patches" | "git" | "save"> & { readonly snapshot: string },
+  input: Pick<Input, "worktree" | "patches" | "git" | "save" | "refused"> & { readonly snapshot: string },
 ) {
   const kept: Kept[] = []
   const used = new Set<Item>()
@@ -497,7 +501,7 @@ export const restoreFiles = Effect.fnUntraced(function* (
   const reasons = new Map<string, KeptReason>()
   for (const rel of edited) {
     const copy = saved.get(rel)
-    if (!copy) reasons.set(rel, "unsaved")
+    if (!copy) reasons.set(rel, unsaved(input, rel))
     if (copy && copy.print !== (yield* Effect.promise(() => fingerprint(at(rel))))) reasons.set(rel, "written")
   }
   for (const [rel, reason] of reasons) {
@@ -518,6 +522,8 @@ export const restoreFiles = Effect.fnUntraced(function* (
   if (checkout.code !== 0) return yield* failed("checkout-index", checkout)
   return { kept, used }
 })
+
+const unsaved = (input: Pick<Input, "refused">, rel: string) => (input.refused.has(rel) ? "space" : "unsaved")
 
 /** Those of the files that are as undo left them: like in the snapshot of the first patch that lists them. */
 const undoneVersions = Effect.fnUntraced(function* (

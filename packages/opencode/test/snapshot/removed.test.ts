@@ -3,7 +3,16 @@ import { existsSync } from "fs"
 import fs from "fs/promises"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
-import { expireRemoved, keepRemoved, listRemoved, recoverDays, recoverRemoved } from "../../src/snapshot/removed"
+import {
+  copyLimit,
+  expireRemoved,
+  keepRemoved,
+  listRemoved,
+  recoverDays,
+  recoverRemoved,
+  spaceLimit,
+  usedSpace,
+} from "../../src/snapshot/removed"
 import { tmpdir } from "../fixture/fixture"
 
 const store = path.join(Global.Path.data, "undo")
@@ -119,6 +128,60 @@ test("a record cannot name files outside its folder or the project", async () =>
   )
   expect(await fs.readdir(tmp.path)).toEqual(["project", "secret"])
   expect(await fs.readdir(dir)).toEqual([])
+})
+
+test("copies take a tenth of a small disk's free space, and 2 GiB of a large one's", () => {
+  const gib = 1024 ** 3
+  expect(copyLimit(500 * gib, 0)).toBe(2 * gib)
+  expect(copyLimit(5 * gib, 0)).toBe(gib / 2)
+  // What the copies take already counts as free, or the limit would shrink with each of them.
+  expect(copyLimit(4 * gib, gib)).toBe(gib / 2)
+  expect(copyLimit(0, 0)).toBe(0)
+})
+
+test("a file that is too large for the copies stays, and others are still saved", async () => {
+  await using tmp = await tmpdir()
+  await fs.writeFile(path.join(tmp.path, "small.txt"), "SMALL")
+  // Takes no space itself.
+  await fs.writeFile(path.join(tmp.path, "huge.bin"), "")
+  await fs.truncate(path.join(tmp.path, "huge.bin"), 3 * 1024 ** 3)
+  const copies = keepRemoved({ worktree: tmp.path })
+
+  expect([...(await copies.save(["huge.bin", "small.txt"])).keys()]).toEqual(["small.txt"])
+  expect([...copies.refused]).toEqual(["huge.bin"])
+  expect(await usedSpace()).toBe(5)
+})
+
+test("the copies of all undos count, and none of them goes to make room", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
+  const other = path.join(store, "u-00000000")
+  await fs.mkdir(other)
+  await fs.writeFile(path.join(other, "0"), "")
+  await fs.truncate(path.join(other, "0"), 2 * 1024 ** 3)
+  await fs.writeFile(path.join(tmp.path, "y.txt"), "Y")
+  const copies = keepRemoved({ worktree: tmp.path })
+
+  expect((await copies.save(["y.txt"])).size).toBe(0)
+  expect([...copies.refused]).toEqual(["y.txt"])
+  await copies.finish(new Set())
+  expect((await fs.readdir(store)).toSorted()).toEqual([undo.id, "u-00000000"].toSorted())
+})
+
+test("files saved together share the space that is left", async () => {
+  await using tmp = await tmpdir()
+  const other = path.join(store, "u-00000000")
+  await fs.mkdir(other, { recursive: true })
+  await fs.writeFile(path.join(other, "0"), "")
+  const limit = await spaceLimit()
+  await fs.truncate(path.join(other, "0"), 2 * 1024 ** 3 - 10)
+  for (const name of ["a.txt", "b.txt"]) await fs.writeFile(path.join(tmp.path, name), "8 BYTES!")
+  const copies = keepRemoved({ worktree: tmp.path })
+
+  // On a disk with less than 20 GiB free there is no room for either.
+  const fits = limit === 2 * 1024 ** 3 ? 1 : 0
+  expect((await copies.save(["a.txt", "b.txt"])).size).toBe(fits)
+  expect(copies.refused.size).toBe(2 - fits)
 })
 
 test("a damaged copy is reported and leaves nothing behind", async () => {
