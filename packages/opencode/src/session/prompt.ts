@@ -524,9 +524,10 @@ function readByTurn(msgs: SessionV1.WithParts[], running: SessionV1.Assistant, c
 }
 
 // Whether a session at rest still owes work: its last step stopped at a tool call, or a prompt came in that no step
-// has read. An interrupted step is finished business: whoever stopped it decides when it goes on.
+// has read. An interrupted step is finished business: whoever stopped it decides when it goes on. A command's step counts:
+// nothing has read its result yet, and a person can have ended the turn there.
 function leftUnfinished(msgs: SessionV1.WithParts[]) {
-  const { assistant } = latestWork(msgs)
+  const { assistant } = newestStep(msgs)
   return (!!assistant && !assistant.error && !endsTurn(assistant) && assistant.finish === "tool-calls") || promptWaits(msgs)
 }
 
@@ -537,12 +538,17 @@ function unreadAfter(msgs: SessionV1.WithParts[], step: SessionV1.Assistant) {
     compareMessageTime(msg.info, answered) > 0)
 }
 
+// A command's step reads no prompt, so one stored before it can still wait. A command that step answered does not.
 function promptWaits(msgs: SessionV1.WithParts[]) {
-  const { assistant, user } = latestWork(msgs)
+  const { assistant } = latestWork(msgs)
+  const ran = new Set(msgs.flatMap((msg) =>
+    msg.info.role === "assistant" && MessageV2.answersSubtask(msg, msgs) ? [msg.info.parentID] : []))
+  const { user } = newestStep(msgs.filter(({ info }) => !ran.has(info.id)))
   return user !== undefined && MessageV2.isAfter(user, assistant)
 }
 
-function latestWork(msgs: SessionV1.WithParts[]) {
+/** The newest step, a command's included, and the newest input: where the session stopped. */
+function newestStep(msgs: SessionV1.WithParts[]) {
   // A summary that failed is not a step of the work, nor is one a killed process left with neither an error nor a finish.
   // One that succeeded is: what it interrupted was settled with it.
   return MessageV2.latest(
@@ -552,6 +558,14 @@ function latestWork(msgs: SessionV1.WithParts[]) {
         !parts.some((part) => part.type === "compaction"),
     ),
   )
+}
+
+/**
+ * The newest step of the turn itself. The step that ran a stored subtask command is not one: it has the subtask's agent and
+ * model, and answers the command, not the turn.
+ */
+function latestWork(msgs: SessionV1.WithParts[]) {
+  return newestStep(msgs.filter((msg) => !MessageV2.answersSubtask(msg, msgs)))
 }
 
 function pendingContinuation(msgs: SessionV1.WithParts[], last: SessionV1.Assistant | undefined) {
@@ -932,6 +946,83 @@ const layer = Layer.effect(
         .pipe(Effect.catchCause((cause) => Effect.logError("failed to generate title", { error: Cause.squash(cause) })))
     })
 
+    /** Settles the call of a command's step that an engine was killed in: it may have done its work. */
+    const settleInterrupted = Effect.fnUntraced(function* (info: SessionV1.Assistant, parts: readonly SessionV1.Part[]) {
+      const now = Date.now()
+      for (const part of parts) {
+        if (part.type !== "tool" || part.tool !== TaskTool.id || (part.state.status !== "running" && part.state.status !== "pending")) continue
+        yield* sessions.updatePart({ ...part, state: { status: "error", input: part.state.input, error: MessageV2.INTERRUPTED_CALL,
+          metadata: { ...(part.state.status === "running" ? part.state.metadata : {}), interrupted: true },
+          time: { start: part.state.status === "running" ? part.state.time.start : now, end: now } } })
+      }
+      yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: now } })
+    })
+
+    /*
+     * Gives every task an older engine dropped (`MessageV2.lostTasks`) a final outcome, stored under it as this engine's own
+     * would be, so that it never runs, and tells the person in one notice, which starts no turn. The history is read again
+     * under the write lock: another process may have settled them since. The outcome carries its task's own time, or it would
+     * be the session's newest step and pass for the point where the session stopped.
+     */
+    const settleLost = Effect.fnUntraced(function* (sessionID: SessionID, withdrawn: ReadonlySet<MessageID>) {
+      const ctx = yield* InstanceState.context
+      const write = Effect.gen(function* () {
+        yield* sessions.requireExecutionHome(sessionID)
+        const lines: string[] = []
+        const ids: MessageID[] = []
+        // Settled last: such a step then hides every task stored before it, also one the next pass still has to find.
+        const interrupted = new Map<MessageID, { readonly info: SessionV1.Assistant; readonly parts: readonly SessionV1.Part[] }>()
+        // Settling an automatic request can leave the person's one behind that it would have served.
+        while (true) {
+          const history = (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)))
+            .filter((msg) => !withdrawn.has(msg.info.id))
+          const lost = MessageV2.lostTasks(history)
+          for (const { message, part, started, told } of lost) {
+            if (message.info.role !== "user") continue
+            const created = message.info.time.created
+            const command = part.type === "subtask" ? part : undefined
+            const step: SessionV1.Assistant = yield* sessions.createMessage({
+              id: MessageID.ascending(), role: "assistant", parentID: message.info.id, sessionID,
+              mode: command?.agent ?? "compaction", agent: command?.agent ?? "compaction",
+              path: { cwd: ctx.directory, root: ctx.worktree }, cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              modelID: message.info.model.modelID, providerID: message.info.model.providerID,
+              time: { created, completed: created },
+              ...(command ? { finish: "tool-calls" } : { summary: true, finish: "error",
+                error: new NamedError.Unknown({ message: MessageV2.NEVER_RUN_COMPACTION }).toObject() }),
+            })
+            if (command) yield* sessions.updatePart({
+              id: PartID.ascending(), messageID: step.id, sessionID, type: "tool", callID: ulid(), tool: TaskTool.id,
+              state: { status: "error", error: started.length > 0 ? MessageV2.MAYBE_RUN_COMMAND : MessageV2.NEVER_RUN_COMMAND,
+                input: { prompt: command.prompt, description: command.description, subagent_type: command.agent, command: command.command },
+                time: { start: created, end: created } },
+            } satisfies SessionV1.ToolPart)
+            for (const { info, parts } of started)
+              if (info.role === "assistant" && !info.finish) interrupted.set(info.id, { info, parts })
+            if (!told) continue
+            ids.push(message.info.id)
+            const name = !command ? "/compact" : command.command ? `/${command.command}` : command.description
+            lines.push(`- ${name}, sent ${new Date(created).toISOString()}: ` +
+              (started.length > 0 ? "it may have run. Check before you send it again." : "it was never run. Send it again if you still want it."))
+          }
+          if (lost.length > 0) continue
+          for (const { info, parts } of interrupted.values()) yield* settleInterrupted(info, parts)
+          // On the last prompt's selection, as a pause notice is: the composer takes it from the newest message.
+          const { user } = MessageV2.latest(history.filter(({ info }) => !MessageV2.isOneTurn(info)))
+          if (ids.length === 0 || !user) return
+          const notice = yield* sessions.createMessage({
+            id: MessageID.ascending(), role: "user", sessionID, agent: user.agent, model: user.model, time: { created: Date.now() },
+          })
+          yield* sessions.updatePart({
+            id: PartID.ascending(), messageID: notice.id, sessionID, type: "text", ignored: true, metadata: { lost_tasks: ids },
+            text: ["An older version of OpenCode dropped work you had sent here. It is not run now:", ...lines].join("\n"),
+          })
+          return
+        }
+      })
+      yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, write).pipe(Effect.catchTag("SqlError", Effect.die)))
+    })
+
     const handleSubtask = Effect.fn("SessionPrompt.handleSubtask")(function* (input: {
       task: SessionV1.SubtaskPart
       model: Provider.Model
@@ -948,7 +1039,7 @@ const layer = Layer.effect(
       const assistantMessage: SessionV1.Assistant = yield* sessions.createMessage({
         id: MessageID.ascending(),
         role: "assistant",
-        parentID: lastUser.id,
+        parentID: task.messageID,
         sessionID,
         mode: task.agent,
         agent: task.agent,
@@ -1973,8 +2064,9 @@ const layer = Layer.effect(
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
       const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
-      // A step that was cut off has an error to tell. One that ended before the cancel came has nothing.
-      const last = latestWork(history).assistant
+      // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the step of
+      // a command that was stopped.
+      const last = newestStep(history).assistant
       if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
         yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
@@ -3360,6 +3452,20 @@ const layer = Layer.effect(
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
+          // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
+          // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
+          // call is settled as interrupted, which the model reads in the turn that goes on.
+          let interrupted = false
+          for (const { info, parts } of unwithdrawn) {
+            if (info.role !== "assistant" || info.finish || !MessageV2.answersSubtask({ info, parts }, unwithdrawn)) continue
+            yield* settleInterrupted(info, parts)
+            interrupted = true
+          }
+          if (interrupted) continue
+          if (MessageV2.lostTasks(unwithdrawn).length > 0) {
+            yield* settleLost(sessionID, run.withdrawn)
+            continue
+          }
           const filtered = recoveredHistory(MessageV2.withoutSettledCompactions(unwithdrawn))
           const owed = !paused && !resume ? owedContinuation(filtered) : undefined
           const history = owed ? withoutOwed(filtered, owed) : filtered
@@ -3408,7 +3514,7 @@ const layer = Layer.effect(
           // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
           // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
           // the summary already holds.
-          if (tasks.at(-1)?.type === "compaction") pickUp(run, history)
+          if (tasks[0]?.type === "compaction") pickUp(run, history)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
           // Whether a pause here cuts a turn. A run that only finds one cuts nothing, unless it took up a turn that an
           // earlier pause had cut.
@@ -3637,7 +3743,7 @@ const layer = Layer.effect(
             continue
           }
           const model = resolved.value
-          const task = tasks.pop()
+          const task = tasks.shift()
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
@@ -3668,6 +3774,11 @@ const layer = Layer.effect(
               !lastAssistant?.error
             // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
             const last = latestWork(history).assistant
+            // A person ends the turn at its newest step. That can be a command's, or the turn's own with a command run since,
+            // which says nothing about it. A cancel during a step leaves an error in place of the mark, and does not say who
+            // asked: only behind a command does it count, whose waiting result then takes the place of a continuation.
+            const newest = newestStep(history).assistant
+            const stopped = !!newest?.ended || !!last?.ended || (!!last && last.id !== newest?.id && MessageV2.isCanceled(last))
             const behind = pendingContinuation(history, last)
             const resume = inflight
               ? !(lastAssistant?.finish && !["tool-calls", "unknown"].includes(lastAssistant.finish) && !hasToolCalls)
@@ -3698,7 +3809,7 @@ const layer = Layer.effect(
             const unread = last ? unreadAfter(history, last) : []
             // Once a person ended the turn, that goes without a continuation, which would take the ended work up again.
             // Input that cannot move behind the summary still needs one to be answered.
-            const ended = !!last?.ended && !owed?.resume && !behind && unread.every(isRequeueable)
+            const ended = stopped && !owed?.resume && !behind && unread.every(isRequeueable)
             const profileDeferred = new Set(held.flatMap((msg) => !rule.turnEnd || (override && compareMessageTime(msg.info, override.info) >= 0)
               ? [msg.info.id] : []))
             // A request left pending, as by an abort or a revert, is older than what a person typed since: that waits
@@ -3727,7 +3838,7 @@ const layer = Layer.effect(
               // What the work ran on: a summary since then may have run on another model, and a pause or a restart
               // leaves it to a new run.
               turn: inflight || task.auto || resume ? behind ?? interrupted : undefined,
-              asked: behind ?? (last && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
+              asked: behind ?? (last && !stopped && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg))
                 ? userOf(history, last) : undefined),
               resume: resume || meanwhile !== undefined,
               needed: task.overflow === true,
