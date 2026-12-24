@@ -2,7 +2,7 @@
 
 ## Identity
 
-- Status: reverted by `3efec95ac5` on 2026-12-24 until the fault below is fixed
+- Status: active (reverted by `3efec95ac5` on 2026-12-24, brought back by `b4a2565322` with the fix `f5e38ee502`)
 - Integration branch: `dev-nowaker`
 - Development branch(es): `stored-tasks-wait` (on `87e4caa472`)
 - First local commit: `367590b02d`
@@ -50,11 +50,16 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 - Revert removes a command together with its step.
 - Fork: a copy that kept a command but not its step has it waiting only if it is newer than the copy's newest finished step, as before, and only a prompt starts that run.
 
+## The order the model reads
+
+- After a finished compaction: its request, the summary, the kept tail, then everything stored after the request, also what is older than the summary (`orderCompacted`). An older summary that stands in the tail without its request stays out: the new one covers it.
+- In a session that already has something stored between a request and its summary, the first request on this version is ordered anew, so its cached prefix is written once more.
+
 ## Why it was reverted
 
 - When a command runs ahead of a waiting compaction, its result is stored between the compaction's request and its summary. `orderCompacted` in `packages/opencode/src/session/message-v2.ts` puts everything between those two before the summary and the kept tail after it, so a command kept in the tail stands behind its own result and looks undone. The model can run it a second time, and a new prompt can end up before the old command.
 - Seen in the real-tab trial of `e1a8480d1c` on m4max (`1.19.6-vt-1387-f5019b302d`, installed there from 17:28Z to 17:44Z on 2026-12-24): the model started a finished `/one` again, and did not answer the prompt sent after an ESC.
-- The tests checked what is stored and what runs, not the order in which the model gets to read it.
+- The tests checked what is stored and what runs, not the order in which the model gets to read it. The ones added with `f5e38ee502` read the requests sent after the summary: "the model reads a command before its result" (a /compact and an automatic compaction, each with the command summarized and kept) and "is what the model reads last" in `test/session/prompt.test.ts`, and "comes behind both" and "leaves out the older summary" in `test/session/message-v2.test.ts`. All fail on `e1a8480d1c`.
 
 ## Known limits
 

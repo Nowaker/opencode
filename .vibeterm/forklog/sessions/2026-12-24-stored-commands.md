@@ -30,4 +30,4 @@
 
 ## Build and install
 
-- `e1a8480d1c` was pushed at 17:27Z and installed on m4max only, as `1.19.6-vt-1387-f5019b302d`. The trial there found the fault described in the feature record; m4max went back to `vt-1354` at 17:44Z, and `3efec95ac5` reverted the source.
+- `e1a8480d1c` was pushed at 17:27Z and installed on m4max only, as `1.19.6-vt-1387-f5019b302d`. The trial there found the fault described in the feature record; m4max went back to `vt-1354` at 17:44Z, and `3efec95ac5` reverted the source. `b4a2565322` brought it back with the fix `f5e38ee502`, not built when this was written.
