@@ -2067,13 +2067,19 @@ const layer = Layer.effect(
       // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the step of
       // a command that was stopped.
       const last = newestStep(history).assistant
-      if (canceled.endsTurn && last && !last.error && history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)))
-        yield* live.guard(sessionID, sessions.updateMessage({ ...last, ended: "cancel" }))
+      const cut = canceled.endsTurn && last && !last.error &&
+        history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)) ? last : undefined
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
       const resume = leftUnfinished(history)
-      for (const { info } of pendingCompactions(history, canceled.at))
-        yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
+      const due = pendingCompactions(history, canceled.at)
+      if (!cut && !due.length) return
+      yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+        // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
+        if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
+        if (cut) yield* sessions.updateMessage({ ...cut, ended: "cancel" })
+        for (const { info } of due) yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume }))
+      }))).pipe(Effect.catchTag("SqlError", Effect.die))
     }, (work, sessionID) => work.pipe(Effect.tapCause((cause) =>
       Effect.logWarning("canceled work not marked; the next input can bring it back", {
         "session.id": sessionID, cause: Cause.pretty(cause),

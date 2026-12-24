@@ -4162,6 +4162,78 @@ for (const step of ["kept", "dropped"] as const) {
   )
 }
 
+/** What a cancel marked in a session with one step and one compaction that was due. */
+const cancelMarks = (ctx: { sessions: Session.Interface }, sessionID: SessionID) =>
+  ctx.sessions.messages({ sessionID }).pipe(Effect.map((messages) => ({
+    ended: assistants(messages).map(({ info }) => info.role === "assistant" && info.ended),
+    compaction: messages.some((msg) => msg.parts.some(
+      (part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)),
+  })))
+
+fileBacked.instance("a Stop while another process keeps a run from being recorded ends the turn left between two steps", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* ctx.pauses.write(sessionID, undefined)
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const calls = yield* ctx.llm.calls
+    const writer = yield* newSqlite(yield* databaseFile)
+    const waiting = yield* Deferred.make<void>()
+    const stop = DatabaseTransaction.observeWait(() => {
+      Effect.runSync(Deferred.succeed(waiting, undefined))
+      return () => {}
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(stop))
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    writer.run("BEGIN IMMEDIATE")
+    const run = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+    // Added after the fork, so a failed check frees the writer before the scope waits for the run.
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      if (writer.inTransaction) writer.run("ROLLBACK")
+    }))
+    yield* awaitWithTimeout(Deferred.await(waiting), "the run never waited for the writer", "15 seconds")
+    const cancel = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the cancel never reached the run")
+    writer.run("ROLLBACK")
+    yield* awaitWithTimeout(Fiber.join(cancel), "Stop never returned", "15 seconds")
+    yield* awaitWithTimeout(Fiber.await(run), "the stopped run never ended", "15 seconds")
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel"], compaction: true })
+    expect(yield* ctx.llm.calls).toBe(calls)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a Stop leaves the copy of a session that moved to another machine unmarked", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    yield* moveHome(sessionID)
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: false })
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.await(lifting), "the stopped prompt never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
