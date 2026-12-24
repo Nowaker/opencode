@@ -7,9 +7,9 @@
 - Agent/platform: `anthropic/claude-opus-5-6` / macOS
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -62,6 +62,16 @@ From the fork coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, after the review of 
 | mini | `ses_d62dc5dbcffe4NT1yWubfKxJjy` | 191 of 191 | 191 of 191 |
 | mini | `ses_d5c9230c6ffex3nvkIMjBWedmH` | 111 of 111 | 434 of 434 (the session had grown) |
 
+Checks of `083ea97de1` on m4max, 2026-12-24:
+
+- `bun typecheck` in `packages/opencode`: clean.
+- `revert-compact.test.ts`: 48 pass. The undo and backslash cases of `snapshot.test.ts`: 50 pass.
+- Case table: 410 runs, no file lost. See the [feature record](../features/2026-12-23-undo-keeps-unclear-files.md#case-table).
+- Each of the 20 new guards was switched off in turn; at least one test failed every time.
+- The change-time test failed once in a full run. Stored times are whole milliseconds and change times are finer, so a file changed in the same millisecond counted as newer. 400 files made right before a prompt were up to 0.67 ms "newer", about 40% of them. The same millisecond now counts as older, and a test with fixed times covers it.
+- Lookup of 300 files over the 12,300 steps of `ses_db3847fb5ffejnoEK26vSvBe4c`: 3.3 s, read-only on the real snapshot store.
+- Not run through a running opencode.
+
 ## Build and install
 
 - Build command: not run
@@ -72,6 +82,7 @@ From the fork coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`, after the review of 
 
 - `e44fcbc0ae` - other spellings of the worktree, quoted names, folders that became links
 - `943c64ae7f` - decide for all files first; keep and report unclear ones
+- `083ea97de1` - look created files up in all earlier snapshots, the git index and the change time
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification

@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -35,6 +35,13 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - git gets names with `--literal-pathspecs`, `-z` and `core.precomposeunicode=false`.
 - The earlier `.gitignore` files are restored before anything is deleted. What they ignore is kept.
 - When a path was a folder in the snapshot, the file there now counts as created.
+- A file that looks created is looked up in every snapshot of the session from before that step, undone or not. If one has it, it stays.
+  - Exception: an older step deleted it. That needs its start snapshot with the file, its end snapshot without it and its patch listing it. A patch alone lists changed files as well.
+  - An older snapshot that is gone keeps a file only with a sign that ignore rules were hidden or changed: a `.gitignore` above the file that its snapshot lacks, or a change time of `.git/info/exclude` or `core.excludesFile` within or after the undone part. Otherwise no session older than the 7-day cleanup could undo a created file.
+  - With such a sign, files that the project's own git index lists stay too. An index that cannot be read keeps all created files.
+- A file stays when its change time is not newer than the start of the undone part. Stored times are whole milliseconds, so the same millisecond counts as older. A folder that the step's snapshot lacks must be as old, because moving a folder does not renew the files in it.
+- A subagent command or a `!` command stores no snapshot. If one comes first in the undone part, the last older snapshot counts as part of it.
+- A step that ran a tool without a snapshot, because snapshots were off or failed, counts as a snapshot that cannot be read. One that ran no tool counts for nothing.
 
 ## Changes
 
@@ -45,23 +52,50 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `dc3a2cc9de` | 2026-12-23 | Stop without a way back; keep files below a `.gitignore` that was not restored; report a failed restore; backslash names | `unruled` and `fingerprint` in `revertFiles`; `NoUndoSnapshot` in `packages/opencode/src/session/revert.ts` |
 | `24169c9510` | 2026-12-23 | Keep a file that one step hid and a later one showed again | `earlier` in `revertFiles` |
 | `6c5e40a399` | 2026-12-23 | Look created files up in the snapshot from the start of the first reverted step | `first` in `SessionRevert.revert` and `revertFiles` |
+| `083ea97de1` | 2026-12-23 | Look created files up in all earlier snapshots, the git index and the change time | `older` and `Earlier` in `packages/opencode/src/snapshot/revert.ts`; `starts`, `steps`, `outside` and `since` in `SessionRevert.revert` |
 
 ## Verification
 
 See the [session record](../sessions/2026-12-23-undo-keeps-unclear-files.md).
 
+### Case table
+
+A scratch test ran the combinations below on the code of `083ea97de1` (m4max, 2026-12-24 05:19Z): 410 runs, and no file from before the undone part was lost. Each run renewed the files' change time first, so the change-time check could not hide a gap in the others.
+
+- Who hid the files: a step, a subagent command, a `!` command or the person. The person's change belongs to no prompt, so only the repair can be undone there.
+- Who repaired: a step, or a subagent command for files from before the session when the repair or both are undone.
+- Files: there before the session, or made by an older prompt that is not undone.
+- Older snapshots: readable, or removed from the store.
+
+The cells count the runs. "New file left" means undo also kept a file the undone prompt had made, and reported it.
+
+| How the files were hidden | Older snapshots | Hiding prompt undone | Repairing prompt undone | Both undone | Cut inside the hiding step | Cut inside the repairing step |
+|---|---|---|---|---|---|---|
+| `.gitignore` edited | readable | 6 | 12 | 9 | 6 | 8 |
+| `.gitignore` edited | gone | 6 | 12, new file left in 4 | 9, new file left in 6 | 6, new file left in 4 | 8 |
+| `.gitignore` created | readable | 6 | 12 | 9 | 6 | 8 |
+| `.gitignore` created | gone | 6 | 12, new file left in 4 | 9, new file left in 9 | 6, new file left in 6 | 8 |
+| `.gitignore` edited, then deleted by the repair | readable | 6 | 12 | 9 | 6 | 8 |
+| `.gitignore` edited, then deleted by the repair | gone | 6 | 12, new file left in 12 | 9, new file left in 9 | 6, new file left in 6 | 8, new file left in 8 |
+| `.gitignore` of `*`, hiding itself | readable | 6 | 12, new file left in 8 | 9, new file left in 6 | 6, new file left in 6 | 8, new file left in 8 |
+| `.gitignore` of `*`, hiding itself | gone | 6 | 12, new file left in 10 | 9, new file left in 8 | 6, new file left in 6 | 8, new file left in 8 |
+| `.git/info/exclude` | readable | 6 | 12 | 9 | 6 | 8 |
+| `.git/info/exclude` | gone | 6 | 12, new file left in 12 | 9, new file left in 8 | 6, new file left in 5 | 8, new file left in 8 |
+
 ## Known limits
 
 Undo can still delete a file the session did not make:
 
-- A file hidden before the undone steps by something other than `.gitignore`, such as `.env` in `.git/info/exclude`, when an undone step removes that rule. No snapshot has it.
+- A file that no snapshot of the session has, because it was hidden since before the session, such as `.env` in `.git/info/exclude`, when an undone step shows it again. It stays while its change time and those of its folders are old, or when the git index lists it.
+- The same for a file that a `.gitignore` hid together with itself since before the session.
 - A file over 2 MiB is not in snapshots. If it was there before the session and later shrinks below the limit, it looks created.
-- A file the person makes between steps, hides by hand, and a later step shows again, if the session had changed `.gitignore` before the file was made and not since.
+- A file the person makes between steps and hides before the next snapshot, when an undone step shows it again and the file was touched since.
 
 Undo can keep a file the session made, and says so:
 
 - Created files, when the snapshot from before the first undone step is gone. That is the case for steps older than the 7-day cleanup.
-- A file that was there at the start, was removed between steps (by a person or a branch switch) and was then made again by the session. The reported reason, that the session did not create it, is wrong there.
+- A file that was there at the start, was removed between steps (by a person or a branch switch) and was then made again by the session. The reported reason is misleading there.
+- Files that an undone prompt made, when older snapshots are gone and a `.gitignore` was hidden or git's exclude file changed since. What was hidden is then unknown.
 
 Other:
 
