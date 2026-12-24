@@ -106,7 +106,7 @@ test("a damaged copy is reported and leaves nothing behind", async () => {
   expect(existsSync(path.join(tmp.path, "x.txt"))).toBe(false)
 })
 
-test("copies go with their record after their time, and not before", async () => {
+test("copies go with their record a day after their time, and not before", async () => {
   await using tmp = await tmpdir()
   const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
   // Left by an undo that was killed before it wrote its record.
@@ -114,12 +114,30 @@ test("copies go with their record after their time, and not before", async () =>
   await fs.mkdir(partial)
   await fs.writeFile(path.join(partial, "0"), "PART")
   const end = undo.time + recoverDays * day
+  const both = [undo.id, "u-00000000"].toSorted()
 
   await expireRemoved(end - day)
-  expect((await fs.readdir(store)).toSorted()).toEqual([undo.id, "u-00000000"].toSorted())
   await expireRemoved(end + day)
+  await expireRemoved(end + 1.9 * day)
+  expect((await fs.readdir(store)).toSorted()).toEqual(both)
+  expect(await listRemoved()).toHaveLength(1)
+  await expireRemoved(end + 2.1 * day)
   expect(await fs.readdir(store)).toEqual([])
   expect(await listRemoved()).toEqual([])
+})
+
+test("a clock that was far ahead for some hours costs no copies", async () => {
+  await using tmp = await tmpdir()
+  const undo = await removeFiles(tmp.path, { "x.txt": "OLD" })
+  const ahead = undo.time + 400 * day
+
+  await expireRemoved(ahead)
+  await expireRemoved(ahead + day / 24)
+  // Right again, and ahead once more the next day.
+  await expireRemoved(undo.time + day / 2)
+  await expireRemoved(ahead + 2 * day)
+  expect((await listRemoved()).map((item) => item.id)).toEqual([undo.id])
+  expect((await recoverRemoved(undo, undo.files)).map((item) => item.result)).toEqual(["restored"])
 })
 
 test("an undo that removed nothing leaves no copies, and one that removed a part keeps only that", async () => {

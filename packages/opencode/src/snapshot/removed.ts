@@ -32,6 +32,8 @@ const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Undo))
 
 const base = () => path.join(Global.Path.data, "undo")
 const record = "undo.json"
+const due = "expired"
+const day = 24 * 60 * 60 * 1000
 const concurrency = 16
 
 /**
@@ -114,12 +116,22 @@ export async function listRemoved() {
   return undos.filter((undo) => undo !== undefined).toSorted((a, b) => b.time - a.time)
 }
 
-/** Drops undos past their time, each with its record. One without a readable record goes by the age of its folder. */
+/**
+ * Drops undos past their time, each with its record. One without a readable record goes by the age of its folder. The
+ * first run past the time only marks the undo, and one at least a day later drops it: a clock that is far ahead for some
+ * hours would otherwise take every copy at once.
+ */
 export async function expireRemoved(now = Date.now()) {
   for (const id of await folders()) {
     const folder = path.join(base(), id)
-    const time = (await read(id))?.time ?? (await fs.stat(folder).catch(() => undefined))?.mtimeMs
-    if (time !== undefined && time < now - recoverDays * 24 * 60 * 60 * 1000) await remove(folder)
+    const mark = path.join(folder, due)
+    const marked = Number(await fs.readFile(mark, "utf8").catch(() => "0"))
+    // The mark renews the folder's time, so it carries on from the first one.
+    const time = (await read(id))?.time ?? (marked ? 0 : (await fs.stat(folder).catch(() => undefined))?.mtimeMs)
+    if (time === undefined) continue
+    if (time >= now - recoverDays * day) await fs.rm(mark, { force: true })
+    else if (!marked || marked > now) await fs.writeFile(mark, String(now))
+    else if (marked <= now - day) await remove(folder)
   }
 }
 
