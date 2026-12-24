@@ -221,7 +221,7 @@ const layer = Layer.effect(
           `No file was changed, because this command did not stop within ${ToolTimeout.format(background.wait)} and could write over them: ${named(background.stuck)}. Undo again once it has ended, or use Revert messages to keep file changes.`,
           backgroundNotice(background),
         )
-      rev.snapshot = session.revert?.snapshot ?? (yield* snap.track(input.sessionID))
+      rev.snapshot = session.revert?.snapshot || (yield* snap.track(input.sessionID))
       // Empty means it failed, undefined that snapshots are off. Without it nothing could bring the current files back.
       if (rev.snapshot === "" && patches.length)
         return yield* refuse(

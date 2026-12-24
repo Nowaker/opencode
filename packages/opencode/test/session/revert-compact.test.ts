@@ -751,6 +751,34 @@ describe("revert + compact workflow", () => {
       return u.id
     })
 
+  it.live(
+    "a revert whose snapshot failed does not block a later one with file changes",
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const session = yield* Session.Service
+          const revert = yield* SessionRevert.Service
+          const file = path.join(dir, "a.txt")
+          yield* write(file, "a0")
+          const sid = (yield* session.create({})).id
+          const u1 = yield* fileTurns(dir, sid)("a.txt", "a1")
+          const u2 = yield* user(sid)
+          yield* text(sid, u2.id, "no file changes here")
+          yield* Effect.promise(() => $`git config core.excludesFile ${"~no-such-user-here/ignore"}`.cwd(dir).quiet())
+          expect((yield* revert.revert({ sessionID: sid, messageID: u2.id })).revert?.snapshot).toBe("")
+          yield* Effect.promise(() => $`git config --unset core.excludesFile`.cwd(dir).quiet())
+
+          const result = yield* revert.revert({ sessionID: sid, messageID: u1 })
+
+          expect(yield* read(file)).toBe("a0")
+          expect(result.revert?.snapshot).toMatch(/^[0-9a-f]{40}$/)
+          yield* revert.unrevert({ sessionID: sid })
+          expect(yield* read(file)).toBe("a1")
+        }),
+      { git: true },
+    ),
+  )
+
   for (const scope of ["prompt", "part"]) {
     it.live(
       `file revert refuses a skipped snapshot at the ${scope} cutoff without changing an armed revert`,
