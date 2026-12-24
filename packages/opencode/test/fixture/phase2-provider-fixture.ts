@@ -9,6 +9,8 @@ export type Reply = string | boolean | {
   readonly tooLarge?: boolean
   readonly refusal?: boolean | "quota_exhausted" | "reserve_held" | "managed_pool_blocked"
   readonly ordinaryRefusal?: boolean
+  /** Refuse as Meridian does when a loaner tier has no eligible profile. Tier requests come to `/loaner-tiers/v1` + the wire's path. */
+  readonly tierEmpty?: boolean
   readonly claudeFailure?: "missing-proof" | "wrong-request" | "retryable" | "invalid-request" | "too-large"
   readonly omitResponseMarker?: boolean
   readonly available?: boolean
@@ -155,7 +157,7 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
     port,
     async fetch(request) {
       const url = new URL(request.url)
-      const path = url.pathname
+      const path = url.pathname.replace(/^\/loaner-tiers\/v1(?=\/)/, "")
       const query = Object.fromEntries(url.searchParams)
       if (request.method === "GET" && path === "/v1/models") return Response.json({ data: [{ id: gptModel }] })
       if (request.method === "GET" && path === "/profiles/route-availability") {
@@ -209,6 +211,8 @@ export function createProviderFixture(gptModel = "gpt-6.2-sol", port = 0) {
           }, { status: 429 })
         }
 
+        if (reply.tierEmpty) return Response.json({ error: { code: "loaner_tier_unavailable", reason: "tier_empty", message: "No eligible profile" } },
+          { status: 503, headers: { "x-meridian-loaner-tier-refusal": "tier_empty" } })
         if (reply.tooLarge) return Response.json({ error: { type: "invalid_request_error", message: "request entity too large" } }, { status: 413 })
         if (reply.refusal) {
           const requestID = request.headers.get("x-request-id")
