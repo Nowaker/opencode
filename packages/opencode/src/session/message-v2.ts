@@ -1289,7 +1289,7 @@ function waitingTasks(msgs: WithParts[]) {
   let bound: Assistant | undefined
   for (const { info, parts } of msgs) {
     if (info.role !== "assistant") continue
-    const ofSubtask = ranSubtask({ info, parts }, byID.get(info.parentID), msgs)
+    const ofSubtask = ranSubtask({ info, parts }, msgs, (id) => byID.get(id))
     if (ofSubtask || (info.summary && info.finish)) answered.add(info.parentID)
     if (info.finish && !info.summary && !ofSubtask && isAfter(info, bound)) bound = info
   }
@@ -1343,8 +1343,7 @@ export function servedCompactions(msgs: readonly WithParts[]) {
 
 /** Whether a step answers a stored subtask command: the step that ran it, stored under the command. */
 export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
-  const { info } = step
-  return info.role === "assistant" && ranSubtask(step, msgs.find((msg) => msg.info.id === info.parentID), msgs)
+  return ranSubtask(step, msgs, (id) => msgs.find((msg) => msg.info.id === id))
 }
 
 /*
@@ -1354,8 +1353,10 @@ export function answersSubtask(step: WithParts, msgs: readonly WithParts[]) {
  * cuts one out while its step, stored later, stays, and then the parts alone tell. A step killed before its tool part was
  * stored has none: it is the command's when it is the first one under it, since nothing else is stored there before that.
  */
-function ranSubtask({ info, parts }: WithParts, answered: WithParts | undefined, msgs: readonly WithParts[]) {
+function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find: (id: MessageID) => WithParts | undefined) {
+  // Nearly every step of a long history ends here, before the lookup.
   if (info.role !== "assistant" || info.summary || parts.some((part) => part.type === "step-start")) return false
+  const answered = find(info.parentID)
   if (answered && !answered.parts.some((part) => part.type === "subtask")) return false
   const tools = parts.filter((part) => part.type === "tool")
   if (tools.length > 0) return tools.length === 1 && tools[0]?.tool === "task"
