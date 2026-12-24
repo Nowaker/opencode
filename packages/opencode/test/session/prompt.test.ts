@@ -2239,6 +2239,38 @@ it.instance("a command an older engine was killed in, its step stored under a la
   30_000,
 )
 
+// Settling the killed command's step makes it the newest finished one, which hides every task stored before it: those have to
+// be found first. The engine was killed in the command twice here, each time under the newest prompt.
+for (const dropped of ["a command", "a /compact", "a /compact with an automatic one behind it"] as const) {
+  it.instance(`what an older engine dropped before the command it was killed in is told with it: ${dropped}`, () =>
+    Effect.gen(function* () {
+      const { llm, rows, messages, outcome, notices, ask } = yield* lostSession()
+      const lost = yield* dropped === "a command" ? rows.command("the dropped command") : rows.compact()
+      if (dropped === "a /compact with an automatic one behind it") yield* rows.compact({ auto: true })
+      const killed = yield* rows.command("the killed command")
+      const steps: MessageID[] = []
+      for (const text of ["a later prompt", "a prompt after the first kill"])
+        steps.push(yield* rows.step(yield* rows.prompt(text), { finish: undefined }, [rows.task("running", "the killed command")]))
+      for (const n of [1, 2, 3]) yield* llm.textMatch(notSummaryHit, `reply ${n}`)
+      yield* ask("go on")
+      const told = yield* notices
+      expect(told.map(({ ids }) => (ids as string[]).toSorted())).toEqual([[lost, killed]])
+      expect(told[0]?.text).toContain(`${dropped === "a command" ? "/inspect" : "/compact"}, sent`)
+      expect(told[0]?.text).toContain("it was never run")
+      expect(told[0]?.text).toContain("it may have run")
+      if (dropped === "a command") expect(yield* outcome(lost)).toEqual([MessageV2.NEVER_RUN_COMMAND])
+      expect(yield* outcome(killed)).toEqual([MessageV2.MAYBE_RUN_COMMAND])
+      const left = (yield* messages).filter(({ info }) => steps.includes(info.id))
+      expect(left.map(({ info, parts }) => [info.role === "assistant" && info.finish, parts.flatMap((part) =>
+        part.type === "tool" && part.state.status === "error" ? [part.state.error] : [])]))
+        .toEqual(steps.map(() => ["tool-calls", [MessageV2.INTERRUPTED_CALL]]))
+      expect((yield* llm.hits).map(isSummaryHit)).toEqual([false])
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 it.instance("a /compact an older engine dropped is not run now, and is mentioned only when no later summary covers it", () =>
   Effect.gen(function* () {
     const { llm, rows, notices, ask } = yield* lostSession()

@@ -2518,26 +2518,39 @@ describe("session.message-v2.latest", () => {
       parts: [],
     })
     const lost = (...msgs: SessionV1.WithParts[]) => MessageV2.lostTasks([step, ...msgs])
-      .map(({ message, started, told }): readonly [string, string | undefined, boolean] => [message.info.id, started?.info.id, told])
+      .map(({ message, started, told }): readonly [string, string[], boolean] =>
+        [message.info.id, [started ?? []].flat().map((step): string => step.info.id), told])
 
     test("a task stored before one with a final outcome is lost", () => {
-      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", undefined, true]])
+      expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", [], true]])
       for (const end of ["finished", "failed for good"] as const)
         expect(lost(command("msg_b", 200), request("msg_c", 300, false), command("msg_d", 350), summary("msg_e", "msg_c", 400, end)))
-          .toEqual([["msg_b", undefined, true]])
+          .toEqual([["msg_b", [], true]])
       // A /compact a later summary covers, and an automatic one nobody asked for, need no word to the person.
       expect(lost(request("msg_b", 200, false), command("msg_c", 300), request("msg_d", 350, false), ran("msg_e", "msg_c", 400, "msg_c"), summary("msg_f", "msg_d", 500, "finished")))
-        .toEqual([["msg_b", undefined, false]])
-      expect(lost(request("msg_b", 200, true), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", undefined, false]])
+        .toEqual([["msg_b", [], false]])
+      expect(lost(request("msg_b", 200, true), command("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_c"))).toEqual([["msg_b", [], false]])
     })
 
     test("a command whose step an older engine left under a later prompt was started", () => {
-      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", null))).toEqual([["msg_b", "msg_d", true]])
+      expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b", null))).toEqual([["msg_b", ["msg_d"], true]])
       // It ran to its end: that step bounds the turn, and nothing waits.
       expect(lost(command("msg_b", 200), prompt("msg_c", 300), ran("msg_d", "msg_c", 400, "msg_b"))).toEqual([])
       // A summary moved the prompt away since.
       expect(lost(command("msg_b", 200), request("msg_c", 250, false), ran("msg_d", "msg_gone", 400, "msg_b"), summary("msg_e", "msg_c", 500, "finished")))
-        .toEqual([["msg_b", "msg_d", true]])
+        .toEqual([["msg_b", ["msg_d"], true]])
+    })
+
+    test("what is stored before the step of a started command is lost with it", () => {
+      const started = [command("msg_c", 300), prompt("msg_d", 350), ran("msg_e", "msg_d", 400, "msg_c", null)]
+      expect(lost(command("msg_b", 200), ...started)).toEqual([["msg_b", [], true], ["msg_c", ["msg_e"], true]])
+      expect(lost(request("msg_b", 200, false), ...started)).toEqual([["msg_b", [], true], ["msg_c", ["msg_e"], true]])
+      // Stored while the older engine was about to start the other one: its step hides this one too.
+      expect(lost(...started, command("msg_f", 380))).toEqual([["msg_c", ["msg_e"], true], ["msg_f", [], true]])
+      // Stored behind that step, it still waits.
+      expect(lost(...started, command("msg_f", 500))).toEqual([["msg_c", ["msg_e"], true]])
+      // Killed in it a second time, under a newer prompt.
+      expect(lost(...started, prompt("msg_f", 500), ran("msg_g", "msg_f", 600, "msg_c", null))).toEqual([["msg_c", ["msg_e", "msg_g"], true]])
     })
 
     test("what this engine still runs is not lost", () => {
@@ -2549,6 +2562,9 @@ describe("session.message-v2.latest", () => {
       expect(lost(request("msg_b", 200, false), request("msg_c", 300, true), summary("msg_d", "msg_c", 400, "finished"))).toEqual([])
       // The same command sent twice around a /compact, whose summary cut the first one away and left its step.
       expect(lost(request("msg_b", 200, false), command("msg_c", 300, "same"), ran("msg_d", "msg_cut_away", 400, "same"), summary("msg_e", "msg_b", 500, "finished"))).toEqual([])
+      // Such a step is no sign for what is stored before the second one either, whether it finished or not.
+      for (const finish of ["tool-calls", null])
+        expect(lost(command("msg_b", 200), command("msg_c", 300, "same"), ran("msg_d", "msg_cut_away", 400, "same", finish))).toEqual([])
       // Its own step, also one that failed.
       expect(lost(command("msg_b", 200), command("msg_c", 300), ran("msg_d", "msg_b", 400, "msg_b"))).toEqual([])
     })
