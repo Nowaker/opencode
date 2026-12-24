@@ -1273,6 +1273,7 @@ for (const wrote of [true, false])
           }),
         ignored: () => Effect.succeed(new Set<string>()),
         indexed: () => Effect.succeed([]),
+        oversized: () => Effect.succeed([]),
         excludesChanged: () => Effect.succeed(false),
         refused: copies.refused,
         save: (files, kind) => Effect.promise(() => copies.save(files, kind)),
@@ -1376,6 +1377,25 @@ it.instance(
       expect(yield* readText(`${tmp.path}/a.txt/user.txt`)).toBe("THE USER'S")
     }),
   ),
+  { git: true },
+)
+
+it.instance(
+  "revert keeps a file that was too large for the first snapshot and shrank",
+  Effect.gen(function* () {
+    const tmp = yield* bootstrap()
+    yield* write(`${tmp.path}/big.log`, "x".repeat(2 * 1024 * 1024 + 1))
+    const snapshot = yield* Snapshot.Service
+    const before = yield* snapshot.track()
+    yield* write(`${tmp.path}/big.log`, "SMALL")
+    yield* write(`${tmp.path}/new.txt`, "NEW")
+    const patch = yield* snapshot.patch(before!)
+    expect(patch.files).toContain(fwd(tmp.path, "big.log"))
+
+    expect((yield* snapshot.revert([patch])).kept).toEqual([{ file: path.join(tmp.path, "big.log"), reason: "large" }])
+    expect(yield* readText(`${tmp.path}/big.log`)).toBe("SMALL")
+    expect(yield* exists(`${tmp.path}/new.txt`)).toBe(false)
+  }),
   { git: true },
 )
 
@@ -1748,6 +1768,7 @@ it.live(
       },
       ignored: () => Effect.succeed(new Set<string>()),
       indexed: () => Effect.succeed([]),
+      oversized: () => Effect.succeed([]),
       excludesChanged: () => Effect.succeed(false),
       refused: copies.refused,
       save: (files, kind) =>
@@ -1860,6 +1881,7 @@ for (const action of ["revert", "restore"] as const)
               earlier: { starts: [], steps: [] },
               ignored: () => Effect.succeed(new Set<string>()),
               indexed: () => Effect.succeed([]),
+              oversized: () => Effect.succeed([]),
               excludesChanged: () => Effect.succeed(false),
             })
       yield* Effect.promise(() => copies.finish(new Set()))

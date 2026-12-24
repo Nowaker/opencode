@@ -16,6 +16,7 @@ export type KeptReason =
   | "indexed"
   | "older"
   | "folderOlder"
+  | "large"
   | "folder"
   | "file"
   | "unreadable"
@@ -44,6 +45,7 @@ export const keptReasons: Record<KeptReason, string> = {
   indexed: "ignore rules were hidden or changed and git's index lists such files, so they may be older than the undone steps",
   older: "it is older than the undone steps",
   folderOlder: "its folder is older than the undone steps and no snapshot had it, so the file may be older too",
+  large: "it was once too large for a snapshot, so the undone steps might not have created it",
   folder: "a folder with other files is in the way",
   file: "a file is in the place of a folder",
   unreadable: "the current state could not be read",
@@ -104,6 +106,8 @@ interface Input {
   readonly ignored: (files: string[]) => Effect.Effect<Set<string> | undefined>
   /** All files in the index of the project's own git, or undefined when that cannot be read. */
   readonly indexed: () => Effect.Effect<string[] | undefined>
+  /** The files that were ever too large for a snapshot, or undefined when that cannot be read. */
+  readonly oversized: () => Effect.Effect<string[] | undefined>
   /** Whether git's own ignore files, which no snapshot has, may have changed since then. */
   readonly excludesChanged: (since: number) => Effect.Effect<boolean>
   /** Saves files so that they can be brought back, and returns those it saved. */
@@ -410,10 +414,20 @@ export const revertFiles = Effect.fnUntraced(function* (input: Input) {
     }
     if (!removable.length) return
     const ignored = yield* input.ignored(removable.map((op) => op.rel))
+    const oversized = yield* input.oversized()
+    const large = new Set(oversized?.map(fold))
     const unwanted: Op[] = []
     for (const op of removable) {
-      if (ignored && !ignored.has(op.rel)) unwanted.push(op)
-      else yield* keep(at(op.rel), ignored ? "ignored" : "unreadable", { hash: op.hash })
+      const reason =
+        !ignored || !oversized
+          ? "unreadable"
+          : ignored.has(op.rel)
+            ? "ignored"
+            : large.has(fold(op.rel))
+              ? "large"
+              : undefined
+      if (reason) yield* keep(at(op.rel), reason, { hash: op.hash })
+      if (!reason) unwanted.push(op)
     }
     if (!unwanted.length) return
     const saved = yield* input.save(unwanted.map((op) => op.rel))

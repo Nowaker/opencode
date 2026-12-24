@@ -378,6 +378,23 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           }
         })
 
+        // Once such a file shrinks, a patch lists it as new, and only this list tells undo that it may be older.
+        const oversizedFile = path.join(state.gitdir, "opencode-oversized")
+        const oversized = () =>
+          fs.readFileString(oversizedFile).pipe(
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")),
+            Effect.map((text) => text.split("\0").filter(Boolean)),
+            Effect.orElseSucceed(() => undefined),
+          )
+        const recordOversized = Effect.fnUntraced(function* (files: string[]) {
+          const known = new Set(yield* oversized())
+          const added = files.filter((file) => !known.has(file))
+          if (!added.length) return
+          yield* fs
+            .writeFileString(oversizedFile, encodeNulTerminatedPaths(added), { flag: "a" })
+            .pipe(Effect.catch((error) => Effect.logWarning("failed to record files too large for a snapshot", { error })))
+        })
+
         const add = Effect.fnUntraced(function* () {
           const root = { cwd: state.worktree }
           const [excludePath, excludeFile] = yield* Effect.all(
@@ -510,7 +527,10 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
           const sizes = new Map(stats.map((item) => [item[0], item[1]] as const))
           const untrackedSet = new Set(untracked)
           const block = new Set(candidates.filter((item) => untrackedSet.has(item) && (sizes.get(item) ?? 0) > limit))
-          if (block.size) yield* sync(exclude, Array.from(block))
+          if (block.size) {
+            yield* sync(exclude, Array.from(block))
+            yield* recordOversized(Array.from(block))
+          }
           const skip = yield* unreadableNested(stats.filter((item) => item[2]).map((item) => item[0]))
           if (skip.size) {
             yield* Effect.logInfo("skipping nested repositories without a readable HEAD", { repos: Array.from(skip) })
@@ -925,7 +945,7 @@ const layer: Layer.Layer<Service, never, FSUtil.Service | AppProcess.Service | C
             ? yield* writeLocked(restoreFiles({ ...input, ...previous }))
             : { kept: [], used: new Set<Item>() }
           const { kept, used } = yield* writeLocked(
-            revertFiles({ ...input, earlier, ignored, indexed, excludesChanged }),
+            revertFiles({ ...input, earlier, ignored, indexed, oversized, excludesChanged }),
             { unsafeOnInterrupt: true },
           )
           const files = new Set(kept.map((item) => item.file))
