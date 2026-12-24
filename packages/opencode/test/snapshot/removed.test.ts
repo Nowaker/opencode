@@ -53,6 +53,20 @@ test("a file whose place is taken comes back beside it, once", async () => {
   expect(await fs.readFile(path.join(tmp.path, "a/.env.recovered"), "utf8")).toBe("OLD")
 })
 
+test("two recoveries into the same place at once keep both files", async () => {
+  await using tmp = await tmpdir()
+  const names = Array.from({ length: 20 }, (_, index) => `${index}.txt`)
+  const undos = [
+    await removeFiles(tmp.path, Object.fromEntries(names.map((name) => [name, "ONE"]))),
+    await removeFiles(tmp.path, Object.fromEntries(names.map((name) => [name, "TWO"]))),
+  ]
+  await Promise.all(undos.map((undo) => recoverRemoved(undo, undo.files)))
+  for (const name of names) {
+    const files = [name, name.replace(".txt", ".recovered.txt")].map((file) => path.join(tmp.path, file))
+    expect((await Promise.all(files.map((file) => fs.readFile(file, "utf8")))).toSorted()).toEqual(["ONE", "TWO"])
+  }
+})
+
 posix("a file never goes through a link that took its folder's place, but another folder can take it", async () => {
   await using tmp = await tmpdir()
   const dir = path.join(tmp.path, "project")
