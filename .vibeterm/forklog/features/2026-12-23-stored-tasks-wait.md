@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `stored-tasks-wait` (on `87e4caa472`)
 - First local commit: `367590b02d`
-- Current local commit(s): `367590b02d`, `507c2e3285`, `6e5bb4de70` and the branch tip
+- Current local commit(s): `367590b02d`, `507c2e3285`, `6e5bb4de70` up to `4aea99ab4d` (the reviewed tip, merged as `6a99d6de60`), `c0556719df` (Stop tests)
 - Upstream base when introduced: upstream drops the same command (the loop's task picking is upstream's)
 
 ## Original request
@@ -52,17 +52,24 @@ Found by the linked-resubmission worker `ses_d695bbd88ffeBBmTT52yFUvglR`: a test
 
 ## Known limits
 
-- A task stored after a step read its history but before that step was created is older than the step, so the bound drops it. Bounding by the message that step answered would let a task a killed run stored in that window start again, so it stays a limit.
+- A task stored after a step read its history but before that step was created is older than the step, so the bound drops it. Bounding by the message that step answered would let a task a killed run stored in that window start again, so it stays a limit. A command gets its time before the plugin hooks and the write, which widens the window, and nobody is told. The least that would help: when a run ends with a command it never read, say so with the notice a dropped task gets.
 - A model step passes for a subtask's once the prompt it answers is cut away, or when it is stored under a command, if its one tool call is `task` and its `step-start` is gone: opencode-tools' session cleaner deletes step markers unless `keepStepMarkers` is set, and the part-delete HTTP route can. A command or /compact stored between the finished step before it and it would then run, and `latestWork` picks the step before it.
 - A subtask's step killed before its tool part was stored has no parts to tell it by. The next run settles it with `tool-calls`; once a summary then cuts its command away it counts as a step of the turn, and hides a command stored before it.
 - A message with several subtask parts runs only the first: one step answers the whole message. The base did the same, and a slash command stores one part. P3.
 - Every caller of one run still gets that run's final answer, not its own command's step. That answer is newer than its own command's step.
 - If a command waits behind a prompt refused as too large, that prompt's caller gets the command's answer, not the error: the error is stored under the prompt and published, and the run goes on to answer the command. For a subagent the parent then sees an answer although its task was refused; it takes a command typed in the child at that moment.
 
+- A prompt for another model sent right after an ESC, while the subagent is still stopping, can meet a step without the mark and wait behind the stopped work. The base has the same gap. `settleInterrupted` writes back the copy of the step it read earlier, so it could also erase an `ended` mark stored in between: it should read the step again under the lock and skip a finished one.
+- With two waiting tasks and a session model that no longer exists, the error is stored under the newer one, and the older is then settled as dropped by an older engine. It did not run and the person is told, but the reason is wrong.
+- A dropped command that an ordinary finished step already hides stays unrun without a notice, on purpose: a command an older engine finished can look the same.
+- When `esc-compaction` lands, combine the conditions as `(stopped || owed?.ended === true)`, keep `newestStep` in `storeCanceled`, and take that branch's `pendingCompactions(history, canceled)`. `linked-resubmission-next` changes the same compaction block and needs its own check against `stopped`.
+
 - Older than this branch, not fixed here: a summary the provider ended without a finish reason is stored with `finish: "unknown"`, which the loop never takes for an ended turn. After a /compact at a chosen message that request stays the newest input, so the loop asks the model for one more step. The same happens on `b92c0e8e01` without this branch, also in plain turns. No real case seen: of 491 summaries of the 14 days to 2026-12-24 on mini that ended without an error (Anthropic and OpenAI providers), all have `finish: "stop"`. P3.
 
 ## Verification
 
+- An independent review rejected `20446c07c9` with three blockers and accepted `4aea99ab4d`, its merge onto `c03214b76b` and the Stop tests, from reading alone.
+- `test/session/pause.test.ts`: a Stop during a command that runs before the prompt a lifted park brings back, one before the run begins with the command finished, and one with a command waiting.
 - "a /compact that cuts the history at the command after an ESC while a command ran starts no step" only guards: with a summary that ends properly it also passes on `20446c07c9`, so it proves nothing about the ESC fix. Its "fails" variant does. No other test of this branch depends on how its summary ends: all give the same result and the same failure text either way, on this source and on the old ones their fixes are proven against.
 - For `git bisect`: `test/session/prompt.test.ts` does not parse from `20d26d4675` to `79a3f98584`, because a test helper took a name that was in use. `82e52edfc8` fixes it. The source parses in every commit, so skip those four.
 - Tasks an older engine dropped, in `test/session/prompt.test.ts`: two commands where the newer one ran, one before and one behind a /compact whose summary finished or failed for good, one killed in the middle, a command or a /compact dropped before the one it was killed in, a dropped /compact, and a run that still sees the command waiting. `test/session/message-v2.test.ts` ("lost tasks") also covers what this engine is still going to run.
