@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -90,6 +90,23 @@ Checks of `12652186af`, 2026-12-24:
 
 - Not run through a running opencode.
 
+Checks of `288022d5bd`, 2026-12-24:
+
+- `bun typecheck` in `packages/opencode`: clean on m4max.
+- On mini: all of `test/snapshot`, `revert-compact.test.ts`, the message history, help and `recover` tests. 145 pass, 1 skip and 60 pass for the first two, all pass for the others.
+- Case table on mini: two series of 410 runs, no file lost.
+- Each of the 27 new guards was switched off in turn; at least one test failed every time. The one against overwriting a file that appears at the last moment had no test at first; it has one now, added after this commit.
+- Through a running opencode from this branch on m4max, on scratch copies of real sessions: undo, `git gc --prune=now` in the snapshot store, then `opencode recover` in a second process.
+
+| Session | Files right after undo | Removed by undo | Back byte for byte |
+|---|---|---|---|
+| `ses_daa2d4805ffeSBZ2bTcdfWnVvm` | 221 of 221 | 46 | 46 |
+| `ses_d60568af1ffegVpDmHUcSnkpRb` | 199 of 199 | 28 | 28 |
+
+- 3,000 files of 4 kB: 0.6 s to save, 0.9 s to bring back.
+- Why not a ref on the snapshot: a scratch project with `git add` and `git gc --prune=now` left the protected snapshot's file unreadable.
+- Not seen: the message in a real terminal, and what Portal shows. Not run on Windows.
+
 ## Build and install
 
 - Build command: not run
@@ -102,6 +119,7 @@ Checks of `12652186af`, 2026-12-24:
 - `943c64ae7f` - decide for all files first; keep and report unclear ones
 - `083ea97de1` - look created files up in all earlier snapshots, the git index and the change time
 - `12652186af` - keep the files of a former nested repository; own change time; faster lookup
+- `288022d5bd` - save what undo removes, and `opencode recover`
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification

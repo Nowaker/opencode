@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -21,6 +21,8 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - A file listed through a symlink to the worktree is undone like any other, and one file under two spellings takes its earliest version.
 - Undo deletes only a file that a readable snapshot does not have.
 - Every file that undo leaves alone is reported with the true reason.
+
+- A file that undo removes can be brought back for 30 days, whether the guess was right or not.
 
 ## Non-goals
 
@@ -45,6 +47,11 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - A snapshot has a nested repository or a submodule only as a link. A link on a folder above the file, in the snapshot from before the undone part or in an older one, keeps the file. Links in later snapshots do not count, or a repository that the undone part cloned and cleaned up would always stay.
 - A subagent command or a `!` command stores no snapshot. If one comes first in the undone part, the last older snapshot counts as part of it.
 - A step that ran a tool without a snapshot, because snapshots were off or failed, counts as a snapshot that cannot be read. One that ran no tool counts for nothing.
+- Four reviews each found another file that undo took for new. Undo cannot always know, so it saves what it removes.
+  - The copies are not a ref on the snapshot from before the undo. The snapshot store leaves out content that the project's own git has (`objects/info/alternates`). After `git gc --prune=now` in the project, such a file was unreadable in a snapshot that a ref protected. A second copy in the store does not last either, because the store's own `git gc` drops what the project has.
+  - Each undo has a folder of its own, `undo/<id>` in the data directory: numbered copies and `undo.json`. It does not go through git, so filters, line endings and `git gc` do not touch it, and expiry removes one folder.
+  - Order: copy, flush, record, then remove. A file is removed only if its inode, size, mode and times are still the ones from before the copy.
+  - Expiry runs with the snapshot cleanup, a minute after a project opens and every hour.
 
 ## Changes
 
@@ -57,6 +64,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `6c5e40a399` | 2026-12-23 | Look created files up in the snapshot from the start of the first reverted step | `first` in `SessionRevert.revert` and `revertFiles` |
 | `083ea97de1` | 2026-12-23 | Look created files up in all earlier snapshots, the git index and the change time | `older` and `Earlier` in `packages/opencode/src/snapshot/revert.ts`; `starts`, `steps`, `outside` and `since` in `SessionRevert.revert` |
 | `12652186af` | 2026-12-24 | Keep the files of a former nested repository; own change time; lookups remembered per folder | `link` and `view` in `older`, and `movedFiles`, in `packages/opencode/src/snapshot/revert.ts` |
+| `288022d5bd` | 2026-12-24 | Save every file before undo removes it; `opencode recover`; moved copies go after their originals are back | `packages/opencode/src/snapshot/removed.ts`; `save` and `removed` in `revertFiles`; `notice` in `SessionRevert.revert`; `packages/opencode/src/cli/cmd/recover.ts` |
 
 ## Verification
 
@@ -64,7 +72,7 @@ See the [session record](../sessions/2026-12-23-undo-keeps-unclear-files.md).
 
 ### Case table
 
-A scratch test ran the combinations below on the code of `12652186af` (mini, 2026-12-24 06:45Z): 410 runs, and no file from before the undone part was lost. Each run renewed the files' change time first, so the change-time check could not hide a gap in the others. A second series of 410 runs without renewed times lost none either. `083ea97de1` had the same result on m4max with renewed times.
+A scratch test ran the combinations below on the code of `288022d5bd` (mini, 2026-12-24 07:19Z): 410 runs, and no file from before the undone part was lost. Each run renewed the files' change time first, so the change-time check could not hide a gap in the others. A second series of 410 runs without renewed times lost none either. `083ea97de1` and `12652186af` had the same result.
 
 - Who hid the files: a step, a subagent command, a `!` command or the person. The person's change belongs to no prompt, so only the repair can be undone there.
 - Who repaired: a step, or a subagent command for files from before the session when the repair or both are undone.
@@ -88,15 +96,24 @@ The cells count the runs. "New file left" means undo also kept a file the undone
 
 ## Known limits
 
-Undo can still delete a file the session did not make:
+Undo can take a file for new that the undone part did not make. It removes it, says so, and `opencode recover` brings it back within 30 days:
 
+- A single file that was moved in with `mv` from outside the project, from an ignored folder or from a former nested repository. Its change time is new.
 - A file that no snapshot of the session has, because it was hidden since before the session, such as `.env` in `.git/info/exclude`, when an undone step shows it again. It stays while its change time is old, or when the git index lists it.
 - The same for a file that a `.gitignore` hid together with itself since before the session.
 - A file in a nested repository that never had a commit, when the undone part removed its `.git` and every file in that folder was touched since. Such a repository leaves no link in a snapshot.
-- The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files, but redo renews their change times, so another undo deletes those that the git index does not list.
+- The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files, but redo renews their change times, so another undo removes those that the git index does not list.
 - A folder that no snapshot had, if it is an exact copy of the only matching folder that the undone part deleted. It looks like a moved one. The deleted folder comes back.
 - A file over 2 MiB is not in snapshots. If it was there before the session and later shrinks below the limit, it looks created.
 - A file the person makes between steps and hides before the next snapshot, when an undone step shows it again and the file was touched since.
+
+What `opencode recover` does not bring back:
+
+- What another process writes to a file between the last check and the removal, which follow each other directly, or later through a file it still has open.
+- Extended attributes, access control lists, the owner, and that two names were one file (hard links).
+- Files after 30 days, or on another machine: session sync does not copy the `undo` folder.
+- The newer content of files that undo changed back to an earlier version. Undo does not remove those. `/redo` has it until the next prompt.
+- Changes made after an undo to files that `/redo` or another undo puts back. Both write the state from before the first undo, as before.
 
 Undo can keep a file the session made, and says so:
 
