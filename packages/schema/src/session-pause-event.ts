@@ -69,6 +69,11 @@ export const Info = Schema.Struct({
   cutTurn: optional(Schema.Boolean),
   /** The ancestor session whose pause this one inherited. */
   root: optional(Schema.String),
+  /**
+   * The pause a person's pause took over. Subagents that inherited that one are moved to this pause one by one, so an
+   * engine that stops halfway leaves some behind. The end of this pause releases those too.
+   */
+  replaced: optional(Schema.Struct({ at: NonNegativeInt, source: Source })),
   held: optional(Schema.Array(Held)),
   /** The refusal that parked the session: its step is dropped and runs again on unpause. */
   error: optional(Refusal),

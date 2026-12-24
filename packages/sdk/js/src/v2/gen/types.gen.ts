@@ -781,6 +781,10 @@ export type SessionPause = {
   stoppedAt?: number
   cutTurn?: boolean
   root?: string
+  replaced?: {
+    at: number
+    source: SessionPauseSource
+  }
   held?: Array<SessionPauseHeld>
   error?: SessionPauseRefusal
   waiter?: {

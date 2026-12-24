@@ -1667,6 +1667,7 @@ for (const [who, source] of [
       expect(taken.changed).toBe(true)
       expect(taken.pause).toEqual({
         at: taken.pause.at, mode: "soft", state: "paused", source, reason: "mine", held, stoppedAt: 2, cutTurn: true,
+        replaced: { at: restart.at, source: restartPause },
       })
       expect(yield* ctx.pauses.get(root)).toEqual(taken.pause)
       expect(yield* ctx.pauses.get(child.id)).toEqual({
@@ -1694,6 +1695,33 @@ for (const [who, source] of [
     }),
   )
 }
+
+it.instance("a takeover cut off before it reached the subagents still releases them with the person's unpause", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: root, title: "Child" })
+    const old = yield* ctx.sessions.create({ parentID: root, title: "Left by an older restart" })
+    const { pause: restart } = yield* ctx.prompt.pause({ sessionID: root, source: restartPause })
+    yield* ctx.pauses.write(old.id, { ...restart, root, at: restart.at - 1 })
+    const reached = yield* Deferred.make<void>()
+    const taking = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } }).pipe(
+      Effect.provideService(BeforeChildren, (id) =>
+        id === root ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void,
+      ),
+      Effect.forkChild,
+    )
+    yield* awaitWithTimeout(Deferred.await(reached), "the takeover never went on to the subagents")
+    yield* Fiber.interrupt(taking)
+    expect((yield* ctx.pauses.get(root))?.source.kind).toBe("tui")
+    expect((yield* ctx.pauses.get(child.id))?.at).toBe(restart.at)
+
+    expect(yield* ctx.prompt.unpause({ sessionID: root, source: { kind: "tui" } })).toMatchObject({ changed: true })
+    expect(yield* ctx.pauses.get(root)).toBeUndefined()
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    expect((yield* ctx.pauses.get(old.id))?.at).toBe(restart.at - 1)
+  }),
+)
 
 it.instance("a person's pause of a subagent holds it and those below it when the restart that paused its root ends", () =>
   Effect.gen(function* () {

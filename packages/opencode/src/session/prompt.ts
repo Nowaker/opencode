@@ -2234,7 +2234,11 @@ const layer = Layer.effect(
         .mutate({ sessionID: input.sessionID }, (current) => {
           if (current && stays(current)) return Effect.succeed({ pause: current, changed: false, replaced: undefined })
           const pause = current
-            ? { ...SessionPause.handOver(current, next), state: handedState(input.sessionID, current) }
+            ? {
+                ...SessionPause.handOver(current, next),
+                state: handedState(input.sessionID, current),
+                replaced: { at: current.at, source: current.source },
+              }
             : { ...next, state: pauseState(input.sessionID) }
           return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true, replaced: current }))
         })
@@ -2417,7 +2421,8 @@ const layer = Layer.effect(
         const release = pauses.mutate({ sessionID: id }, (current) =>
           Effect.gen(function* () {
             if (current?.root !== sessionID) return undefined
-            if (!SessionPause.samePause(current, own)) return undefined
+            if (!SessionPause.samePause(current, own) && !(own.replaced && SessionPause.samePause(current, own.replaced)))
+              return undefined
             if (!(yield* canInheritPauseChange(id, guarded))) return undefined
             const again = yield* pauses.get(sessionID)
             if (again) {

@@ -87,7 +87,7 @@ export function byPerson(source: Source) {
  * the held prompts included. Only the refused route goes, as a prompt on another one must not lift this pause.
  */
 export function handOver(pause: Info, by: Pick<Info, "at" | "source" | "reason" | "root">): Info {
-  const { reason: _reason, root: _root, error, ...rest } = pause
+  const { reason: _reason, root: _root, replaced: _replaced, error, ...rest } = pause
   return {
     ...rest,
     at: by.at,
@@ -286,7 +286,7 @@ export interface Interface {
   readonly list: () => Effect.Effect<Map<SessionID, Info>>
   /**
    * The sessions below this one that hold a pause inherited from it, newest pause first, or only those as old as
-   * `pause`. One indexed query.
+   * `pause` or the pause it replaced. One indexed query.
    */
   readonly inherited: (sessionID: SessionID, pause?: Info) => Effect.Effect<SessionID[]>
 }
@@ -399,7 +399,7 @@ const layer = Layer.effect(
           )
           select tree.id as id from tree join ${SessionTable} as row on row.id = tree.id
           where json_valid(row.metadata) and json_extract(row.metadata, '$.pause.root') = ${sessionID}
-            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') = ${pause.at}` : sql``}
+            ${pause ? sql`and json_extract(row.metadata, '$.pause.at') in (${pause.at}, ${pause.replaced?.at ?? pause.at})` : sql``}
           order by json_extract(row.metadata, '$.pause.at') desc, tree.id`)
         .pipe(Effect.orDie)
       return rows.map((row) => SessionID.make(row.id))

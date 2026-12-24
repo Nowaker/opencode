@@ -20869,6 +20869,20 @@
           "root": {
             "type": "string"
           },
+          "replaced": {
+            "type": "object",
+            "properties": {
+              "at": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "source": {
+                "$ref": "#/components/schemas/SessionPauseSource"
+              }
+            },
+            "required": ["at", "source"],
+            "additionalProperties": false
+          },
           "held": {
             "type": "array",
             "items": {
