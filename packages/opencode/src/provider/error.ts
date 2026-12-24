@@ -97,14 +97,35 @@ export type ParsedStreamError =
       message: string
       isRetryable: boolean
       responseBody: string
+      responseHeaders?: Record<string, string>
     }
 
-export function parseStreamError(input: unknown): ParsedStreamError | undefined {
+function anthropicRetryAfter(providerID: ProviderV2.ID | undefined, body: ReturnType<typeof json>) {
+  if (providerID !== "anthropic" && providerID !== "anthropic-meridian") return undefined
+  const error = body?.type === "error" ? body.error : body
+  if (!["rate_limit_error", "overloaded_error", "api_error"].includes(error?.type)) return undefined
+  const seconds = error?.retry_after
+  if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds <= 0) return undefined
+  return String(seconds)
+}
+
+export function parseStreamError(input: unknown, providerID?: ProviderV2.ID): ParsedStreamError | undefined {
   const raw = json(input)
   const body = typeof raw?.message === "string" ? (json(raw.message) ?? raw) : raw
   if (!body) return
 
   const responseBody = JSON.stringify(body)
+  const retryAfter = anthropicRetryAfter(providerID, body)
+  if (retryAfter) {
+    const error = body.type === "error" ? body.error : body
+    return {
+      type: "api_error",
+      message: typeof error?.message === "string" ? error.message : "Provider temporarily unavailable",
+      isRetryable: true,
+      responseBody,
+      responseHeaders: { "retry-after": retryAfter },
+    }
+  }
   if (body.type !== "error") return
 
   switch (body?.error?.code) {
@@ -180,13 +201,21 @@ export function parseAPICallError(input: { providerID: ProviderV2.ID; error: API
     }
   }
 
+  const retryAfter = anthropicRetryAfter(input.providerID, body)
+  const headers = input.error.responseHeaders
+  const responseHeaders =
+    retryAfter && !headers?.["retry-after"] && !headers?.["retry-after-ms"]
+      ? { ...headers, "retry-after": retryAfter }
+      : headers
   const metadata = input.error.url ? { url: input.error.url } : undefined
   return {
     type: "api_error",
     message: m,
     statusCode: input.error.statusCode,
-    isRetryable: input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable,
-    responseHeaders: input.error.responseHeaders,
+    isRetryable:
+      retryAfter !== undefined ||
+      (input.providerID.startsWith("openai") ? isOpenAiErrorRetryable(input.error) : input.error.isRetryable),
+    responseHeaders,
     responseBody: input.error.responseBody,
     metadata,
   }
