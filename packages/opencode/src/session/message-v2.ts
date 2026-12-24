@@ -1358,8 +1358,8 @@ function pairedCompactions(msgs: readonly WithParts[]) {
 export type LostTask = {
   readonly message: WithParts
   readonly part: CompactionPart | SubtaskPart
-  /** The step an older engine started this command with. */
-  readonly started?: WithParts
+  /** The steps an older engine started this command with, one for each time it was killed in it. */
+  readonly started: readonly WithParts[]
   /** Whether the person has to hear of it. */
   readonly told: boolean
 }
@@ -1374,6 +1374,9 @@ export type LostTask = {
  * waits, though it was started. Its step is found by the command it names. Once a summary moved that prompt, the step answers
  * nothing in the history. So does the step of a command a summary cut away, which says nothing about another command, so
  * such a step only counts for a command that is lost anyway.
+ *
+ * A started step whose message is still there becomes the turn's newest finished step once it is settled, and hides every
+ * task stored before it. Those are lost with its command.
  */
 export function lostTasks(msgs: WithParts[]): LostTask[] {
   const waiting = waitingTasks(withoutSettledCompactions(msgs))
@@ -1383,21 +1386,27 @@ export function lostTasks(msgs: WithParts[]): LostTask[] {
     (msg.info.summary || ranSubtask(msg, msgs, (id) => byID.get(id))) ? [msg.info.parentID] : []))
   const later = msgs.filter(({ info }) => final.has(info.id))
   const pairs = pairedCompactions(msgs)
+  const starts = new Map<string, WithParts[]>()
+  for (const part of waiting) {
+    const message = byID.get(part.messageID)
+    if (part.type !== "subtask" || !message) continue
+    const steps = msgs.filter((msg) => isAfter(msg.info, message.info) && startedElsewhere(msg, part, byID))
+    starts.set(part.messageID, [...(starts.get(part.messageID) ?? []), ...steps])
+  }
+  const hiding = [...starts.values()].flat().filter(({ info }) => info.role === "assistant" && byID.has(info.parentID))
   const seen = new Set<string>()
   return waiting.flatMap((part): LostTask[] => {
     const message = byID.get(part.messageID)
     if (!message || seen.has(part.messageID)) return []
     seen.add(part.messageID)
     const after = later.filter(({ info }) => isAfter(info, message.info) && pairs.get(part.messageID)?.automatic !== info.id)
+    if (after.length === 0 && !hiding.some((step) => isAfter(step.info, message.info))) return []
     if (part.type === "compaction") {
-      if (after.length === 0) return []
       const covered = msgs.some(({ info }) => info.role === "assistant" && info.summary && info.finish && !info.error &&
         after.some((task) => task.info.id === info.parentID))
-      return [{ message, part, told: !part.auto && !covered }]
+      return [{ message, part, started: [], told: !part.auto && !covered }]
     }
-    const started = msgs.find((msg) => isAfter(msg.info, message.info) && startedElsewhere(msg, part, byID))
-    if (after.length === 0 && !(started?.info.role === "assistant" && byID.has(started.info.parentID))) return []
-    return [{ message, part, told: true, ...(started && { started }) }]
+    return [{ message, part, started: starts.get(part.messageID) ?? [], told: true }]
   })
 }
 

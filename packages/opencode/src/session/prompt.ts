@@ -956,6 +956,8 @@ const layer = Layer.effect(
         yield* sessions.requireExecutionHome(sessionID)
         const lines: string[] = []
         const ids: MessageID[] = []
+        // Settled last: such a step then hides every task stored before it, also one the next pass still has to find.
+        const interrupted = new Map<MessageID, { readonly info: SessionV1.Assistant; readonly parts: readonly SessionV1.Part[] }>()
         // Settling an automatic request can leave the person's one behind that it would have served.
         while (true) {
           const history = (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database)))
@@ -977,18 +979,20 @@ const layer = Layer.effect(
             })
             if (command) yield* sessions.updatePart({
               id: PartID.ascending(), messageID: step.id, sessionID, type: "tool", callID: ulid(), tool: TaskTool.id,
-              state: { status: "error", error: started ? MessageV2.MAYBE_RUN_COMMAND : MessageV2.NEVER_RUN_COMMAND,
+              state: { status: "error", error: started.length > 0 ? MessageV2.MAYBE_RUN_COMMAND : MessageV2.NEVER_RUN_COMMAND,
                 input: { prompt: command.prompt, description: command.description, subagent_type: command.agent, command: command.command },
                 time: { start: created, end: created } },
             } satisfies SessionV1.ToolPart)
-            if (started?.info.role === "assistant" && !started.info.finish) yield* settleInterrupted(started.info, started.parts)
+            for (const { info, parts } of started)
+              if (info.role === "assistant" && !info.finish) interrupted.set(info.id, { info, parts })
             if (!told) continue
             ids.push(message.info.id)
             const name = !command ? "/compact" : command.command ? `/${command.command}` : command.description
             lines.push(`- ${name}, sent ${new Date(created).toISOString()}: ` +
-              (started ? "it may have run. Check before you send it again." : "it was never run. Send it again if you still want it."))
+              (started.length > 0 ? "it may have run. Check before you send it again." : "it was never run. Send it again if you still want it."))
           }
           if (lost.length > 0) continue
+          for (const { info, parts } of interrupted.values()) yield* settleInterrupted(info, parts)
           // On the last prompt's selection, as a pause notice is: the composer takes it from the newest message.
           const { user } = MessageV2.latest(history.filter(({ info }) => !MessageV2.isOneTurn(info)))
           if (ids.length === 0 || !user) return
