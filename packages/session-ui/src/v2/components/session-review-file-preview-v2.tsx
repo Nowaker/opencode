@@ -228,7 +228,7 @@ export function SessionReviewFilePreviewV2(props: SessionReviewFilePreviewV2Prop
         additionLines: view().fileDiff.additionLines.length,
         deletionLines: view().fileDiff.deletionLines.length,
       })}
-      hunkSeparators={view().fileDiff.isPartial ? "simple" : "line-info-basic"}
+      hunkSeparators="line-info-basic"
       enableLineSelection={lineCommentsEnabled()}
       enableGutterUtility={lineCommentsEnabled()}
       onLineSelected={(range: SelectedLineRange | null) => {
