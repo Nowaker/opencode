@@ -53,6 +53,7 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
     forgetWhere(match: (part: Part) => boolean) {
       for (const [id, entry] of entries) if (match(entry.part)) forget(id)
     },
+    has: (id: PartRow["id"]) => entries.has(id),
     cached: hit,
     read(row: PartRow & PartKey, admission: Admission = "evict") {
       const cached = hit(row)

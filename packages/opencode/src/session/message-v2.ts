@@ -424,6 +424,8 @@ type ReadCost = {
   partBytes: number
   partsRead: number
   partReadBytes: number
+  /** Parts read but not let into the full cache, so the next read of them goes to the database again. */
+  partsRefused: number
 }
 
 const readCost = (): ReadCost => ({
@@ -435,11 +437,12 @@ const readCost = (): ReadCost => ({
   partBytes: 0,
   partsRead: 0,
   partReadBytes: 0,
+  partsRefused: 0,
 })
 
 function describeRead(cost: ReadCost) {
   const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`
-  return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)})`
+  return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)}${cost.partsRefused ? `, ${cost.partsRefused} not cached` : ""})`
 }
 
 // Rows without `data` are answered from the info cache, or read with one statement; one removed in between is left out.
@@ -504,7 +507,10 @@ function hydrate(
           .all()
           .pipe(Effect.orDie)
         if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
-        for (const row of fetchedParts) partFetched.push(partCache.read(row, admission))
+        for (const row of fetchedParts) {
+          partFetched.push(partCache.read(row, admission))
+          if (cost && !partCache.has(row.id)) cost.partsRefused++
+        }
       }
       const partByID = new Map(partFetched.map((part) => [part.id, part]))
       if (cost) {
