@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`
 - First local commit: `e44fcbc0ae`
-- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`
+- Current local commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: TBD
 
@@ -22,7 +22,7 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 - Undo deletes only a file that a readable snapshot does not have.
 - Every file that undo leaves alone is reported with the true reason.
 
-- A file that undo removes can be brought back for 30 days, whether the guess was right or not.
+- Whatever undo or redo removes or overwrites can be brought back for 30 days, whether the guess was right or not.
 
 ## Non-goals
 
@@ -51,7 +51,13 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
   - The copies are not a ref on the snapshot from before the undo. The snapshot store leaves out content that the project's own git has (`objects/info/alternates`). After `git gc --prune=now` in the project, such a file was unreadable in a snapshot that a ref protected. A second copy in the store does not last either, because the store's own `git gc` drops what the project has.
   - Each undo has a folder of its own, `undo/<id>` in the data directory: numbered copies and `undo.json`. It does not go through git, so filters, line endings and `git gc` do not touch it, and expiry removes one folder.
   - Order: copy, flush, record, then remove. A file is removed only if its inode, size, mode and times are still the ones from before the copy.
-  - Expiry runs with the snapshot cleanup, a minute after a project opens and every hour.
+  - Expiry runs with the snapshot cleanup, a minute after a project opens and every hour. The first run past the 30 days marks an undo, and one at least a day later drops it. Otherwise a clock that is far ahead for some hours would take every copy at once. File times do not help there, because they are all old for such a clock.
+  - All copies together take at most 2 GiB, or a tenth of the free space (with what the copies take counted as free) when that is less. Undos of two real sessions with 43 and 191 files took 3 and 10 MB, so 2 GiB hold hundreds of them, and undo needs room itself to bring files back. At the limit undo and redo leave the file as it is. Older copies are never dropped early.
+- Redo and a second undo write the whole snapshot from before the undo back. What the person edited since is saved first.
+  - A file that is as in the snapshot of the first undone patch that lists it is undo's own work and not saved again. The comparison uses the blob id with git's filters.
+  - `read-tree --reset` keeps what the index knows of equal files, so they are not rewritten and keep their change time.
+  - `opencode recover` leaves out what undo changed back unless asked with `--changed`, because that is what the undo was for.
+- Portal cannot start such an undo: vibeterm-api refuses `/session/{id}/revert`, and Portal's own undo only changes messages. It has no handling for `tui.toast.show`.
 
 ## Changes
 
@@ -65,6 +71,9 @@ From the cluster coordinator `ses_db3847fb5ffejnoEK26vSvBe4c`: undo has to work 
 | `083ea97de1` | 2026-12-23 | Look created files up in all earlier snapshots, the git index and the change time | `older` and `Earlier` in `packages/opencode/src/snapshot/revert.ts`; `starts`, `steps`, `outside` and `since` in `SessionRevert.revert` |
 | `12652186af` | 2026-12-24 | Keep the files of a former nested repository; own change time; lookups remembered per folder | `link` and `view` in `older`, and `movedFiles`, in `packages/opencode/src/snapshot/revert.ts` |
 | `288022d5bd` | 2026-12-24 | Save every file before undo removes it; `opencode recover`; moved copies go after their originals are back | `packages/opencode/src/snapshot/removed.ts`; `save` and `removed` in `revertFiles`; `notice` in `SessionRevert.revert`; `packages/opencode/src/cli/cmd/recover.ts` |
+| `f8d61ccbe7` | 2026-12-24 | A clock far ahead no longer drops every saved undo | `expireRemoved` in `packages/opencode/src/snapshot/removed.ts` |
+| `4dcdd42013` | 2026-12-24 | Save what redo, a second undo and changing back overwrite; refuse records that name files outside the project | `restoreFiles` and `undoneVersions` in `packages/opencode/src/snapshot/revert.ts`; `report` in `packages/opencode/src/session/revert.ts` |
+| `754604138a` | 2026-12-24 | Limit and show the space that the copies take | `copyLimit`, `spaceLimit` and `refused` in `packages/opencode/src/snapshot/removed.ts` |
 
 ## Verification
 
@@ -102,7 +111,7 @@ Undo can take a file for new that the undone part did not make. It removes it, s
 - A file that no snapshot of the session has, because it was hidden since before the session, such as `.env` in `.git/info/exclude`, when an undone step shows it again. It stays while its change time is old, or when the git index lists it.
 - The same for a file that a `.gitignore` hid together with itself since before the session.
 - A file in a nested repository that never had a commit, when the undone part removed its `.git` and every file in that folder was touched since. Such a repository leaves no link in a snapshot.
-- The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files, but redo renews their change times, so another undo removes those that the git index does not list.
+- The prompt that hid the files is no longer in the session, as in a fork without older messages or after "Revert messages". The first undo keeps the files. Another undo removes those that were touched since and that the git index does not list.
 - A folder that no snapshot had, if it is an exact copy of the only matching folder that the undone part deleted. It looks like a moved one. The deleted folder comes back.
 - A file over 2 MiB is not in snapshots. If it was there before the session and later shrinks below the limit, it looks created.
 - A file the person makes between steps and hides before the next snapshot, when an undone step shows it again and the file was touched since.
@@ -112,8 +121,7 @@ What `opencode recover` does not bring back:
 - What another process writes to a file between the last check and the removal, which follow each other directly, or later through a file it still has open.
 - Extended attributes, access control lists, the owner, and that two names were one file (hard links).
 - Files after 30 days, or on another machine: session sync does not copy the `undo` folder.
-- The newer content of files that undo changed back to an earlier version. Undo does not remove those. `/redo` has it until the next prompt.
-- Changes made after an undo to files that `/redo` or another undo puts back. Both write the state from before the first undo, as before.
+- Copies on a machine whose clock is more than 30 days ahead for longer than a day.
 
 Undo can keep a file the session made, and says so:
 

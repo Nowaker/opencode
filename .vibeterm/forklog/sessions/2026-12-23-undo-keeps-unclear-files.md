@@ -7,9 +7,9 @@
 - Agent/platform: `anthropic/claude-opus-5-6` / macOS
 - Repository: `vibeterm/opencode`
 - Integration branch: `dev-nowaker`
-- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`
+- Development branch(es): `undo-symlinked-paths`, `undo-hidden-files`, `undo-recover-followups`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`
+- Source result commit(s): `e44fcbc0ae`, `943c64ae7f`, `dc3a2cc9de`, `24169c9510`, `6c5e40a399`, `083ea97de1`, `12652186af`, `288022d5bd`, `f8d61ccbe7`, `4dcdd42013`, `754604138a`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -105,7 +105,26 @@ Checks of `288022d5bd`, 2026-12-24:
 
 - 3,000 files of 4 kB: 0.6 s to save, 0.9 s to bring back.
 - Why not a ref on the snapshot: a scratch project with `git add` and `git gc --prune=now` left the protected snapshot's file unreadable.
-- Not seen: the message in a real terminal, and what Portal shows. Not run on Windows.
+- Not run on Windows.
+
+Checks of the installed `1.19.6-vt-1330-f5019b302d` (`f9aafa4ddb`), 2026-12-24, in a real terminal with scratch data and a stand-in for the model:
+
+- m4max and hania-arch: one turn brought in a file with mode 600 (moved on m4max, copied on hania-arch), a text file and an executable. `/undo-files` removed all three. After the next prompt and `git gc --prune=now` in the snapshot store, `opencode recover` brought them back identical, with their modes. A taken place was not overwritten.
+- The notice was complete in two lines and stayed 9.9 s.
+
+Checks of `754604138a` on mini, 2026-12-24:
+
+- `bun typecheck` in `packages/opencode`: clean.
+- `revert-compact.test.ts` 65 pass, `removed.test.ts` 15 pass, the undo, restore and backslash cases of `snapshot.test.ts` 72 pass and 1 skip, `recover.test.ts` and the help snapshots pass.
+- `snapshot.test.ts`, `gitlinks.test.ts` and `track-cohorts.test.ts` whole, on `4dcdd42013`: 138 pass, 1 skip, 1 fail. The failure is "an interrupted cleanup removes the partial pack", the 5 s timeout known on mini.
+- Case table: two series of 410 runs, no file lost.
+- Each of 31 guards was switched off in turn. Two had no test at first and have one now. `--reset` in `read-tree` only saves time, so no test fails without it. For every other one at least one test failed.
+- Through a running opencode from this branch, on scratch copies of real sessions: undo, an edit by hand, redo, a second undo, `git gc --prune=now` in the snapshot store, then `opencode recover` in a second process.
+
+| Session | Right after undo | As before after redo | Right after the second undo | Edit saved | Removed files back |
+|---|---|---|---|---|---|
+| `ses_d70fb513bffeqXIsRGELYGzlR6` | 43 of 43 | 43 of 43 | 43 of 43 | yes | 2 of 2 |
+| `ses_d62dc5dbcffe4NT1yWubfKxJjy` | 191 of 191 | 191 of 191 | 191 of 191 | yes | 40 of 40 |
 
 ## Build and install
 
@@ -120,6 +139,9 @@ Checks of `288022d5bd`, 2026-12-24:
 - `083ea97de1` - look created files up in all earlier snapshots, the git index and the change time
 - `12652186af` - keep the files of a former nested repository; own change time; faster lookup
 - `288022d5bd` - save what undo removes, and `opencode recover`
+- `f8d61ccbe7` - expiry in two steps
+- `4dcdd42013` - save what redo and undo overwrite
+- `754604138a` - limit and show the space of the copies
 - Required trailer: `AI-Session-ID: ses_d6592fd18ffelC1AL9Kxpn221f`
 
 ## Unknowns and blocked verification
