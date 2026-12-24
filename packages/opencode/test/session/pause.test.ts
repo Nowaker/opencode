@@ -4002,6 +4002,49 @@ for (const lift of ["prompt", "unpause"] as const) {
   )
 }
 
+for (const step of ["kept", "dropped"] as const) {
+  it.instance(`the prompt after a Stop is answered though the Stop ended the release of a park that ${step} its step`, () =>
+    Effect.gen(function* () {
+      const ctx = step === "kept"
+        ? yield* refusedAfterTool(() => Effect.void)
+        : yield* Effect.gen(function* () {
+            const ctx = yield* setup({ queued_prompts: "next_step" })
+            yield* ctx.llm.push(httpError(429, refusalBody))
+            yield* ctx.prompt.prompt(text(ctx.chat.id, "send it"))
+            return { ...ctx, sessionID: ctx.chat.id }
+          })
+      const { sessionID } = ctx
+      expect((yield* ctx.pauses.get(sessionID))?.error?.retryMessageID).toBeDefined()
+      const releasing = yield* Deferred.make<void>()
+      const go = yield* Deferred.make<void>()
+      const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+        Effect.provideService(ChatMessageFixture, (parts) =>
+          isUnpauseNotice(parts)
+            ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+            : Effect.void,
+        ),
+        Effect.forkScoped,
+      )
+      yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+      yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+      yield* idle(sessionID)
+
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(yield* ctx.llm.calls).toBe(calls + 1)
+    }),
+    { git: true },
+    60_000,
+  )
+}
+
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

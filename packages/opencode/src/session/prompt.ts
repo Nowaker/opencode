@@ -820,6 +820,9 @@ const layer = Layer.effect(
       for (const start of starts) start.stopped = true
       const run = runs.get(sessionID)
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
+      // start as soon as the session is free and so before the canceled run has ended.
+      releasedInput.delete(sessionID)
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
