@@ -4503,6 +4503,68 @@ it.instance("a Stop before a prompt's run stores its marks, though the run cance
   60_000,
 )
 
+fileBacked.instance("a prompt waits for the marks of a run nobody sent, though the run canceled before still saves its snapshots", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+    const [waiting, reading, read] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
+    yield* ctx.prompt.prompt({ ...text(sessionID, "canceled work"), noReply: true })
+    yield* ctx.llm.hang
+    const first = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    settleHold.current = hold
+    const abort = yield* ctx.prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkScoped)
+    const writer = yield* newSqlite(yield* databaseFile)
+    const released = Effect.suspend(() => {
+      settleHold.current = undefined
+      if (writer.inTransaction) writer.run("ROLLBACK")
+      return Effect.all([hold.release, read].map((gate) => Deferred.succeed(gate, undefined)))
+    })
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the canceled run never waited for its snapshots", "15 seconds")
+      yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+      const stop = DatabaseTransaction.observeWait(() => {
+        Effect.runSync(Deferred.succeed(waiting, undefined))
+        return () => {}
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(stop))
+      writer.run("BEGIN IMMEDIATE")
+      const second = yield* ctx.prompt.loop({ sessionID }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(waiting), "the second run never waited for the writer", "15 seconds")
+      const original = MessageV2.filterCompactedEffect
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+          Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
+      const stopping = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(reading), "the second run never began to store the marks", "10 seconds")
+      writer.run("ROLLBACK")
+
+      yield* ctx.llm.text("the next answer")
+      const next = yield* ctx.prompt.prompt(text(sessionID, "do this instead")).pipe(Effect.forkScoped)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      yield* Deferred.succeed(read, undefined)
+      const answer = yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect((yield* cancelMarks(ctx, sessionID)).compaction).toBe(true)
+      yield* released
+      yield* awaitWithTimeout(
+        Effect.all([Fiber.join(abort), Fiber.join(stopping), Fiber.await(first), Fiber.await(second)]),
+        "the canceled work never ended",
+        "15 seconds",
+      )
+    }).pipe(Effect.ensuring(released))
+  }),
+  { git: true },
+  60_000,
+)
+
 fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at most for a writer that never comes free", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)

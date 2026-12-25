@@ -883,9 +883,10 @@ const layer = Layer.effect(
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
-      // Before the session is free, and only when there may be marks to wait for.
+      // Before the session is free, and only when there may be marks to wait for: a run that ended by itself and is saving
+      // its snapshots has none, but behind a canceled one another run may be waiting to begin.
       const entry: Marking = { sessionID, ...canceled, run, done, tried: false }
-      if (!current?.closing || pause || starts.length) marking.add(entry)
+      if (!current?.closing || current.abort?.metadata || pause || starts.length) marking.add(entry)
       yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
         Effect.ensuring(marksDone((open) => open === entry)),
       )
