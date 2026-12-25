@@ -1878,6 +1878,9 @@ const layer = Layer.effect(
 
       const admittedInfo = { ...info }
       delete admittedInfo.promptOrigin
+      // Only the admission itself marks a note: a chat.message hook that sees this message cannot.
+      delete admittedInfo.noReply
+      if (input.noReply === true) admittedInfo.noReply = true
       const message = { info: admittedInfo, parts }
       const routeGuard = AutoSwitchAdmission.takeRouteGuard(message)
       if (promptOrigin && !MessageV2.isNotice(message)) admittedInfo.promptOrigin = promptOrigin
