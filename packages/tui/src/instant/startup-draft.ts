@@ -54,20 +54,26 @@ export function watchStartupDraft(
   if (!state || state.finished || (state.deadline !== undefined && state.deadline <= Date.now())) return
   const directory = state.directory
   const uid = process.getuid?.()
+  let open = true
   let watcher: fs.FSWatcher | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let recheck: ReturnType<typeof setInterval> | undefined
   let seen: string | undefined
 
   function close() {
-    watcher?.close()
-    watcher = undefined
+    open = false
+    unwatch()
     clearTimeout(timer)
     clearInterval(recheck)
   }
 
+  function unwatch() {
+    watcher?.close()
+    watcher = undefined
+  }
+
   function receive() {
-    if (!watcher || !state || state.finished) return
+    if (!open || !state || state.finished) return
     if (!validDirectory(directory, uid)) return close()
     // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
     seen = requestVersion(directory)
@@ -118,18 +124,18 @@ export function watchStartupDraft(
     timer.unref()
   }
 
+  if (!validDirectory(directory, uid)) return
   try {
-    if (!validDirectory(directory, uid)) return
     watcher = fs.watch(directory, { persistent: false }, (event, name) => {
       if (event !== "rename") return
       if (name === REQUEST || name === null) receive()
       else if (!validDirectory(directory, uid)) close()
     })
-    watcher.on("error", close)
+    watcher.on("error", unwatch)
   } catch (error) {
-    close()
-    if (error instanceof Error) return
-    throw error
+    // Without a watcher the recheck below still finds every request.
+    unwatch()
+    if (!(error instanceof Error)) throw error
   }
   if (state.deadline !== undefined) armDeadline(state.deadline)
   recheck = setInterval(() => {

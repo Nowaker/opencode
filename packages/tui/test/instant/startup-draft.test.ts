@@ -158,3 +158,41 @@ test.each([
     watch.mockRestore()
   }
 }, 10_000)
+
+// A handover whose file events never come, so that only the recheck finds a request.
+async function unwatched(attach: (watcher: EventEmitter) => void, body: (rig: ReturnType<typeof fixture> & { taken: Promise<StartupDraft> }) => Promise<void>) {
+  await using tmp = await tmpdir()
+  const silent = Object.assign(new EventEmitter(), { close() {}, ref() { return silent }, unref() { return silent } })
+  const watch = spyOn(fs, "watch").mockImplementation((() => {
+    attach(silent)
+    return silent
+  }) as unknown as typeof fs.watch)
+  const rig = fixture(tmp.path)
+  const taken = Promise.withResolvers<StartupDraft>()
+  const close = watchStartupDraft(rig.state, rig.editor.adopt, taken.resolve)
+  try {
+    await body({ ...rig, taken: taken.promise })
+  } finally {
+    close?.()
+    watch.mockRestore()
+  }
+}
+
+test("an offer is taken when the file watcher cannot start", async () => {
+  await unwatched(
+    () => { throw new Error("EMFILE: too many open files, watch") },
+    async ({ request, taken }) => {
+      request(offer)
+      expect(await taken).toMatchObject({ phase: "offer" })
+    },
+  )
+}, 10_000)
+
+test("an offer is taken after the file watcher failed", async () => {
+  const attached: EventEmitter[] = []
+  await unwatched((watcher) => attached.push(watcher), async ({ request, taken }) => {
+    attached[0].emit("error", new Error("watch failed"))
+    request(offer)
+    expect(await taken).toMatchObject({ phase: "offer" })
+  })
+}, 10_000)
