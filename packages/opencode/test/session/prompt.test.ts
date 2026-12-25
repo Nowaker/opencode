@@ -2233,6 +2233,29 @@ for (const [how, ended] of [
   )
 }
 
+for (const [how, ended] of [["a person's Stop", "cancel"], ["an abort nobody asked for", undefined]] as const) {
+  it.instance(`an automatic compaction after ${how} in the middle of a step ${ended ? "does not go on with the turn" : "goes on with the turn"}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(twoModelCfg)
+      const prompt = yield* SessionPrompt.Service
+      const { id: sessionID } = yield* (yield* Session.Service).create({ title: "Pinned", permission: allowAll })
+      const rows = yield* leftRows(sessionID)
+      yield* rows.step(yield* rows.prompt("the work"), {
+        finish: undefined, ended, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject(),
+      })
+      yield* rows.compact({ auto: true })
+      yield* llm.pushMatch(isSummaryHit, reply().text("the summary").stop())
+      yield* llm.textMatch(notSummaryHit, "reply")
+      yield* awaitWithTimeout(prompt.loop({ sessionID }), "the run never ended", "20 seconds")
+      const hits = yield* llm.hits
+      expect(hits.map(isSummaryHit)).toEqual(ended ? [true] : [true, false])
+      if (!ended) expect(occurrences(JSON.stringify(hits[1]?.body), goOn)).toBe(1)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
 // An older engine took the newest waiting task first and dropped what was stored before it. A command it dropped can still
 // look like one that waits. It must not suddenly run now: it gets an outcome of its own, and the person is told once.
 const lostSession = Effect.fn("test.lostSession")(function* () {
