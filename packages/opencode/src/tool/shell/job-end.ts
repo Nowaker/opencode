@@ -11,7 +11,10 @@ import type { ShellJobRecord } from "./job-record"
 /** How much of a background command's output its exit notice carries; the rest is in its output file. */
 const NOTICE_LINES = 40
 const NOTICE_BYTES = 4000
-/** How long an announced end stays on disk: a process that dies before its plugins stored the notice leaves it to the next one. */
+/**
+ * How long an announced end stays on disk at least, and how often it is asked then whether the session has the news. An
+ * end that never got there is announced again by the next opencode. Vibeterm's cleanup takes what is left after two weeks.
+ */
 const RETAIN_MS = 60_000
 
 type Exited = Event.Data<typeof ShellBackgroundEvent.Exited>
@@ -86,5 +89,13 @@ export const announce = Effect.fnUntraced(function* (
     output: fileTail(info.outputPath),
     ...(finalLines ? { finalLines } : {}),
   })
-  setTimeout(record.remove, RETAIN_MS).unref()
+  forgetLater(record)
 })
+
+function forgetLater(record: ShellJobRecord.Record) {
+  setTimeout(() => {
+    // Without a handle the command had no life beyond this process, and neither has the news of its end.
+    if (record.told() || !record.handle()) return record.remove()
+    forgetLater(record)
+  }, RETAIN_MS).unref()
+}

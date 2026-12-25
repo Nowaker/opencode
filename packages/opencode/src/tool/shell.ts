@@ -608,7 +608,7 @@ export const ShellTool = Tool.define(
           if (handoff?.accepted()) yield* handoff.decision
           const interrupted = exited.code === null && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
           // Asked before the registry, which is already gone when this process ends.
-          if (record?.kept() && record.result() === undefined && !capped) {
+          if (record?.survives() && record.result() === undefined && !capped) {
             // Only this process ends, or the shell that followed the command was ended by somebody else. The command
             // runs on, and the next process to open its session follows it.
             record.update({ owner: null })
@@ -616,29 +616,38 @@ export const ShellTool = Tool.define(
             return
           }
           if (record) yield* Effect.promise(() => ShellJobRecord.finishStop(record))
+          // Something of it still runs, so it has not ended.
+          if (record?.pendingStop()) return ShellJobRecord.stopLater(record)
           const job = yield* background.get(id)
+          const result = record?.result()
           if (job?.metadata?.background !== true) {
+            // Its shell died before it could end the command, during its start for one. The record goes once it ended.
+            if (record?.handle() && !result) return ShellJobRecord.stopLater(record)
             record?.remove()
             return
           }
           yield* Deferred.await(announced)
-          const lost = !capped && !interrupted && record?.result()?.kind === "lost"
+          const info = record?.read()
+          const end =
+            info && result
+              ? ShellJobRecord.ending(info, result)
+              : {
+                  status: capped
+                    ? ("timeout" as const)
+                    : exited.code !== null
+                      ? exited.code === 0
+                        ? ("completed" as const)
+                        : ("failed" as const)
+                      : interrupted
+                        ? ("cancelled" as const)
+                        : ("failed" as const),
+                  ...(exited.code === null ? {} : { exitCode: exited.code }),
+                }
           const ended = {
-            status: capped
-              ? ("timeout" as const)
-              : lost
-                ? ("lost" as const)
-                : exited.code !== null
-                  ? exited.code === 0
-                    ? ("completed" as const)
-                    : ("failed" as const)
-                  : interrupted
-                    ? ("cancelled" as const)
-                    : ("failed" as const),
-            ...(interrupted && job.cancelReportedBy === "background_cancel"
+            ...end,
+            ...(end.status === "cancelled" && job.cancelReportedBy === "background_cancel"
               ? { reportedBy: "background_cancel" as const }
               : {}),
-            ...(exited.code === null || lost ? {} : { exitCode: exited.code }),
             durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
             endedAt: exited.at ?? Date.now(),
           }
@@ -688,7 +697,10 @@ export const ShellTool = Tool.define(
             ),
           )
           outputWasCut = () => CrossSpawnSpawner.wasOutputCut(handle)
-          const kill = Effect.suspend(() => handle.kill({ forceKillAfter: FOREGROUND_TERM_GRACE_MS }))
+          const kill = Effect.suspend(() =>
+            // A shell that ends a command past its limit needs longer than one that only passes a signal on.
+            handle.kill({ forceKillAfter: capped && record?.pendingStop() ? ShellJobRecord.STOP_MS : FOREGROUND_TERM_GRACE_MS }),
+          )
           return yield* Effect.gen(function* () {
             isProcessRunning = handle.isRunning.pipe(Effect.orDie)
             exited.spawnedAt = Date.now()
@@ -824,7 +836,7 @@ export const ShellTool = Tool.define(
       const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user") {
         const outputPath = yield* outputFile()
         releaseJob()
-        record?.update({ state: "background", outputPath, reason })
+        record?.update({ ...(record.read()?.state === "stopping" ? {} : { state: "background" }), outputPath, reason })
         yield* events.publish(ShellBackgroundEvent.Started, {
           sessionID: ctx.sessionID,
           messageID: ctx.messageID,
@@ -864,7 +876,8 @@ export const ShellTool = Tool.define(
         canReportCancellation: Effect.suspend(() =>
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,
         ),
-        onCancel: Effect.sync(() => record?.stopping("cancelled")),
+        // A foreground command is ended by the shell that runs it, with this process.
+        onCancel: Effect.sync(() => (isBackground ? record?.stopping("cancelled") : undefined)),
         run: OwnerQuiescence.shellJob(runProcess),
         // A running command is real work even while its session waits for an unpause.
       }).pipe(OwnerQuiescence.subject(undefined))

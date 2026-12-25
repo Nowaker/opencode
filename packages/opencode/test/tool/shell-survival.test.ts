@@ -7,7 +7,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
 import { Effect, Layer } from "effect"
-import { chmodSync, existsSync, readFileSync, statSync } from "node:fs"
+import { chmodSync, existsSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs"
 import path from "node:path"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
@@ -263,6 +263,73 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       expect(yield* p.wait("exited", id)).toEqual(first)
     }), 40_000)
 
+  it.live("is announced by every next opencode until its session has the news, and then forgotten", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(`${until("go")}; exit 4`)
+      yield* p.wait("kept", id)
+      yield* p.touch("go")
+      const first = yield* p.wait("exited", id)
+      for (const _ of [1, 2]) {
+        yield* p.end
+        record.update({ owner: DEAD })
+        p.seen.length = 0
+        yield* p.open()
+        expect(yield* p.wait("exited", id)).toEqual(first)
+      }
+
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "notice.json"), JSON.stringify({ version: 1, outcome: "accepted", at: 1 })))
+      yield* p.end
+      record.update({ owner: DEAD })
+      p.seen.length = 0
+      yield* p.open()
+      yield* pollWithTimeout(Effect.sync(() => (existsSync(record.dir) ? undefined : true)), "the record is still there")
+      expect(p.seen).toEqual([])
+    }), 40_000)
+
+  it.live("keeps its real end when it ended before its time limit and its session opens after it", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(`${until("go")}; echo in time; exit 5`)
+      yield* p.wait("kept", id)
+      yield* p.end
+      yield* p.touch("go")
+      yield* gone(pidOf(record))
+      record.update({ timeoutMs: 1 })
+      p.seen.length = 0
+      yield* p.open()
+      expect(yield* p.wait("exited", id)).toMatchObject({ status: "failed", exitCode: 5, output: "in time\n" })
+    }), 40_000)
+
+  it.live("goes on when its opencode ended before the shell had written down that it started", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(`${until("go")}; exit 2`)
+      yield* p.wait("kept", id)
+      const handle = path.join(record.dir, "handle.json")
+      yield* Effect.promise(async () => Bun.write(handle, JSON.stringify({ ...(await Bun.file(handle).json()), ready: false })))
+      yield* p.end
+      expect(record.read()).toMatchObject({ state: "background", owner: null })
+      expect(alive(pidOf(record))).toBe(true)
+      p.seen.length = 0
+      yield* p.open()
+      yield* p.wait("started", id)
+      yield* p.touch("go")
+      expect(yield* p.wait("exited", id)).toMatchObject({ exitCode: 2 })
+    }), 40_000)
+
+  it.live("keeps its output file as long as its record, however quiet it is", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, outputPath } = yield* p.start(`echo early; ${until("go")}`)
+      yield* p.wait("kept", id)
+      const old = path.join(path.dirname(outputPath), "tool_unrelated")
+      yield* Effect.promise(() => Bun.write(old, ""))
+      for (const file of [outputPath, old]) utimesSync(file, 1, 1)
+      yield* Truncate.Service.use((truncate) => truncate.cleanup())
+      expect([outputPath, old].map((file) => existsSync(file))).toEqual([true, false])
+    }), 40_000)
+
   it.live("is reported lost, without an exit code, when nothing knows how it ended", () =>
     Effect.gen(function* () {
       const p = yield* project()
@@ -328,20 +395,21 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
       expect(alive(pidOf(record))).toBe(false)
     }), 40_000)
 
-  it.live("happens to a command whose shell ended while it started it", () =>
+  it.live("is not reported before it is confirmed: the stop goes on until nothing of the command runs", () =>
     Effect.gen(function* () {
       const p = yield* project()
       const { id, record } = yield* p.start(forever)
       yield* p.wait("kept", id)
-      yield* p.end
-      const pid = pidOf(record)
-      const handle = path.join(record.dir, "handle.json")
-      yield* Effect.promise(async () => Bun.write(handle, JSON.stringify({ ...(await Bun.file(handle).json()), ready: false })))
-      p.seen.length = 0
       yield* p.open()
-      yield* gone(pid)
-      yield* pollWithTimeout(Effect.sync(() => (existsSync(record.dir) ? undefined : true)), "the record is still there")
-      expect(p.seen).toEqual([])
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "stubborn"), ""))
+      yield* p.inside(BackgroundJob.Service.use((jobs) => jobs.cancel(id)))
+      expect(record.pendingStop()).toBe(true)
+      expect(p.seen.some((event) => event.type === "exited")).toBe(false)
+      expect(alive(pidOf(record))).toBe(true)
+
+      rmSync(path.join(record.dir, "stubborn"))
+      expect(yield* p.wait("exited", id)).toMatchObject({ status: "cancelled" })
+      expect(alive(pidOf(record))).toBe(false)
     }), 40_000)
 
   it.live("is finished by the next opencode when the one that asked for it died before it was sent", () =>
@@ -356,6 +424,25 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
       expect(yield* p.wait("exited", id)).toMatchObject({ status: "cancelled" })
       expect(p.seen.map((event) => event.type)).toEqual(["exited"])
       yield* gone(pidOf(record))
+    }), 40_000)
+
+  it.live("happens to a foreground command whose opencode was killed, and its record goes only after it", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(forever)
+      yield* p.wait("kept", id)
+      yield* p.end
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "stubborn"), ""))
+      record.update({ state: "foreground", owner: DEAD })
+      const pid = pidOf(record)
+      p.seen.length = 0
+      yield* p.open()
+      yield* pollWithTimeout(Effect.sync(() => (record.read()?.owner === null ? true : undefined)), "the stop was not tried")
+      expect(alive(pid)).toBe(true)
+      rmSync(path.join(record.dir, "stubborn"))
+      yield* gone(pid)
+      yield* pollWithTimeout(Effect.sync(() => (existsSync(record.dir) ? undefined : true)), "the record is still there")
+      expect(p.seen).toEqual([])
     }), 40_000)
 
   for (const [name, away] of [

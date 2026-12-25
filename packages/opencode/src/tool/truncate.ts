@@ -7,6 +7,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { evaluate } from "@/permission/evaluate"
 import { Config } from "@/config/config"
 import { ToolID } from "./schema"
+import { ShellJobRecord } from "./shell/job-record"
 import { TRUNCATION_DIR } from "./truncation-dir"
 
 const RETENTION = Duration.days(7)
@@ -56,8 +57,11 @@ const layer = Layer.effect(
         Effect.map((all) => all.filter((name) => name.startsWith("tool_"))),
         Effect.catch(() => Effect.succeed([])),
       )
+      // A quiet command's output is as old as its last line, and is still to be read as long as its record is there.
+      const recorded = new Set(ShellJobRecord.list().map(({ info }) => info.outputPath))
       for (const entry of entries) {
         const file = path.join(TRUNCATION_DIR, entry)
+        if (recorded.has(file)) continue
         const info = yield* fs.stat(file).pipe(Effect.catch(() => Effect.succeed(undefined)))
         const mtime = info && Option.getOrUndefined(info.mtime)
         if (!mtime || mtime.getTime() >= cutoff) continue

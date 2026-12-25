@@ -56,17 +56,17 @@ while (true) {
     process.exit(done)
   }
   const pid = Number(readFileSync(at("pid"), "utf8"))
-  if (ending) {
-    process.kill(-pid, "SIGKILL")
-    put("result.json", { version: 1, kind: "exit", signal: 9, endedAt: Date.now() })
-    process.exit(137)
-  }
+  // Something of it cannot be ended, so this says nothing about an end.
+  if (ending && existsSync(at("stubborn"))) process.exit(1)
+  // For a follower beside this process: the command does not end by itself.
+  if (ending) writeFileSync(at("stop"), "")
   try {
-    process.kill(-pid, 0)
+    process.kill(-pid, ending ? "SIGKILL" : 0)
   } catch {
     if (code() !== undefined) continue
-    put("result.json", { version: 1, kind: "lost", endedAt: Date.now() })
-    process.exit(130)
+    const stopped = existsSync(at("stop"))
+    put("result.json", { version: 1, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
+    process.exit(stopped ? 137 : 130)
   }
   await Bun.sleep(20)
 }

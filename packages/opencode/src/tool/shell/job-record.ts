@@ -17,7 +17,8 @@ import path from "node:path"
  *   job.json     written here only: whose command it is, who follows it now, and whether it stays or has to stop.
  *   handle.json  written by the configured shell before the command starts: how to follow or stop it later. Without it
  *                the command ends with its opencode.
- *   result.json  written by the configured shell: how the command really ended.
+ *   result.json  written by the configured shell: how the command really ended, once nothing of it runs.
+ *   notice.json  written by the plugin that tells the session, once the news cannot get lost any more.
  *
  * The database is copied to other machines and a command is not, so none of this is in the session.
  * A process changes only the records it owns, each change one synchronous read and atomic replace.
@@ -63,6 +64,7 @@ export type Info = typeof Info.Type
 
 const Handle = Schema.Struct({
   version: Schema.Literal(1),
+  /** False while the shell starts the command: it may run already, and can be followed and stopped either way. */
   ready: Schema.Boolean,
   attach: Schema.NonEmptyArray(Schema.String),
   stop: Schema.NonEmptyArray(Schema.String),
@@ -74,13 +76,18 @@ const Result = Schema.Struct({
   exitCode: Schema.optional(Schema.Int),
   signal: Schema.optional(Schema.Int),
   endedAt: Schema.Number,
+  /** The command still ran when it was stopped; without it the command had ended by itself. */
+  stopped: Schema.optional(Schema.Boolean),
   stopReason: Schema.optional(Schema.Literal("timeout")),
 })
 export type Result = typeof Result.Type
 
+const Notice = Schema.Struct({ version: Schema.Literal(1), outcome: Schema.Literals(["accepted", "undeliverable"]) })
+
 const decodeInfo = Schema.decodeUnknownOption(Schema.fromJsonString(Info))
 const decodeHandle = Schema.decodeUnknownOption(Schema.fromJsonString(Handle))
 const decodeResult = Schema.decodeUnknownOption(Schema.fromJsonString(Result))
+const decodeNotice = Schema.decodeUnknownOption(Schema.fromJsonString(Notice))
 
 const root = () => path.join(Global.Path.data, "shell-jobs")
 const machine = () => process.env.VIBETERM_MACHINE_ID || os.hostname()
@@ -125,9 +132,19 @@ export function open(id: string) {
     },
     handle: () => Option.getOrUndefined(decodeHandle(text(path.join(dir, "handle.json")))),
     result: () => Option.getOrUndefined(decodeResult(text(path.join(dir, "result.json")))),
+    /** Whether its session has the news of its end, or can never have it. */
+    told: () => Option.isSome(decodeNotice(text(path.join(dir, "notice.json")))),
     /** Whether the command goes on when this process ends. */
+    survives() {
+      return read()?.state === "background" && this.handle() !== undefined
+    },
+    /** Whether it is certain by now that the command survives. */
     kept() {
-      return read()?.state === "background" && this.handle()?.ready === true
+      return this.survives() && this.handle()?.ready === true
+    },
+    /** Whether the command has to stop and may still run. */
+    pendingStop() {
+      return read()?.state === "stopping" && this.handle() !== undefined && this.result() === undefined
     },
     /** To be stored before the command is stopped: whoever is told to end while it says "background" leaves it running. */
     stopping(reason: NonNullable<Info["stopReason"]>) {
@@ -180,12 +197,21 @@ export function follower(info: Info): "self" | "other" | "none" {
 export const claim = (record: Record) =>
   Flock.withLock(`shell-job:${record.id}`, async () => {
     const info = record.read()
-    if (!info || info.machine !== machine() || info.state === "foreground" || follower(info) !== "none") return
+    if (!info || info.machine !== machine() || follower(info) !== "none") return
     return record.write({ ...info, owner: me() })
   })
 
+/** How a command ended, by what its shell found: a stop counts only when it hit a command that still ran. */
+export function ending(info: Info, result: Result) {
+  const code = result.exitCode ?? (result.signal === undefined ? undefined : 128 + result.signal)
+  if (result.stopped || (result.kind === "lost" && info.state === "stopping"))
+    return { status: info.stopReason ?? result.stopReason ?? ("cancelled" as const) }
+  if (code === undefined) return { status: "lost" as const }
+  return { status: code === 0 ? ("completed" as const) : ("failed" as const), exitCode: code }
+}
+
 /** How long a stop may take: the shell gives a command time to end by itself first. */
-const STOP_MS = 15_000
+export const STOP_MS = 15_000
 
 /** Asks the shell to end a command, in a process that goes on without this one. */
 function stop(record: Record, handle: typeof Handle.Type) {
@@ -199,11 +225,16 @@ function stop(record: Record, handle: typeof Handle.Type) {
 
 /**
  * Finishes a stop that nothing confirms: the shell that followed the command can end before it passes the stop on, right
- * after its start for one, and then the command would run on although its session is told that it ended.
+ * after its start for one. The stop may fail too; only a result says that nothing of the command runs.
  */
 export async function finishStop(record: Record) {
+  if (record.pendingStop()) await end(record)
+}
+
+/** Ends a command, or gives up after a while; `result` tells which. */
+export async function end(record: Record) {
   const handle = record.handle()
-  if (!handle || record.read()?.state !== "stopping" || record.result()) return
+  if (!handle) return
   const child = stop(record, handle)
   await new Promise<void>((resolve) => {
     const limit = setTimeout(resolve, STOP_MS)
@@ -245,9 +276,19 @@ export function setWake(id: string, wake: ShellBackgroundEvent.Wake) {
 
 const waiting = new Set<(id: string) => void>()
 
-/** Tells this process's sessions that a command of theirs is followed by nobody, though it still runs. */
-export function released(id: string) {
+/** Tells this process's sessions, now or in a while, that a command of theirs is followed by nobody, though it still runs. */
+export function released(id: string, delayMs = 0) {
+  if (delayMs > 0) return void setTimeout(released, delayMs, id).unref()
   for (const notify of waiting) notify(id)
+}
+
+/** How long after a stop that failed the next one is tried. */
+const STOP_AGAIN_MS = 5_000
+
+/** Leaves a command that could not be stopped to whoever looks at it next: this process soon, or a later one. */
+export function stopLater(record: Record) {
+  record.update({ owner: null })
+  released(record.id, STOP_AGAIN_MS)
 }
 
 export function onReleased(notify: (id: string) => void) {

@@ -6,7 +6,7 @@ import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
-import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync } from "node:fs"
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, readSync } from "node:fs"
 import { BackgroundJob } from "@/background/job"
 import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceState } from "@/effect/instance-state"
@@ -22,8 +22,13 @@ import { ShellJobRecord } from "./job-record"
 
 /** How often a command that another live process follows is looked at again: it may let go, or die. */
 const RECHECK_MS = 5_000
-/** How often a follower that ended without a result is started again before the command counts as lost. */
+/** How often a follower that ended without a result is started again at once, and how long that takes after it. */
 const MAX_FOLLOWS = 5
+const FOLLOW_AGAIN_MS = 60_000
+/** How long a follower may take to hand on the rest of the output of a command that was stopped. */
+const DRAIN_MS = 5_000
+/** How much of the missed output is searched for matching lines at a time. */
+const CHUNK_BYTES = 256 * 1024
 
 export interface Interface {
   /**
@@ -75,15 +80,10 @@ const layer = Layer.effect(
     })
 
     const follow = Effect.fnUntraced(function* (record: ShellJobRecord.Record, info: ShellJobRecord.Info) {
-      if (info.state === "ended") return yield* ShellJobEnd.announce(events, record)
+      if (info.state === "ended") return record.told() ? record.remove() : yield* ShellJobEnd.announce(events, record)
       const handle = record.handle()
-      // Without a handle the command ended with its opencode, and the plugin that listed it reports that. One that is
-      // not ready belongs to a shell that ended while it started the command.
-      if (!handle?.ready) {
-        record.stopping("cancelled")
-        yield* Effect.promise(() => ShellJobRecord.finishStop(record))
-        return record.remove()
-      }
+      // Without a handle the command ended with its opencode, and the plugin that listed it reports that.
+      if (!handle) return record.remove()
       const sessionID = SessionID.make(info.sessionID)
       const observation = info.notify.length
         ? yield* ShellBackgroundOutput.prepare({ command: info.command, run_in_background: true, notify: [...info.notify] }).pipe(Effect.orDie)
@@ -97,8 +97,7 @@ const layer = Layer.effect(
           const written = settledLength(info.outputPath)
           let bytes = written
           // Lines that were written but not announced yet when the last follower ended.
-          if (observed && info.lines.bytes < written)
-            observed.append(readFileSync(info.outputPath).subarray(info.lines.bytes, written).toString("utf8"))
+          if (observed) for (const text of textBetween(info.outputPath, info.lines.bytes, written)) observed.append(text)
           if (info.state === "background" && !record.result()) {
             yield* events.publish(ShellBackgroundEvent.Started, {
               sessionID,
@@ -146,19 +145,22 @@ const layer = Layer.effect(
                 )
                 .pipe(Effect.forkScoped)
             const limit =
-              info.timeoutMs === null
+              info.timeoutMs === null || info.state === "stopping" || record.result()
                 ? Effect.never
                 : Effect.sleep(Math.max(0, info.startedAt + info.timeoutMs - Date.now())).pipe(Effect.as("limit" as const))
             const ended = yield* Effect.raceFirst(shell.exitCode.pipe(Effect.as("exit" as const)), limit)
             if (ended === "limit") {
               capped = true
               record.stopping("timeout")
-              yield* kill.pipe(Effect.uninterruptible)
+              // Beside the follower, which still hands on what the command wrote, also when it had ended in time.
+              yield* Effect.promise(() => ShellJobRecord.finishStop(record))
+              if (!record.pendingStop()) yield* shell.exitCode.pipe(Effect.timeoutOption(DRAIN_MS), Effect.ignore)
+              yield* kill
             }
             running = false
             yield* Fiber.join(reader)
             return ""
-          }).pipe(Effect.onInterrupt(() => (capped ? Effect.void : kill.pipe(Effect.ignore))))
+          }).pipe(Effect.onInterrupt(() => kill.pipe(Effect.ignore)))
         }),
       )
 
@@ -167,32 +169,32 @@ const layer = Layer.effect(
           if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause))
             yield* Effect.logError("shell background command could not be followed", { id: info.id, cause: exit.cause })
           yield* Effect.promise(() => ShellJobRecord.finishStop(record))
+          if (record.pendingStop()) return ShellJobRecord.stopLater(record)
+          const current = record.read()
           const result = record.result()
-          const tries = (follows.get(info.id) ?? 0) + 1
-          if (!result && record.read()?.state === "background" && tries < MAX_FOLLOWS) {
-            // It runs on without this process, which ends or lost sight of it.
+          if (!current) return
+          if (!result) {
+            // It runs on without this process, which ends or lost sight of it. Only its shell can say that it is gone.
             record.update({ owner: null })
             if (Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause)) {
+              const tries = (follows.get(info.id) ?? 0) + 1
               follows.set(info.id, tries)
-              ShellJobRecord.released(info.id)
+              ShellJobRecord.released(info.id, tries < MAX_FOLLOWS ? 0 : FOLLOW_AGAIN_MS)
             }
             return
           }
           follows.delete(info.id)
-          const reason = record.read()?.stopReason ?? result?.stopReason
-          const code = result?.exitCode ?? (result?.signal === undefined ? undefined : 128 + result.signal)
-          const endedAt = result?.endedAt ?? Date.now()
+          const end = ShellJobRecord.ending(current, result)
           const job = yield* background.get(info.id)
           record.update({
             state: "ended",
             ended: {
-              status: reason ?? (code === undefined ? "lost" : code === 0 ? "completed" : "failed"),
-              ...(reason === "cancelled" && job?.cancelReportedBy === "background_cancel"
+              ...end,
+              ...(end.status === "cancelled" && job?.cancelReportedBy === "background_cancel"
                 ? { reportedBy: "background_cancel" as const }
                 : {}),
-              ...(reason || code === undefined ? {} : { exitCode: code }),
-              durationMs: endedAt - info.startedAt,
-              endedAt,
+              durationMs: result.endedAt - info.startedAt,
+              endedAt: result.endedAt,
             },
           })
           yield* ShellJobEnd.announce(events, record, observed?.finish())
@@ -220,6 +222,14 @@ const layer = Layer.effect(
         .pipe(OwnerQuiescence.subject(undefined))
     })
 
+    /** Ends a foreground command whose call ended with its opencode, so nothing waits for it. */
+    const abandon = (record: ShellJobRecord.Record) =>
+      Effect.gen(function* () {
+        if (record.handle() && !record.result()) yield* Effect.promise(() => ShellJobRecord.end(record))
+        if (record.handle() && !record.result()) return ShellJobRecord.stopLater(record)
+        record.remove()
+      })
+
     /** Takes every command nobody follows; true when another process still follows one. */
     const sweep = Effect.fnUntraced(function* (sessionID: SessionID) {
       const directory = yield* InstanceState.directory
@@ -229,9 +239,9 @@ const layer = Layer.effect(
         const follower = ShellJobRecord.follower(info)
         if (follower === "other") others = true
         if (follower !== "none") continue
-        // A foreground command's call ended with its opencode, so nothing waits for it.
         if (info.state === "foreground") {
-          record.remove()
+          if (yield* Effect.promise(() => ShellJobRecord.claim(record)))
+            yield* abandon(record).pipe(Effect.forkIn((yield* InstanceState.get(state)).scope))
           continue
         }
         // Only a session at home elsewhere is left alone; any other failure is logged, and the sweep tried again.
@@ -273,6 +283,24 @@ const layer = Layer.effect(
     return Service.of({ open, directories })
   }),
 )
+
+/** The text a file holds from one byte to another, in pieces. */
+function* textBetween(file: string, from: number, to: number) {
+  const decoder = new TextDecoder()
+  const buffer = Buffer.alloc(Math.max(0, Math.min(CHUNK_BYTES, to - from)))
+  if (buffer.length === 0) return
+  const fd = openSync(file, "r")
+  try {
+    for (let at = from; at < to; ) {
+      const read = readSync(fd, buffer, 0, Math.min(buffer.length, to - at), at)
+      if (read === 0) return
+      at += read
+      yield decoder.decode(buffer.subarray(0, read), { stream: true })
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
 
 /** The file's length without a character its last writer did not finish, which the next one writes whole. */
 function settledLength(file: string) {

@@ -10,6 +10,7 @@ import { Session } from "@/session/session"
 import type { SessionID } from "@/session/schema"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
+import { ShellJobRecord } from "@/tool/shell/job-record"
 import { ShellID } from "@/tool/shell/id"
 import { Worktree } from "@/worktree"
 import { Effect, Option } from "effect"
@@ -193,7 +194,10 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
                 job.type === ShellID.ToolID && job.metadata?.background === true && job.metadata.parentSessionId === sessionID,
             },
       )
-      return stopped !== undefined
+      if (stopped?.type !== ShellID.ToolID) return stopped !== undefined
+      // A command that could not be ended yet, or had ended by itself, is reported to its session when it is over.
+      const info = ShellJobRecord.open(stopped.id).read()
+      return info === undefined || info.ended?.status === "cancelled"
     })
 
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {
