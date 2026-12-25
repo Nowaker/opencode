@@ -57,6 +57,7 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 | `ce42ecbb65` | 2026-12-25 | A resubmission behind a history dated ahead of this machine's clock is refused | `admit` in `parked-child-resubmission.ts` |
 | `98473782b6` | 2026-12-25 | A step is always stored behind the history, also when the clock was set back, in ordinary turns too. Replaces `51ce85897c` and `53373f7811` | `timeAfter` in `message-v2.ts`, `nextTime` in `runLoop` |
 | `94438a6ced` | 2026-12-25 | So is what a compaction stores: its request, summary, continuation and the prompts stored again | `nextTime` in `message-v2.ts` |
+| `676771c348` | 2026-12-25 | So are the engine's notices (pause, unpause, dropped commands) | `createUserMessage`, `settleLost` in `prompt.ts` |
 | `cefccca4c7` | 2026-12-25 | A command or /compact stored during a linked turn's last step runs once the parent has its answer | the end of `runLoop` in `prompt.ts` |
 | `eb07e1eb85` | 2026-12-25 | `ps` runs when an owner is first named, not at every start | `ownStart` in `parked-child-recovery.ts` |
 
