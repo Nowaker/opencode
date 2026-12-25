@@ -39,12 +39,15 @@ None from Damian. The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https
 
 - `packages/opencode/test/cli/tui/plugin-loader-entrypoint.test.ts`: the new test fails without the patches; 9 pass with them. It also loads one module by `require()` then `import()` and one the other way round: each runs once and both ways hand out the same object.
 - Manual surface, throwaway tmux socket and scratch homes, one TUI plugin requiring 16 Vibeterm modules: the installed `1.19.6-vt-1263-f5019b302d` refused all 16, this tree run from source loaded all 16.
+- Compiled binaries on hania-arch, 2026-12-25, started outside the checkout: `e351c93275` refuses `require()` of a module before and after its import, this one runs both.
+- Start time, `e351c93275` against this one, medians of 8 paired rounds with the Vibeterm plugins at a load of 18 to 27: first prompt 317 and 310 ms cold, 82 and 98 ms warm; plugins ready 12.1 and 12.4 s cold, 10.4 and 11.2 s warm; slowest typed character 1.5 and 2.1 s cold, 1.2 and 1.3 s warm. Every range of the paired differences includes zero, so no slowdown was found, but one of a few hundred milliseconds would not have shown.
 
 ## Timeline
 
 - 2026-12-23 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - initial build.
+- 2026-12-25 [`ses_d8364b730ffe2xuuSleKn2rg0g`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d8364b730ffe2xuuSleKn2rg0g) - compiled binary checked and timed.
 
 ## Current maintenance notes
 
-- Not measured yet: whether the synchronous loaders slow the start. The compiled binary is compared with the one before it, cold and warm, before this is installed.
+- The synchronous loaders do the same work in fewer, longer blocks. A large module graph loaded late, such as the one behind a click on a session id, can hold the TUI a little longer in one piece.
 - An OpenTUI bump: look for `async` in the `onLoad` handlers of those two files. The test above fails when one is back.
