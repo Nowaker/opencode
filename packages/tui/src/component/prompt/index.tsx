@@ -805,8 +805,10 @@ export function Prompt(props: PromptProps) {
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
     // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant. The first
-    // message known is only history that loaded after the row: a model bump since then is on the row alone.
-    const repeats = !moved && row !== undefined && message !== undefined && (adopted.message === undefined ||
+    // message known is only history that loaded after the row: a model bump since then is on the row alone. If this
+    // TUI does not have what the row names, the prompt is not on it, and the history says more.
+    const repeats = !moved && row !== undefined && message !== undefined &&
+      ((adopted.message === undefined && untrack(() => available(row))) ||
       choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
@@ -841,6 +843,10 @@ export function Prompt(props: PromptProps) {
     local.model.set({ providerID: model.providerID, modelID: model.modelID })
     // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
     if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
+  }
+
+  function available(pick: SessionPick) {
+    return local.agent.list().some((agent) => agent.name === pick.agent) && (!pick.model || local.model.valid(pick.model))
   }
 
   function currentPick() {

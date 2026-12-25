@@ -651,6 +651,24 @@ test("history that loads after the session's row does not take back a model bump
   })
 })
 
+test.each([
+  { what: "model", row: { agent: "build", model: { id: "retired", providerID: "test" } } },
+  { what: "agent", row: { agent: "retired", model: { id: "model", providerID: "test" } } },
+])("history that loads after a row whose $what is gone gives the prompt its choice", async ({ row }) => {
+  const loaded = Promise.withResolvers<void>()
+  const chose = { agent: "plan", model: { providerID: "test", modelID: "other", variant: "max" } }
+  const history = (_url: URL, messages: readonly { info: { role: string } }[]) =>
+    loaded.promise.then(() =>
+      json(messages.map((entry) => (entry.info.role === "user" ? { ...entry, info: { ...entry.info, ...chose } } : entry))))
+  await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
+    await rig.until("the prompt to load on a default", () => rig.api.prompt.profile?.().model?.modelID === "model")
+    expect(rig.messageIDs()).toEqual([])
+    loaded.resolve()
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual({ ...bumped("max"), agent: "plan" })
+  })
+})
+
 test("a background notice from OMO does not move the pick off the session's row", async () => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
