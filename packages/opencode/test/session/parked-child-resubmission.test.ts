@@ -4083,8 +4083,8 @@ for (const clock of clocks) {
   )
 }
 
-// Rows dated ahead of this machine's clock sort after everything the linked turn would store, its finished step included: the
-// turn would never look over. Such a child is not resubmitted.
+// Behind rows dated ahead of this machine's clock, a prompt that comes in during the linked turn would sort before it and never
+// be answered. Such a child is not resubmitted.
 it.instance("a resubmission behind a history dated ahead of this machine's clock is refused, and nothing is sent to the chosen route", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service

@@ -170,7 +170,8 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!pause.error?.model || (evidence.kind !== "source-changed" && pause.error.model.providerID === input.selection.model.providerID &&
           pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
 
-      // Rows dated ahead of this machine's clock would sort after every step the linked turn stores, its last one included.
+      // With rows dated ahead of this machine's clock, a prompt that comes in during the linked turn would sort before it and
+      // never be answered.
       const admittedAt = Date.now()
       const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
       if (history.some(({ info }) => info.time.created > admittedAt)) return refused("unsafe")
