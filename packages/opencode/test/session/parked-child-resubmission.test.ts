@@ -2231,10 +2231,13 @@ const restamp = Effect.fnUntraced(function* (messageID: MessageID, created: numb
     .where(eq(MessageTable.id, messageID)).run()
   MessageV2.forgetInfo(messageID)
 })
+// What a clock set back leaves: the history so far is dated `by` ahead of it. A step that still runs keeps its time, since the
+// engine writes it back when the step ends.
 const shiftHistory = Effect.fnUntraced(function* (sessionID: Session.Info["id"], by: number, earlier: ReadonlySet<string> = new Set()) {
   const sessions = yield* Session.Service
   for (const { info } of yield* sessions.messages({ sessionID }))
-    yield* restamp(info.id, info.time.created + by - (earlier.has(info.id) ? 5 * 60_000 : 0))
+    if (info.role === "user" || info.time.completed !== undefined)
+      yield* restamp(info.id, info.time.created + by - (earlier.has(info.id) ? 5 * 60_000 : 0))
 })
 
 for (const clock of clocks) {
@@ -2247,13 +2250,17 @@ for (const clock of clocks) {
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
       const originalID = MessageID.ascending()
       fixture.enqueue("openai", { refusal: "quota_exhausted" })
-      fixture.enqueue("anthropic", { tool: { name: "glob", input: { pattern: "*.no-such-fixture" } } },
+      const first = yield* Latch.make()
+      yield* Effect.addFinalizer(() => first.open)
+      fixture.enqueue("anthropic", { tool: glob, wait: Effect.runPromise(first.await) },
         { refusal: "quota_exhausted", claudeFailure: "missing-proof" }, "Answer after the later step")
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `unproven-later-${clock}`, waiter })
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the linked step never started", "10 seconds")
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
+      yield* first.open
       const pause = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
         pause && pause.source.kind === "api" && (pause.source.client === SessionPause.REFUSAL_CODE || ParkedChildRecovery.isRecovery(pause))
           ? pause : undefined)), "the later step never parked", "10 seconds")
@@ -2294,11 +2301,11 @@ for (const clock of clocks) {
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `queued-behind-unproven-${clock}`, waiter })
-      // The earlier prompt and its answer, a few minutes before the linked input, are inside the lookups' margin.
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, earlier.info.id]))
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
+      // The earlier prompt and its answer, a few minutes before the linked input, are inside the lookups' margin.
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, earlier.info.id]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
@@ -3647,10 +3654,10 @@ for (const clock of clocks) {
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `cancelled-before-final-${clock}`, waiter })
       const stopped = yield* repliesTo(child.id, earlierID)
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, ...stopped]))
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([earlierID, ...stopped]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
@@ -3865,10 +3872,10 @@ for (const kind of ["a note stored while the child was idle", "a queued input a 
         const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
           agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
         const handoff = yield* request(child.id, originalID, { model: target, operationID: `${kind}-before-final-${clock}`, waiter })
-        yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, shifted)
         expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
         yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
           "the provider did not receive the claimed input", "10 seconds")
+        yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, shifted)
         const queued = [MessageID.ascending(), MessageID.ascending()]
         const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
         for (const [index, messageID] of queued.entries())
@@ -4006,10 +4013,10 @@ for (const clock of clocks) {
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `person-before-final-${clock}`, waiter })
-      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([person.id]))
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")),
         "the provider did not receive the claimed input", "10 seconds")
+      yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0, new Set([person.id]))
       const queued = [MessageID.ascending(), MessageID.ascending()]
       const callers: Fiber.Fiber<SessionV1.WithParts, unknown>[] = []
       for (const [index, messageID] of queued.entries())
