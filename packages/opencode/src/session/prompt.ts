@@ -2788,6 +2788,7 @@ const layer = Layer.effect(
       const newest = lifted ? undefined : (yield* pauses.inherited(sessionID))[0]
       const own = lifted ?? (newest && (yield* pauses.get(newest)))
       if (!own) return { released, skipped: 0 }
+      ParkedChildRecovery.ownStart()
       // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
         const release = pauses.mutate({ sessionID: id }, (current) =>

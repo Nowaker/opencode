@@ -64,6 +64,7 @@ const START_TOLERANCE_MS = 10_000
 
 export function localOwner(): NonNullable<SessionPause.Info["waiter"]> {
   const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
+  const startedAt = ownStart()
   return { owner: OwnerQuiescence.status().ownerID, pid: process.pid, host: hostname(), ...(machineId && { machineId }),
     ...(startedAt !== undefined && { startedAt }) }
 }
@@ -71,7 +72,8 @@ export function localOwner(): NonNullable<SessionPause.Info["waiter"]> {
 // Elapsed time as `ps` prints it: [[dd-]hh:]mm:ss.
 function processStartedAt(pid: number) {
   try {
-    const elapsed = execFileSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000 }).trim()
+    const elapsed = execFileSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"] }).trim()
     const match = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(elapsed)
     if (!match) return undefined
     const [, days = "0", hours = "0", minutes, seconds] = match
@@ -82,8 +84,11 @@ function processStartedAt(pid: number) {
 }
 
 // The process's own start, as another process reads it, or none when `ps` cannot say: a worker's
-// `performance.timeOrigin` is the worker's start, which would make this live owner look replaced.
-const startedAt = processStartedAt(process.pid)
+// `performance.timeOrigin` is the worker's start, which would make this live owner look replaced. Read once, when first
+// needed: every opencode process loads this module, and few ever park a child. Whoever may name this engine under the write
+// lock calls this before taking it.
+let readStart: { readonly at: number | undefined } | undefined
+export const ownStart = () => (readStart ??= { at: processStartedAt(process.pid) }).at
 
 /**
  * Whether the engine named in a receipt or pause is proven gone. Only an owner on this machine can be judged: by
@@ -94,9 +99,11 @@ export function ownerGone(owner: SessionPause.Info["waiter"]) {
   if (!owner) return false
   const machineId = process.env.VIBETERM_MACHINE_ID?.trim()
   if (owner.machineId !== undefined ? !machineId || owner.machineId !== machineId : owner.host !== hostname()) return false
-  if (owner.pid === process.pid)
-    return owner.owner === OwnerQuiescence.status().ownerID ||
-      (owner.startedAt !== undefined && startedAt !== undefined && Math.abs(owner.startedAt - startedAt) > START_TOLERANCE_MS)
+  if (owner.pid === process.pid) {
+    if (owner.owner === OwnerQuiescence.status().ownerID) return true
+    const startedAt = ownStart()
+    return owner.startedAt !== undefined && startedAt !== undefined && Math.abs(owner.startedAt - startedAt) > START_TOLERANCE_MS
+  }
   try {
     process.kill(owner.pid, 0)
   } catch (error) {
@@ -203,7 +210,11 @@ export const retireUnsendable = Effect.fnUntraced(function* (sessionID: SessionI
     return receipt.state === "claimed" && (yield* attempted(db, sessionID, pause, receipt)) ? receipt : undefined
   })
   const observed = Option.getOrUndefined(yield* deps.sessions.get(sessionID).pipe(Effect.option))
-  if (!observed || !(yield* unsendable(observed, SessionPause.read(observed.metadata)))) return false
+  const paused = observed && SessionPause.read(observed.metadata)
+  if (!observed || !paused || !reopensReceipt(observed, paused)) return false
+  // The unpause that may follow names this engine in the receipt it reopens.
+  ownStart()
+  if (!(yield* unsendable(observed, paused))) return false
   return yield* deps.pauses.mutate({ sessionID }, (pause) => Effect.gen(function* () {
     const session = yield* deps.sessions.get(sessionID).pipe(Effect.orDie)
     const journal = ParkedChildResubmission.receipts(session)
