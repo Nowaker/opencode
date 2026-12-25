@@ -719,11 +719,16 @@ function turnAt(msgs: SessionV1.WithParts[]) {
     assistantMessage?.parts.some(
       (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
     ) ?? false
-  const finished =
+  const ended =
     !!latest.assistant?.finish &&
-    (endsTurn(latest.assistant) || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls)) &&
-    latest.assistant.parentID === latest.user?.id
-  return { latest, assistantMessage, hasToolCalls, finished }
+    (endsTurn(latest.assistant) || (!["tool-calls", "unknown"].includes(latest.assistant.finish) && !hasToolCalls))
+  const finished = ended && latest.assistant?.parentID === latest.user?.id
+  const answered = msgs.find((msg) => msg.info.id === latest.assistant?.parentID)?.info
+  // Whatever came in since the prompt this turn answered asked for no turn. A summary answers no prompt.
+  const leavesNotes = ended && !finished && !latest.assistant?.summary && !!answered && msgs.every((msg) =>
+    msg.info.role !== "user" || msg.info.noReply === true || MessageV2.isNotice(msg) ||
+    compareMessageTime(msg.info, answered) <= 0)
+  return { latest, assistantMessage, hasToolCalls, finished, leavesNotes }
 }
 
 /*
@@ -5013,7 +5018,9 @@ const layer = Layer.effect(
             return yield* Effect.die(new AdmissionRejected({ message: "Parked child handoff cannot be replayed by an ordinary loop" }))
           }
 
-          if (turn.finished) {
+          // A note stored during the turn's last step waits for the next turn, as one sent to an idle session does. A run
+          // that begins with waiting notes was started to answer them, and `turn_end` answers what it held.
+          if (turn.finished || (step > 0 && !rule.turnEnd && turn.leavesNotes)) {
             if (handoff && lastAssistantMsg) {
               yield* settleHandoff(sessionID, handoff, run)
               handoffResult = lastAssistantMsg
