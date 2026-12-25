@@ -33,14 +33,14 @@
 - The line showed only `local.model.variant.current()`, which is empty until somebody picks a variant.
 - The engine applies the agent's own variant to a prompt that names none only when the agent's model is the prompt's (`createUserMessage` in `opencode/src/session/prompt.ts`); `shown()` follows that rule.
 - After a turn that ran on the agent's own variant, the engine stores that variant on the message and the TUI follows it, so from then on the line shows it highlighted. Nothing records whether a person chose it.
-- `model.json` is read synchronously, before the first frame, unless it is over 1 MB or not a regular file; then it is read later, as before, and the line names no variant until it is. Picks made during a late read win over the file. Always read asynchronously, the line was drawn for a frame without the picked variant when the instant screen handed over (2 of 3 warm starts).
+- `model.json` is read synchronously, before the first frame, unless it is over 1 MB or not a regular file; then it is read later, as before, and the line names no variant until it is. A pick made during such a late read can be overwritten by the file, as it always could. Always read asynchronously, the line was drawn for a frame without the picked variant when the instant screen handed over (2 of 3 warm starts).
 - The line's parts no longer shrink into each other: in a terminal too narrow for them it is cut at its end, on the instant screen too. Squeezed, it read `Claude Opus 5.6 Anthr·phigh` at 44 columns.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` and `mergeModelState` in `context/local.tsx`; `shownVariant` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
+| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` in `context/local.tsx`; `shownVariant` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
 
 ## Limits
 

@@ -51,23 +51,6 @@ export function recentModels(
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
 }
 
-type ModelRef = { providerID: string; modelID: string }
-type ModelState = { recent: ModelRef[]; favorite: ModelRef[]; variant: Record<string, string | undefined> }
-
-/** model.json as read, under what was picked while it was being read: a late read must not take a pick back. */
-export function mergeModelState(saved: unknown, picked: ModelState): ModelState {
-  const value = (saved && typeof saved === "object" ? saved : {}) as Record<string, unknown>
-  const under = (added: ModelRef[], list: unknown) => {
-    const old: ModelRef[] = Array.isArray(list) ? list : []
-    return [...added, ...old.filter((x) => !added.some((y) => y.providerID === x.providerID && y.modelID === x.modelID))]
-  }
-  return {
-    recent: under(picked.recent, value.recent),
-    favorite: under(picked.favorite, value.favorite),
-    variant: { ...(typeof value.variant === "object" ? value.variant : {}), ...picked.variant },
-  }
-}
-
 /** An agent, model and variant a session's row or a message in it names. */
 export type SessionPick = { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }
 
@@ -228,15 +211,26 @@ export const {
       }
 
       function load(x: unknown) {
-        setModelStore(mergeModelState(x, modelStore))
-        setModelStore("ready", true)
-        if (state.pending) save()
+        if (!x || typeof x !== "object") return
+        const value = x as Record<string, unknown>
+        if (Array.isArray(value.recent)) setModelStore("recent", value.recent)
+        if (Array.isArray(value.favorite)) setModelStore("favorite", value.favorite)
+        if (typeof value.variant === "object" && value.variant !== null)
+          setModelStore("variant", value.variant as Record<string, string | undefined>)
       }
-
       // Read before the first frame: read any later, the prompt's line is drawn once without the picked variant.
       const saved = readSmallJsonSync(filePath)
-      if (saved) load(saved.value)
-      else void readJson<unknown>(filePath).then(load, () => load(undefined))
+      if (saved) {
+        load(saved.value)
+        setModelStore("ready", true)
+      } else
+        readJson<unknown>(filePath)
+          .then(load)
+          .catch(() => {})
+          .finally(() => {
+            setModelStore("ready", true)
+            if (state.pending) save()
+          })
 
       const fallbackModel = createMemo(() => {
         if (args.model) {
