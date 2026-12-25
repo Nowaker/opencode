@@ -2752,6 +2752,13 @@ export function Prompt(props: PromptProps) {
     }, (request) => {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
         setStartupNotice({ type: "queued", selection: instant?.cachedSelection, inherited: true })
+    }, () => {
+      // Vibeterm gave up before its last word arrived: if an Enter was pressed there, it is not coming.
+      const current = startupDraft()
+      if (!current || !ownsStartup(target) || input.isDestroyed || submitting || startupSubmission() !== undefined ||
+        startupNotice() || edits() !== offeredAt || typing.draftID !== current.draftID ||
+        input.plainText !== current.text || !current.text.trim()) return
+      setStartupNotice({ type: "interrupted" })
     })
   }
 

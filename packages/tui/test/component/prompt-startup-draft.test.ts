@@ -1,7 +1,7 @@
 import { expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import fs, { existsSync } from "node:fs"
-import { readFile, rename, writeFile } from "node:fs/promises"
+import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { InstantPrompt } from "../../src/instant"
 import { TuiLayout } from "../../src/layout"
@@ -195,7 +195,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
   input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response> },
-  body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>) => Promise<void>,
+  body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
   const { draft } = input
@@ -212,7 +212,7 @@ async function handedOver(
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
-      await body(rig, (submit) => publish(tmp.path, { ...draft, phase: "commit", revision: draft.revision + 1, submit }))
+      await body(rig, (submit) => publish(tmp.path, { ...draft, phase: "commit", revision: draft.revision + 1, submit }), { directory: tmp.path, ended: () => state?.finished === true })
         .finally(() => empty(rig))
     })
   } finally {
@@ -879,4 +879,24 @@ test("a handed-over Enter whose file events come late, and twice, sends the prom
   } finally {
     watch.mockRestore()
   }
+})
+
+test.each([
+  { state: "untouched", edited: false },
+  { state: "edited here", edited: true },
+])("a handover Vibeterm gives up on says that the draft was not submitted, $state", async ({ edited }) => {
+  await handedOver({ draft: drafted("never committed") }, async (rig, _commit, { directory, ended }) => {
+    if (edited) rig.input.pressKey("x")
+    await rm(directory, { recursive: true })
+    await reaches(rig, "the end of the handover", ended)
+    if (edited) {
+      await rig.advance(0)
+      expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.interrupted)
+      return
+    }
+    await shows(rig, TuiLayout.StartupNotice.interrupted)
+    expect(rig.prompts).toHaveLength(0)
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("never committed")
+  })
 })

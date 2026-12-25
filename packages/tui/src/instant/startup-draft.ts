@@ -50,8 +50,15 @@ export function watchStartupDraft(
   state: Transfer | undefined,
   adopt: (draft: StartupDraft) => Receipt["status"],
   acknowledged: (draft: StartupDraft) => void,
+  // An accepted offer ended without its commit, so the last text and Enter from Vibeterm never came. Only the mounted
+  // prompt passes this: the loading screen leaves the handover to it.
+  abandoned?: () => void,
 ) {
-  if (!state || state.finished || (state.deadline !== undefined && state.deadline <= Date.now())) return
+  if (!state || state.finished) return
+  if (state.deadline !== undefined && state.deadline <= Date.now()) {
+    abandon()
+    return
+  }
   const directory = state.directory
   const uid = process.getuid?.()
   let open = true
@@ -67,6 +74,17 @@ export function watchStartupDraft(
     clearInterval(recheck)
   }
 
+  function end() {
+    close()
+    abandon()
+  }
+
+  function abandon() {
+    if (!abandoned || !state?.offerAcknowledged || state.finished) return
+    state.finished = true
+    abandoned()
+  }
+
   function unwatch() {
     watcher?.close()
     watcher = undefined
@@ -74,7 +92,7 @@ export function watchStartupDraft(
 
   function receive() {
     if (!open || !state || state.finished) return
-    if (!validDirectory(directory, uid)) return close()
+    if (!validDirectory(directory, uid)) return end()
     // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
     seen = requestVersion(directory)
     let value: unknown
@@ -122,16 +140,19 @@ export function watchStartupDraft(
   }
 
   function armDeadline(deadline: number) {
-    timer = setTimeout(close, Math.max(0, deadline - Date.now()))
+    timer = setTimeout(end, Math.max(0, deadline - Date.now()))
     timer.unref()
   }
 
-  if (!validDirectory(directory, uid)) return
+  if (!validDirectory(directory, uid)) {
+    abandon()
+    return
+  }
   try {
     watcher = fs.watch(directory, { persistent: false }, (event, name) => {
       if (event !== "rename") return
       if (name === REQUEST || name === null) receive()
-      else if (!validDirectory(directory, uid)) close()
+      else if (!validDirectory(directory, uid)) end()
     })
     watcher.on("error", unwatch)
   } catch (error) {
@@ -142,7 +163,7 @@ export function watchStartupDraft(
   if (state.deadline !== undefined) armDeadline(state.deadline)
   recheck = setInterval(() => {
     const version = requestVersion(directory)
-    if (version === undefined && !validDirectory(directory, uid)) return close()
+    if (version === undefined && !validDirectory(directory, uid)) return end()
     if (version !== undefined && version !== seen) receive()
   }, RECHECK_MS)
   recheck.unref()
