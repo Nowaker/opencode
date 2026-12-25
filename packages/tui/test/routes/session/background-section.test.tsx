@@ -217,6 +217,33 @@ test("rows past the limit are counted, and the list switches them from the keybo
   )
 })
 
+// Time is what this checks: how many shapes the glyph takes in a second and a half.
+test("the glyph moves with the chat's spinners while a turn runs, and once a second in an idle session", async () => {
+  const shapes: Record<string, number> = {}
+  for (const type of ["busy", "idle"] as const) {
+    const { fetch } = owner([item({ id: "a" })])
+    await withPrompt(
+      async (rig) => {
+        await shows(rig, "command a")
+        const glyphs = new Set<string>()
+        const until = Date.now() + 1_500
+        while (Date.now() < until) {
+          await rig.settle()
+          const line = rig.frame().split("\n").find((line) => line.includes("command a"))
+          glyphs.add(line?.trimStart()[0] ?? "")
+        }
+        shapes[type] = glyphs.size
+      },
+      {
+        fetch: async (url, request) =>
+          url.pathname === "/session/status" ? json({ [sessionID]: { type } }) : fetch(url, request),
+      },
+    )
+  }
+  expect(shapes.idle).toBeLessThanOrEqual(3)
+  expect(shapes.busy).toBeGreaterThan(5)
+})
+
 const transcript = Array.from({ length: 30 }, (_, index) => {
   const user = `msg_${100 + index}_a`
   const assistant = `msg_${100 + index}_b`
