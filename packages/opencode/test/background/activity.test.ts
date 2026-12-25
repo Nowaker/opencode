@@ -7,6 +7,7 @@ import { Npm } from "@opencode-ai/core/npm"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { Effect, Layer } from "effect"
+import { mkdir, rm } from "fs/promises"
 import path from "path"
 import { pathToFileURL } from "url"
 import { Account } from "../../src/account/account"
@@ -98,6 +99,29 @@ const owner = `export default { id: "owner", async server() {
     },
   }
 } }`
+
+const switching = `export default { id: "owner", async server() {
+  return { "background.wake": async (input, output) => { output.wake = input.wake } }
+} }`
+
+// What a command that may outlive its opencode leaves on disk.
+const recorded = (id: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() =>
+      ShellJobRecord.create({
+        id,
+        sessionID,
+        messageID: "msg_1",
+        callID: "call_1",
+        command: "make",
+        directory: "/",
+        startedAt: 5_000,
+        timeoutMs: null,
+        notify: [],
+      }),
+    ),
+    (record) => Effect.sync(record.remove),
+  )
 
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("model") }
 
@@ -239,33 +263,49 @@ describe("background activity", () => {
 
   it.instance("a command followed again after a restart keeps its start, and its switch is stored for the next one", () =>
     withPlugin(
-      `export default { id: "owner", async server() {
-        return { "background.wake": async (input, output) => { output.wake = input.wake } }
-      } }`,
+      switching,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
-        const record = yield* Effect.acquireRelease(
-          Effect.sync(() =>
-            ShellJobRecord.create({
-              id: "bash_followed",
-              sessionID,
-              messageID: "msg_1",
-              callID: "call_1",
-              command: "make",
-              directory: "/",
-              startedAt: 5_000,
-              timeoutMs: null,
-              notify: [],
-            }),
-          ),
-          (record) => Effect.sync(record.remove),
-        )
+        const record = yield* recorded("bash_followed")
         record.update({ state: "background" })
         yield* startShell("bash_followed", { parent: sessionID, background: true })
 
         expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_followed", startedAt: 5_000 }])
         yield* activity.setWake({ sessionID, id: "bash_followed", wake: "queue" })
         expect(record.read()?.wake).toBe("queue")
+      }),
+    ),
+  )
+
+  it.instance("a cancelled command stays listed until nothing of it runs", () =>
+    Effect.gen(function* () {
+      const activity = yield* BackgroundActivity.Service
+      const jobs = yield* BackgroundJob.Service
+      const record = yield* recorded("bash_stopping")
+      yield* startShell("bash_stopping", { parent: sessionID, background: true })
+      record.update({ state: "stopping", stopReason: "cancelled" })
+      yield* jobs.cancel("bash_stopping")
+
+      expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_stopping", status: "running", startedAt: 5_000 }])
+      record.update({ state: "ended" })
+      expect(yield* activity.list(sessionID)).toEqual([])
+    }),
+  )
+
+  it.instance("a command whose record cannot be read is listed and switched like one without a record", () =>
+    withPlugin(
+      switching,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const record = yield* recorded("bash_unreadable")
+        yield* Effect.promise(async () => {
+          await rm(path.join(record.dir, "job.json"))
+          await mkdir(path.join(record.dir, "job.json"))
+        })
+        const shell = yield* startShell("bash_unreadable", { parent: sessionID, background: true })
+
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_unreadable", startedAt: shell.started_at }])
+        expect(yield* activity.setWake({ sessionID, id: "bash_unreadable", wake: "queue" })).toEqual({ wake: "queue", late: false })
       }),
     ),
   )

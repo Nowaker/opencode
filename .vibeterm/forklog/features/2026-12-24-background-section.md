@@ -41,7 +41,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - OpenCode keeps no state for an item. Its owner does, so a plugin can list and switch what it runs without the TUI knowing the plugin.
 - An item without `wake` has no toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
-- For a background command, the choice is also stored in its `job.json` (`ShellJobRecord.setWake`), so whoever follows it next announces it. The start time is read from there too: the job of a command followed again began with the restart.
+- A background command that may outlive its opencode also has the choice in its `job.json` (`ShellJobRecord.setWake`), so whoever follows it next announces it. Any other command has no record, and Vibeterm's plugin alone keeps the choice. The start time comes from the record too: the job of a command followed again began with the restart.
 - Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item after a later step, and starts the turn itself when a person switches a stored result.
 - The checked-in knob catalog of opencode-tools comes from a newer line of the fork and is refreshed once this ships.
 
@@ -62,7 +62,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - `test/background/activity.test.ts` in `packages/opencode`, `test/routes/session/background-rows.test.ts` and `background-section.test.tsx` in `packages/tui` pass.
 - The TUI from source in a scratch tab with a fake provider: a command, a subagent and a monitor at once, each switched both ways, finished while idle, while working and after ESC. 12 of 12 checks pass together with `queued-note-waits`; without it, a queued result that lands in a turn's last step is answered once more.
-- With the three `bash-survives-restart` branches underneath, in the same scratch tab: a command queued before a TERM or a KILL of its tab stays queued, keeps its start time and starts no turn; one switched after the restart does what was chosen last; one that ended with no tab open is listed when the session opens. 19 of 19 checks pass, and 5 of 5 with `keep_on_restart` off.
+- With the three `bash-survives-restart` branches underneath, in the same scratch tab: a command queued before a TERM or a KILL of its tab stays queued, keeps its start time and starts no turn; one switched after the restart does what was chosen last; one that ended with no tab open is listed when the session opens. 19 of 19 checks pass, and 7 of 7 with survival off. The 12 checks with a command, a subagent and a monitor pass on the same base. That a cancelled command stays listed while something of it runs is covered by `activity.test.ts` only.
 - The typecheck of all 30 packages passed on `225398eb89`, before the rebase onto `bash-survives-restart`.
 - CPU of the whole OpenCode process on m1pro, in % of one core over 40 s, `225398eb89` against `e351c93275`. Idle with three commands, two rounds: 1.50 / 1.25 before the section, 1.27 / 0.97 hidden, 1.67 / 1.20 shown; the idle glyph at chat speed would take 3.60 / 3.49. During a turn with three commands, rounds 1, 3 and 4: 4.77 / 4.92 / 6.02 before, 4.92 / 4.87 / 6.52 hidden, 5.87 / 5.88 / 5.59 shown. That is about one point more in two rounds and less in the third, on a machine that was never quiet; round 2 is left out because the load passed 50.
 - Not run when this was written: the typecheck after that rebase, a real tab.
@@ -73,6 +73,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 ## Current maintenance notes
 
-- Commands outlive a restart only with all three `bash-survives-restart` branches (OpenCode, opencode-tools, OMO). OMO turns `bash_background.keep_on_restart` on; without it the command ends with its tab and is reported lost.
-- With `keep_on_restart` off, a queued command that ends with its tab is reported lost by OMO, and that notice starts a turn.
+- Commands outlive a restart only with `tools.keepOnRestart` on in Vibeterm's settings (off by default) and all three `bash-survives-restart` branches (OpenCode, opencode-tools, OMO). Without that the command ends with its tab and is reported lost.
+- A cancelled command stays listed until its record says that nothing of it runs.
+- With survival off, a queued command that ends with its tab is reported lost by OMO, and that notice starts a turn.
 - After a tab restart, a subagent that a person queued starts a turn again when it fails, and its row says so. A stricter record field would be unreadable to older OMO versions.
