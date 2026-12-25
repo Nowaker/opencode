@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { Database } from "@opencode-ai/core/database/database"
 import { WorkspaceTable } from "@opencode-ai/core/control-plane/workspace.sql"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -18,6 +18,7 @@ import { Server } from "@/server/server"
 import { WorkspaceRoutingMiddleware, WorkspaceRoutingQuery, workspaceRoutingLayer } from "@/server/routes/instance/httpapi/middleware/workspace-routing"
 import { isExactLocalWorkspaceRoute, isLocalWorkspaceRoute } from "@/server/shared/workspace-routing"
 import { MessageID, SessionID } from "@/session/schema"
+import { SessionPrompt } from "@/session/prompt"
 import { Session } from "@/session/session"
 import { NotFoundError } from "@/storage/storage"
 import { resetDatabase } from "../fixture/db"
@@ -325,9 +326,16 @@ it.live("HTTP exact abort discovers the selected prompt and only interrupts the 
     const stillActive = yield* get(path)
     expect(yield* Effect.promise(() => stillActive.json())).toEqual(found)
 
+    // The run state alone would leave behind the input a lifted pause was to go on with.
+    const sessionPrompt = yield* Effect.promise(() => AppRuntime.runPromise(SessionPrompt.Service))
+    const exactAbort = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(sessionPrompt, "exactAbort")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
     const stop = yield* post(path, payload)
     expect(stop.status).toBe(200)
     expect(yield* Effect.promise(() => stop.json())).toEqual({ kind: "accepted" })
+    expect(exactAbort.mock.calls.map(([id, target]) => [id, target.admissionID])).toEqual([[session.id, found.target.admissionID]])
     const settled = yield* awaitWithTimeout(Fiber.join(prompt), "the claimed prompt did not settle", "10 seconds")
     expect(settled.status).toBe(200)
     expect(yield* Effect.promise(() => settled.json())).toMatchObject({
