@@ -792,7 +792,14 @@ export interface Interface {
     sessionID: SessionID
     messageID: MessageID
   }) => Effect.Effect<SessionV1.WithParts, NotQueuedError | NotFoundError | MessageHistoryState.Error>
-  readonly sendNow: (sessionID: SessionID) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
+  /**
+   * Starts a turn that reads the queued notes. With `messageID`, that note asks for a turn from now on, also while one
+   * runs: the running turn answers it, or goes again as it ends when it had read the history for the last time.
+   */
+  readonly sendNow: (
+    sessionID: SessionID,
+    messageID?: MessageID,
+  ) => Effect.Effect<MessageID[], SendNowRefusedError | FencedRunError>
   readonly pause: (input: PauseInput) => Effect.Effect<PauseResult, MessageHistoryState.Error>
   readonly unpause: (input: UnpauseInput) => Effect.Effect<UnpauseResult, SessionPause.ChangedError | FencedRunError>
   readonly resubmitParkedChild: (input: ParkedChildResubmissionInput) => Effect.Effect<ParkedChildResubmissionResult>
@@ -2574,20 +2581,38 @@ const layer = Layer.effect(
     })
 
     // Runs over the messages already stored, without adding a user message or replacing queued notes.
-    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID) {
+    const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID, messageID?: MessageID) {
       const session = yield* sessions.requireExecutionHome(sessionID)
       if (session.time.archived !== undefined) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
-      if (runs.has(sessionID) || (yield* status.get(sessionID)).type !== "idle")
+      if (messageID === undefined && (runs.has(sessionID) || (yield* status.get(sessionID)).type !== "idle"))
         return yield* new SendNowRefusedError({ sessionID, reason: "busy" })
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
       )
-      const queued = MessageV2.unread(history).map((msg) => msg.info.id)
+      const queued =
+        messageID === undefined
+          ? MessageV2.unread(history).map((msg) => msg.info.id)
+          : MessageV2.answered(history, messageID)
+            ? []
+            : [messageID]
       if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
       const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
       if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
+      if (messageID !== undefined)
+        yield* live.guard(
+          sessionID,
+          Effect.gen(function* () {
+            const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
+              Effect.provideService(Database.Service, database),
+              Effect.option,
+            )
+            if (Option.isNone(stored) || stored.value.info.role !== "user") return
+            const { noReply: _note, ...asked } = stored.value.info
+            yield* sessions.updateMessage(asked)
+          }),
+        )
       yield* drive(sessionID, queued.at(-1), undefined, true).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
@@ -5021,6 +5046,10 @@ const layer = Layer.effect(
           // A note stored during the turn's last step waits for the next turn, as one sent to an idle session does. A run
           // that begins with waiting notes was started to answer them, and `turn_end` answers what it held.
           if (turn.finished || (step > 0 && !rule.turnEnd && turn.leavesNotes)) {
+            // The notes it leaves were not read, so a run told to answer one of them goes again as it ends.
+            const answered = turn.finished ? undefined : msgs.find((msg) => msg.info.id === lastAssistant?.parentID)?.info
+            if (answered)
+              for (const { info } of msgs) if (compareMessageTime(info, answered) > 0) run.seen.delete(info.id)
             if (handoff && lastAssistantMsg) {
               yield* settleHandoff(sessionID, handoff, run)
               handoffResult = lastAssistantMsg
@@ -6969,7 +6998,7 @@ const layer = Layer.effect(
       command: (input) => withWritableHistory(input.sessionID, command(input)),
       resolvePromptParts,
       unqueue: (input) => withWritableHistory(input.sessionID, unqueue(input)),
-      sendNow: (sessionID) => withWritableHistory(sessionID, sendNow(sessionID)),
+      sendNow: (sessionID, messageID) => withWritableHistory(sessionID, sendNow(sessionID, messageID)),
       pause: (input) => withWritableHistory(input.sessionID, pause(input)),
       unpause: (input) => withWritableHistory(input.sessionID, unpause(input)),
       resubmitParkedChild,
