@@ -62,11 +62,12 @@ opencode-tools: the spawn plugin's `config` hook sets `bash_background.timeout` 
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-exit-duration.md) - the exit event's `durationMs` runs from the spawn to the process exit, not from the call to the publish; a loaded host's slow spawn had made `sleep 5; exit 3` report 41s. Evidence: `2e8e50f138`, merge `60daedd693`.
 - 2026-11-11 [`ses_e3b66e073ffeBjngD0B2e6LCl8`](../sessions/2026-11-11-bash-event-order.md) - Exited waits until Started is published: a command that ended while its start was being announced published Exited first, and OMO's ledger then kept it as running forever. Evidence: `081451095b`, merge `34bccf2103`.
 - 2026-11-26 [W1 Bash job controls and cancellation receipts](../sessions/2026-11-26-bash-job-controls.md) - bounded background readiness and line notices; same-process native TUI handoff; winning exact-session cancellation attribution that preserves matching lines and ordinary exit notices. Compiled paired cancellation inbox-admission receipt and source SHAs are recorded in the linked session.
+- 2026-12-24 [a background command survives the end of its opencode](../sessions/2026-12-24-bash-survives-restart.md) - with `bash_background.keep_on_restart`, the session's next opencode follows the command again; the events gain `kept`, `startedAt`, `endedAt`, `wake` and status `lost`. Evidence: `c5ad5c6c4a`.
 
 ## Current maintenance notes
 
 - If upstream gives bash its own background mode, compare it with `run` in `shell.ts` and the two events before keeping this.
-- `BackgroundJob` entries are process-local: a background command dies with the opencode process, and nothing reports it.
+- `BackgroundJob` entries are process-local: a background command dies with the opencode process unless [`keep_on_restart`](./2026-12-24-bash-survives-restart.md) is on.
 - Regenerate the SDK with `./packages/sdk/js/script/build.ts` after touching the route or the events.
 
 ### Upstream integration checklist

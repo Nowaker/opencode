@@ -240,9 +240,11 @@ carries every feature forward unchanged. That commit includes the full
 - [A defer permission reply that fails only one ask](./features/2026-11-10-permission-defer-reply.md)
 - [Run bash commands in the background and move a timed-out one there](./features/2026-11-10-bash-background.md)
 - [Let a session fork be a child of another session](./features/2026-11-10-fork-as-child.md)
+- [A background bash command survives the end of its opencode](./features/2026-12-24-bash-survives-restart.md)
 
 ## Session records
 
+- [2026-12-24 a background bash command survives its opencode](./sessions/2026-12-24-bash-survives-restart.md) - `c5ad5c6c4a` leaves a background command running when opencode restarts or crashes, and the next opencode of its session follows it again: output, exit code, limit, cancel and one notice. Needs its opencode-tools and OMO halves. Waiting for review.
 - [2026-12-24 stored commands wait](./sessions/2026-12-24-stored-commands.md) - `6a99d6de60` runs commands and /compacts in the order they were typed, each once, and tells the person about one an older engine dropped. Reverted by `3efec95ac5`, because the model could run such a command twice; back with the fixes `f5e38ee502`, `d0f1d55cf2` and `0af06812b1`. Not installed yet.
 - [2026-12-24 a person's pause wins, a hand pick stays, and the status row is safe to click](./sessions/2026-12-24-pauses-picks-status-row.md) - the reviewed work of three sessions put together, plus `ca7a9b5979`, which stops a clicked status message from crashing the TUI. Installed as `1.19.6-vt-1354-f5019b302d` on m4max, m1pro, m2pro and mini.
 - [2026-12-23 summary requests that fit the model](./sessions/2026-12-23-summary-request-fits.md) - `d90e338280` sizes a compaction's request for the model, repeats a refused one smaller and compacts a session before its history is too large to summarize; a 4.9 MB history becomes a request of 1.69 MB.

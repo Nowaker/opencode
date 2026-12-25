@@ -1,0 +1,75 @@
+# A background bash command survives the end of its opencode
+
+## Identity
+
+- Status: active, waiting for review
+- Integration branch: `dev-nowaker`
+- Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`)
+- First local commit: `c5ad5c6c4a`
+- Current local commit(s): `c5ad5c6c4a`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: `f5019b302d`
+- Other halves: opencode-tools and Oh My OpenAgent, branch `bash-survives-restart` in each
+
+## Original request
+
+The user, passed on by the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d63d4bd4cffe1wuhnRs1HsBQAu): "one tmux, commands survive and can re-attach is P1."
+
+## Goals
+
+- Whatever ends opencode (a restart, a crash, parking) leaves its background commands running. Only a cancel, a person's stop, the time limit, or archiving or deleting the session ends them.
+- The next opencode that opens the session follows them again: output, exit code, limit, matching lines, cancel, one exit event.
+- A command that ended meanwhile is announced once, with the time it ended. One nobody can account for is announced as `lost`, never with a guessed exit code.
+- One follower per command, and none for a session at home on another machine.
+
+## Non-goals
+
+- opencode knows nothing about tmux. It starts the configured shell again in a mode that follows the command.
+- Off by default: `bash_background.keep_on_restart` is set by OMO, whose list of running jobs would otherwise report the command as lost.
+
+## How it works
+
+One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named to the shell in `OPENCODE_SHELL_JOB_DIR`:
+
+| File | Written by | Holds |
+|---|---|---|
+| `job.json` | opencode | whose command it is, who follows it, `foreground` / `background` / `stopping` / `ended`, limit, wake |
+| `handle.json` | the shell | how to follow and how to stop the command; without it the command ends with opencode |
+| `result.json` | the shell | how it really ended |
+
+- TERM to the shell stops the command unless `job.json` says `background`. `stopping` is stored before the stop is sent, and the stop is finished before the end is announced.
+- A follower is a pid with its start time. Claiming one that nobody follows happens under a file lock.
+- An end may be published twice after a crash, under the same id; Vibeterm's inbox accepts it once. Ended records go after a minute.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `c5ad5c6c4a` | 2026-12-24 | The record and its rules | `packages/opencode/src/tool/shell/job-record.ts` |
+| `c5ad5c6c4a` | 2026-12-24 | Following a command again | `tool/shell/adoption.ts`; called from `followCommands` in `cli/tui/worker.ts` and `ensureRunning` in `session/run-state.ts` |
+| `c5ad5c6c4a` | 2026-12-24 | Announcing an end from the record | `tool/shell/job-end.ts`, `publishExited` in `tool/shell.ts` |
+| `c5ad5c6c4a` | 2026-12-24 | Archive and delete stop the session's commands | `setArchived`, `remove` in `session/session.ts`; `stopRemaining` |
+| `c5ad5c6c4a` | 2026-12-24 | A cancel says so before it interrupts | `onCancel` in `packages/core/src/background-job.ts` |
+| `c5ad5c6c4a` | 2026-12-24 | Event `shell.background.kept`; `startedAt`, `endedAt`, `wake`, status `lost` | `packages/schema/src/shell-background-event.ts` |
+| `c5ad5c6c4a` | 2026-12-24 | `bash_background.keep_on_restart` | `packages/core/src/v1/config/config.ts` |
+
+## Accepted limits
+
+- **Back to an older OMO:** it reports a command that still runs as lost, with a call that would start it again.
+- **Back to an older opencode:** the command runs on, but nobody follows it or tells the session until a newer opencode opens it. Vibeterm's collector still enforces the limit.
+- Two weeks after a command ended unseen, the collector drops its record.
+- Only the case where one half was older from the start was run; going back while a command runs is judged from the code.
+- A restart of the whole tmux server ends the commands, so it still waits for them.
+
+## Verification
+
+See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
+
+## Timeline
+
+- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build. Evidence: `c5ad5c6c4a`.
+
+## Current maintenance notes
+
+- `job.json`, `handle.json` and `result.json` are a contract with opencode-tools `_lib/vibeterm-shell/job.ts`; OMO reads `handle.json`.
+- Regenerate the SDK with `./packages/sdk/js/script/build.ts` after touching the events or the setting.
