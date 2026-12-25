@@ -4869,6 +4869,29 @@ it.instance("two prompts sent while an aborted run still ends are answered toget
   60_000,
 )
 
+it.instance("a Stop ends a prompt that waits for an aborted run at once, and the next one is answered", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const stopped = yield* ctx.send("stopped before its run")
+    const stop = yield* ctx.prompt.cancel(ctx.sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    // The aborted run still waits for its snapshots, and so does the Stop.
+    yield* stopped.returned
+    expect(stop.pollUnsafe()).toBeUndefined()
+    yield* ctx.release
+    yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    const next = text(ctx.sessionID, "do this instead")
+    const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+    expect(answerTexts([answer])).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
 it.instance("a pause holds a prompt that waits for an aborted run, and unpause answers it", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)

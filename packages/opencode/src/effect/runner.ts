@@ -341,9 +341,10 @@ export const make = <A, E = never>(
           if (selection.kind === "selected" || selection.kind === "selecting") st.run.selection.value = { kind: "closed" }
           return [
             Effect.gen(function* () {
+              // The run that waits has not begun, so its callers need not wait for this one to end.
+              if (st.run.next) yield* Deferred.fail(st.run.next.done, new Cancelled())
               yield* Fiber.interrupt(st.run.fiber)
               yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
-              if (st.run.next) yield* Deferred.fail(st.run.next.done, new Cancelled())
               yield* idleIfCurrent()
             }),
             { _tag: "Idle" } as const,
