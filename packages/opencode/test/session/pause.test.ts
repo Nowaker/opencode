@@ -5224,7 +5224,7 @@ it.instance("a prompt is refused a second unqueue while the first one still dele
       const first = yield* ctx.prompt.unqueue(target).pipe(Effect.exit, Effect.forkScoped)
       yield* awaitWithTimeout(Deferred.await(deleting), "the first unqueue never began to delete", "15 seconds")
       const second = yield* ctx.prompt.unqueue(target).pipe(Effect.flip)
-      expect(second).toBeInstanceOf(SessionPrompt.NotQueuedError)
+      expect(second).toMatchObject({ _tag: "SessionPromptNotQueuedError", reason: "unqueued" })
       expect(removals).toHaveBeenCalledTimes(1)
       yield* Deferred.succeed(fail, undefined)
       expect(Exit.isFailure(yield* awaitWithTimeout(Fiber.join(first), "the first unqueue never returned", "15 seconds"))).toBe(true)
@@ -5383,6 +5383,51 @@ it.instance("a parent's unpause releases no held prompt of a subagent that was u
     expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
     expect(released).toEqual([])
     expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("a subagent handed to a newer pause still holds a prompt whose deletion then fails", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })
+    yield* ctx.llm.hang
+    const turn = yield* ctx.prompt.prompt(text(child.id, "work")).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    const held = text(child.id, "do this instead")
+    yield* ctx.prompt.prompt(held)
+    const [deleting, fail, reached, proceed] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(ctx.sessions, "removeMessage").mockImplementationOnce(() =>
+        Deferred.succeed(deleting, undefined).pipe(
+          Effect.andThen(Deferred.await(fail)), Effect.andThen(Effect.die(new Error("database is locked")))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* Effect.gen(function* () {
+      const unqueue = yield* ctx.prompt.unqueue({ sessionID: child.id, messageID: held.messageID }).pipe(Effect.exit, Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(deleting), "the unqueue never began to delete", "15 seconds")
+      const releasing = yield* ctx.prompt.unpause({ sessionID: root }).pipe(
+        Effect.provideService(BeforeRelease, () =>
+          Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(proceed)))),
+        Effect.forkScoped,
+      )
+      yield* awaitWithTimeout(Deferred.await(reached), "the unpause did not list its subagents", "15 seconds")
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "api", client: "portal" } })
+      yield* Deferred.succeed(proceed, undefined)
+      yield* awaitWithTimeout(Fiber.join(releasing), "the unpause never returned", "15 seconds")
+      yield* Deferred.succeed(fail, undefined)
+      expect(Exit.isFailure(yield* awaitWithTimeout(Fiber.join(unqueue), "the unqueue never returned", "15 seconds"))).toBe(true)
+      const handed = yield* ctx.pauses.get(child.id)
+      expect(handed?.at).toBe(pause.at)
+      expect(handed?.held?.map(({ messageID }) => messageID)).toEqual([held.messageID])
+    }).pipe(Effect.ensuring(Effect.all([fail, proceed].map((gate) => Deferred.succeed(gate, undefined)))))
+    yield* ctx.prompt.cancel(child.id, { requester: "api" })
+    yield* awaitWithTimeout(Fiber.await(turn), "the aborted turn never ended", "15 seconds")
   }),
   { git: true },
   60_000,

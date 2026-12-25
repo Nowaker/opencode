@@ -713,12 +713,12 @@ export class SendNowRefusedError extends Schema.TaggedErrorClass<SendNowRefusedE
 
 /**
  * Unqueue was refused. `idle`: no turn is running that the prompt waits behind. `started`: the running turn has
- * already read it, so the model has it or is about to.
+ * already read it, so the model has it or is about to. `unqueued`: an earlier call has taken it back and still deletes it.
  */
 export class NotQueuedError extends Schema.TaggedErrorClass<NotQueuedError>()("SessionPromptNotQueuedError", {
   sessionID: SessionID,
   messageID: MessageID,
-  reason: Schema.Literals(["idle", "started"]),
+  reason: Schema.Literals(["idle", "started", "unqueued"]),
 }) {}
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionPrompt") {}
@@ -2299,7 +2299,7 @@ const layer = Layer.effect(
         if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
         if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
         // Another call is deleting it. A second deletion could commit after the first one failed and took the mark off again.
-        if (run.withdrawn.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
+        if (run.withdrawn.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "unqueued" })
         run.withdrawn.add(input.messageID)
         // One that is still stored was not taken back: left in the set, it would look queued and never be read.
         yield* sessions.removeMessage(input).pipe(
@@ -2712,7 +2712,8 @@ const layer = Layer.effect(
             const again = yield* pauses.get(sessionID)
             if (again) {
               if (!lifted) return undefined
-              yield* pauses.write(id, SessionPause.handOver(current, { ...again, root: again.root ?? sessionID }))
+              // With the unqueued prompts too: one whose deletion fails is still held.
+              yield* pauses.write(id, SessionPause.handOver(stored, { ...again, root: again.root ?? sessionID }))
               return undefined
             }
             if (guarded && (current.state === "pending" || needsResume(current, 0)) &&

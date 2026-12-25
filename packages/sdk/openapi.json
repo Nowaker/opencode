@@ -28559,7 +28559,7 @@
           },
           "reason": {
             "type": "string",
-            "enum": ["idle", "started"]
+            "enum": ["idle", "started", "unqueued"]
           },
           "message": {
             "type": "string"

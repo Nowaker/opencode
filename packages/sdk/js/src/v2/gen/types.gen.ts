@@ -3223,7 +3223,7 @@ export type PromptNotQueuedError = {
   _tag: "PromptNotQueuedError"
   sessionID: string
   messageID: string
-  reason: "idle" | "started"
+  reason: "idle" | "started" | "unqueued"
   message: string
 }
 
