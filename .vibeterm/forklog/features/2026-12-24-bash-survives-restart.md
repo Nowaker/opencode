@@ -2,11 +2,11 @@
 
 ## Identity
 
-- Status: active, waiting for review
+- Status: active, first review answered, waiting for the second
 - Integration branch: `dev-nowaker`
 - Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`)
 - First local commit: `c5ad5c6c4a`
-- Current local commit(s): `c5ad5c6c4a`
+- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 - Other halves: opencode-tools and Oh My OpenAgent, branch `bash-survives-restart` in each
@@ -25,7 +25,7 @@ The user, passed on by the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](
 ## Non-goals
 
 - opencode knows nothing about tmux. It starts the configured shell again in a mode that follows the command.
-- Off by default: `bash_background.keep_on_restart` is set by OMO, whose list of running jobs would otherwise report the command as lost.
+- Off by default. Vibeterm's spawn plugin sets `bash_background.keep_on_restart` only where the shell, the collector, the exit notice, opencode and OMO on the machine all know such commands. opencode says so with `shellJobs: 1` in the plugin input. Vibeterm's own setting `tools.keepOnRestart` is off too, and switches it back at once.
 
 ## How it works
 
@@ -35,11 +35,15 @@ One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named t
 |---|---|---|
 | `job.json` | opencode | whose command it is, who follows it, `foreground` / `background` / `stopping` / `ended`, limit, wake |
 | `handle.json` | the shell | how to follow and how to stop the command; without it the command ends with opencode |
-| `result.json` | the shell | how it really ended |
+| `result.json` | the shell | how it really ended, once nothing of it runs; `stopped` when the stop hit a command that still ran |
+| `notice.json` | the spawn plugin | the session's inbox has the news of the end, or can never take it |
 
-- TERM to the shell stops the command unless `job.json` says `background`. `stopping` is stored before the stop is sent, and the stop is finished before the end is announced.
+- TERM to the shell stops the command unless `job.json` says `background`. `stopping` is stored before the stop is sent. No end is announced without `result.json`: a stop that could not be confirmed stays `stopping` and is tried again, and `background_cancel` answers false.
+- A handle counts from the moment it exists, also with `ready: false`: a shell killed while it started the command leaves it findable. A record goes only after its command.
+- A command that ended by itself keeps its own exit, also when a stop or the time limit came after it.
 - A follower is a pid with its start time. Claiming one that nobody follows happens under a file lock.
-- An end may be published twice after a crash, under the same id; Vibeterm's inbox accepts it once. Ended records go after a minute.
+- An end may be published twice after a crash, under the same id; Vibeterm's inbox accepts it once. The record of a command that could be followed stays, and its end is announced again by the next opencode, until `notice.json` is there; Vibeterm's collector drops it after two weeks. Any other ended record goes after a minute.
+- The hourly cleanup of tool output leaves the output file of a recorded command alone.
 
 ## Changes
 
@@ -52,9 +56,12 @@ One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named t
 | `c5ad5c6c4a` | 2026-12-24 | A cancel says so before it interrupts | `onCancel` in `packages/core/src/background-job.ts` |
 | `c5ad5c6c4a` | 2026-12-24 | Event `shell.background.kept`; `startedAt`, `endedAt`, `wake`, status `lost` | `packages/schema/src/shell-background-event.ts` |
 | `c5ad5c6c4a` | 2026-12-24 | `bash_background.keep_on_restart` | `packages/core/src/v1/config/config.ts` |
+| `5a1ac8780c` | 2026-12-24 | Ends told only when certain, and until the session has them | `ending`, `pendingStop`, `stopLater` in `tool/shell/job-record.ts`; `forgetLater` in `job-end.ts`; `tool/truncate.ts`; `backgroundCancel` in `httpapi/handlers/experimental.ts` |
+| `f576ee0af5` | 2026-12-24 | `shellJobs` in the plugin input | `packages/plugin/src/index.ts`, `packages/opencode/src/plugin/index.ts` |
 
 ## Accepted limits
 
+- **Before going back to any older half:** switch `tools.keepOnRestart` off, and wait until `vibeterm-shell.ts --list` prints nothing or stop what it lists. The next two describe what happens otherwise.
 - **Back to an older OMO:** it reports a command that still runs as lost, with a call that would start it again.
 - **Back to an older opencode:** the command runs on, but nobody follows it or tells the session until a newer opencode opens it. Vibeterm's collector still enforces the limit.
 - Two weeks after a command ended unseen, the collector drops its record.
@@ -67,9 +74,9 @@ See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
 
 ## Timeline
 
-- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build. Evidence: `c5ad5c6c4a`.
+- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for the first review. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`.
 
 ## Current maintenance notes
 
-- `job.json`, `handle.json` and `result.json` are a contract with opencode-tools `_lib/vibeterm-shell/job.ts`; OMO reads `handle.json`.
+- `job.json`, `handle.json`, `result.json` and `notice.json` are a contract with opencode-tools `_lib/vibeterm-shell/job.ts`; OMO reads `handle.json`.
 - Regenerate the SDK with `./packages/sdk/js/script/build.ts` after touching the events or the setting.
