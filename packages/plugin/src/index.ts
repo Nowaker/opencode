@@ -330,6 +330,8 @@ export type BackgroundItem = {
   note?: string
   /** Whether its result starts a turn or is read with the next message. Absent when nobody delivers it. */
   wake?: "turn" | "queue"
+  /** Its result was handed over with this `wake`, which no longer changes. */
+  wakeFixed?: boolean
   /** The message that carries its result, once that is stored in the session. */
   resultMessageID?: string
   /** A queued item whose failure starts a turn all the same. */

@@ -25,6 +25,8 @@ export const Item = Schema.Struct({
   note: optional(Schema.String),
   /** Absent when nobody delivers its result, so there is nothing to choose. */
   wake: optional(Wake),
+  /** Its result was handed over with this `wake`, which no longer changes. */
+  wakeFixed: optional(Schema.Boolean),
   /** The message that carries its result, once that is stored in the session. */
   resultMessageID: optional(Schema.String),
   /** A queued item whose failure starts a turn all the same. */
