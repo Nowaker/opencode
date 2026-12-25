@@ -31,7 +31,7 @@ import { MessageID, PartID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
 import { TestConfig } from "../fixture/config"
-import { TestInstance } from "../fixture/fixture"
+import { TestInstance, tmpdir } from "../fixture/fixture"
 import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
@@ -287,6 +287,22 @@ test("an owner whose process start cannot be read records none and is never judg
   const readable = run(process.env.PATH ?? "")
   expect(readable.owner.startedAt).toEqual(expect.any(Number))
   expect(readable.replaced).toBe(true)
+})
+
+// Every opencode process loads this module, and few ever park a child.
+test("the process start is read once, when an owner is first named, and ps never writes to the terminal", async () => {
+  await using dir = await tmpdir()
+  const child = Bun.spawnSync([process.execPath, new URL("../fixture/owner-start-cli.ts", import.meta.url).pathname], {
+    cwd: new URL("../..", import.meta.url).pathname,
+    env: { ...process.env, VIBETERM_MACHINE_ID: machineId, PS_CALLS: `${dir.path}/calls`,
+      PATH: `${new URL("../fixture/counting-ps", import.meta.url).pathname}:${process.env.PATH ?? ""}` },
+  })
+  expect(child.exitCode).toBe(0)
+  const { owner, again, lookups } = JSON.parse(child.stdout.toString().trim().split("\n").at(-1) ?? "{}")
+  expect(lookups).toEqual({ loaded: 0, used: 1 })
+  expect(owner.startedAt).toEqual(expect.any(Number))
+  expect(again).toEqual(owner)
+  expect(child.stderr.toString()).not.toContain("ps has something to say")
 })
 
 it.instance("settles a receipt fenced by a replaced execution authority as outcome unknown", () =>

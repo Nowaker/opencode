@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "$*" >> "$PS_CALLS"
+echo "ps has something to say" >&2
+PATH=/usr/bin:/bin exec ps "$@"
