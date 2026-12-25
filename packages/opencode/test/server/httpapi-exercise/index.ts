@@ -620,7 +620,7 @@ const scenarios: Scenario[] = [
       check(Array.isArray(body) && body.length === 0, "nothing should be stopped without background work")
     }),
   http.protected
-    .get("/experimental/session/{sessionID}/background", "experimental.session.background.list")
+    .get("/experimental/session/{sessionID}/background", "experimental.background.list")
     .seeded((ctx) => ctx.session({ title: "Background items owner" }))
     .at((ctx) => ({
       path: route("/experimental/session/{sessionID}/background", { sessionID: ctx.state.id }),
@@ -631,7 +631,7 @@ const scenarios: Scenario[] = [
       check(body.length === 0, "a session with nothing in the background should list nothing")
     }),
   http.protected
-    .post("/experimental/session/{sessionID}/background/changed", "experimental.session.background.changed")
+    .post("/experimental/session/{sessionID}/background/changed", "experimental.background.changed")
     .mutating()
     .seeded((ctx) => ctx.session({ title: "Background items owner" }))
     .at((ctx) => ({
@@ -642,7 +642,7 @@ const scenarios: Scenario[] = [
       check(body === true, "a change should be passed on")
     }),
   http.protected
-    .post("/experimental/session/{sessionID}/background/{itemID}/wake", "experimental.session.background.wake")
+    .post("/experimental/session/{sessionID}/background/{itemID}/wake", "experimental.background.wake")
     .mutating()
     .seeded((ctx) => ctx.session({ title: "Background items owner" }))
     .at((ctx) => ({
