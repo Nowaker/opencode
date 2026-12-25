@@ -402,13 +402,15 @@ The `bash` tool runs a command in the background when the model sets `run_in_bac
   "$schema": "https://opencode.ai/config.json",
   "bash_background": {
     "timeout": 7200000,
-    "on_timeout": "background"
+    "on_timeout": "background",
+    "keep_on_restart": true
   }
 }
 ```
 
 - `timeout` - The longest a background command may run, in milliseconds counted from its start. It is then stopped and reported as timed out. Defaults to `1800000` (30 minutes); `false` removes the limit.
 - `on_timeout` - What a foreground command still running at its timeout does: `"background"` (default) keeps it running in the background, `"kill"` stops it.
+- `keep_on_restart` - Whether a background command keeps running when opencode ends, so the next opencode that opens its session follows it again: output, exit code, limit and stop (default `false`). It needs a `shell` that reads `OPENCODE_SHELL_JOB_DIR` and writes there how to follow the command; without one, a background command ends with opencode.
 
 ---
 

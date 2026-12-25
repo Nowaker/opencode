@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Semaphore, Stream } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Latch, Schedule, Semaphore, Stream } from "effect"
 import os from "os"
 import { createWriteStream } from "node:fs"
 import * as Tool from "./tool"
@@ -30,6 +30,8 @@ import { Identifier } from "@opencode-ai/core/id/id"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { ShellHandoff } from "./shell/handoff"
 import { ShellBackgroundOutput } from "./shell/background-output"
+import { ShellJobEnd } from "./shell/job-end"
+import { ShellJobRecord } from "./shell/job-record"
 import {
   cancelUnsettledForeground,
   FOREGROUND_TERM_GRACE_MS,
@@ -45,9 +47,6 @@ export { Parameters } from "./shell/prompt"
 const MAX_METADATA_LENGTH = 30_000
 /** A bare sleep is a wait, not work: at its timeout it is stopped, never moved to the background. */
 const BARE_SLEEP = /^sleep\s+\S+$/
-/** How much of a background command's output its exit notice carries; the rest is in its output file. */
-const EXIT_NOTICE_LINES = 40
-const EXIT_NOTICE_BYTES = 4000
 /** Background limit when `bash_background.timeout` is not set. */
 const BACKGROUND_TIMEOUT_MS = 30 * 60 * 1000
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
@@ -247,38 +246,6 @@ function preview(text: string) {
   return "...\n\n" + text.slice(-MAX_METADATA_LENGTH)
 }
 
-function tail(text: string, maxLines: number, maxBytes: number) {
-  const lines = text.split("\n")
-  if (lines.length <= maxLines && Buffer.byteLength(text, "utf-8") <= maxBytes) {
-    return {
-      text,
-      cut: false,
-    }
-  }
-
-  const out: string[] = []
-  let bytes = 0
-  for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
-    const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
-    if (bytes + size > maxBytes) {
-      if (out.length === 0) {
-        const buf = Buffer.from(lines[i], "utf-8")
-        let start = buf.length - maxBytes
-        if (start < 0) start = 0
-        while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++
-        out.unshift(buf.subarray(start).toString("utf-8"))
-      }
-      break
-    }
-    out.unshift(lines[i])
-    bytes += size
-  }
-  return {
-    text: out.join("\n"),
-    cut: true,
-  }
-}
-
 const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
   const tree = yield* Effect.promise(() => parser().then((p) => (ps ? p.ps : p.bash).parse(command)))
   if (!tree) throw new Error("Failed to parse command")
@@ -463,6 +430,8 @@ export const ShellTool = Tool.define(
         onTimeout: ShellPrompt.OnTimeout
         backgroundTimeoutMs: number | false
         observation: Effect.Success<ReturnType<typeof ShellBackgroundOutput.prepare>>
+        notify: readonly string[]
+        keepOnRestart: boolean
       },
       ctx: Tool.Context,
     ) {
@@ -479,6 +448,27 @@ export const ShellTool = Tool.define(
       let foregroundExitChosen = false
       let timeoutPromotion: Deferred.Deferred<void> | undefined
       const observed = input.observation && ShellBackgroundOutput.observe(input.observation)
+      const instanceDirectory = yield* InstanceState.directory
+      // A command that cannot be recorded still runs; it only ends with this process, as it does without a record.
+      const record = yield* Effect.try({
+        try: () =>
+          ShellJobRecord.create({
+            id,
+            sessionID: ctx.sessionID,
+            messageID: ctx.messageID,
+            callID: ctx.callID ?? "",
+            command: input.command,
+            directory: instanceDirectory,
+            startedAt,
+            timeoutMs: input.backgroundTimeoutMs === false ? null : input.backgroundTimeoutMs,
+            notify: input.notify,
+          }),
+        catch: (error) => error,
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("shell command could not be recorded", { id, error }).pipe(Effect.as(undefined)),
+        ),
+      )
       const spawned = Deferred.makeUnsafe<void>()
       const outputDrained = Deferred.makeUnsafe<void>()
       const finishDrain = Deferred.succeed(outputDrained, undefined)
@@ -490,6 +480,7 @@ export const ShellTool = Tool.define(
       const list: Chunk[] = []
       const bufferedOutput = () => list.map((item) => item.text).join("")
       let used = 0
+      let outputBytes = 0
       let file = ""
       let sink: ReturnType<typeof createWriteStream> | undefined
       let sinkClosed = false
@@ -588,6 +579,7 @@ export const ShellTool = Tool.define(
 
               last = preview(last + chunk)
               observed?.append(chunk)
+              outputBytes += size
 
               if (file) {
                 sink?.write(chunk)
@@ -614,32 +606,51 @@ export const ShellTool = Tool.define(
       const publishExited = (exit: Exit.Exit<string, unknown>) =>
         Effect.gen(function* () {
           if (handoff?.accepted()) yield* handoff.decision
+          const interrupted = exited.code === null && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+          // Asked before the registry, which is already gone when this process ends.
+          if (record?.kept() && record.result() === undefined && !capped) {
+            // Only this process ends, or the shell that followed the command was ended by somebody else. The command
+            // runs on, and the next process to open its session follows it.
+            record.update({ owner: null })
+            if (!interrupted) ShellJobRecord.released(id)
+            return
+          }
+          if (record) yield* Effect.promise(() => ShellJobRecord.finishStop(record))
           const job = yield* background.get(id)
-          if (job?.metadata?.background !== true) return
+          if (job?.metadata?.background !== true) {
+            record?.remove()
+            return
+          }
           yield* Deferred.await(announced)
-          const status = capped
-            ? "timeout"
-            : exited.code !== null
-              ? exited.code === 0
-                ? "completed"
-                : "failed"
-              : Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
-                ? "cancelled"
-                : "failed"
-          const raw = bufferedOutput()
+          const lost = !capped && !interrupted && record?.result()?.kind === "lost"
+          const ended = {
+            status: capped
+              ? ("timeout" as const)
+              : lost
+                ? ("lost" as const)
+                : exited.code !== null
+                  ? exited.code === 0
+                    ? ("completed" as const)
+                    : ("failed" as const)
+                  : interrupted
+                    ? ("cancelled" as const)
+                    : ("failed" as const),
+            ...(interrupted && job.cancelReportedBy === "background_cancel"
+              ? { reportedBy: "background_cancel" as const }
+              : {}),
+            ...(exited.code === null || lost ? {} : { exitCode: exited.code }),
+            durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
+            endedAt: exited.at ?? Date.now(),
+          }
           const finalLines = observed?.finish()
+          if (record?.update({ state: "ended", ended })) return yield* ShellJobEnd.announce(events, record, finalLines)
           yield* events.publish(ShellBackgroundEvent.Exited, {
             sessionID: ctx.sessionID,
             id,
             command: input.command,
-            status,
-            ...(status === "cancelled" && job.cancelReportedBy === "background_cancel"
-              ? { reportedBy: "background_cancel" as const }
-              : {}),
-            ...(exited.code === null ? {} : { exitCode: exited.code }),
-            durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
+            ...ended,
             outputPath: file,
-            output: tail(raw, EXIT_NOTICE_LINES, EXIT_NOTICE_BYTES).text,
+            output: ShellJobEnd.noticeTail(bufferedOutput()),
             ...(finalLines ? { finalLines } : {}),
           })
         }).pipe(
@@ -660,7 +671,12 @@ export const ShellTool = Tool.define(
             if (!isBackground) foregroundExitChosen = true
             return !isBackground
           })
-          const handle = yield* spawner.spawn(cmd(input.shell, input.command, input.cwd, input.env)).pipe(
+          const handle = yield* spawner.spawn(
+            cmd(input.shell, input.command, input.cwd, {
+              ...input.env,
+              ...(record && input.keepOnRestart ? { [ShellJobRecord.DIR_ENV]: record.dir } : {}),
+            }),
+          ).pipe(
             Effect.provideService(
               CrossSpawnSpawner.ExitBeforeStdioClose,
               input.runInBackground ? undefined : foregroundAtExit,
@@ -689,14 +705,14 @@ export const ShellTool = Tool.define(
               yield* Deferred.await(announced).pipe(
                 Effect.andThen(
                   observed.drain((batch) =>
-                    events
+                    Effect.sync(() => record?.update({ lines: { sequence: batch.sequence, bytes: outputBytes } })).pipe(
+                      Effect.andThen(events
                       .publish(ShellBackgroundEvent.Lines, {
                         sessionID: ctx.sessionID,
                         id,
                         outputPath: file,
                         ...batch,
-                      })
-                      .pipe(
+                      }))).pipe(
                         Effect.asVoid,
                         Effect.catchCause((cause) =>
                           Effect.logError("shell background lines event failed", { id, cause }),
@@ -704,6 +720,21 @@ export const ShellTool = Tool.define(
                       ),
                   ),
                 ),
+                Effect.forkScoped,
+              )
+            }
+            if (record && input.keepOnRestart) {
+              yield* Deferred.await(announced).pipe(
+                // The shell needs a moment to open the command's pane, or leaves no handle at all.
+                Effect.andThen(
+                  Effect.sync(() => record.kept()).pipe(
+                    Effect.repeat({ schedule: Schedule.exponential("100 millis"), times: 8, until: Boolean }),
+                  ),
+                ),
+                Effect.flatMap((kept) =>
+                  kept ? events.publish(ShellBackgroundEvent.Kept, { sessionID: ctx.sessionID, id }) : Effect.void,
+                ),
+                Effect.catchCause((cause) => Effect.logError("shell background kept event failed", { id, cause })),
                 Effect.forkScoped,
               )
             }
@@ -727,6 +758,7 @@ export const ShellTool = Tool.define(
             )
             if (ended.kind === "capped") {
               capped = true
+              record?.stopping("timeout")
               yield* kill.pipe(Effect.uninterruptible, Effect.orDie)
             }
             exited.code = ended.code
@@ -792,6 +824,7 @@ export const ShellTool = Tool.define(
       const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user") {
         const outputPath = yield* outputFile()
         releaseJob()
+        record?.update({ state: "background", outputPath, reason })
         yield* events.publish(ShellBackgroundEvent.Started, {
           sessionID: ctx.sessionID,
           messageID: ctx.messageID,
@@ -802,6 +835,7 @@ export const ShellTool = Tool.define(
           reason,
           timeoutMs: input.backgroundTimeoutMs === false ? null : input.backgroundTimeoutMs,
           cancelToolReceipt: 1,
+          startedAt,
         })
         return outputPath
       })
@@ -830,6 +864,7 @@ export const ShellTool = Tool.define(
         canReportCancellation: Effect.suspend(() =>
           capped || exited.at !== undefined ? Effect.succeed(false) : isProcessRunning,
         ),
+        onCancel: Effect.sync(() => record?.stopping("cancelled")),
         run: OwnerQuiescence.shellJob(runProcess),
         // A running command is real work even while its session waits for an unpause.
       }).pipe(OwnerQuiescence.subject(undefined))
@@ -1016,7 +1051,7 @@ export const ShellTool = Tool.define(
         )
       }
       const snapshot = drainedSnapshot ?? (yield* outputLock.withPermits(1)(Effect.sync(snapshotOutput)))
-      const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
+      const end = ShellJobEnd.tail(snapshot.text, limits.maxLines, limits.maxBytes)
       const truncated = snapshot.trimmed || end.cut || snapshot.partial
       const outputPath = snapshot.path || (end.cut ? yield* trunc.write(snapshot.text) : undefined)
 
@@ -1091,6 +1126,8 @@ export const ShellTool = Tool.define(
                     onTimeout,
                     backgroundTimeoutMs: cfg.bash_background?.timeout ?? BACKGROUND_TIMEOUT_MS,
                     observation,
+                    notify: params.notify ?? [],
+                    keepOnRestart: cfg.bash_background?.keep_on_restart === true && process.platform !== "win32",
                   },
                   ctx,
                 ),

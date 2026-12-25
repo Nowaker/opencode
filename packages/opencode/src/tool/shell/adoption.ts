@@ -1,0 +1,300 @@
+export * as ShellAdoption from "./adoption"
+
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
+import { ChildProcess } from "effect/unstable/process"
+import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
+import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, readFileSync, readSync } from "node:fs"
+import { BackgroundJob } from "@/background/job"
+import { InstanceRef } from "@/effect/instance-ref"
+import { InstanceState } from "@/effect/instance-state"
+import { EventV2Bridge } from "@/event-v2-bridge"
+import { OwnerQuiescence } from "@/owner/quiescence"
+import { Session } from "@/session/session"
+import { SessionID } from "@/session/schema"
+import { ShellBackgroundOutput } from "./background-output"
+import { FOREGROUND_TERM_GRACE_MS } from "./foreground"
+import { ShellID } from "./id"
+import { ShellJobEnd } from "./job-end"
+import { ShellJobRecord } from "./job-record"
+
+/** How often a command that another live process follows is looked at again: it may let go, or die. */
+const RECHECK_MS = 5_000
+/** How often a follower that ended without a result is started again before the command counts as lost. */
+const MAX_FOLLOWS = 5
+
+export interface Interface {
+  /**
+   * Follows again, in this instance, the background commands of a session and its subagents that nobody follows any
+   * more. For the process that opened the session: a command has one follower, and its session hears of it once.
+   */
+  readonly open: (sessionID: SessionID) => Effect.Effect<void>
+  /** The directories of the instances those commands belong to. */
+  readonly directories: (sessionID: SessionID) => Effect.Effect<string[]>
+}
+
+export class Service extends Context.Service<Service, Interface>()("@opencode/ShellAdoption") {}
+
+const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const background = yield* BackgroundJob.Service
+    const events = yield* EventV2Bridge.Service
+    const spawner = yield* ChildProcessSpawner
+    const follows = new Map<string, number>()
+
+    const state = yield* InstanceState.make(() =>
+      Effect.gen(function* () {
+        return { scope: yield* Scope.Scope, open: new Set<SessionID>() }
+      }),
+    )
+
+    const within = Effect.fnUntraced(function* (id: string, ancestor: SessionID) {
+      const seen = new Set<string>()
+      let current: string | undefined = id
+      while (current && current !== ancestor && !seen.has(current)) {
+        seen.add(current)
+        const session: Session.Info | undefined = yield* sessions
+          .get(SessionID.make(current))
+          .pipe(Effect.catch(() => Effect.succeed(undefined)))
+        current = session?.parentID
+      }
+      return current === ancestor
+    })
+
+    const recordsOf = (sessionID: SessionID) =>
+      Effect.sync(ShellJobRecord.list).pipe(
+        Effect.flatMap(Effect.filter(({ info }) => within(info.sessionID, sessionID))),
+      )
+
+    const directories = Effect.fn("ShellAdoption.directories")(function* (sessionID: SessionID) {
+      return [...new Set((yield* recordsOf(sessionID)).map(({ info }) => info.directory))]
+    })
+
+    const follow = Effect.fnUntraced(function* (record: ShellJobRecord.Record, info: ShellJobRecord.Info) {
+      if (info.state === "ended") return yield* ShellJobEnd.announce(events, record)
+      const handle = record.handle()
+      // Without a handle the command ended with its opencode, and the plugin that listed it reports that. One that is
+      // not ready belongs to a shell that ended while it started the command.
+      if (!handle?.ready) {
+        record.stopping("cancelled")
+        yield* Effect.promise(() => ShellJobRecord.finishStop(record))
+        return record.remove()
+      }
+      const sessionID = SessionID.make(info.sessionID)
+      const observation = info.notify.length
+        ? yield* ShellBackgroundOutput.prepare({ command: info.command, run_in_background: true, notify: [...info.notify] }).pipe(Effect.orDie)
+        : undefined
+      const observed = observation && ShellBackgroundOutput.observe(observation, info.lines.sequence)
+      let capped = false
+      let running = true
+
+      const run = Effect.scoped(
+        Effect.gen(function* () {
+          const written = settledLength(info.outputPath)
+          let bytes = written
+          // Lines that were written but not announced yet when the last follower ended.
+          if (observed && info.lines.bytes < written)
+            observed.append(readFileSync(info.outputPath).subarray(info.lines.bytes, written).toString("utf8"))
+          if (info.state === "background" && !record.result()) {
+            yield* events.publish(ShellBackgroundEvent.Started, {
+              sessionID,
+              messageID: info.messageID,
+              callID: info.callID,
+              id: info.id,
+              command: info.command,
+              outputPath: info.outputPath,
+              reason: info.reason ?? "requested",
+              timeoutMs: info.timeoutMs,
+              cancelToolReceipt: 1,
+              startedAt: info.startedAt,
+              ...(info.wake ? { wake: info.wake } : {}),
+            })
+            yield* events.publish(ShellBackgroundEvent.Kept, { sessionID, id: info.id })
+          }
+          const [command, ...args] = handle.attach
+          const shell = yield* spawner.spawn(
+            ChildProcess.make(command, [...args, "--skip", String(written)], {
+              cwd: info.directory,
+              env: { ...process.env },
+              stdin: "ignore",
+              detached: true,
+            }),
+          )
+          const kill = Effect.suspend(() => shell.kill({ forceKillAfter: FOREGROUND_TERM_GRACE_MS }))
+          return yield* Effect.gen(function* () {
+            const reader = yield* Stream.runForEach(Stream.decodeText(shell.stdout), (chunk) =>
+              Effect.sync(() => {
+                appendFileSync(info.outputPath, chunk)
+                bytes += Buffer.byteLength(chunk)
+                observed?.append(chunk)
+              }),
+            ).pipe(Effect.forkScoped)
+            if (observed)
+              yield* observed
+                .drain((batch) =>
+                  Effect.sync(() => record.update({ lines: { sequence: batch.sequence, bytes } })).pipe(
+                    Effect.andThen(
+                      events.publish(ShellBackgroundEvent.Lines, { sessionID, id: info.id, outputPath: info.outputPath, ...batch }),
+                    ),
+                    Effect.asVoid,
+                    Effect.catchCause((cause) => Effect.logError("shell background lines event failed", { id: info.id, cause })),
+                  ),
+                )
+                .pipe(Effect.forkScoped)
+            const limit =
+              info.timeoutMs === null
+                ? Effect.never
+                : Effect.sleep(Math.max(0, info.startedAt + info.timeoutMs - Date.now())).pipe(Effect.as("limit" as const))
+            const ended = yield* Effect.raceFirst(shell.exitCode.pipe(Effect.as("exit" as const)), limit)
+            if (ended === "limit") {
+              capped = true
+              record.stopping("timeout")
+              yield* kill.pipe(Effect.uninterruptible)
+            }
+            running = false
+            yield* Fiber.join(reader)
+            return ""
+          }).pipe(Effect.onInterrupt(() => (capped ? Effect.void : kill.pipe(Effect.ignore))))
+        }),
+      )
+
+      const settle = (exit: Exit.Exit<string, unknown>) =>
+        Effect.gen(function* () {
+          if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause))
+            yield* Effect.logError("shell background command could not be followed", { id: info.id, cause: exit.cause })
+          yield* Effect.promise(() => ShellJobRecord.finishStop(record))
+          const result = record.result()
+          const tries = (follows.get(info.id) ?? 0) + 1
+          if (!result && record.read()?.state === "background" && tries < MAX_FOLLOWS) {
+            // It runs on without this process, which ends or lost sight of it.
+            record.update({ owner: null })
+            if (Exit.isSuccess(exit) || !Cause.hasInterruptsOnly(exit.cause)) {
+              follows.set(info.id, tries)
+              ShellJobRecord.released(info.id)
+            }
+            return
+          }
+          follows.delete(info.id)
+          const reason = record.read()?.stopReason ?? result?.stopReason
+          const code = result?.exitCode ?? (result?.signal === undefined ? undefined : 128 + result.signal)
+          const endedAt = result?.endedAt ?? Date.now()
+          const job = yield* background.get(info.id)
+          record.update({
+            state: "ended",
+            ended: {
+              status: reason ?? (code === undefined ? "lost" : code === 0 ? "completed" : "failed"),
+              ...(reason === "cancelled" && job?.cancelReportedBy === "background_cancel"
+                ? { reportedBy: "background_cancel" as const }
+                : {}),
+              ...(reason || code === undefined ? {} : { exitCode: code }),
+              durationMs: endedAt - info.startedAt,
+              endedAt,
+            },
+          })
+          yield* ShellJobEnd.announce(events, record, observed?.finish())
+        }).pipe(
+          Effect.catchCause((cause) => Effect.logError("shell background exit event failed", { id: info.id, cause })),
+        )
+
+      const instance = yield* InstanceState.context
+      yield* background
+        .start({
+          id: info.id,
+          type: ShellID.ToolID,
+          title: info.command,
+          metadata: {
+            parentSessionId: info.sessionID,
+            messageID: info.messageID,
+            callID: info.callID,
+            command: info.command,
+            background: true,
+          },
+          canReportCancellation: Effect.sync(() => running && !capped),
+          onCancel: Effect.sync(() => record.stopping("cancelled")),
+          run: OwnerQuiescence.shellJob(run.pipe(Effect.onExit(settle), Effect.provideService(InstanceRef, instance))),
+        })
+        .pipe(OwnerQuiescence.subject(undefined))
+    })
+
+    /** Takes every command nobody follows; true when another process still follows one. */
+    const sweep = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const directory = yield* InstanceState.directory
+      let others = false
+      for (const { record, info } of yield* recordsOf(sessionID)) {
+        if (info.directory !== directory) continue
+        const follower = ShellJobRecord.follower(info)
+        if (follower === "other") others = true
+        if (follower !== "none") continue
+        // A foreground command's call ended with its opencode, so nothing waits for it.
+        if (info.state === "foreground") {
+          record.remove()
+          continue
+        }
+        // Only a session at home elsewhere is left alone; any other failure is logged, and the sweep tried again.
+        const home = yield* sessions.requireExecutionHome(SessionID.make(info.sessionID)).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        )
+        if (!home) continue
+        const claimed = yield* Effect.promise(() => ShellJobRecord.claim(record))
+        if (claimed) yield* follow(record, claimed)
+        else others = true
+      }
+      return others
+    })
+
+    const open = Effect.fn("ShellAdoption.open")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      if (data.open.has(sessionID)) return
+      data.open.add(sessionID)
+      yield* Effect.gen(function* () {
+        let released = Deferred.makeUnsafe<void>()
+        yield* Effect.acquireRelease(
+          Effect.sync(() => ShellJobRecord.onReleased(() => Deferred.doneUnsafe(released, Effect.void))),
+          (off) => Effect.sync(off),
+        )
+        while (true) {
+          const others = yield* sweep(sessionID).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logError("background commands could not be followed again", { sessionID, cause }).pipe(Effect.as(true)),
+            ),
+          )
+          const again = Deferred.await(released).pipe(Effect.andThen(Effect.sleep("1 second")))
+          yield* others ? Effect.raceFirst(again, Effect.sleep(RECHECK_MS)) : again
+          released = Deferred.makeUnsafe<void>()
+        }
+      }).pipe(Effect.scoped, Effect.forkIn(data.scope))
+    })
+
+    return Service.of({ open, directories })
+  }),
+)
+
+/** The file's length without a character its last writer did not finish, which the next one writes whole. */
+function settledLength(file: string) {
+  const fd = openSync(file, "a+")
+  try {
+    const size = fstatSync(fd).size
+    const end = Buffer.alloc(Math.min(size, 4))
+    readSync(fd, end, 0, end.length, size - end.length)
+    const start = end.findLastIndex((byte) => (byte & 0xc0) !== 0x80)
+    if (start < 0) return size
+    const lead = end[start]!
+    const length = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4
+    if (end.length - start >= length) return size
+    ftruncateSync(fd, size - (end.length - start))
+    return size - (end.length - start)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export const node = LayerNode.make({
+  service: Service,
+  layer,
+  deps: [Session.node, BackgroundJob.node, EventV2Bridge.node, CrossSpawnSpawner.node],
+})

@@ -1,0 +1,258 @@
+export * as ShellJobRecord from "./job-record"
+
+import { Flock } from "@opencode-ai/core/util/flock"
+import { Global } from "@opencode-ai/core/global"
+import { ProcessIdentity } from "@opencode-ai/core/util/process-identity"
+import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
+import { Option, Schema } from "effect"
+import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+/*
+ * What is kept on disk about a bash command so it can outlive the opencode that started it, one directory per command:
+ *
+ *   job.json     written here only: whose command it is, who follows it now, and whether it stays or has to stop.
+ *   handle.json  written by the configured shell before the command starts: how to follow or stop it later. Without it
+ *                the command ends with its opencode.
+ *   result.json  written by the configured shell: how the command really ended.
+ *
+ * The database is copied to other machines and a command is not, so none of this is in the session.
+ * A process changes only the records it owns, each change one synchronous read and atomic replace.
+ */
+
+/** Names the directory to the configured shell. */
+export const DIR_ENV = "OPENCODE_SHELL_JOB_DIR"
+
+const Ended = Schema.Struct({
+  status: ShellBackgroundEvent.Exited.data.fields.status,
+  reportedBy: Schema.optional(Schema.Literal("background_cancel")),
+  exitCode: Schema.optional(Schema.Int),
+  durationMs: Schema.Number,
+  endedAt: Schema.Number,
+})
+
+const Info = Schema.Struct({
+  version: Schema.Literal(1),
+  id: Schema.String,
+  sessionID: Schema.String,
+  messageID: Schema.String,
+  callID: Schema.String,
+  command: Schema.String,
+  /** The instance the command belongs to, whose plugins hear about it. */
+  directory: Schema.String,
+  /** "stopping" is stored before the stop is sent, so whoever finds it after a crash finishes the stop. */
+  state: Schema.Literals(["foreground", "background", "stopping", "ended"]),
+  stopReason: Schema.optional(Schema.Literals(["cancelled", "timeout"])),
+  startedAt: Schema.Number,
+  timeoutMs: Schema.NullOr(Schema.Number),
+  reason: Schema.optional(Schema.Literals(["requested", "timeout", "user"])),
+  wake: Schema.optional(ShellBackgroundEvent.Wake),
+  outputPath: Schema.String,
+  notify: Schema.Array(Schema.String),
+  /** The last batch of matching lines announced, and how much of the output it covered. */
+  lines: Schema.Struct({ sequence: Schema.Number, bytes: Schema.Number }),
+  machine: Schema.String,
+  /** The process that follows the command; null once it let go. */
+  owner: Schema.NullOr(Schema.Struct({ pid: Schema.Number, start: Schema.String })),
+  ended: Schema.optional(Ended),
+})
+export type Info = typeof Info.Type
+
+const Handle = Schema.Struct({
+  version: Schema.Literal(1),
+  ready: Schema.Boolean,
+  attach: Schema.NonEmptyArray(Schema.String),
+  stop: Schema.NonEmptyArray(Schema.String),
+})
+
+const Result = Schema.Struct({
+  version: Schema.Literal(1),
+  kind: Schema.Literals(["exit", "lost"]),
+  exitCode: Schema.optional(Schema.Int),
+  signal: Schema.optional(Schema.Int),
+  endedAt: Schema.Number,
+  stopReason: Schema.optional(Schema.Literal("timeout")),
+})
+export type Result = typeof Result.Type
+
+const decodeInfo = Schema.decodeUnknownOption(Schema.fromJsonString(Info))
+const decodeHandle = Schema.decodeUnknownOption(Schema.fromJsonString(Handle))
+const decodeResult = Schema.decodeUnknownOption(Schema.fromJsonString(Result))
+
+const root = () => path.join(Global.Path.data, "shell-jobs")
+const machine = () => process.env.VIBETERM_MACHINE_ID || os.hostname()
+
+let self: Info["owner"] | undefined
+function me(): Info["owner"] {
+  const start = self === undefined ? ProcessIdentity.of(process.pid) : undefined
+  self ??= start === undefined ? null : { pid: process.pid, start }
+  return self
+}
+
+function text(file: string) {
+  try {
+    return readFileSync(file, "utf8")
+  } catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return
+    throw error
+  }
+}
+
+export type Record = ReturnType<typeof open>
+
+export function open(id: string) {
+  const dir = path.join(root(), id)
+  const file = path.join(dir, "job.json")
+  const read = () => Option.getOrUndefined(decodeInfo(text(file)))
+  const write = (info: Info) => {
+    const partial = `${file}.${randomUUID()}`
+    writeFileSync(partial, JSON.stringify(info), { mode: 0o600, flag: "wx" })
+    renameSync(partial, file)
+    return info
+  }
+  return {
+    id,
+    dir,
+    read,
+    write,
+    /** Changes what is stored; undefined, changing nothing, once the record is gone. */
+    update(change: Partial<Info>) {
+      const info = read()
+      return info && write({ ...info, ...change })
+    },
+    handle: () => Option.getOrUndefined(decodeHandle(text(path.join(dir, "handle.json")))),
+    result: () => Option.getOrUndefined(decodeResult(text(path.join(dir, "result.json")))),
+    /** Whether the command goes on when this process ends. */
+    kept() {
+      return read()?.state === "background" && this.handle()?.ready === true
+    },
+    /** To be stored before the command is stopped: whoever is told to end while it says "background" leaves it running. */
+    stopping(reason: NonNullable<Info["stopReason"]>) {
+      const info = read()
+      if (info && info.state !== "ended" && info.state !== "stopping") write({ ...info, state: "stopping", stopReason: reason })
+    },
+    remove: () => rmSync(dir, { recursive: true, force: true }),
+  }
+}
+
+export function create(
+  info: Pick<Info, "id" | "sessionID" | "messageID" | "callID" | "command" | "directory" | "startedAt" | "timeoutMs" | "notify">,
+) {
+  const record = open(info.id)
+  mkdirSync(record.dir, { recursive: true, mode: 0o700 })
+  // An existing root keeps the mode it was made with; the records hold command lines.
+  chmodSync(root(), 0o700)
+  record.write({
+    ...info,
+    version: 1,
+    state: "foreground",
+    outputPath: "",
+    lines: { sequence: 0, bytes: 0 },
+    machine: machine(),
+    owner: me(),
+  })
+  return record
+}
+
+export function list() {
+  try {
+    return readdirSync(root()).flatMap((id) => {
+      const record = open(id)
+      const info = record.read()
+      return info ? [{ record, info }] : []
+    })
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return []
+    throw error
+  }
+}
+
+export function follower(info: Info): "self" | "other" | "none" {
+  if (!info.owner) return "none"
+  if (info.owner.pid === process.pid && info.owner.start === me()?.start) return "self"
+  return ProcessIdentity.of(info.owner.pid) === info.owner.start ? "other" : "none"
+}
+
+/** Makes this process the one that follows the command, if nobody does. Two that try at once cannot both succeed. */
+export const claim = (record: Record) =>
+  Flock.withLock(`shell-job:${record.id}`, async () => {
+    const info = record.read()
+    if (!info || info.machine !== machine() || info.state === "foreground" || follower(info) !== "none") return
+    return record.write({ ...info, owner: me() })
+  })
+
+/** How long a stop may take: the shell gives a command time to end by itself first. */
+const STOP_MS = 15_000
+
+/** Asks the shell to end a command, in a process that goes on without this one. */
+function stop(record: Record, handle: typeof Handle.Type) {
+  const [command, ...args] = handle.stop
+  const child = spawn(command, args, { cwd: os.homedir(), detached: true, stdio: "ignore" })
+  // The record still says "stopping", so whoever looks at it next ends the command.
+  child.on("error", (error) => process.emitWarning(`could not stop background command ${record.id}: ${error.message}`))
+  child.unref()
+  return child
+}
+
+/**
+ * Finishes a stop that nothing confirms: the shell that followed the command can end before it passes the stop on, right
+ * after its start for one, and then the command would run on although its session is told that it ended.
+ */
+export async function finishStop(record: Record) {
+  const handle = record.handle()
+  if (!handle || record.read()?.state !== "stopping" || record.result()) return
+  const child = stop(record, handle)
+  await new Promise<void>((resolve) => {
+    const limit = setTimeout(resolve, STOP_MS)
+    const done = () => {
+      clearTimeout(limit)
+      resolve()
+    }
+    child.once("exit", done).once("error", done)
+  })
+}
+
+/**
+ * Ends what cancelling this process's own jobs leaves of these sessions' background commands, for a session that goes
+ * away: those it does not follow, and one it claimed but has not registered yet. Nothing waits for a command that takes
+ * its time to stop.
+ */
+export function stopRemaining(sessionIDs: ReadonlySet<string>) {
+  for (const { record, info } of list()) {
+    if (!sessionIDs.has(info.sessionID) || info.machine !== machine()) continue
+    if (info.state !== "background" && (info.state !== "stopping" || follower(info) === "self")) continue
+    const handle = record.handle()
+    if (!handle) continue
+    record.stopping("cancelled")
+    stop(record, handle)
+  }
+}
+
+/**
+ * Chooses what the result of a background command does to its session. False when it ended already or another process
+ * follows it: only the follower may change a record.
+ */
+export function setWake(id: string, wake: ShellBackgroundEvent.Wake) {
+  const record = open(id)
+  const info = record.read()
+  if (!info || info.state !== "background" || follower(info) !== "self") return false
+  record.write({ ...info, wake })
+  return true
+}
+
+const waiting = new Set<(id: string) => void>()
+
+/** Tells this process's sessions that a command of theirs is followed by nobody, though it still runs. */
+export function released(id: string) {
+  for (const notify of waiting) notify(id)
+}
+
+export function onReleased(notify: (id: string) => void) {
+  waiting.add(notify)
+  return () => {
+    waiting.delete(notify)
+  }
+}

@@ -5,6 +5,8 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import path from "path"
 import { BackgroundJob } from "@/background/job"
+import { ShellID } from "@/tool/shell/id"
+import { ShellJobRecord } from "@/tool/shell/job-record"
 import { Decimal } from "decimal.js"
 import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
@@ -883,6 +885,7 @@ const layer: Layer.Layer<
         // A broken session can be removed without instance state; job cancellation must precede the SQL write lock.
         const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
         if (hasInstance) yield* Effect.forEach(ids, (id) => cancelBackgroundJobs(background, id), { discard: true })
+        yield* Effect.sync(() => ShellJobRecord.stopRemaining(ids))
 
         // Acquire the publication guards before SQLite. The bridge reuses them for every deletion event.
         const batch = DatabaseTransaction.batch(db, Effect.gen(function* () {
@@ -1131,6 +1134,30 @@ const layer: Layer.Layer<
 
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
+      if (input.time === undefined) return
+      // Its background commands would otherwise run on for a session nobody opens.
+      const ids = new Set<SessionID>()
+      const visit = (id: SessionID): Effect.Effect<void> =>
+        Effect.gen(function* () {
+          if (ids.has(id)) return
+          ids.add(id)
+          yield* Effect.forEach(yield* childRows(id), (row) => visit(row.id), { discard: true })
+        })
+      yield* visit(input.sessionID)
+      const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
+      const jobs = hasInstance ? yield* background.list() : []
+      yield* Effect.forEach(
+        jobs.filter(
+          (job) =>
+            job.type === ShellID.ToolID &&
+            job.status === "running" &&
+            job.metadata?.background === true &&
+            ids.has(SessionID.make(String(job.metadata.parentSessionId))),
+        ),
+        (job) => background.cancel(job.id),
+        { concurrency: "unbounded", discard: true },
+      )
+      yield* Effect.sync(() => ShellJobRecord.stopRemaining(ids))
     })
 
     const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>

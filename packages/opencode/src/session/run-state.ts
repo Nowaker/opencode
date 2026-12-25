@@ -6,6 +6,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Runner } from "@/effect/runner"
 import { Busy } from "@/busy"
 import { BackgroundJob } from "@/background/job"
+import { ShellAdoption } from "@/tool/shell/adoption"
 import { ShellID } from "@/tool/shell/id"
 import type { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import { Effect, Latch, Layer, Scope, Context } from "effect"
@@ -58,6 +59,7 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const background = yield* BackgroundJob.Service
+    const adoption = yield* ShellAdoption.Service
     const status = yield* SessionStatus.Service
     const sessions = yield* Session.Service
     const database = yield* Database.Service
@@ -205,6 +207,8 @@ const layer = Layer.effect(
       unrecorded: Effect.Effect<void, MachineProvenance.ExecutionError> = Effect.void,
     ) {
       yield* sessions.requireExecutionHome(sessionID)
+      // A session this process was not opened on, whose commands an earlier process left running.
+      yield* adoption.open(sessionID)
       const entry = yield* runner(sessionID, onInterrupt)
       let recorded = executionRecorded
       // Shown as busy from here on: recording the run can wait minutes for SQLite's writer.
@@ -322,6 +326,6 @@ function busyError(sessionID: SessionID) {
   return new Session.BusyError({ sessionID })
 }
 
-export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node] })
+export const node = LayerNode.make({ service: Service, layer: layer, deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node] })
 
 export * as SessionRunState from "./run-state"

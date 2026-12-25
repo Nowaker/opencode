@@ -96,6 +96,7 @@ export type Event =
   | EventServerConnected
   | EventGlobalDisposed
   | EventShellBackgroundStarted
+  | EventShellBackgroundKept
   | EventShellBackgroundLines
   | EventShellBackgroundExited
   | EventVibetermSessionCybersecPreservationUpdated
@@ -1779,6 +1780,16 @@ export type GlobalEvent = {
           reason: "requested" | "timeout" | "user"
           timeoutMs: number
           cancelToolReceipt?: 1
+          startedAt?: number
+          wake?: "turn" | "queue"
+        }
+      }
+    | {
+        id: string
+        type: "shell.background.kept"
+        properties: {
+          sessionID: string
+          id: string
         }
       }
     | {
@@ -1800,10 +1811,12 @@ export type GlobalEvent = {
           sessionID: string
           id: string
           command: string
-          status: "completed" | "failed" | "timeout" | "cancelled"
+          status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
           reportedBy?: "background_cancel"
           exitCode?: number
           durationMs: number
+          endedAt?: number
+          wake?: "turn" | "queue"
           outputPath: string
           output: string
           finalLines?: {
@@ -2278,6 +2291,7 @@ export type Config = {
      */
     timeout?: number | false
     on_timeout?: "background" | "kill"
+    keep_on_restart?: boolean
   }
   compaction?: {
     auto?: boolean
@@ -3589,6 +3603,7 @@ export type V2Event =
   | ServerConnected
   | GlobalDisposed
   | ShellBackgroundStarted
+  | ShellBackgroundKept
   | ShellBackgroundLines
   | ShellBackgroundExited
 
@@ -6827,6 +6842,26 @@ export type ShellBackgroundStarted = {
     reason: "requested" | "timeout" | "user"
     timeoutMs: number
     cancelToolReceipt?: 1
+    startedAt?: number
+    wake?: "turn" | "queue"
+  }
+}
+
+export type ShellBackgroundKept = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "shell.background.kept"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    id: string
   }
 }
 
@@ -6868,10 +6903,12 @@ export type ShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
+    endedAt?: number
+    wake?: "turn" | "queue"
     outputPath: string
     output: string
     finalLines?: {
@@ -7863,6 +7900,17 @@ export type EventShellBackgroundStarted = {
     reason: "requested" | "timeout" | "user"
     timeoutMs: number
     cancelToolReceipt?: 1
+    startedAt?: number
+    wake?: "turn" | "queue"
+  }
+}
+
+export type EventShellBackgroundKept = {
+  id: string
+  type: "shell.background.kept"
+  properties: {
+    sessionID: string
+    id: string
   }
 }
 
@@ -7886,10 +7934,12 @@ export type EventShellBackgroundExited = {
     sessionID: string
     id: string
     command: string
-    status: "completed" | "failed" | "timeout" | "cancelled"
+    status: "completed" | "failed" | "timeout" | "cancelled" | "lost"
     reportedBy?: "background_cancel"
     exitCode?: number
     durationMs: number
+    endedAt?: number
+    wake?: "turn" | "queue"
     outputPath: string
     output: string
     finalLines?: {

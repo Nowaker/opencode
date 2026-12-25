@@ -1,0 +1,72 @@
+#!/usr/bin/env bun
+// A shell that keeps a background command running without its opencode, as Vibeterm's does with a tmux pane, here with a
+// plain detached process. It speaks the protocol of src/tool/shell/job-record.ts and nothing else.
+import { spawn } from "node:child_process"
+import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import path from "node:path"
+
+const [mode, value, , skip] = process.argv.slice(2)
+const dir = mode === "-c" ? process.env.OPENCODE_SHELL_JOB_DIR : value
+if (!dir) process.exit((await Bun.spawn(["/bin/sh", "-c", value!], { stdio: ["ignore", "inherit", "inherit"] }).exited) ?? 1)
+
+const at = (name: string) => path.join(dir, name)
+const put = (name: string, content: unknown) => {
+  writeFileSync(at(`${name}.part`), JSON.stringify(content))
+  renameSync(at(`${name}.part`), at(name))
+}
+const { OPENCODE_SHELL_JOB_DIR: _dir, ...env } = process.env
+
+// A follower that dies of a signal before it listens for one.
+if (mode === "--attach" && existsSync(at("deaf"))) await Bun.sleep(60_000)
+
+if (mode === "-c") {
+  const out = openSync(at("out"), "w")
+  const child = spawn("/bin/sh", ["-c", `( ${value}\n); echo $? > '${at("code")}'`], {
+    detached: true,
+    env,
+    stdio: ["ignore", out, out],
+  })
+  closeSync(out)
+  child.unref()
+  writeFileSync(at("pid"), String(child.pid))
+  put("handle.json", { version: 1, ready: true, attach: [import.meta.path, "--attach", dir], stop: [import.meta.path, "--stop", dir] })
+}
+
+/** The command's exit code, once its line is whole. */
+const code = () => {
+  const text = existsSync(at("code")) ? readFileSync(at("code"), "utf8") : ""
+  return text.endsWith("\n") ? Number(text) : undefined
+}
+const state = () => JSON.parse(readFileSync(at("job.json"), "utf8")).state as string
+let ending = mode === "--stop" || (mode === "--attach" && state() === "stopping" && code() === undefined)
+process.on("SIGTERM", () => {
+  if (state() === "background") process.exit(0)
+  ending = true
+})
+let sent = Number(skip ?? 0)
+while (true) {
+  const done = code()
+  const bytes = readFileSync(at("out"))
+  if (bytes.length > sent) {
+    await Bun.write(Bun.stdout, bytes.subarray(sent))
+    sent = bytes.length
+  }
+  if (done !== undefined) {
+    put("result.json", { version: 1, kind: "exit", exitCode: done, endedAt: Date.now() })
+    process.exit(done)
+  }
+  const pid = Number(readFileSync(at("pid"), "utf8"))
+  if (ending) {
+    process.kill(-pid, "SIGKILL")
+    put("result.json", { version: 1, kind: "exit", signal: 9, endedAt: Date.now() })
+    process.exit(137)
+  }
+  try {
+    process.kill(-pid, 0)
+  } catch {
+    if (code() !== undefined) continue
+    put("result.json", { version: 1, kind: "lost", endedAt: Date.now() })
+    process.exit(130)
+  }
+  await Bun.sleep(20)
+}

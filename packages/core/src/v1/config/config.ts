@@ -174,6 +174,10 @@ export const Info = Schema.Struct({
         description:
           "What a foreground bash command still running at its timeout does. 'background' (default): it keeps running in the background and the model is told when it exits. 'kill': it is stopped. A bare sleep is always stopped.",
       }),
+      keep_on_restart: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Whether a background command keeps running when opencode ends and is picked up again by the next opencode that opens its session (default: false). Needs a `shell` that can follow a command it no longer runs, and plugins that do not report the command as lost.",
+      }),
     }),
   ).annotate({
     description: "Bash commands that run in the background, started with run_in_background or moved there at their timeout.",

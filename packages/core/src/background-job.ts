@@ -32,6 +32,7 @@ type Active = {
   onPromote?: Effect.Effect<void>
   foreground?: ForegroundControl
   canReportCancellation?: Effect.Effect<boolean>
+  onCancel?: Effect.Effect<void>
 }
 
 type State = {
@@ -41,6 +42,7 @@ type State = {
 
 type FinishResult = {
   info?: Info
+  onCancel?: Effect.Effect<void>
   done?: Deferred.Deferred<Info>
   scope?: Scope.Closeable
 }
@@ -72,6 +74,8 @@ export type StartInput = {
   onPromote?: Effect.Effect<void>
   foreground?: ForegroundControl
   canReportCancellation?: Effect.Effect<boolean>
+  /** Runs before a cancelled job's work is interrupted. An owner that merely ends interrupts the work without it. */
+  onCancel?: Effect.Effect<void>
   run: Effect.Effect<string, unknown>
 }
 
@@ -261,6 +265,7 @@ export const makeWithFork = Effect.fn("BackgroundJob.makeWithFork")(function* (
               onPromote: input.onPromote,
               foreground: input.foreground,
               canReportCancellation: input.canReportCancellation,
+              onCancel: input.onCancel,
             }
             return [{ info: snapshot(job), scope, token }, new Map(jobs).set(id, job)] as readonly [
               StartResult,
@@ -387,9 +392,13 @@ export const makeWithFork = Effect.fn("BackgroundJob.makeWithFork")(function* (
             ...(report ? { cancelReportedBy: report.source } : {}),
           },
         }
-        return [{ info: snapshot(next), done: job.done, scope: job.scope }, new Map(jobs).set(id, next)]
+        return [
+          { info: snapshot(next), done: job.done, scope: job.scope, onCancel: job.onCancel },
+          new Map(jobs).set(id, next),
+        ]
       }),
     )
+    if (result.onCancel) yield* result.onCancel
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info).pipe(Effect.ignore)
     if (result.scope) yield* Scope.close(result.scope, Exit.void)
     return result.info
