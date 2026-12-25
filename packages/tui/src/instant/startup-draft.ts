@@ -81,6 +81,8 @@ export function watchStartupDraft(
     try {
       value = readRequest(directory, uid)
     } catch (error) {
+      // Read again on the next recheck: the failure can be a passing one.
+      seen = undefined
       if (error instanceof Error) return
       throw error
     }
