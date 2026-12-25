@@ -36,6 +36,8 @@ import { createProviderFixture } from "../fixture/phase2-provider-fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const FixtureConfig = Context.Reference<ConfigV1.Info>("test/ParkedChildConfig", { defaultValue: () => ({}) })
+// Runs whenever the config is read, which a run does right after it has read its history.
+const OnConfig = Context.Reference("test/ParkedChildOnConfig", { defaultValue: () => Effect.void })
 // Runs before a run is recorded, so a test can put a Stop in there, as pause.test.ts does.
 const BeforeRun = Context.Reference("test/ParkedChildBeforeRun", { defaultValue: () => Effect.void })
 const heldRun = LayerNode.make({
@@ -56,7 +58,7 @@ const it = testEffect(AppNodeBuilder.build(
   LayerNode.group([SessionPrompt.node, SessionPause.node, Permission.node, SessionCompaction.node, Session.node, SessionProjector.node, Ripgrep.node, EventV2Bridge.node, Database.node,
     SessionStatus.node]),
   [
-    [Config.node, TestConfig.layer({ get: () => FixtureConfig })],
+    [Config.node, TestConfig.layer({ get: () => Effect.flatMap(OnConfig, (onConfig) => onConfig).pipe(Effect.andThen(FixtureConfig)) })],
     [RuntimeFlags.node, RuntimeFlags.layer({ pure: true, disableDefaultPlugins: true, experimentalEventSystem: true })],
     [SessionRunState.node, heldRun],
   ],
@@ -859,6 +861,47 @@ it.instance("a person's prompt during the compaction a linked step refused as to
   }), autoCompact),
 )
 
+// What comes in while a linked turn's summary is written is stored again behind it, under a new ID. Its caller gets the answer of the
+// run that reads that copy: the linked turn's for a plain delivery, a later one's for a person's prompt and all that follows it.
+for (const arrivals of ["a person's prompt and then a plain delivery", "a plain delivery"] as const) {
+  it.instance(`the callers of ${arrivals} during a linked turn's compaction get the answer of the run that reads them`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const originalID = MessageID.ascending()
+      const arrived = yield* Latch.make()
+      yield* Effect.addFinalizer(() => arrived.open)
+      fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: glob }, { claudeFailure: "too-large" }, { text: "The summary", wait: Effect.runPromise(arrived.await) }, "Linked answer")
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `during-compaction-${arrivals}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find((post) => post.method === "POST" && isSummary(post))), "the summary was never asked for", "10 seconds")
+      const send = Effect.fnUntraced(function* (part: { text: string; metadata?: Record<string, unknown> }) {
+        const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+        const sent = yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+          parts: [{ type: "text", ...part }] }, admitted).pipe(Effect.forkChild)
+        yield* awaitWithTimeout(Deferred.await(admitted), "the input was not admitted", "10 seconds")
+        return sent
+      })
+      const person = arrivals === "a plain delivery" ? undefined : yield* send({ text: "What did the person ask?" })
+      const delivery = yield* send({ text: "A session finished", metadata: { vibeterm: { provenance: { version: 1 } } } })
+      if (person) fixture.enqueue("openai", "Answer to both")
+      yield* arrived.open
+      const answer = (fiber: Fiber.Fiber<SessionV1.WithParts, unknown>) => awaitWithTimeout(Fiber.join(fiber), "a caller never heard", "20 seconds").pipe(
+        Effect.map(({ parts }) => parts.flatMap((part) => part.type === "text" ? [part.text] : [])))
+      const later = person ? ["Answer to both"] : ["Linked answer"]
+      expect({ linked: yield* answer(waiter), delivery: yield* answer(delivery), person: person ? yield* answer(person) : later })
+        .toEqual({ linked: ["Linked answer"], delivery: later, person: later })
+      expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+        .toEqual(["openai", "anthropic", "anthropic", "anthropic summary", "anthropic", ...(person ? ["openai"] : [])])
+    }), autoCompact),
+  )
+}
+
 // Until its first compaction a linked turn reads only its own input, so a delivery waits for a turn of its own.
 for (const delivery of ["a plain delivery", "an explicit delivery", "an explicit delivery stored before the mark existed"] as const) {
   it.instance(`${delivery} arriving in a linked turn's first step is answered after it on ${delivery === "a plain delivery" ? "the session's" : "its own"} model`, () =>
@@ -1453,14 +1496,17 @@ const goOn = "Continue if you have next steps"
 const autoCompactWithout = (config: ConfigV1.Info): ConfigV1.Info => ({ ...config, compaction: { auto: true, tail_turns: 0 } })
 // Larger than the tail a summary keeps, so the tail starts behind it.
 const large = "An earlier line. ".repeat(4_000)
+// Fits that tail once, but not twice.
+const half = "A longer line. ".repeat(2_400)
 
 // A resubmitted message is stored without text of its own, and the model gets the original's in its place. What a summary keeps
 // of the turn decides where that is: behind the newest summary, once, also with the original in the tail, and never next to an
-// older compaction the newest one replaced.
+// older compaction the newest one replaced. The second of two compactions keeps the resubmitted message, but neither the original nor
+// anything older: its tail then holds the first one's request.
 for (const [compacted, kept] of [
   ["an automatic compaction", "the original in its tail"], ["an automatic compaction", "only the resubmitted message in its tail"],
   ["an automatic compaction", "no tail"], ["a /compact", "the original in its tail"], ["a /compact", "no tail"],
-  ["two automatic compactions", "the original in its tail"],
+  ["two automatic compactions", "only the resubmitted message in its tail"],
 ] as const) {
   it.instance(`the model reads a resubmitted input in its place after ${compacted} with ${kept}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -1472,16 +1518,17 @@ for (const [compacted, kept] of [
       const originalID = MessageID.ascending()
       const arrived = yield* Latch.make()
       yield* Effect.addFinalizer(() => arrived.open)
-      const cut = kept === "only the resubmitted message in its tail"
+      const twice = compacted === "two automatic compactions"
+      const original = twice ? ` ${half}` : kept === "only the resubmitted message in its tail" ? ` ${large}` : ""
       const manual = compacted === "a /compact"
       const full = { tool: glob, inputTokens: 99_000 }
       fixture.enqueue("openai", large, { refusal: "quota_exhausted" })
       fixture.enqueue("anthropic", manual ? { tool: glob, wait: Effect.runPromise(arrived.await) } : full, "The first summary",
-        ...(compacted === "two automatic compactions" ? [full, "The second summary"] : []), "Linked answer")
+        ...(twice ? [{ ...full, text: half }, "The second summary"] : []), "Linked answer")
       yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "Earlier question" }] })
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
-        agent: "general", parts: [{ type: "text", text: `Exact child request${cut ? ` ${large}` : ""}` }] }).pipe(Effect.forkChild)
+        agent: "general", parts: [{ type: "text", text: `Exact child request${original}` }] }).pipe(Effect.forkChild)
       const handoff = yield* request(child.id, originalID, { model: target, operationID: `reads-${compacted}-${kept}`, waiter })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
       if (manual) {
@@ -1496,7 +1543,7 @@ for (const [compacted, kept] of [
       const inTail = kept === "no tail" ? [] : ["Exact child request"]
       expect(reads(posts[0], texts)).toEqual(["Earlier question", "Exact child request"])
       expect(reads(posts[2], texts)).toEqual([askedSoFar, "The first summary", ...inTail, goOn])
-      if (compacted === "two automatic compactions")
+      if (twice)
         expect(reads(posts[4], texts)).toEqual([askedSoFar, "The second summary", "Exact child request", goOn, goOn])
       expect(sentEmpty(posts)).toBe(false)
     }), kept === "no tail" ? autoCompactWithout : autoCompact),
@@ -1551,17 +1598,14 @@ for (const kept of [true, false]) {
 }
 
 // Vibeterm's session sync takes a message whose creator names another one's ID as that message, moved. A resubmitted one is a
-// message of its own, so it may only ever name itself.
-it.instance("a resubmitted message never passes for its original, also once a compaction moved it", () =>
+// message of its own, so its creator names itself. No compaction moves one: it is answered, or handed over, by then.
+it.instance("a resubmitted message never passes for its original", () =>
   withFixture((fixture) => Effect.gen(function* () {
     const sessions = yield* Session.Service
     const prompts = yield* SessionPrompt.Service
-    const compaction = yield* SessionCompaction.Service
     const parent = yield* sessions.create({ title: "Parent" })
     const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
     const originalID = MessageID.ascending()
-    const arrived = yield* Latch.make()
-    yield* Effect.addFinalizer(() => arrived.open)
     fixture.enqueue("openai", { refusal: "quota_exhausted" })
     fixture.enqueue("anthropic", "Linked answer")
     const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
@@ -1569,27 +1613,11 @@ it.instance("a resubmitted message never passes for its original, also once a co
     const handoff = yield* request(child.id, originalID, { model: target, operationID: "creator", waiter })
     expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
     yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered", "10 seconds")
-    const linkedRow = (sessionID: Session.Info["id"]) => sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
-      messages.map(({ info }) => info).findLast((info) => info.role === "user" && info.resubmittedFrom !== undefined)))
-    const row = yield* linkedRow(child.id)
+    const row = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === handoff.messageID)?.info
     if (row?.role !== "user") return yield* Effect.die(new Error("the resubmitted message is missing"))
+    expect(row.resubmittedFrom).toBe(originalID)
     expect(row.vibeterm?.creator).toMatchObject({ objectId: handoff.messageID })
     expect(row.vibeterm?.creator?.originalObjectId).toBeUndefined()
-
-    // No compaction moves the row while its own turn is handed over, so an equal one is stored where compactions move input: behind
-    // a summary that is being written.
-    fixture.enqueue("openai", { text: "The summary", wait: Effect.runPromise(arrived.await) })
-    yield* compaction.create({ sessionID: child.id, agent: "general", model: source, auto: false })
-    const running = yield* prompts.loop({ sessionID: child.id }).pipe(Effect.exit, Effect.forkChild)
-    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find((post) => post.method === "POST" && isSummary(post))), "the summary was never asked for", "10 seconds")
-    const { vibeterm: _creator, ...copied } = row
-    const waiting = yield* sessions.createMessage({ ...copied, id: MessageID.ascending(), time: { created: Date.now() } })
-    yield* arrived.open
-    yield* awaitWithTimeout(Fiber.join(running), "the compaction never ended", "10 seconds")
-    const moved = yield* linkedRow(child.id)
-    expect(moved?.id).not.toBe(waiting.id)
-    expect(moved).toMatchObject({ resubmittedFrom: originalID })
-    expect(moved?.vibeterm?.creator).toMatchObject({ objectId: moved?.id, originalObjectId: waiting.id })
   })),
 )
 
@@ -1824,6 +1852,54 @@ for (const cancel of [{}, { requester: "tui", endsTurn: true }] as const) {
     }), autoCompact),
   )
 }
+
+// The run a person's prompt starts to bring a cancelled linked turn back stores that prompt again behind the turn's continuation. A
+// second prompt can have joined that run by then: it is stored again too, and its caller waits for its own answer.
+it.instance("a second prompt that joins the run bringing a linked turn back gets its own answer", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    const held = yield* Latch.make()
+    yield* Effect.addFinalizer(() => held.open)
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Answer to both")
+    fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000 }, { text: "Never stored", wait: Effect.runPromise(held.await) },
+      "Summary of the linked turn", "Linked answer")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "joined-before-the-boundary", waiter })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(isSummary)), "the linked turn never compacted", "10 seconds")
+    yield* prompts.cancel(child.id)
+    yield* awaitWithTimeout(Fiber.await(waiter), "the cancelled caller never returned", "10 seconds")
+    const [reached, go, joining] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    // The first config read of the linked run the first prompt starts: its history is read, the boundary not yet written.
+    let next: "admission" | "run" | "passed" = "admission"
+    const hold = Effect.suspend(() => {
+      if (next !== "run") return Effect.void
+      next = "passed"
+      return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)))
+    })
+    const ask = (text: string) => prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text }] })
+    const first = yield* ask("The first question").pipe(
+      Effect.provideService(BeforeRun, Effect.sync(() => { if (next === "admission") next = "run" })),
+      Effect.provideService(OnConfig, hold), Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(reached), "the first prompt's run never read its history", "10 seconds")
+    const second = yield* ask("The second question").pipe(
+      Effect.provideService(BeforeRun, Deferred.succeed(joining, undefined).pipe(Effect.asVoid)), Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(joining), "the second prompt never joined the run", "10 seconds")
+    yield* Deferred.succeed(go, undefined)
+    const answer = (fiber: Fiber.Fiber<SessionV1.WithParts, unknown>) => awaitWithTimeout(Fiber.join(fiber), "a caller never heard", "20 seconds").pipe(
+      Effect.map(({ parts }) => parts.flatMap((part) => part.type === "text" ? [part.text] : [])))
+    expect({ first: yield* answer(first), second: yield* answer(second) }).toEqual({ first: ["Answer to both"], second: ["Answer to both"] })
+    expect(fixture.captured.filter(({ method }) => method === "POST").map((post) => `${post.wire}${isSummary(post) ? " summary" : ""}`))
+      .toEqual(["openai", "anthropic", "anthropic summary", "anthropic summary", "anthropic", "openai"])
+  }), autoCompact),
+)
 
 // The first ESC is a plain one, which leaves the linked turn for the person's prompt to bring back; a person's first ESC would
 // end it. The second stops both, also as a person's ESC (endsTurn), which may leave only `ended: "cancel"` on the step it
