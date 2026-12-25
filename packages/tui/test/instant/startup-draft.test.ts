@@ -85,9 +85,75 @@ test("a commit whose receipt cannot be written keeps the new draft without armin
   mkdirSync(receipt)
 
   worker.request(commit)
-  worker.start()?.()
+  let unsent = 0
+  watchStartupDraft(worker.state, worker.editor.adopt, worker.editor.acknowledge, () => unsent++)?.()
   expect(worker.editor.editor.text).toBe(commit.text)
   expect(worker.editor.queued).toBeUndefined()
+  expect(unsent).toBe(1)
+})
+
+test.each([true, false])("a refused commit is reported as not sent only if it came with an Enter: %p", async (submit) => {
+  await using tmp = await tmpdir()
+  const { state, request, receipt } = fixture(tmp.path)
+  let unsent = 0
+  const receive = (status: "accepted" | "conflict") => watchStartupDraft(state, () => status, () => {}, () => unsent++)?.()
+  request(offer)
+  receive("accepted")
+  request({ ...commit, submit })
+  receive("conflict")
+  expect(receipt()).toMatchObject({ phase: "commit", status: "conflict" })
+  expect(unsent).toBe(submit ? 1 : 0)
+})
+
+test.each([true, false])("without an offer the recheck slows down and ends, with a file watcher at work: %p", async (watching) => {
+  await using tmp = await tmpdir()
+  const { state, request, receipt } = fixture(tmp.path)
+  const clock = { now: 1_000_000 }
+  const silent = Object.assign(new EventEmitter(), { close: () => void (closed = true) })
+  let closed = false
+  let report = () => {}
+  let look: { run: () => void; ms?: number } | undefined
+  const stand = {} as ReturnType<typeof setInterval>
+  const handle = Object.assign(stand, { unref: () => stand })
+  const spies = [
+    spyOn(Date, "now").mockImplementation(() => clock.now),
+    spyOn(fs, "watch").mockImplementation(((_dir: string, _options: object, listener: (event: string, name: string) => void) => {
+      if (!watching) throw new Error("EMFILE: too many open files, watch")
+      report = () => listener("rename", "startup-draft.request.json")
+      return silent
+    }) as unknown as typeof fs.watch),
+    spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, ms?: number) => {
+      look = { run, ms }
+      return handle
+    }) as unknown as typeof setInterval),
+    spyOn(globalThis, "clearInterval").mockImplementation(() => void (look = undefined)),
+  ]
+  const after = (ms: number) => {
+    clock.now += ms
+    look?.run()
+    return look?.ms
+  }
+  let close = watchStartupDraft(state, () => "accepted", () => {})
+  try {
+    expect(after(59_000)).toBe(200)
+    expect(after(1_000)).toBe(2_000)
+    // The prompt that takes over from the loading screen goes on with the same wait.
+    close?.()
+    closed = false
+    close = watchStartupDraft(structuredClone(state), () => "accepted", () => {})
+    expect(after(28 * 60_000)).toBe(2_000)
+    expect(after(60_000)).toBeUndefined()
+    expect(closed).toBe(false)
+    if (!watching) return
+    request(offer)
+    report()
+    expect(receipt()).toMatchObject({ phase: "offer", status: "accepted" })
+    // Its commit follows soon, and its file event can be missed too.
+    expect(after(0)).toBe(200)
+  } finally {
+    close?.()
+    spies.forEach((spy) => spy.mockRestore())
+  }
 })
 
 test.each(["another session", "a modified repeated offer", "a locally edited empty prompt"])(
