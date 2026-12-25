@@ -219,7 +219,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
         .setWake({ sessionID: ctx.params.sessionID, id: ctx.params.itemID, wake: ctx.payload.wake })
         .pipe(
           SessionError.mapExecutionHome,
-          Effect.catchTag("SessionSendNowRefusedError", (error) => Effect.fail(sendNowRefused(error))),
+          Effect.catchTag("SessionSendNowRefusedError", (error) =>
+            Effect.fail(sendNowRefused(error, "The session is changing too quickly to switch this result; try again"))),
           SessionError.mapProtectedHistory,
         )
       if (!switched) return yield* notFound(`Nobody delivers a result for background item ${ctx.params.itemID}`)

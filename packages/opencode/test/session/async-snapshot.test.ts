@@ -544,6 +544,25 @@ for (const when of ["during the turn's last step", "as the run finishes its ende
   )
 }
 
+it.live("sending queued notes now as the run finishes its ended turn is refused as busy, and the note waits", () =>
+  Effect.gen(function* () {
+    const run = yield* sendAsRunFinishes({
+      queued_prompts: "next_step",
+      send: (sessionID) =>
+        Effect.gen(function* () {
+          const prompt = yield* SessionPrompt.Service
+          const sent = yield* sendLate(true)(sessionID)
+          yield* Fiber.join(sent.fiber).pipe(Effect.orDie)
+          expect(yield* prompt.sendNow(sessionID).pipe(Effect.flip, Effect.orDie)).toMatchObject({ reason: "busy" })
+          return sent
+        }),
+    })
+
+    expect(run.turns).toBe(1)
+    expect(run.messages.at(-1)?.id).toBe(run.lateID)
+  }),
+)
+
 it.live("a note without a reply stored as the run finishes its ended turn starts no turn", () =>
   Effect.gen(function* () {
     const run = yield* sendAsRunFinishes({ queued_prompts: "next_step", send: sendLate(true) })

@@ -6728,8 +6728,10 @@ it.instance("send now refuses when nothing is queued, or only notices the model 
   }),
 )
 
-// A session with one answered prompt and a note after it. `at` acts within the step of `sendNow` that publishes the event.
+// A session with one answered prompt and a note after it. `at` acts within the step of `sendNow` that publishes the event,
+// the first time only unless `each` is set.
 const withNote = Effect.fnUntraced(function* (at?: {
+  readonly each?: boolean
   readonly event: (event: { type: string; data: unknown }, noteID: MessageID) => boolean
   readonly act: (sessionID: SessionID, noteID: MessageID) => Effect.Effect<void>
 }) {
@@ -6742,24 +6744,24 @@ const withNote = Effect.fnUntraced(function* (at?: {
   yield* prompt.prompt(queuedPrompt(sessionID, MessageID.ascending(), "first"))
   const noteID = MessageID.ascending()
   yield* prompt.prompt({ ...queuedPrompt(sessionID, noteID, "the note"), noReply: true })
-  let acted = false
+  let acted = 0
   if (at) {
     const unsubscribe = yield* events.listen((event) =>
       Effect.suspend(() => {
-        if (acted || !at.event(event, noteID)) return Effect.void
-        acted = true
+        if ((acted > 0 && !at.each) || !at.event(event, noteID)) return Effect.void
+        acted++
         return at.act(sessionID, noteID)
       }),
     )
     yield* Effect.addFinalizer(() => unsubscribe)
   }
   const note = MessageV2.get({ sessionID, messageID: noteID }).pipe(Effect.map(({ info }) => info))
-  return { llm, prompt, sessions, sessionID, noteID, note, acted: () => acted }
+  return { llm, prompt, sessions, sessionID, noteID, note, acted: () => acted > 0 }
 })
 
 const replyTo = Effect.fnUntraced(function* (sessionID: SessionID, parentID: MessageID) {
   const sessions = yield* Session.Service
-  yield* sessions.createMessage({
+  return yield* sessions.createMessage({
     id: MessageID.ascending(), sessionID, role: "assistant", parentID, finish: "stop",
     mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
     path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -6793,6 +6795,100 @@ it.instance("a note asked for as another turn reads it stays as it is", () =>
     expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("empty")
     expect(run.acted()).toBe(true)
     expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for as the summary that took it is finished stays as it is", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    let summary: SessionV1.Assistant | undefined
+    const run = yield* withNote({
+      event: (event) => summary !== undefined && recorded(event),
+      act: () => sessions.updateMessage({ ...summary!, finish: "stop" }).pipe(Effect.asVoid),
+    })
+    summary = { ...(yield* replyTo(run.sessionID, run.noteID)), summary: true, finish: undefined }
+    yield* sessions.updateMessage(summary)
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("empty")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+  }),
+)
+
+const laterNote = (sessions: Session.Interface, sessionID: SessionID) =>
+  sessions.updateMessage({
+    id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, noReply: true, time: { created: Date.now() + 1 },
+  }).pipe(Effect.asVoid)
+
+it.instance("a note asked for as the session gets another one is answered", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({ event: recorded, act: (sessionID) => laterNote(sessions, sessionID) })
+    yield* run.llm.text("answer to the notes")
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    expect(run.acted()).toBe(true)
+    yield* run.llm.wait(2)
+    expect(yield* run.note).not.toHaveProperty("noReply")
+  }),
+)
+
+it.instance("a note asked for while the session does not stop changing stays a note, and the answer is to try again", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({ each: true, event: recorded, act: (sessionID) => laterNote(sessions, sessionID) })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("busy")
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+unix("a note asked for while a shell command has the session is answered after it, and is unread until then", () =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    const run = yield* withNote()
+    const read = MessageV2.filterCompactedEffect(run.sessionID).pipe(
+      Effect.map((history) => MessageV2.isRead(history, run.noteID)),
+    )
+    const gate = path.join(directory, "gate")
+    const shell = yield* run.prompt
+      .shell({ sessionID: run.sessionID, agent: "build", command: `until [ -e '${gate}' ]; do sleep 0.05; done` })
+      .pipe(Effect.forkChild)
+    yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) => (msgs.at(-1)?.parts.some((part) => part.type === "tool") ? true : undefined)),
+      ),
+      "the shell command never began",
+    )
+    expect(yield* read).toBe(false)
+    yield* run.llm.text("answer to the note")
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    expect(yield* run.llm.calls).toBe(1)
+    expect(yield* read).toBe(false)
+    yield* Effect.promise(() => Bun.write(gate, ""))
+    yield* Fiber.join(shell)
+    yield* run.llm.wait(2)
+    expect(JSON.stringify((yield* run.llm.inputs)[1])).toContain("the note")
+    yield* pollWithTimeout(read.pipe(Effect.map((done) => done || undefined)), "the note stayed unread")
+  }),
+  30_000,
+)
+
+it.instance("queued notes sent now as another turn reads them get no second turn", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const events = yield* EventV2Bridge.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID, noteID) => replyTo(sessionID, noteID).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    yield* run.llm.text("unexpected second turn")
+    const idle = yield* Deferred.make<void>()
+    const unsubscribe = yield* events.listen((event) =>
+      event.type === "session.idle" ? Deferred.succeed(idle, undefined).pipe(Effect.asVoid) : Effect.void)
+    yield* Effect.addFinalizer(() => unsubscribe)
+    expect(yield* run.prompt.sendNow(run.sessionID)).toEqual([run.noteID])
+    expect(run.acted()).toBe(true)
+    yield* awaitWithTimeout(Deferred.await(idle), "the run never ended")
     expect(yield* run.llm.calls).toBe(1)
   }),
 )
