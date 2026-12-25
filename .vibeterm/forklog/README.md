@@ -41,6 +41,7 @@ carries every feature forward unchanged. That commit includes the full
 ## Active features
 
 - [A note that lands in a turn's last step waits for the next turn](./features/2026-12-24-queued-notes-wait.md)
+- [What runs in the background is listed above the prompt](./features/2026-12-24-background-section.md)
 - [A forked session keeps what asked for it](./features/2026-12-25-fork-names-its-maker.md)
 - [The model is told how a failed bash command ended](./features/2026-12-28-bash-exit-code.md)
 - [A process told to stop during a package install stops](./features/2026-12-29-stop-during-package-install.md)
