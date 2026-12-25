@@ -1243,14 +1243,14 @@ A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl
 
 ### Background activity
 
-Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, and what plugins run, such as subagents and monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description.
+Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, and what plugins run, such as subagents and monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description, then the label of the toggle.
 
 The toggle at the end of a line says what happens when the item has a result:
 
 - `● starts turn` - The result starts a turn, or joins the one that is running.
 - `○ queued` - The result starts no turn. The model reads it with your next message.
 
-Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. A finished item stays listed until the model has read its result, and until then you can still switch it: a queued result set to `● starts turn` starts the turn at once. If the result has already started a turn or been read, OpenCode says so and the toggle keeps showing what happened. A command has no toggle when no plugin delivers its result.
+Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. You can switch an item until it finishes and its result is handed over. From then on the toggle is dim, and OpenCode answers a switch with "Too late". A queued result that has reached the session is the exception: set it to `● starts turn` and the turn starts at once. For a monitor, a switch applies to the output that comes after it. A finished item stays listed until the model has read its result. A command has no toggle when no plugin delivers its result.
 
 Interrupting a turn with <kbd>esc</kbd> changes no toggle.
 
