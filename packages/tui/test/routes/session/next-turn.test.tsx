@@ -101,23 +101,20 @@ test("an engine without the override shows no Next turn row and nothing in the t
   })
 })
 
-test("the prompt's line names what the next turn runs on while an override waits, then the session's own again", async () => {
-  const other = { providerID: "test", modelID: "other" }
-  for (const [pending, line] of [
-    [{ agent: "plan", model: other, variant: "max" }, "Plan · Other Test · max"],
-    [{ model: other }, "Build · Other Test · default"],
-    [{ agent: "plan" }, "Plan · Model Test"],
-  ] as const) {
-    const fake = owner(pending)
-    // Without Advanced to name the override, the line alone has to be right.
-    await withApp({ width: 120, choices: true, nextTurn: fake.source, config: { prompt: { options_summary: "never" } } }, async (rig) => {
-      await rig.ready("second answer")
-      const own = () => lines(rig.frame()).findLast((row) => row.includes("Model Test") || row.includes("Other Test"))?.replace(/[┃│█]/g, "").trim()
-      await rig.until("the override on the line", () => own()?.startsWith(line) === true)
-      fake.use(rig, "msg_0009")
-      await rig.until("the session's own choice again", () => own()?.startsWith("Build · Model Test") === true)
-    })
-  }
+test("a waiting override is named by Advanced alone: the line keeps the session's own choice, which a click on it edits", async () => {
+  const pending = { agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" }
+  const row = (rig: Rig) => lines(rig.frame()).findLast((line) => line.includes("Build · Model Test"))?.replace(/[┃│█]/g, "").trim()
+  await withApp({ width: 120, choices: true, nextTurn: owner(pending).source }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the override", () => /^Build · Model Test {2,}≡ Advanced next turn Plan · test\/other max ctrl\+o$/.test(row(rig) ?? ""))
+  })
+  // Without room for more, what is left says that something is changed, and still opens the options.
+  await withApp({ width: 34, choices: true, nextTurn: owner(pending).source }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the mark", () => /^Build · Model Test {2,}≡ …$/.test(row(rig) ?? ""))
+    await rig.click("≡ …")
+    await rig.until("the options", () => rig.frame().includes("Next turn"))
+  })
 })
 
 test("the override is set from the modal, waits at the bottom of the transcript, and becomes the used event", async () => {

@@ -51,6 +51,23 @@ export function recentModels(
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
 }
 
+type ModelRef = { providerID: string; modelID: string }
+type ModelState = { recent: ModelRef[]; favorite: ModelRef[]; variant: Record<string, string | undefined> }
+
+/** model.json as read, under what was picked while it was being read: a late read must not take a pick back. */
+export function mergeModelState(saved: unknown, picked: ModelState): ModelState {
+  const value = (saved && typeof saved === "object" ? saved : {}) as Record<string, unknown>
+  const under = (added: ModelRef[], list: unknown) => {
+    const old: ModelRef[] = Array.isArray(list) ? list : []
+    return [...added, ...old.filter((x) => !added.some((y) => y.providerID === x.providerID && y.modelID === x.modelID))]
+  }
+  return {
+    recent: under(picked.recent, value.recent),
+    favorite: under(picked.favorite, value.favorite),
+    variant: { ...(typeof value.variant === "object" ? value.variant : {}), ...picked.variant },
+  }
+}
+
 /** An agent, model and variant a session's row or a message in it names. */
 export type SessionPick = { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }
 
@@ -211,13 +228,7 @@ export const {
       }
 
       function load(x: unknown) {
-        if (x && typeof x === "object") {
-          const value = x as Record<string, unknown>
-          if (Array.isArray(value.recent)) setModelStore("recent", value.recent)
-          if (Array.isArray(value.favorite)) setModelStore("favorite", value.favorite)
-          if (typeof value.variant === "object" && value.variant !== null)
-            setModelStore("variant", value.variant as Record<string, string | undefined>)
-        }
+        setModelStore(mergeModelState(x, modelStore))
         setModelStore("ready", true)
         if (state.pending) save()
       }
@@ -283,17 +294,6 @@ export const {
         return info?.variants ? Object.keys(info.variants) : []
       }
 
-      function describe(value: { providerID: string; modelID: string } | undefined) {
-        if (!value) return { provider: "Connect a provider", model: "No provider selected", reasoning: false }
-        const provider = sync.data.provider.find((item) => item.id === value.providerID)
-        const info = provider?.models[value.modelID]
-        return {
-          provider: provider?.name ?? value.providerID,
-          model: info?.name ?? value.modelID,
-          reasoning: info?.capabilities?.reasoning ?? false,
-        }
-      }
-
       return {
         current: currentModel,
         valid: isModelValid,
@@ -318,32 +318,23 @@ export const {
         favorite() {
           return modelStore.favorite
         },
-        parsed: createMemo(() => describe(currentModel())),
-        /**
-         * What a prompt from here runs on, for display: the agent and model, and the variant with whether somebody
-         * picked it. Without a pick it is what the engine applies to a prompt that names none, the agent's own when it
-         * is pinned to the model or "default". `once` is a profile for that turn only, resolved as the engine does. No
-         * variant for a model without any, and none until the saved picks are read.
-         */
-        shown(once?: { agent?: string; model?: { providerID: string; modelID: string }; variant?: string }) {
-          const chosen = agent.current()
-          const a = once?.agent === undefined ? chosen : sync.data.agent.find((item) => item.name === once.agent)
-          if (!chosen || !a) return undefined
-          const own = currentModel()
-          const m = once?.model ?? (a.name === chosen.name ? own : (a.model ?? own))
-          const same = (x: typeof own) => !!x && x.providerID === m?.providerID && x.modelID === m.modelID
-          const variants = m ? variantsOf(m) : []
-          const picked = once?.variant ?? (same(own) ? this.variant.current() : undefined)
-          const pinned = same(a.model) && a.variant && variants.includes(a.variant) ? a.variant : "default"
-          const { model: label, provider } = describe(m)
-          return {
-            agent: a.name,
-            model: m,
-            label,
-            provider,
-            variant: !modelStore.ready || variants.length === 0 ? undefined : { name: picked ?? pinned, picked: picked !== undefined },
+        parsed: createMemo(() => {
+          const value = currentModel()
+          if (!value) {
+            return {
+              provider: "Connect a provider",
+              model: "No provider selected",
+              reasoning: false,
+            }
           }
-        },
+          const provider = sync.data.provider.find((item) => item.id === value.providerID)
+          const info = provider?.models[value.modelID]
+          return {
+            provider: provider?.name ?? value.providerID,
+            model: info?.name ?? value.modelID,
+            reasoning: info?.capabilities?.reasoning ?? false,
+          }
+        }),
         cycle(direction: 1 | -1) {
           const current = currentModel()
           if (!current) return
@@ -443,6 +434,21 @@ export const {
             if (!v) return undefined
             if (!this.list().includes(v)) return undefined
             return v
+          },
+          /**
+           * The variant a prompt from here runs at, for display: the picked one, else what the engine applies to a
+           * prompt that names none, the agent's own when it is pinned to this model or "default". Undefined for a
+           * model without variants, and until the saved picks are read.
+           */
+          shown() {
+            const m = currentModel()
+            const variants = this.list()
+            if (!m || !modelStore.ready || variants.length === 0) return undefined
+            const picked = this.current()
+            if (picked) return { name: picked, picked: true }
+            const a = agent.current()
+            const own = a?.model?.providerID === m.providerID && a.model.modelID === m.modelID ? a.variant : undefined
+            return { name: own && variants.includes(own) ? own : "default", picked: false }
           },
           list() {
             const m = currentModel()

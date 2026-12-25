@@ -21,7 +21,7 @@
 - A model with variants always has one named under the prompt, and a click on it opens the picker.
 - It is the one the next prompt runs with: the picked one, else the agent's own when the agent is pinned to this model, else `default`.
 - Dimmed when nobody picked it, highlighted as before when somebody did.
-- While a next-turn override waits, the line names what that turn runs on: its agent and model, and its variant or the one that applies without it.
+- The line names the session's own agent, model and variant, which is what a click on them edits. A waiting next-turn override is named by Advanced alone, which keeps `≡ …` when there is no room for more. Painting the override on the line was built and taken back (`da985996fd`): the pickers then edited another model than the one shown, and Vibeterm's loader could take the override for the session's choice.
 - An Enter pressed on the instant screen is not sent on another default variant than the screen named: it gets the existing "Not submitted: agent/model/variant changed".
 
 ## Non-goals
@@ -33,19 +33,19 @@
 - The line showed only `local.model.variant.current()`, which is empty until somebody picks a variant.
 - The engine applies the agent's own variant to a prompt that names none only when the agent's model is the prompt's (`createUserMessage` in `opencode/src/session/prompt.ts`); `shown()` follows that rule.
 - After a turn that ran on the agent's own variant, the engine stores that variant on the message and the TUI follows it, so from then on the line shows it highlighted. Nothing records whether a person chose it.
-- `model.json` is read synchronously, before the first frame, unless it is over 1 MB or not a regular file; then it is read later, as before, and the line names no variant until it is. Always read asynchronously, the line was drawn for a frame without the picked variant when the instant screen handed over (2 of 3 warm starts).
+- `model.json` is read synchronously, before the first frame, unless it is over 1 MB or not a regular file; then it is read later, as before, and the line names no variant until it is. Picks made during a late read win over the file. Always read asynchronously, the line was drawn for a frame without the picked variant when the instant screen handed over (2 of 3 warm starts).
 - The line's parts no longer shrink into each other: in a terminal too narrow for them it is cut at its end, on the instant screen too. Squeezed, it read `Claude Opus 5.6 Anthr·phigh` at 44 columns.
 
 ## Changes
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.shown()` in `context/local.tsx`; `shown` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
+| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` and `mergeModelState` in `context/local.tsx`; `shownVariant` and `sameDefaultVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readSmallJsonSync` in `util/persistence.ts` |
 
 ## Limits
 
 - Auto-switch picks another route only once the turn starts, so the line names the preferred one.
-- The early-Enter comparison covers the session's own default, not an override: that one was set for exactly this prompt.
+- The early-Enter comparison does not cover a waiting next-turn override.
 
 ## Verification
 
@@ -59,4 +59,4 @@
 ## Current maintenance notes
 
 - Install opencode-tools `feat/prompt-info-line` first, or together with this. Its loaders cut the `≡ Advanced …` end off the line they copy from the hidden OpenCode; older loaders show it twice. The new loaders read an older OpenCode's line as well.
-- `8ee3cce551` (`advanced-control-model-defaults-r3`, not on `dev-nowaker`) sends a picked "Default" as `"default"`, which keeps the agent's own variant from applying. On that merge `local.model.shown()` must name `default` whenever `variant.submitted()` is `"default"`, before it looks at the agent.
+- `8ee3cce551` (`advanced-control-model-defaults-r3`, not on `dev-nowaker`) sends a picked "Default" as `"default"`, which keeps the agent's own variant from applying. On that merge `local.model.variant.shown()` must name `default` whenever `variant.submitted()` is `"default"`, before it looks at the agent.
