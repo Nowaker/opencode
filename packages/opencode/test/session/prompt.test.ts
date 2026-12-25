@@ -3427,14 +3427,18 @@ for (const timing of ["before summary", "before summary with turn_end", "during 
         system: "Selected prompt instructions", promptOrigin: { ...takeoverOrigin, purpose: "review" },
         parts: [{ type: "text", text: "selected queued prompt", metadata: { testAnnotation: "preserved" } }],
       })
-      yield* prompt.prompt({
-        sessionID, agent: "build", model: ref, noReply: true,
+      const laterID = MessageID.ascending()
+      // A prompt, not a note: a note left at the turn's end waits for the next turn.
+      const later = yield* prompt.prompt({
+        sessionID, messageID: laterID, agent: "build", model: ref, noReply: paused,
         parts: [{ type: "text", text: "later profile cohort" }],
-      })
+      }).pipe(Effect.forkChild)
+      yield* stored(sessionID, laterID)
       if (!paused) yield* Deferred.succeed(step, undefined)
       yield* llm.wait(2)
       yield* Deferred.succeed(summary, undefined)
       yield* Fiber.join(turn)
+      yield* Fiber.join(later)
       if (paused) {
         expect(yield* llm.calls).toBe(2)
         yield* prompt.unpause({ sessionID })
