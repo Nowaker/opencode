@@ -37,7 +37,7 @@ None from Damian. The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https
 
 ## Verification
 
-- `packages/opencode/test/cli/tui/plugin-loader-entrypoint.test.ts`: the new test fails without the patches; 9 pass with them.
+- `packages/opencode/test/cli/tui/plugin-loader-entrypoint.test.ts`: the new test fails without the patches; 9 pass with them. It also loads one module by `require()` then `import()` and one the other way round: each runs once and both ways hand out the same object.
 - Manual surface, throwaway tmux socket and scratch homes, one TUI plugin requiring 16 Vibeterm modules: the installed `1.19.6-vt-1263-f5019b302d` refused all 16, this tree run from source loaded all 16.
 
 ## Timeline
@@ -46,4 +46,5 @@ None from Damian. The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https
 
 ## Current maintenance notes
 
+- Not measured yet: whether the synchronous loaders slow the start. The compiled binary is compared with the one before it, cold and warm, before this is installed.
 - An OpenTUI bump: look for `async` in the `onLoad` handlers of those two files. The test above fails when one is back.
