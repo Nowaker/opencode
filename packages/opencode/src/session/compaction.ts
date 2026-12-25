@@ -444,6 +444,8 @@ const layer = Layer.effect(
       }
     })
 
+    const nextTime = (sessionID: SessionID) => MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database))
+
     const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: ProcessInput) {
       const parentID = input.part ? input.part.messageID : input.parentID
       const { auto, overflow } = input.part ?? input
@@ -631,9 +633,7 @@ const layer = Layer.effect(
         },
         modelID: model.id,
         providerID: model.providerID,
-        time: {
-          created: Date.now(),
-        },
+        time: { created: yield* nextTime(input.sessionID) },
       }
       yield* session.createMessage(msg)
       const processor = yield* processors.create({
@@ -838,7 +838,7 @@ const layer = Layer.effect(
         model: input.model,
         sessionID: input.sessionID,
         agent: input.agent,
-        time: { created: Date.now() },
+        time: { created: yield* nextTime(input.sessionID) },
       })
       yield* session.updatePart({
         id: PartID.ascending(),
