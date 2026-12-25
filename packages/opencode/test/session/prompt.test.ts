@@ -7345,6 +7345,101 @@ const runOneTool = Effect.fn("test.runOneTool")(function* (
   return { llm, result, part: toolPart(msgs.flatMap((msg) => msg.parts)) }
 })
 
+for (const probe of [
+  { name: "looks up the pick inside an opted-in task", tool: "task", optIn: true, lookup: true },
+  { name: "leaves an opted-in task dormant until asked", tool: "task", optIn: true, lookup: false },
+  { name: "does not expose the resolver to an old task", tool: "task", optIn: false, lookup: true },
+  { name: "does not advertise a shadowed opted-in task", tool: "task", optIn: false, lookup: true, shadow: true },
+  { name: "exposes the resolver to every tool that opts in, and offers picks for the task tool only", tool: "other", optIn: true, lookup: true },
+  { name: "does not advertise a task that lists no rows", tool: "task", optIn: true, lookup: true, noRows: true },
+  { name: "does not advertise a task with no loaded source of picks", tool: "task", optIn: true, lookup: true, noSource: true },
+  { name: "tells the task why the pick could not be read", tool: "task", optIn: true, lookup: true, fails: true },
+]) {
+  it.instance(`subtask model picks: ${probe.name}`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const file = path.join(directory, "subtask-picks.mjs")
+      const pick = { model: "test/category-model", variant: "high" }
+      const target = probe.tool === "task" ? { kind: "category", name: "quick" } : { kind: "agent", name: "explore" }
+      const row = { ...target, model: "test/test-model", variant: null }
+      const shadowed = path.join(directory, "shadowed-task.mjs")
+      if (probe.shadow) {
+        yield* writeText(shadowed, `export default async () => ({
+          tool: { task: { description: "Shadowed task", args: {}, taskModelDefault: 2, taskModelRows: async () => ({ rows: [] }), execute: async () => "shadowed" } },
+        })`)
+      }
+      yield* writeText(file, `
+        export default async ({ directory, taskModelDefaults }) => {
+          const duringInit = await taskModelDefaults?.supported(directory)
+          const requests = []
+          return {
+            ${probe.noSource ? "" : `"experimental.task.modelDefault.resolve": async (input, output) => {
+              requests.push(input)
+              ${probe.fails ? 'throw new Error("database is locked")' : ""}
+              output.pick = ${JSON.stringify(pick)}
+            },`}
+            tool: {
+              ${JSON.stringify(probe.tool)}: {
+                description: "Subtask pick probe",
+                args: {},
+                ${probe.optIn ? "taskModelDefault: 2," : ""}
+                ${probe.noRows ? "" : `taskModelRows: async ({ sessionID }) => ({ rows: [${JSON.stringify(row)}], notApplied: "asked for " + sessionID }),`}
+                async execute(_args, context) {
+                  const resolver = context.taskModelDefault
+                  const pick = ${probe.lookup}
+                    ? await resolver?.resolve(${JSON.stringify(target)}).catch((error) => error instanceof Error && error.message)
+                    : undefined
+                  return JSON.stringify({
+                    version: resolver?.version ?? null,
+                    pick: pick ?? null,
+                    requests,
+                    supportVersion: taskModelDefaults?.version,
+                    duringInit,
+                    supported: await taskModelDefaults?.supported(directory),
+                    otherDirectory: await taskModelDefaults?.supported(directory + "/.."),
+                    rows: (await taskModelDefaults?.rows({ directory, sessionID: context.sessionID })) ?? null,
+                    otherRows: (await taskModelDefaults?.rows({ directory: directory + "/..", sessionID: context.sessionID })) ?? null,
+                  })
+                },
+              },
+            },
+          }
+        }
+      `)
+      const { part } = yield* runOneTool(
+        (url) => ({
+          ...providerCfg(url),
+          snapshot: false,
+          plugin: [...(probe.shadow ? [pathToFileURL(shadowed).href] : []), pathToFileURL(file).href],
+        }),
+        probe.tool,
+        {},
+      )
+      if (part?.state.status !== "completed") throw new Error(`Subtask pick probe did not complete: ${JSON.stringify(part)}`)
+      const supported = probe.tool === "task" && probe.optIn && !probe.noSource && !probe.noRows
+      const called = probe.optIn && !probe.noSource && probe.lookup
+      expect(JSON.parse(part.state.output)).toEqual({
+        version: probe.optIn ? 2 : null,
+        supportVersion: 2,
+        duringInit: false,
+        supported,
+        otherDirectory: false,
+        rows: supported ? { rows: [row], notApplied: `asked for ${part.sessionID}` } : null,
+        otherRows: null,
+        pick: probe.fails ? "database is locked" : called ? pick : null,
+        requests: called ? [{
+          version: 2,
+          sessionID: part.sessionID,
+          messageID: part.messageID,
+          callID: part.callID,
+          agent: "build",
+          target,
+        }] : [],
+      })
+    }),
+  )
+}
+
 it.instance(
   "a plugin tool that never finishes is ended at its declared limit and the turn continues",
   () =>
