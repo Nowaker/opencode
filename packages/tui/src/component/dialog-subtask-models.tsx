@@ -5,6 +5,7 @@ import { useTheme } from "../context/theme"
 import { escapeBack, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
+import { Locale } from "../util/locale"
 import {
   modelAndVariant,
   subtaskFooter,
@@ -61,6 +62,8 @@ export function DialogSubtaskModels(props: Props) {
   // What a dialog `size` columns wide has for its text, and for a row's value beside its title.
   const textRoom = (size: number) => Math.min(size, dimensions().width - 2) - 6
   const valueRoom = (size: number, title: string) => Math.max(8, textRoom(size) - 4 - 3 - title.length - 2)
+  // One line, beside the "esc" in the corner: a title that wraps takes its lines from the list.
+  const shortTitle = (size: number, title: string) => Locale.truncate(title, Math.max(1, textRoom(size) - 6))
 
   const rowsOf = (value: string) => {
     const rows = props.models()?.rows ?? []
@@ -86,25 +89,28 @@ export function DialogSubtaskModels(props: Props) {
     const rows = rowsOf(value)
     if (!models || rows.length === 0) return
     const single = value === ALL || tableOf(value) ? undefined : rows[0]
+    const picked = rows.some((row) => row.pick !== null)
     const title = value === ALL ? "all rows" : (tableOf(value)?.all.toLowerCase() ?? rows[0].name)
     const label = (pick: TuiSubtaskModelPick) => modelAndVariant(subtaskModelLabel(models, pick.model), pick.variant)
     const set = (pick: TuiSubtaskModelPick | null) =>
       save(
         value,
-        { targets: rows.map(({ kind, name }) => ({ kind, name })), pick },
+        { seen: models, targets: rows.map(({ kind, name }) => ({ kind, name })), pick },
         // One row shows its own change; of several, not all may be in view.
         single
           ? undefined
-          : (count) => (pick ? `${plural(count, "row")} set to ${label(pick)}` : `${plural(count, "pick")} cleared`),
+          : (count) =>
+              pick ? `${plural(count, "row")} changed to ${label(pick)}` : `${plural(count, "pick")} cleared`,
       )
     dialog.replace(() => (
       <DialogSelect<string>
-        title={`Subtask models: ${title}`}
+        title={shortTitle(60, `Subtask models: ${title}`)}
         current={single?.pick?.model}
-        initialCursor={initialCursor}
+        // Without a pick the first line is a provider's name, which alone would fill the list of a very short terminal.
+        initialCursor={initialCursor ?? (picked ? undefined : models.models[0]?.id)}
         bindings={escapeBack(() => reopen(value))}
         options={[
-          ...(rows.some((row) => row.pick !== null)
+          ...(picked
             ? [
                 {
                   title: OMO_SETTING,
@@ -129,7 +135,7 @@ export function DialogSubtaskModels(props: Props) {
           const own = single?.pick?.model === option.value ? (single.pick.variant ?? DEFAULT) : undefined
           dialog.replace(() => (
             <DialogSelect<string>
-              title={`${title}: ${subtaskModelLabel(models, option.value)}`}
+              title={shortTitle(60, `${title}: ${subtaskModelLabel(models, option.value)}`)}
               current={own}
               bindings={escapeBack(() => choose(value, option.value))}
               options={[
@@ -210,19 +216,29 @@ export function DialogSubtaskModels(props: Props) {
         ) : undefined
       }
       onSelect={(option) => {
-        if (option.value === CLEAR)
-          return save(ALL, { targets: "all", pick: null }, (count) => `${plural(count, "pick")} cleared`)
+        const seen = props.models()
+        if (option.value === CLEAR && seen)
+          return save(ALL, { seen, targets: "all", pick: null }, (count) => `${plural(count, "pick")} cleared`)
         choose(option.value)
       }}
     />
   )
 }
 
+// Below this many lines the terminal has no room for more than one line of notes and a row of the list.
+const SHORT_TERMINAL = 20
+
 function Notes(props: { lines: readonly string[]; width: number }) {
   const { theme } = useTheme()
+  const dimensions = useTerminalDimensions()
+  const width = () => Math.max(1, props.width)
+  const lines = () =>
+    dimensions().height < SHORT_TERMINAL
+      ? props.lines.slice(0, 1).map((line) => Locale.truncate(line, width()))
+      : props.lines
   return (
-    <box width={Math.max(1, props.width)} flexDirection="column">
-      <For each={props.lines}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
+    <box width={width()} flexDirection="column">
+      <For each={lines()}>{(line) => <text fg={theme.textMuted}>{line}</text>}</For>
     </box>
   )
 }

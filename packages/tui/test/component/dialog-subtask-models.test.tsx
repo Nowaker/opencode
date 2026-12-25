@@ -36,7 +36,7 @@ const opus = { model: "other/opus", variant: "high" }
 // A stand-in for the owner: picks under a revision, written only against the revision the menu saw.
 async function mount(
   start: Partial<TuiSubtaskModels> = {},
-  options: { width?: number; hold?: () => Promise<void> } = {},
+  options: { width?: number; height?: number; hold?: () => Promise<void> } = {},
 ) {
   const { DialogSubtaskModels } = await import("../../src/component/dialog-subtask-models")
   let state: TuiSubtaskModels = { ...listed, ...start }
@@ -61,7 +61,7 @@ async function mount(
       writes.push({ targets, pick })
       const names = targets === "all" ? undefined : new Set(targets.map(subtaskKey))
       const hit = state.rows.filter(
-        (item) => (!names || names.has(subtaskKey(item))) && (pick !== null || item.pick !== null),
+        (item) => (!names || names.has(subtaskKey(item))) && !Bun.deepEquals(item.pick, pick),
       )
       const changed = hit.length + (names ? 0 : state.otherPicks)
       state = {
@@ -74,6 +74,7 @@ async function mount(
     },
   }
   const target = { source }
+  let refresh = () => {}
   const mounted = await mountDialog(
     (dialog) => {
       const store = createSubtaskModels({
@@ -81,7 +82,8 @@ async function mount(
         onSaved: () => {},
         onFailure: (message) => failures.push(message),
       })
-      store.refresh(target, sessionID)
+      refresh = () => store.refresh(target, sessionID)
+      refresh()
       return () => (
         <DialogSubtaskModels
           models={() => {
@@ -96,7 +98,7 @@ async function mount(
         />
       )
     },
-    { width: options.width ?? 100, height: 70 },
+    { width: options.width ?? 100, height: options.height ?? 70 },
   )
   const rig = {
     ...mounted.rig,
@@ -107,11 +109,17 @@ async function mount(
     elsewhere(change: Partial<TuiSubtaskModels>) {
       state = { ...state, ...change }
     },
+    /** Asks the owner again under whatever screen is open. */
+    async reread() {
+      refresh()
+      // A macrotask turn runs every reaction the answer queued.
+      await new Promise((resolve) => setImmediate(resolve))
+    },
     list: (what: string) => mounted.rig.until(what, () => mounted.rig.frame().includes("Categories")),
     /** Moves to a row by filtering for it, and opens it. */
     open: (name: string, gone: string) => mounted.rig.pick("Subtask models", name, gone, `: ${name.toLowerCase()}`),
   }
-  await rig.list("the list")
+  await rig.until("the list", () => rig.frame().includes("All rows"))
   return { ...mounted, rig }
 }
 
@@ -154,7 +162,7 @@ test("a model without levels is saved without asking for one, for every row of o
   const rig = app.rig
   await rig.open("All categories", "All named agents")
   await rig.pick("Subtask models: all categories", "Plain", "Opus")
-  await rig.until("how many were set", () => rig.frame().includes("2 rows set to Plain"))
+  await rig.until("how many were set", () => rig.frame().includes("2 rows changed to Plain"))
   await rig.list("the list")
   expect(rig.writes).toEqual([
     {
@@ -227,6 +235,40 @@ test("a change made elsewhere is not overwritten: nothing is saved and the list 
   ])
   expect(rig.line("quick")).toContain("Opus high")
   expect(rig.line("deep-high")).toContain("Sol medium")
+})
+
+test("a list that is read again while a choice is open does not make that choice current", async () => {
+  await using app = await mount()
+  const rig = app.rig
+  await rig.open("All named agents", "deep-high")
+  rig.elsewhere({ revision: "7", rows: [...picked("oracle"), row("agent", "librarian")] })
+  await rig.reread()
+  await rig.pick("Subtask models: all named agents", "Plain", "Opus")
+  await rig.list("the list that holds now")
+  expect(rig.writes).toEqual([])
+  expect(rig.failures).toHaveLength(1)
+  expect(rig.line("oracle")).toContain("Opus high")
+  expect(rig.line("librarian")).toContain("Sol medium")
+})
+
+test("a terminal of 12 lines still shows the selected row, the notes and a long title in one line each", async () => {
+  const name = "a-category-with-a-name-far-too-long-for-one-line-of-this-dialog"
+  await using app = await mount({ rows: [row("category", name)] }, { width: 50, height: 12 })
+  const rig = app.rig
+  await rig.until("the first row", () => rig.frame().includes("All rows"))
+  expect(rig.frame()).toContain("• your pick")
+  expect(rig.frame()).not.toContain("A subtask that asks for a provider")
+  await rig.press("down")
+  await rig.press("down")
+  await rig.until("the category's row", () => rig.frame().includes("a-category-with"))
+  await rig.press("enter")
+  await rig.until("the first model", () => rig.frame().includes("Subtask models: a-category") && rig.line("Sol") !== "")
+  expect(rig.line("Subtask models")).toContain("esc")
+  await rig.press("escape")
+  await rig.until(
+    "the same row again",
+    () => !rig.frame().includes("Subtask models: ") && rig.frame().includes("a-category-with"),
+  )
 })
 
 test("Escape goes back one screen at a time and saves nothing", async () => {

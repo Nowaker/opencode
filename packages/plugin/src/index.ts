@@ -310,7 +310,7 @@ export type AutoSwitchContext = {
 
 export interface Hooks {
   /** Supplies the model picked for a subtask, asked from inside a tool that opted in with `taskModelDefault`. */
-  "experimental.task.modelDefault.resolve"?: (
+  "experimental.task.modelPick.resolve"?: (
     input: {
       readonly version: 2
       readonly sessionID: string

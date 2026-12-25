@@ -182,8 +182,8 @@ const layer = Layer.effect(
                       version: 2,
                       resolve: (target) =>
                         bridge.promise(
-                          plugin.trigger<"experimental.task.modelDefault.resolve">(
-                            "experimental.task.modelDefault.resolve",
+                          plugin.trigger<"experimental.task.modelPick.resolve">(
+                            "experimental.task.modelPick.resolve",
                             {
                               version: 2,
                               sessionID: toolCtx.sessionID,

@@ -7373,7 +7373,7 @@ for (const probe of [
           const duringInit = await taskModelDefaults?.supported(directory)
           const requests = []
           return {
-            ${probe.noSource ? "" : `"experimental.task.modelDefault.resolve": async (input, output) => {
+            ${probe.noSource ? "" : `"experimental.task.modelPick.resolve": async (input, output) => {
               requests.push(input)
               ${probe.fails ? 'throw new Error("database is locked")' : ""}
               output.pick = ${JSON.stringify(pick)}

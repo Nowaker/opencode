@@ -13,7 +13,8 @@ import { Locale } from "../../util/locale"
 /** The host's read-only row for subtasks, which these models take the place of once the owner lists them. */
 export const SubtaskModelKey = "session.subtaskModel"
 
-export type SubtaskModelsChoice = Pick<TuiSubtaskModelsWrite, "targets" | "pick">
+/** `seen` is the list the person chose from: the owner refuses the choice once its picks or its rows are others. */
+export type SubtaskModelsChoice = Pick<TuiSubtaskModelsWrite, "targets" | "pick"> & { seen: TuiSubtaskModels }
 type Extension = NonNullable<TuiSessionOptions["extensions"]>["subtaskModels"]
 
 export function readySubtaskModels(options: TuiSessionOptions | undefined): TuiSubtaskModels | undefined {
@@ -91,7 +92,7 @@ export function createSubtaskModels<T extends { source?: TuiSessionOptionsSource
       })
   }
 
-  /** How many rows the choice set, or picks it dropped; undefined when nothing was saved, which `onFailure` explained. */
+  /** How many picks the choice changed; undefined when nothing was saved, which `onFailure` explained. */
   async function write(target: T, sessionID: string, choice: SubtaskModelsChoice): Promise<number | undefined> {
     const save = target.source?.writeSubtaskModels
     const state = target === input.target() ? value()?.state : undefined
@@ -106,9 +107,10 @@ export function createSubtaskModels<T extends { source?: TuiSessionOptionsSource
       const reply = await save({
         sessionID,
         key: "session.subtaskModels",
-        ifOwnerEpoch: state.ownerEpoch,
-        ifRevision: state.revision,
-        ...choice,
+        ifOwnerEpoch: choice.seen.ownerEpoch,
+        ifRevision: choice.seen.revision,
+        targets: choice.targets,
+        pick: choice.pick,
       })
       if (target !== input.target()) return
       const saved = reply.catalog?.sessionID === sessionID ? reply.catalog.extensions?.subtaskModels : undefined

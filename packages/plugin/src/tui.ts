@@ -776,6 +776,7 @@ export type TuiSubtaskModelRow = TuiSubtaskTarget & {
 export type TuiSubtaskModels = {
   kind: "ready"
   ownerEpoch: string
+  /** Of the saved picks and of which rows are listed: a write names the one its choice was made from. */
   revision: string
   rows: readonly TuiSubtaskModelRow[]
   models: readonly { id: string; label: string; variants: readonly string[] }[]
@@ -808,7 +809,7 @@ export type TuiSessionOptions = {
     subtaskModels?: {
       version: 1
       state: { kind: "unsupported"; reason: string } | TuiSubtaskModels
-      /** After a write: how many rows it set, or how many picks it dropped. */
+      /** After a write: how many picks it really changed. */
       changed?: number
     }
   }

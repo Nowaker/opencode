@@ -288,7 +288,7 @@ const layer = Layer.effect(
           } catch {
             return
           }
-          if (!hooks.some((hook) => typeof hook["experimental.task.modelDefault.resolve"] === "function")) return
+          if (!hooks.some((hook) => typeof hook["experimental.task.modelPick.resolve"] === "function")) return
           const task = hooks.findLast((hook) => hook.tool && Object.prototype.propertyIsEnumerable.call(hook.tool, "task"))?.tool?.task
           return task?.taskModelDefault === 2 && typeof task.taskModelRows === "function" ? task : undefined
         }
