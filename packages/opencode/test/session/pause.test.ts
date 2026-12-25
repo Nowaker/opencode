@@ -4934,6 +4934,36 @@ for (const other of [false, true]) {
   )
 }
 
+it.instance("send now answers what is left while the deletion of an unqueued prompt still waits", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const [kept, taken] = [text(ctx.sessionID, "do this instead", { noReply: true }), text(ctx.sessionID, "never mind", { noReply: true })]
+    for (const input of [kept, taken]) yield* ctx.prompt.prompt(input)
+    const [deleting, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    const remove = ctx.sessions.removeMessage
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(ctx.sessions, "removeMessage").mockImplementationOnce((input) =>
+        Deferred.succeed(deleting, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(remove(input))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const unqueued = yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: taken.messageID }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(deleting), "the unqueued prompt was never deleted", "15 seconds")
+      yield* ctx.release
+      yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
+      yield* idle(ctx.sessionID)
+      expect(yield* ctx.prompt.sendNow(ctx.sessionID)).toEqual([kept.messageID])
+      yield* awaitWithTimeout(ctx.llm.wait(2), "send now never called the model", "15 seconds")
+      expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).not.toContain("never mind")
+    }).pipe(Effect.ensuring(Deferred.succeed(go, undefined)))
+    yield* awaitWithTimeout(Fiber.join(unqueued), "unqueue never returned", "15 seconds")
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
 it.instance("two prompts sent while an aborted run still ends are answered together", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)

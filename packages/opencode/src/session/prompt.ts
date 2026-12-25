@@ -2272,7 +2272,8 @@ const layer = Layer.effect(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
       )
-      const queued = MessageV2.unread(history).map((msg) => msg.info.id)
+      // An unqueued prompt is still stored until its deletion gets the writer.
+      const queued = MessageV2.unread(history).map((msg) => msg.info.id).filter((id) => !withdrawn(sessionID).has(id))
       if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
       const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
       if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
