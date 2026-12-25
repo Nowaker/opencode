@@ -2,11 +2,11 @@
 
 ## Identity
 
-- Status: active, first review answered, waiting for the second
+- Status: active, second review answered, waiting for the third
 - Integration branch: `dev-nowaker`
 - Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`)
 - First local commit: `c5ad5c6c4a`
-- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`
+- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 - Other halves: opencode-tools and Oh My OpenAgent, branch `bash-survives-restart` in each
@@ -29,7 +29,9 @@ The user, passed on by the forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](
 
 ## How it works
 
-One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named to the shell in `OPENCODE_SHELL_JOB_DIR`:
+Whether a command may outlive its opencode is decided once, at its start: `keep_on_restart` is set, and the shell answers with a handle. Any other command has no record and takes the way it always took; `shell-ordinary.test.ts` holds that, and also runs on `e351c93275`.
+
+One directory per command that may, `<data>/shell-jobs/<id>/` (0700, files 0600), named to the shell in `OPENCODE_SHELL_JOB_DIR`. The files have a version, now 2; a shell of another version takes no part.
 
 | File | Written by | Holds |
 |---|---|---|
@@ -41,8 +43,8 @@ One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named t
 - TERM to the shell stops the command unless `job.json` says `background`. `stopping` is stored before the stop is sent. No end is announced without `result.json`: a stop that could not be confirmed stays `stopping` and is tried again, and `background_cancel` answers false.
 - A handle counts from the moment it exists, also with `ready: false`: a shell killed while it started the command leaves it findable. A record goes only after its command.
 - A command that ended by itself keeps its own exit, also when a stop or the time limit came after it.
-- A follower is a pid with its start time. Claiming one that nobody follows happens under a file lock.
-- An end may be published twice after a crash, under the same id; Vibeterm's inbox accepts it once. The record of a command that could be followed stays, and its end is announced again by the next opencode, until `notice.json` is there; Vibeterm's collector drops it after two weeks. Any other ended record goes after a minute.
+- A follower is a pid with its boot and exact start (`ProcessIdentity`), the same words Vibeterm uses. An open tab looks every 10 s, by the change time of the `shell-jobs` directory, whether another process started a command for its session. Claiming one that nobody follows happens under a file lock.
+- An end may be published twice after a crash, under the same id; Vibeterm's inbox accepts it once. The record of a command that could be followed stays, and its end is announced again by the next opencode, until `notice.json` is there; Vibeterm's collector drops it after two weeks.
 - The hourly cleanup of tool output leaves the output file of a recorded command alone.
 
 ## Changes
@@ -57,6 +59,7 @@ One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named t
 | `c5ad5c6c4a` | 2026-12-24 | Event `shell.background.kept`; `startedAt`, `endedAt`, `wake`, status `lost` | `packages/schema/src/shell-background-event.ts` |
 | `c5ad5c6c4a` | 2026-12-24 | `bash_background.keep_on_restart` | `packages/core/src/v1/config/config.ts` |
 | `5a1ac8780c` | 2026-12-24 | Ends told only when certain, and until the session has them | `ending`, `pendingStop`, `stopLater` in `tool/shell/job-record.ts`; `forgetLater` in `job-end.ts`; `tool/truncate.ts`; `backgroundCancel` in `httpapi/handlers/experimental.ts` |
+| `46eff90dc0` | 2026-12-24 | A record only for a command that may outlive its opencode; the look every 10 s; exact process identity | `list`, `changedAt` in `job-record.ts`; `releaseKept` and `publishExited` in `tool/shell.ts`; `stopKeptCommands` in `session/session.ts`; `packages/core/src/util/process-identity.ts` |
 | `f576ee0af5` | 2026-12-24 | `shellJobs` in the plugin input | `packages/plugin/src/index.ts`, `packages/opencode/src/plugin/index.ts` |
 
 ## Accepted limits
@@ -67,6 +70,7 @@ One directory per command, `<data>/shell-jobs/<id>/` (0700, files 0600), named t
 - Two weeks after a command ended unseen, the collector drops its record.
 - Only the case where one half was older from the start was run; going back while a command runs is judged from the code.
 - A restart of the whole tmux server ends the commands, so it still waits for them.
+- A stop does not find a child that put itself into a session of its own (`setsid`) and lost its parent before; on Linux the command's systemd scope finds it, on macOS nothing does.
 
 ## Verification
 
@@ -74,7 +78,7 @@ See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
 
 ## Timeline
 
-- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for the first review. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`.
+- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for two reviews. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`.
 
 ## Current maintenance notes
 
