@@ -1,4 +1,4 @@
-import { createStore } from "solid-js/store"
+import { createStore, unwrap } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { batch, createEffect, createMemo, createSignal } from "solid-js"
 import { useSync } from "./sync"
@@ -51,8 +51,44 @@ export function recentModels(
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
 }
 
-/** An agent, model and variant a session's row or a message in it names. */
+/** An agent, model and variant a session's row or a message in it names; variant "default" only where a message says so. */
 export type SessionPick = { agent?: string; model?: { providerID: string; modelID: string; variant?: string } }
+
+type ModelRef = { providerID: string; modelID: string }
+
+/**
+ * A model picked for an agent, with its variant as part of the same value: a named one; "default" where somebody picked
+ * the model's default; null where nobody picked one, so that the engine applies the agent's own; undefined until
+ * model.json is read, where the variant last chosen for the model counts.
+ */
+type ModelPick = { model: ModelRef; variant?: string | null }
+
+/** What is picked on one screen, a session or home: the agent, and for each agent a model was set for there, that. */
+type ScreenPick = { agent?: string; on: Record<string, ModelPick | undefined> }
+
+/** The session choice a prompt last followed. */
+type Adopted = {
+  /** Whether a choice of the session was followed at all. */
+  known?: boolean
+  row?: string
+  message?: string
+  /** When that message was created. */
+  at?: number
+  /** What that message chose; a copy of it under another ID chooses nothing new. */
+  choice?: string
+  /** `chosen()` as it was last followed or sent on; a different one now was made by hand. */
+  pick?: string
+  /** The newest change a pick made by hand kept out. It is followed once the person goes back to `pick`. */
+  missed?: SessionPick
+  /** The last prompt sent, and what it let go of: the server can still refuse it and give the draft back. */
+  sent?: { draftID: string; as: string; pick?: string; missed?: SessionPick }
+}
+
+const HOME = "home"
+const plain = (model: ModelRef): ModelRef => ({ providerID: model.providerID, modelID: model.modelID })
+const sameModel = (a: ModelRef, b: ModelRef) => a.providerID === b.providerID && a.modelID === b.modelID
+const pickKey = (agent: string | undefined, model: ModelRef | undefined, variant: string | undefined) =>
+  [agent, model?.providerID, model?.modelID, variant].join("\0")
 
 export const {
   use: useLocal,
@@ -85,12 +121,16 @@ export const {
       }
     }
 
+    // Each session has its own pick, and home has one. The pickers read and write the one of the screen that is open.
+    const [picks, setPicks] = createStore<{ screen: string; of: Record<string, ScreenPick | undefined> }>({
+      screen: HOME,
+      of: { [HOME]: { on: {} } },
+    })
+    const screen = (): ScreenPick => picks.of[picks.screen] ?? { on: {} }
+
     function createAgent() {
       const agents = createMemo(() => sync.data.agent.filter((agent) => agent.mode !== "subagent" && !agent.hidden))
       const visibleAgents = createMemo(() => sync.data.agent.filter((agent) => !agent.hidden))
-      const [agentStore, setAgentStore] = createStore({
-        current: undefined as string | undefined,
-      })
       const display = AgentDisplay.resolve(tuiConfig.agent_display)
       // Hidden agents too: a hidden subagent can still be named in a task card or a subagent footer.
       const catalog = createMemo(() => sync.data.agent.map((agent) => agent.name))
@@ -108,11 +148,11 @@ export const {
           return agents()
         },
         current() {
-          return agents().find((x) => x.name === agentStore.current) ?? agents().at(0)
+          return agents().find((x) => x.name === screen().agent) ?? agents().at(0)
         },
         /** The agent as it was set, also while the server does not list it. */
         chosen() {
-          return agentStore.current ?? agents().at(0)?.name
+          return screen().agent ?? agents().at(0)?.name
         },
         set(name: string) {
           if (!agents().some((x) => x.name === name))
@@ -121,7 +161,7 @@ export const {
               message: `Agent not found: ${name}`,
               duration: 3000,
             })
-          setAgentStore("current", name)
+          setPicks("of", picks.screen, "agent", name)
         },
         move(direction: 1 | -1) {
           batch(() => {
@@ -131,7 +171,7 @@ export const {
             if (next < 0) next = agents().length - 1
             if (next >= agents().length) next = 0
             const value = agents()[next]
-            setAgentStore("current", value.name)
+            setPicks("of", picks.screen, "agent", value.name)
           })
         },
         // How tui.json agent_display draws agents on a surface.
@@ -274,6 +314,7 @@ export const {
       function modelFor(a: ReturnType<typeof agent.current>) {
         return (
           getFirstValidModel(
+            () => a && screen().on[a.name]?.model,
             () => a && modelStore.model[a.name],
             () => a && a.model,
             fallbackModel,
@@ -282,6 +323,28 @@ export const {
       }
 
       const currentModel = createMemo(() => modelFor(agent.current()))
+
+      /** The variant last chosen for a model, on any screen. model.json says "default" without anybody's pick too. */
+      function remembered(model: ModelRef) {
+        const variant = modelStore.variant[`${model.providerID}/${model.modelID}`]
+        return variant === "default" ? undefined : variant
+      }
+
+      /** The variant picked for a model on this screen, "default" included; undefined where nobody picked one. */
+      function pickedVariant(name: string | undefined, model: ModelRef) {
+        const own = name === undefined ? undefined : screen().on[name]
+        if (own?.variant !== undefined && sameModel(own.model, model)) return own.variant ?? undefined
+        return remembered(model)
+      }
+
+      function setModel(name: string, model: ModelRef) {
+        const own = screen().on[name]
+        const kept = own && sameModel(own.model, model) ? own.variant : undefined
+        const variant = kept !== undefined ? kept : modelStore.ready ? (remembered(model) ?? null) : undefined
+        // Copies: setting an object into a store changes the one that is there, which a prompt being sent may hold.
+        setModelStore("model", name, plain(model))
+        setPicks("of", picks.screen, "on", name, { model: plain(model), variant })
+      }
 
       function variantsOf(model: { providerID: string; modelID: string }) {
         const info = sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]
@@ -293,10 +356,9 @@ export const {
         valid: isModelValid,
         /** The model set for this agent and that model's variant, also while the server does not list them. */
         chosen(name: string | undefined) {
-          const set = name === undefined ? undefined : modelStore.model[name]
+          const set = name === undefined ? undefined : (screen().on[name]?.model ?? modelStore.model[name])
           const model = set ?? currentModel()
-          const variant = model && modelStore.variant[`${model.providerID}/${model.modelID}`]
-          return { model: set, variant: variant === "default" ? undefined : variant }
+          return { model: set, variant: model && pickedVariant(name, model) }
         },
         /** The model a switch to this agent would select. */
         forAgent(name: string) {
@@ -342,7 +404,7 @@ export const {
           if (!val) return
           const a = agent.current()
           if (!a) return
-          setModelStore("model", a.name, { ...val })
+          setModel(a.name, val)
         },
         cycleFavorite(direction: 1 | -1) {
           const favorites = modelStore.favorite.filter((item) => isModelValid(item))
@@ -370,7 +432,7 @@ export const {
           if (!next) return
           const a = agent.current()
           if (!a) return
-          setModelStore("model", a.name, { ...next })
+          setModel(a.name, next)
           setModelStore("recent", recentModels(next, modelStore.recent))
           save()
         },
@@ -386,7 +448,7 @@ export const {
             }
             const a = agent.current()
             if (!a) return
-            setModelStore("model", a.name, model)
+            setModel(a.name, model)
             if (options?.recent) {
               setModelStore("recent", recentModels(model, modelStore.recent))
               save()
@@ -417,22 +479,32 @@ export const {
           })
         },
         variant: {
+          /** The variant last chosen for this model, on any screen, "default" included. */
           selected() {
             const m = currentModel()
             if (!m) return undefined
             const key = `${m.providerID}/${m.modelID}`
             return modelStore.variant[key]
           },
+          /** The named variant picked here. */
           current() {
-            const v = this.selected()
-            if (!v) return undefined
-            if (!this.list().includes(v)) return undefined
-            return v
+            const m = currentModel()
+            const v = m && pickedVariant(agent.current()?.name, m)
+            return v !== undefined && this.list().includes(v) ? v : undefined
           },
           /**
-           * The variant a prompt from here runs at, for display: the picked one, else what the engine applies to a
-           * prompt that names none, the agent's own when it is pinned to this model or "default". Undefined for a
-           * model without variants, and until the saved picks are read.
+           * What a prompt is sent with. The engine applies the agent's own variant to a prompt without one, so the model's
+           * default is named where somebody picked it, and only there.
+           */
+          submitted() {
+            const m = currentModel()
+            if (!m || this.list().length === 0) return undefined
+            return this.current() ?? (pickedVariant(agent.current()?.name, m) === "default" ? "default" : undefined)
+          },
+          /**
+           * The variant a prompt from here runs at, for display: the picked one, "default" included, else what the engine
+           * applies to a prompt that names none, the agent's own when it is pinned to this model or "default". Undefined
+           * for a model without variants, and until the saved picks are read.
            */
           shown() {
             const m = currentModel()
@@ -441,7 +513,7 @@ export const {
             const picked = this.current()
             if (picked) return { name: picked, picked: true }
             const a = agent.current()
-            const own = a?.model?.providerID === m.providerID && a.model.modelID === m.modelID ? a.variant : undefined
+            const own = a?.model && sameModel(a.model, m) && this.submitted() !== "default" ? a.variant : undefined
             return { name: own && variants.includes(own) ? own : "default", picked: false }
           },
           list() {
@@ -449,12 +521,20 @@ export const {
             if (!m) return []
             return variantsOf(m)
           },
-          set(value: string | undefined) {
+          /**
+           * A named variant, "default" for the model's default, or undefined to leave it to the engine, which applies the
+           * agent's own. It is remembered for the model unless `remember` is false.
+           */
+          set(value: string | undefined, options?: { remember?: boolean }) {
             const m = currentModel()
-            if (!m) return
-            const key = `${m.providerID}/${m.modelID}`
-            setModelStore("variant", key, value ?? "default")
-            save()
+            const name = agent.current()?.name
+            if (!m || name === undefined) return
+            batch(() => {
+              setPicks("of", picks.screen, "on", name, { model: plain(m), variant: value ?? null })
+              if (options?.remember === false) return
+              setModelStore("variant", `${m.providerID}/${m.modelID}`, value ?? "default")
+              save()
+            })
           },
           cycle() {
             const variants = this.list()
@@ -466,7 +546,7 @@ export const {
             }
             const index = variants.indexOf(current)
             if (index === -1 || index === variants.length - 1) {
-              this.set(undefined)
+              this.set("default")
               return
             }
             this.set(variants[index + 1])
@@ -613,24 +693,15 @@ export const {
       })
     })
 
-    // The session choice the prompt last followed. Kept here because a permission or question takes the prompt away for
-    // a while: the one that mounts afterwards must not take the same session for a newly opened one.
-    const adopted = {
-      sessionID: undefined as string | undefined,
-      row: undefined as string | undefined,
-      message: undefined as string | undefined,
-      /** When that message was created. */
-      at: undefined as number | undefined,
-      /** What that message chose; a copy of it under another ID chooses nothing new. */
-      choice: undefined as string | undefined,
-      /** `chosen()` as it was last followed or sent on; a different one now was made by hand. */
-      pick: undefined as string | undefined,
-      /** The newest change a pick made by hand kept out. It is followed once the person goes back to `pick`. */
-      missed: undefined as SessionPick | undefined,
-      /** The last prompt sent, and what it let go of: the server can still refuse it and give the draft back. */
-      sent: undefined as
-        | { draftID?: string; sessionID?: string; as: string; pick?: string; missed?: SessionPick }
-        | undefined,
+    // Kept here because a permission or question takes the prompt away for a while, and because each session keeps its
+    // pick while another one is open.
+    const followed = new Map<string, Adopted>()
+    function adopted(sessionID: string = picks.screen): Adopted {
+      const found = followed.get(sessionID)
+      if (found) return found
+      const created: Adopted = {}
+      followed.set(sessionID, created)
+      return created
     }
 
     // The agent, model and variant as they were set. What they resolve to also changes when the server's list does,
@@ -638,7 +709,67 @@ export const {
     function chosen() {
       const name = agent.chosen()
       const set = model.chosen(name)
-      return [name, set.model?.providerID, set.model?.modelID, set.variant].join("\0")
+      return pickKey(name, set.model, set.variant)
+    }
+
+    // Home's pick when it was opened, or when a prompt was last sent on it. Unchanged since, it is not kept: home then
+    // goes on with what the last screen was on.
+    const written = () => JSON.stringify(unwrap(screen()))
+    let home = written()
+
+    /**
+     * Makes a session's pick, or home's, the one on screen. A screen without one goes on with the agent and model of the
+     * one before, but not with a Default picked there.
+     */
+    function enter(sessionID: string | undefined) {
+      const next = sessionID ?? HOME
+      if (next === picks.screen) return
+      batch(() => {
+        const last = picks.screen
+        if (!picks.of[next]) {
+          const name = agent.current()?.name
+          const own = name === undefined ? undefined : screen().on[name]
+          setPicks("of", next, {
+            agent: screen().agent,
+            on:
+              name !== undefined && own
+                ? { [name]: { model: plain(own.model), variant: own.variant === "default" ? null : own.variant } }
+                : {},
+          })
+        }
+        const untouched = last === HOME && written() === home
+        setPicks("screen", next)
+        if (untouched) setPicks("of", HOME, undefined)
+      })
+      if (next === HOME) home = written()
+    }
+
+    /** A copy of the pick, taken when a prompt is sent: nothing picked later, here or elsewhere, changes it. */
+    function capture() {
+      const name = agent.current()?.name
+      const current = model.current()
+      if (name === undefined || !current) return
+      return { agent: name, model: plain(current), variant: model.variant.submitted(), chosen: chosen(), screen: written() }
+    }
+
+    /** The session a prompt from home starts gets the pick it was sent on, whatever is on screen by then. */
+    function start(sessionID: string, sent: NonNullable<ReturnType<typeof capture>>, draftID: string) {
+      const as = pickKey(sent.agent, sent.model, sent.variant)
+      setPicks("of", sessionID, {
+        agent: sent.agent,
+        on: { [sent.agent]: { model: plain(sent.model), variant: sent.variant ?? null } },
+      })
+      followed.set(sessionID, { known: true, pick: as, sent: { draftID, as } })
+      home = sent.screen
+    }
+
+    /** A prompt that was not sent after all: a pick made by hand holds again, unless a change was followed since. */
+    function unsend(draftID: string | undefined) {
+      for (const item of followed.values()) {
+        const sent = item.sent
+        if (!sent || sent.draftID !== draftID || sent.as !== item.pick) continue
+        Object.assign(item, { pick: sent.pick, missed: item.missed ?? sent.missed, sent: undefined })
+      }
     }
 
     const result = {
@@ -646,6 +777,10 @@ export const {
       agent,
       adopted,
       chosen,
+      enter,
+      capture,
+      start,
+      unsend,
       mcp,
       session,
       permission,

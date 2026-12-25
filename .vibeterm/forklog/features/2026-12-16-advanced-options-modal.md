@@ -95,7 +95,7 @@ Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now
 
 **Subtask** is split off (2026-12-25). Damian chose to pick per row, category or named agent, instead of one model for all, so the single Subtask editor and the `experimental.task.modelDefault.resolve` hook behind it are not released. They stay on `advanced-control-model-defaults-r3` (`8ee3cce551`), where the per-row version starts.
 
-**Sending the model's default by name is split off** (2026-12-25), to its own later change. A prompt without a variant gets the agent's own, so Default picked in the prompt still means the agent's effort. Two attempts are on `spawn-default-by-name-draft` (`2f0a0c1750`); both could send `default` for a prompt nobody chose it for, because the pick was kept in a set beside the prompt. The Spawn editor does not need it: Vibeterm names a saved Model's default itself when it spawns.
+**Sending the model's default by name is split off** (2026-12-25), to [its own change](./2026-12-25-default-by-name.md). The Spawn editor does not need it: Vibeterm names a saved Model's default itself when it spawns.
 
 ## Current maintenance notes
 

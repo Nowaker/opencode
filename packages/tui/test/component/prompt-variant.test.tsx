@@ -1,6 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { FetchHandler } from "../fixture/tui-sdk"
-import { json } from "../fixture/tui-sdk"
+import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
 setDefaultTimeout(60_000)
@@ -64,6 +64,55 @@ test("an agent pinned to another model lends it no variant, and a picked one is 
       expect(await variant(rig)).toEqual({ text: "max", tone: "highlighted" })
     },
     { kv, fetch: server(pinned) },
+  )
+})
+
+test("a prompt from home starts its session on the pick it was sent on, whatever is picked while the session is created", async () => {
+  const sent: { variant?: string }[] = []
+  const creating = Promise.withResolvers<void>()
+  let asked = 0
+  const created = {
+    id: "ses_started", title: "Started", slug: "ses_started", projectID: "proj_test", directory, version: "0.0.0-test",
+    time: { created: 1_700_000_000_000, updated: 1_700_000_000_000 },
+    agent: "build", model: { providerID: "test", id: "model", variant: "default" },
+  }
+  const base = server(pinned, sent)
+  const fetch: FetchHandler = async (url, request) => {
+    const answered = await base(url, request)
+    if (answered) return answered
+    if (url.pathname === "/session" && request.method === "POST") {
+      asked++
+      await creating.promise
+      return json(created)
+    }
+    if (url.pathname === "/session/ses_started") return json(created)
+    if (/^\/session\/ses_started\/(message|todo|diff)$/.test(url.pathname)) return json([])
+    if (url.pathname.startsWith("/session/ses_started/message/"))
+      return json({ name: "NotFoundError", data: { message: "Message not found" } }, { status: 404 })
+    return undefined
+  }
+  await withPrompt(
+    async (rig) => {
+      expect(await variant(rig)).toEqual({ text: "high", tone: "dimmed" })
+      expect(rig.api.prompt.setProfile!({ variant: null }).status).toBe("applied")
+      expect(await variant(rig)).toEqual({ text: "default", tone: "dimmed" })
+      await rig.press("first")
+      await rig.press("\r")
+      await wait(() => asked === 1)
+      expect(rig.api.prompt.setProfile!({ variant: "max" }).status).toBe("applied")
+      creating.resolve()
+      await wait(() => sent.length === 1 && rig.api.prompt.snapshot().sessionID === "ses_started" && rig.api.prompt.snapshot().ready)
+      await rig.settle()
+      await rig.press("second")
+      await rig.press("\r")
+      await wait(() => sent.length === 2)
+      expect(sent.map((body) => body.variant)).toEqual(["default", "default"])
+      // What was picked on home meanwhile is still there.
+      rig.api.route.navigate("home")
+      await wait(() => rig.api.prompt.snapshot().sessionID === null && rig.api.prompt.snapshot().ready)
+      expect(rig.api.prompt.profile!().variant).toBe("max")
+    },
+    { kv, home: true, fetch },
   )
 })
 

@@ -22,7 +22,7 @@
 
 ## Non-goals
 
-- An unsent pick doesn't survive a session switch or a tab restart.
+- An unsent pick doesn't survive a tab restart. It does survive a session switch since [Default by name](./2026-12-25-default-by-name.md), which keeps one pick per session.
 
 ## Changes
 

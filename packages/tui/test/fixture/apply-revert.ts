@@ -85,6 +85,8 @@ export async function withApp(
     turns?: boolean
     /** A second primary agent, `plan`, and a second model, `other`, with variants, to choose between. */
     choices?: boolean
+    /** Every agent is pinned to `other` at `high`, which the engine applies to a prompt that names no variant. */
+    pinned?: boolean
     /** Agents and models, by name or ID, the server no longer lists; read on every request, so a test can add to it. */
     gone?: string[]
     /** The session behind `forkID` is a subagent of this one, whose screen has no prompt. */
@@ -166,6 +168,7 @@ export async function withApp(
           permission: [],
           options: {},
           hidden: false,
+          ...(options.pinned ? { model: { providerID: model.providerID, modelID: "other" }, variant: "high" } : {}),
         })),
       )
     if (url.pathname === "/config/providers")

@@ -1,4 +1,4 @@
-import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
+import { isDerivedInput, SHELL_INPUT_TEXT } from "@opencode-ai/core/v1/derived-input"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Global } from "@opencode-ai/core/global"
@@ -1255,8 +1255,9 @@ const layer = Layer.effect(
                 id: PartID.ascending(),
                 messageID: userMsg.id,
                 sessionID: input.sessionID,
-                text: "The following tool was executed by the user",
+                text: SHELL_INPUT_TEXT,
                 synthetic: true,
+                metadata: { shell_command: true },
               }
               yield* sessions.updatePart(userPart)
 
@@ -1502,7 +1503,9 @@ const layer = Layer.effect(
       const keepsInputModel = input.model
         ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
         : once?.model === undefined && ownAgent
-      const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
+      // The sender's "default" is for its own agent: a one-turn agent on the same model keeps the variant it is pinned to.
+      const requestedVariant = once?.variant ??
+        (keepsInputModel && (ownAgent || input.variant !== "default") ? input.variant : undefined)
       if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
         yield* Effect.logInfo("applying one-turn prompt profile", {
           "session.id": input.sessionID,
@@ -4857,6 +4860,11 @@ const layer = Layer.effect(
         throw error
       }
 
+      // The sender's "default" is for its own agent and model; the ones a command names bring their own variant.
+      const ownRoute = agent.name === (input.agent ?? agent.name) &&
+        (!input.model || input.model === `${taskModel.providerID}/${taskModel.modelID}`)
+      const variant = input.variant === "default" && !ownRoute ? undefined : input.variant
+
       /**
        * A command that names a TOOL runs it and stops.
        *
@@ -4961,7 +4969,7 @@ const layer = Layer.effect(
               ...(parsed.ok && parsed.hidden ? { ignored: true } : {}),
             },
           ],
-          variant: input.variant,
+          variant,
           noReply: true,
           unarchive: input.unarchive,
         }).pipe(Effect.mapError((error) => (executed || shellMatches.length > 0) && MachineProvenance.isExecutionError(error)
@@ -5025,7 +5033,7 @@ const layer = Layer.effect(
         model: userModel,
         agent: userAgent,
         parts,
-        variant: input.variant,
+        variant: isSubtask ? input.variant : variant,
         // A native command is done once its parts are persisted, which is
         // exactly where prompt() stops when noReply is set.
         noReply: cmd.native,

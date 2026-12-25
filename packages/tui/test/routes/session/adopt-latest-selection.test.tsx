@@ -39,24 +39,25 @@ function arrive(
   if (withPart) arrivePart(rig, id)
 }
 
-function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text") {
+function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text", more: Record<string, unknown> = {}) {
   rig.emit({
     id: `evt_part_${messageID}`,
     type: "message.part.updated",
     properties: {
       sessionID,
-      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text, ignored },
+      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text, ignored, ...more },
       time: created,
     },
   })
 }
 
 /** The agent, model and variant a delivery past the composer is sent with: the TUI's current pick. */
-async function picked(rig: Rig, n: number) {
+async function picked(rig: Rig, n: number, id: string = sessionID) {
+  const promptPath = `/session/${id}/message`
   const messageID = `msg_01${String(n).padStart(2, "0")}`
   const sent = rig.gate(promptPath)
   const before = rig.posts(promptPath)
-  expect(rig.api.prompt.deliver({ sessionID, text: "probe", messageID, partID: `prt_01${String(n).padStart(2, "0")}` }))
+  expect(rig.api.prompt.deliver({ sessionID: id, text: "probe", messageID, partID: `prt_01${String(n).padStart(2, "0")}` }))
     .toMatchObject({ status: "submitted" })
   await rig.until("the probe to reach the server", () => rig.posts(promptPath) === before + 1)
   sent.resolve(json({ info: { id: messageID }, parts: [] }))
@@ -192,6 +193,137 @@ test("a model bump on the session row moves the pick, and the next typed prompt 
     await rig.until("the typed prompt to reach the server", () => rig.posts(promptPath) === 2)
     sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
     expect(rig.bodies(promptPath).at(-1)).toMatchObject(bumped("max"))
+  })
+})
+
+// Both agents are pinned to Other at high, which the engine applies to a prompt that names no variant.
+const pinned = { width: 100, turns: true, choices: true, pinned: true }
+const line = (agent: string, variant: string) => `${agent} · Other Test · ${variant}`
+
+/** The other session, whose row is on the same agent and model and says "default" without anybody's pick. */
+async function openOther(rig: Rig) {
+  rig.emit({
+    id: "evt_other_row",
+    type: "session.updated",
+    properties: { sessionID: forkID, info: { ...session, id: forkID, agent: "build", model: { id: "other", providerID: "test", variant: "default" } } },
+  })
+  await rig.until("the other row to sync", () => rig.api.state.session.get(forkID)?.model?.id === "other")
+  rig.api.route.navigate("session", { sessionID: forkID })
+  await shows(rig, forkID)
+}
+
+async function comeBack(rig: Rig) {
+  rig.api.route.navigate("session", { sessionID })
+  await shows(rig, sessionID)
+  await rig.ready("second answer")
+}
+
+const pickDefault = (rig: Rig, id: string = sessionID) =>
+  expect(rig.api.prompt.setProfile?.({ sessionID: id, variant: null })?.status).toBe("applied")
+
+test("a row that says default without a pick names no variant, here or in another session with a pinned agent", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other")
+    await rig.until("the agent's own variant", () => rig.frame().includes(line("Build", "high")))
+    expect(await picked(rig, 1)).toEqual(bumped())
+    await openOther(rig)
+    await rig.until("the other session's variant", () => rig.frame().includes(line("Build", "high")))
+    expect(await picked(rig, 2, forkID)).toEqual(bumped())
+  })
+})
+
+test("a Default picked by hand is sent by name, belongs to its session and agent, and is found again unsent", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other")
+    await rig.until("the agent's own variant", () => rig.frame().includes(line("Build", "high")))
+    pickDefault(rig)
+    await rig.until("the picked Default", () => rig.frame().includes(line("Build", "default")))
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+
+    await openOther(rig)
+    await rig.until("the other session's variant", () => rig.frame().includes(line("Build", "high")))
+    expect(await picked(rig, 2, forkID)).toEqual(bumped())
+    // A named variant picked there stays there too, though model.json remembers it for the model.
+    expect(rig.api.prompt.setProfile?.({ sessionID: forkID, variant: "max" })?.status).toBe("applied")
+    await comeBack(rig)
+    await rig.until("this session's Default again", () => rig.frame().includes(line("Build", "default")))
+    expect(await picked(rig, 3)).toEqual(bumped("default"))
+
+    // Tab to the other agent and back: each keeps its own.
+    await rig.press("\t")
+    await rig.until("the other agent", () => rig.frame().includes("Plan · Other"))
+    expect((await picked(rig, 4)).variant).not.toBe("default")
+    await rig.press("\t")
+    await rig.until("the first agent's Default", () => rig.frame().includes(line("Build", "default")))
+  })
+})
+
+test("a newer message replaces the whole pick: with default it is taken over, without a variant none is chosen", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other")
+    await rig.until("the agent's own variant", () => rig.frame().includes(line("Build", "high")))
+    // The row said "default" before, so the server does not change it: only the message tells.
+    arrive(rig, "msg_0010", 200, "build", "other", "default")
+    await rig.until("the Default picked elsewhere", () => rig.frame().includes(line("Build", "default")))
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+    arrive(rig, "msg_0011", 201, "build", "other")
+    await rig.until("the agent's own variant again", () => rig.frame().includes(line("Build", "high")))
+    expect(await picked(rig, 2)).toEqual(bumped())
+  })
+})
+
+test("a Default picked here stays while the row of the prompt it was sent on arrives before its message", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the bumped variant", () => rig.frame().includes(line("Build", "max")))
+    pickDefault(rig)
+    expect(await send(rig, "at the model's default")).toMatchObject(bumped("default"))
+    bump(rig, "other")
+    await rig.until("the row to sync", () => rig.api.state.session.get(sessionID)?.model?.variant === "default")
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+  })
+})
+
+test("a Default the server refused to run is still picked", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other")
+    await rig.until("the agent's own variant", () => rig.frame().includes(line("Build", "high")))
+    pickDefault(rig)
+    const refused = rig.gate(promptPath)
+    rig.setDraft("refused")
+    await rig.press(ENTER)
+    await rig.until("the prompt to leave for the server", () => rig.posts(promptPath) === 1 && rig.api.prompt.read().input === "")
+    refused.resolve(json({ message: "no" }, { status: 400 }))
+    await rig.until("the draft to come back", () => rig.api.prompt.read().input === "refused")
+    // Not sent, so it was picked by hand and a bump does not move it.
+    bump(rig, "model")
+    await rig.until("the row to sync", () => rig.api.state.session.get(sessionID)?.model?.id === "model")
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+  })
+})
+
+test("history that loads after the row tells that Default was picked, and still does not undo a bump", async () => {
+  const loaded = Promise.withResolvers<void>()
+  const row = { agent: "build", model: { id: "other", providerID: "test", variant: "default" } }
+  const chose = (messages: readonly unknown[]) =>
+    messages.map((entry) => {
+      const { info, ...rest } = entry as { info: { role: string } }
+      return { ...rest, info: info.role === "user" ? { ...info, agent: "build", model: { providerID: "test", modelID: "other", variant: "default" } } : info }
+    })
+  const history = (_url: URL, messages: readonly unknown[]) => loaded.promise.then(() => json(chose(messages)))
+  await withApp({ ...pinned, row, history }, async (rig) => {
+    await rig.until("the row's model at the agent's own variant", () => rig.frame().includes(line("Build", "high")))
+    loaded.resolve()
+    await rig.ready("second answer")
+    await rig.until("the Default its last prompt was sent on", () => rig.frame().includes(line("Build", "default")))
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+    bump(rig, "other", "max")
+    await rig.until("the bump", () => rig.frame().includes(line("Build", "max")))
   })
 })
 
@@ -343,7 +475,7 @@ test("a choice made by hand before a permission wins over a bump during it, and 
   })
 })
 
-test.each(["another session", "the home screen"])("coming back from %s takes the session's own choice again", async (from) => {
+test.each(["another session", "the home screen"])("coming back from %s finds the pick made by hand, unsent", async (from) => {
   await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
     await rig.ready("second answer")
     await byHand.agent(rig)
@@ -360,8 +492,8 @@ test.each(["another session", "the home screen"])("coming back from %s takes the
     await rig.until("the other prompt", () => rig.api.prompt.snapshot().sessionID !== sessionID && rig.api.prompt.snapshot().ready)
     rig.api.route.navigate("session", { sessionID })
     await rig.until("this session's prompt", () => rig.api.prompt.snapshot().sessionID === sessionID && rig.api.prompt.snapshot().ready)
-    await rig.until("this session's choice", () => rig.frame().includes("Build · Model"))
-    expect(await picked(rig, 1)).toEqual(initial)
+    await rig.until("this session's pick", () => rig.frame().includes("Plan · Model"))
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
 
@@ -617,9 +749,20 @@ test("a !command, whose message names no variant, leaves the variant alone", asy
     await rig.ready("second answer")
     bump(rig, "other", "max")
     await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
-    arrive(rig, "msg_0020", 300, "build", "other")
-    await rig.until("the message to sync", () => rig.messageIDs().includes("msg_0020"))
+    // One of an engine that marks it, and one from before that, told by its text.
+    for (const [id, text, metadata] of [
+      ["msg_0020", "a command ran", { shell_command: true }],
+      ["msg_0021", "The following tool was executed by the user", undefined],
+    ] as const) {
+      arrive(rig, id, 300, "build", "other", undefined, false)
+      arrivePart(rig, id, false, text, { synthetic: true, metadata })
+      await rig.until("the message to sync", () => rig.api.state.part(id).length === 1)
+    }
     expect(await picked(rig, 1)).toEqual(bumped("max"))
+    // Any other message without a variant says that none is chosen.
+    arrive(rig, "msg_0022", 301, "build", "other")
+    await rig.until("the variant to go", () => rig.api.prompt.profile?.().variant === null)
+    expect(await picked(rig, 2)).toEqual(bumped())
   })
 })
 

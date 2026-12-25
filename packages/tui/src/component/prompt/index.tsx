@@ -111,7 +111,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
-import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
+import { isDerivedInput, isShellInput } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
@@ -843,7 +843,7 @@ export function Prompt(props: PromptProps) {
     const agent = action === "unpause" ? local.agent.current() : undefined
     const model = action === "unpause" ? local.model.current() : undefined
     const selection =
-      agent && model ? { agent: agent.name, model: { ...model, variant: local.model.variant.current() } } : undefined
+      agent && model ? { agent: agent.name, model: { ...model, variant: local.model.variant.submitted() } } : undefined
     const request =
       action === "pause"
         ? sdk.client.session.pause(body, { throwOnError: true }).then((result) => {
@@ -882,7 +882,8 @@ export function Prompt(props: PromptProps) {
     const model = props.sessionID ? sync.session.get(props.sessionID)?.model : undefined
     if (!model) return
     const agent = sync.session.get(props.sessionID!)?.agent
-    const variant = model.variant === "default" ? undefined : model.variant
+    // The row says "default" whether somebody picked Default or nobody picked a variant, so it names none.
+    const variant = model.variant === "default" ? undefined : model.variant || undefined
     return { agent, model: { providerID: model.providerID, modelID: model.id, variant } }
   })
   // A prompt that named its agent, model or variant for its own turn only (promptOptions) is not the session's choice.
@@ -898,33 +899,33 @@ export function Prompt(props: PromptProps) {
       if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
       // An OMO notice repeats what the session ran on some time ago. The server keeps it off a row it knows, too.
       if (sessionPick() && isDerivedInput(parts)) return false
+      // A `!command` runs on no model, and its message names no variant.
+      if (isShellInput(parts)) return false
       return parts.some((part) => part.type !== "text" || !part.ignored)
     })
   })
   const messagePick = createMemo(() => {
     const msg = lastSelectionMessage()
     if (!msg) return
-    const variant = msg.model.variant === "default" ? undefined : msg.model.variant
-    return { id: msg.id, at: msg.time.created, agent: msg.agent, model: { ...msg.model, variant } }
+    return { id: msg.id, at: msg.time.created, agent: msg.agent, model: { ...msg.model, variant: msg.model.variant || undefined } }
   })
-  const adopted = local.adopted
   createEffect(() => {
     const sessionID = props.sessionID
     const row = sessionPick()
     const message = messagePick()
-    // Home, or a session that names no choice yet, such as an empty fork: a pick made there is not the last session's.
-    if (!sessionID || (sessionID !== adopted.sessionID && !row && !message)) adopted.sessionID = undefined
+    untrack(() => local.enter(sessionID))
+    // A session that names no choice yet, such as an empty fork, has nothing to follow.
     if (!sessionID || (!row && !message) || !sync.ready || !local.model.ready) return
+    const adopted = local.adopted(sessionID)
     const identity = (pick?: SessionPick) =>
       pick && [pick.agent, pick.model?.providerID, pick.model?.modelID, pick.model?.variant].join("\0")
     const chosen = local.chosen()
-    const switched = sessionID !== adopted.sessionID
-    // What is not loaded, as after another screen was open, is no change.
-    const known = switched ? undefined : adopted
+    const switched = !adopted.known
     const choice = identity(message)
     const keys = {
-      row: identity(row) ?? known?.row,
-      message: message ? [message.id, choice].join("\0") : known?.message,
+      // What is not loaded, as after another screen was open, is no change.
+      row: identity(row) ?? adopted.row,
+      message: message ? [message.id, choice].join("\0") : adopted.message,
     }
     const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
     // Back on the choice from before a pick made by hand, the change that pick kept out is due.
@@ -935,21 +936,24 @@ export function Prompt(props: PromptProps) {
     // Applying a revert leaves an older message as the newest; that is not a choice made now.
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
-    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant. The first
-    // message known is only history that loaded after the row: a model bump since then is on the row alone.
+    // one's choice is a copy, as compaction makes of a queued prompt. The first message known is only history that loads after
+    // the row: a model bump since then is on the row alone. But it can tell what the row cannot, that Default was picked
+    // for the agent and model the row names, and it stands in for an agent or a model of the row that is gone.
+    const atDefault = row && row.model.variant === undefined ? { ...row, model: { ...row.model, variant: "default" } } : undefined
     const late = !moved && adopted.message === undefined
-    const repeats = !moved && row !== undefined && message !== undefined &&
-      ((late && untrack(() => listed(row.agent) && local.model.valid(row.model))) ||
-      choice === adopted.choice ||
-      (message.model.variant === undefined &&
-        choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
-    const next = due ?? (row && (switched || late) ? untrack(() => opened(row, message)) : moved ? (row ?? message) : message)
+    const usable = row !== undefined && untrack(() => listed(row.agent) && local.model.valid(row.model))
+    const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
+      (late && usable && (atDefault === undefined || choice !== identity(atDefault))))
+    // A row that moved says nothing about Default either. A message that came with it does; without one, as for a prompt
+    // sent from here whose message is still on its way, the pick on screen holds.
+    const told = message !== undefined && keys.message !== adopted.message
+    const own = atDefault && identity(atDefault) === (told ? choice : untrack(currentPick)) ? atDefault : row
+    const next = due ?? (own && (switched || late) ? untrack(() => opened(own, message)) : moved ? (own ?? message) : message)
     Object.assign(adopted, {
-      sessionID,
+      known: true,
       ...keys,
-      at: message?.at ?? known?.at,
-      choice: repeats ? (adopted.choice ?? choice) : (choice ?? known?.choice),
-      ...(switched ? { missed: undefined } : {}),
+      at: message?.at ?? adopted.at,
+      choice: repeats ? (adopted.choice ?? choice) : (choice ?? adopted.choice),
     })
     if (!next || (!due && (older || repeats))) return
     untrack(() => {
@@ -987,13 +991,15 @@ export function Prompt(props: PromptProps) {
     // The model that stays keeps its own variant.
     if (!model || !local.model.valid(model)) return
     local.model.set({ providerID: model.providerID, modelID: model.modelID })
-    // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
-    if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
+    // Default was picked for the message's agent; a command line --agent that stayed can be pinned to a variant.
+    const variant = model.variant === "default" && local.agent.current()?.name !== next.agent ? undefined : model.variant
+    // A submission from here names the variant it was made with; remembering it again would rewrite model.json each turn.
+    local.model.variant.set(variant, { remember: variant !== local.model.variant.submitted() })
   }
 
   function currentPick() {
     const model = local.model.current()
-    return [local.agent.current()?.name, model?.providerID, model?.modelID, local.model.variant.current()].join("\0")
+    return [local.agent.current()?.name, model?.providerID, model?.modelID, local.model.variant.submitted()].join("\0")
   }
 
   const promptCommands = createMemo(() =>
@@ -1753,9 +1759,7 @@ export function Prompt(props: PromptProps) {
   // typed there since stays, below the draft, with the caret on the same character it was on.
   function giveBack(draft: PromptInfo): keyof typeof givenBack {
     // Not sent after all, so a pick made by hand holds again, unless a change was followed since.
-    const sent = adopted.sent
-    if (sent && sent.draftID === draft.draftID && sent.sessionID === adopted.sessionID && sent.as === adopted.pick)
-      Object.assign(adopted, { pick: sent.pick, missed: adopted.missed ?? sent.missed, sent: undefined })
+    local.unsend(draft.draftID)
     if (!input.plainText && store.prompt.parts.length === 0) {
       typing.replace(draft.draftID)
       input.setText(draft.input)
@@ -2233,14 +2237,14 @@ export function Prompt(props: PromptProps) {
         (trimmed.startsWith("/") && sync.data.command.some((command) => command.name === trimmed.slice(1).split(/\s/, 1)[0]))) &&
       refuseStartupCommand()) return false
     if (cybersecCommand) return runCybersecCommand(cybersecCommand)
-    const agent = local.agent.current()
-    if (!agent) return false
+    if (!local.agent.current()) return false
     if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
       void exit()
       return true
     }
-    const selectedModel = local.model.current()
-    if (!selectedModel) {
+    // Copied once: everything below, before and after what it waits for, uses this pick.
+    const pick = local.capture()
+    if (!pick) {
       void promptModelWarning()
       return false
     }
@@ -2266,8 +2270,6 @@ export function Prompt(props: PromptProps) {
       return false
     }
 
-    const variant = local.model.variant.current()
-    const chosen = local.chosen()
     let sessionID = props.sessionID ?? retry?.sessionID
     let finishMoveProgress = false
     if (sessionID == null) {
@@ -2285,11 +2287,11 @@ export function Prompt(props: PromptProps) {
         directory,
         workspace: workspaceID,
         title: initialSessionTitle,
-        agent: agent.name,
+        agent: pick.agent,
         model: {
-          providerID: selectedModel.providerID,
-          id: selectedModel.modelID,
-          variant,
+          providerID: pick.model.providerID,
+          id: pick.model.modelID,
+          variant: pick.variant,
         },
       })
 
@@ -2398,11 +2400,8 @@ export function Prompt(props: PromptProps) {
       sendAction((unarchive) => sdk.client.session.shell({
         sessionID,
         messageID,
-        agent: agent.name,
-        model: {
-          providerID: selectedModel.providerID,
-          modelID: selectedModel.modelID,
-        },
+        agent: pick.agent,
+        model: pick.model,
         command: inputText,
         unarchive,
       }), draft, unarchive, { typed: options.typed === true, messageID, kind: "shell", parts: [] })
@@ -2422,9 +2421,9 @@ export function Prompt(props: PromptProps) {
         messageID,
         command: command.slice(1),
         arguments: args,
-        agent: agent.name,
-        model: `${selectedModel.providerID}/${selectedModel.modelID}`,
-        variant,
+        agent: pick.agent,
+        model: `${pick.model.providerID}/${pick.model.modelID}`,
+        variant: pick.variant,
         parts: fileParts,
         unpause: true,
         unarchive,
@@ -2452,10 +2451,10 @@ export function Prompt(props: PromptProps) {
         body: {
           sessionID,
           messageID,
-          ...selectedModel,
-          agent: agent.name,
-          model: selectedModel,
-          variant,
+          ...pick.model,
+          agent: pick.agent,
+          model: pick.model,
+          variant: pick.variant,
           parts: [...leading, { id: textPartID, type: "text", text: inputText }, ...nonTextParts],
           // A person typing to a paused session means to go on: the deferred calls run first, then this.
           unpause: true,
@@ -2469,9 +2468,11 @@ export function Prompt(props: PromptProps) {
     }
     // Sent on, a pick made by hand is the session's choice, and what comes after can move it again. A `!command` and a
     // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
-    if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
-      adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
-      adopted.pick = chosen
+    if (!props.sessionID) local.start(sessionID, pick, typing.draftID)
+    else if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
+      const adopted = local.adopted(sessionID)
+      adopted.sent = { draftID: typing.draftID, as: pick.chosen, pick: adopted.pick, missed: adopted.missed }
+      adopted.pick = pick.chosen
       adopted.missed = undefined
     }
     setUnsent(undefined)
