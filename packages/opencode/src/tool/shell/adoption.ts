@@ -218,6 +218,7 @@ const layer = Layer.effect(
             callID: info.callID,
             command: info.command,
             background: true,
+            recorded: true,
           },
           canReportCancellation: Effect.sync(() => running && !capped),
           onCancel: Effect.sync(() => record.stopping("cancelled")),

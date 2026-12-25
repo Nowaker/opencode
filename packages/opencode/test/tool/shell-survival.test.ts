@@ -303,7 +303,7 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
         expect(yield* p.wait("exited", id)).toEqual(first)
       }
 
-      yield* Effect.promise(() => Bun.write(path.join(record.dir, "notice.json"), JSON.stringify({ version: 2, outcome: "accepted", at: 1 })))
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "notice.json"), JSON.stringify({ version: 3, outcome: "accepted", at: 1 })))
       yield* p.end
       record.update({ owner: DEAD })
       p.seen.length = 0
@@ -326,21 +326,32 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       expect(yield* p.wait("exited", id)).toMatchObject({ status: "failed", exitCode: 5, output: "in time\n" })
     }), 40_000)
 
-  it.live("goes on when its opencode ended before the shell had written down that it started", () =>
+  // Longer than opencode used to look for the handle; such a command went on, and OMO never heard that it would.
+  it.live("is marked as one that goes on however long its shell takes to start it", () =>
     Effect.gen(function* () {
       const p = yield* project()
-      const { id, record } = yield* p.start(`${until("go")}; exit 2`)
+      const { id, record } = yield* p.start(`: late; ${until("go")}`)
+      yield* Effect.sleep("27 seconds")
+      expect(p.seen.filter((event) => event.type === "kept")).toEqual([])
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "late"), ""))
       yield* p.wait("kept", id)
-      const handle = path.join(record.dir, "handle.json")
-      yield* Effect.promise(async () => Bun.write(handle, JSON.stringify({ ...(await Bun.file(handle).json()), ready: false })))
-      yield* p.end
-      expect(record.read()).toMatchObject({ state: "background", owner: null })
-      expect(alive(pidOf(record))).toBe(true)
-      p.seen.length = 0
-      yield* p.open()
-      yield* p.wait("started", id)
       yield* p.touch("go")
-      expect(yield* p.wait("exited", id)).toMatchObject({ exitCode: 2 })
+      expect(yield* p.wait("exited", id)).toMatchObject({ exitCode: 0 })
+    }), 70_000)
+
+  it.live("is told as never started when what was to become it ended first", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id, record } = yield* p.start(forever)
+      yield* p.wait("kept", id)
+      yield* p.end
+      p.seen.length = 0
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "result.json"), JSON.stringify({ version: 3, kind: "lost", neverStarted: true, endedAt: Date.now() })))
+      process.kill(-pidOf(record), "SIGKILL")
+      yield* p.open()
+      const exit = yield* p.wait("exited", id)
+      expect(exit).toMatchObject({ status: "lost", neverStarted: true })
+      expect(exit).not.toHaveProperty("exitCode")
     }), 40_000)
 
   it.live("keeps its output file as long as its record, however quiet it is", () =>

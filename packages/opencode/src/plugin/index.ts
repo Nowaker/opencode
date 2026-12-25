@@ -279,7 +279,7 @@ const layer = Layer.effect(
         abortBeforeDispose = approvedAction !== undefined
         const makeInput = (ownerQuiescence: NonNullable<PluginInput["ownerQuiescence"]>): PluginInput => ({
           promptOrigin: 1,
-          ...(process.platform === "win32" ? {} : { shellJobs: 1 as const }),
+          ...(process.platform === "win32" ? {} : { shellJobs: 2 as const }),
           ownerQuiescence,
           ...(approvedAction && { approvedAction }),
           messageHistory: {

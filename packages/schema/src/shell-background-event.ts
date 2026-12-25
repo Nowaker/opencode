@@ -55,7 +55,7 @@ export const Lines = define({
 
 /**
  * A background bash command ended. `output` is the tail of what it printed; the whole output is in `outputPath`. "lost":
- * it no longer runs and nothing can say how it ended. An exit whose opencode died right after publishing it is published
+ * it no longer runs and nothing can say how it ended; with `neverStarted`, nothing of it ever ran. An exit whose opencode died right after publishing it is published
  * again by the next one, under the same `id`.
  */
 export const Exited = define({
@@ -67,6 +67,7 @@ export const Exited = define({
     status: Schema.Literals(["completed", "failed", "timeout", "cancelled", "lost"]),
     reportedBy: optional(Schema.Literal("background_cancel")),
     exitCode: optional(Schema.Int),
+    neverStarted: optional(Schema.Literal(true)),
     durationMs: NonNegativeInt,
     /** When it ended, which can be long before a session that was closed hears of it. */
     endedAt: optional(NonNegativeInt),

@@ -17,8 +17,8 @@ import path from "node:path"
  * handle. Any other command has no record here, and nothing in this directory knows of it.
  *
  *   job.json     written here only: whose command it is, who follows it now, and whether it stays or has to stop.
- *   handle.json  written by the configured shell before the command starts: how to follow or stop it later. Without it
- *                the command ends with its opencode.
+ *   handle.json  written by the configured shell right before the command starts: how to follow or stop it later.
+ *                Without it the command ends with its opencode, or never started.
  *   result.json  written by the configured shell: how the command really ended, once nothing of it runs.
  *   notice.json  written by the plugin that tells the session, once the news cannot get lost any more.
  *
@@ -29,7 +29,7 @@ import path from "node:path"
 /**
  * The version of these files. A shell that speaks another one takes no part, and the command ends with its opencode.
  */
-const PROTOCOL = 2
+const PROTOCOL = 3
 
 /** Names the directory to the configured shell. */
 export const DIR_ENV = "OPENCODE_SHELL_JOB_DIR"
@@ -38,6 +38,7 @@ const Ended = Schema.Struct({
   status: ShellBackgroundEvent.Exited.data.fields.status,
   reportedBy: Schema.optional(Schema.Literal("background_cancel")),
   exitCode: Schema.optional(Schema.Int),
+  neverStarted: Schema.optional(Schema.Literal(true)),
   durationMs: Schema.Number,
   endedAt: Schema.Number,
 })
@@ -71,8 +72,6 @@ export type Info = typeof Info.Type
 
 const Handle = Schema.Struct({
   version: Schema.Literal(PROTOCOL),
-  /** False while the shell starts the command: it may run already, and can be followed and stopped either way. */
-  ready: Schema.Boolean,
   attach: Schema.NonEmptyArray(Schema.String),
   stop: Schema.NonEmptyArray(Schema.String),
 })
@@ -86,6 +85,8 @@ const Result = Schema.Struct({
   /** The command still ran when it was stopped; without it the command had ended by itself. */
   stopped: Schema.optional(Schema.Boolean),
   stopReason: Schema.optional(Schema.Literal("timeout")),
+  /** What was to become the command ended first. */
+  neverStarted: Schema.optional(Schema.Literal(true)),
 })
 export type Result = typeof Result.Type
 
@@ -145,10 +146,6 @@ export function open(id: string) {
     survives() {
       return read()?.state === "background" && this.handle() !== undefined
     },
-    /** Whether it is certain by now that the command survives. */
-    kept() {
-      return this.survives() && this.handle()?.ready === true
-    },
     /** Whether the command has to stop and may still run. */
     pendingStop() {
       return read()?.state === "stopping" && this.handle() !== undefined && this.result() === undefined
@@ -181,8 +178,18 @@ export function create(
   return record
 }
 
-/** Differs once a record came or went: a cheap look for whoever waits for one another process makes. */
-export const changedAt = () => statSync(root(), { throwIfNoEntry: false })?.mtimeMs
+/**
+ * Differs once a record came or went, or got its handle: a cheap look for whoever waits for one another process makes.
+ * Undefined while it cannot be read, so whoever looks goes on looking.
+ */
+export function changedAt() {
+  try {
+    return statSync(root(), { throwIfNoEntry: false })?.mtimeMs
+  } catch (error) {
+    if (error instanceof Error && "code" in error) return
+    throw error
+  }
+}
 
 /** What cannot be read is logged and counts as absent: no prompt, archive, deletion or cleanup may fail over it. */
 const readable = <A>(file: string, read: () => A) =>
@@ -230,7 +237,7 @@ export function ending(info: Info, result: Result) {
   const code = result.exitCode ?? (result.signal === undefined ? undefined : 128 + result.signal)
   if (result.stopped || (result.kind === "lost" && info.state === "stopping"))
     return { status: info.stopReason ?? result.stopReason ?? ("cancelled" as const) }
-  if (code === undefined) return { status: "lost" as const }
+  if (code === undefined) return { status: "lost" as const, ...(result.neverStarted ? { neverStarted: true as const } : {}) }
   return { status: code === 0 ? ("completed" as const) : ("failed" as const), exitCode: code }
 }
 

@@ -101,8 +101,11 @@ type OwnerQuiescenceAcquire =
 
 export type PluginInput = {
   readonly promptOrigin?: 1
-  /** This opencode can let a background bash command outlive it (`bash_background.keep_on_restart`), and follow it again. */
-  readonly shellJobs?: 1
+  /**
+   * This opencode can let a background bash command outlive it (`bash_background.keep_on_restart`), and follow it again.
+   * 2: it reads version 3 of the files about such a command.
+   */
+  readonly shellJobs?: 2
   readonly liveEvents?: LiveEvents
   readonly messageHistory?: MessageHistory
   readonly approvedAction?: ApprovedAction
