@@ -2,7 +2,7 @@ import type { PartTable } from "@opencode-ai/core/session/sql"
 import type { Part } from "@opencode-ai/core/v1/session"
 
 type PartRow = typeof PartTable.$inferSelect
-type Entry = { readonly time_updated: number; readonly part: Part; readonly weight: number; used: number }
+type Entry = { readonly messageID: PartRow["message_id"]; readonly time_updated: number; readonly part: Part; readonly weight: number; used: number }
 type PartKey = { readonly id: PartRow["id"]; readonly message_id: PartRow["message_id"]; readonly time_updated: number; readonly dataBytes: number }
 
 const MAX_WEIGHT = 32 * 1024 * 1024
@@ -20,6 +20,8 @@ export type Admission = "evict" | "fill"
 
 export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.now) {
   const entries = new Map<PartRow["id"], Entry>()
+  // The cached parts of each message, so a removed message takes its parts along without a search of the whole cache.
+  const byMessage = new Map<PartRow["message_id"], Set<PartRow["id"]>>()
   let totalWeight = 0
 
   function forget(id: PartRow["id"]) {
@@ -27,12 +29,15 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
     if (!entry) return
     entries.delete(id)
     totalWeight -= entry.weight
+    const siblings = byMessage.get(entry.messageID)
+    siblings?.delete(id)
+    if (siblings?.size === 0) byMessage.delete(entry.messageID)
   }
 
   // The size catches a rewrite that kept time_updated, unless it also kept the size.
   function hit(row: PartKey) {
     const entry = entries.get(row.id)
-    if (!entry || entry.part.messageID !== row.message_id || entry.time_updated !== row.time_updated || entry.weight !== row.dataBytes + ENTRY_OVERHEAD) return
+    if (!entry || entry.messageID !== row.message_id || entry.time_updated !== row.time_updated || entry.weight !== row.dataBytes + ENTRY_OVERHEAD) return
     entry.used = now()
     entries.delete(row.id)
     entries.set(row.id, entry)
@@ -50,6 +55,10 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
 
   return {
     forget,
+    /** By what is cached, not by what is stored: a part can be gone from the database and still be here. */
+    forgetMessage(messageID: PartRow["message_id"]) {
+      for (const id of [...(byMessage.get(messageID) ?? [])]) forget(id)
+    },
     forgetWhere(match: (part: Part) => boolean) {
       for (const [id, entry] of entries) if (match(entry.part)) forget(id)
     },
@@ -69,7 +78,8 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
       }
 
       totalWeight += weight
-      entries.set(row.id, { time_updated: row.time_updated, part, weight, used: now() })
+      entries.set(row.id, { messageID: row.message_id, time_updated: row.time_updated, part, weight, used: now() })
+      byMessage.set(row.message_id, (byMessage.get(row.message_id) ?? new Set()).add(row.id))
       if (totalWeight > MAX_WEIGHT) {
         for (const id of entries.keys()) {
           forget(id)
