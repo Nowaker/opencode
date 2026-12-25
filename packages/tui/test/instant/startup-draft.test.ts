@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import fs, { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import fs, { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InstantSession } from "../../src/instant/session"
 import { transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
@@ -209,3 +209,39 @@ test("an offer whose first read fails is read again", async () => {
     }
   })
 }, 10_000)
+
+test.each(["Vibeterm removes the directory", "the handover's time is up"])("the recheck stops once %s", async (end) => {
+  await using tmp = await tmpdir()
+  const directory = path.join(tmp.path, "handover")
+  mkdirSync(directory, { mode: 0o700 })
+  const { editor, state, request } = fixture(directory)
+  request(offer)
+  const timers: { run: () => void; handle: unknown }[] = []
+  const capture = (kind: "setInterval" | "setTimeout") => {
+    const real = globalThis[kind]
+    return spyOn(globalThis, kind).mockImplementation(((run: () => void, ms?: number) => {
+      const handle = real(() => {}, ms)
+      timers.push({ run, handle })
+      return handle
+    }) as unknown as typeof setTimeout & typeof setInterval)
+  }
+  const spies = [capture("setInterval"), capture("setTimeout")]
+  const cleared = spyOn(globalThis, "clearInterval")
+  const close = watchStartupDraft(state, editor.adopt, editor.acknowledge)
+  try {
+    // The recheck is armed first; taking the offer arms the deadline.
+    const [recheck, deadline] = timers
+    recheck.run()
+    expect(cleared).not.toHaveBeenCalledWith(recheck.handle)
+    if (end === "the handover's time is up") deadline.run()
+    if (end === "Vibeterm removes the directory") {
+      rmSync(directory, { recursive: true })
+      recheck.run()
+    }
+    expect(cleared).toHaveBeenCalledWith(recheck.handle)
+  } finally {
+    close?.()
+    spies.forEach((spy) => spy.mockRestore())
+    cleared.mockRestore()
+  }
+})
