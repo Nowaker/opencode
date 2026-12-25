@@ -89,7 +89,6 @@ export function DialogSubtaskModels(props: Props) {
     const rows = rowsOf(value)
     if (!models || rows.length === 0) return
     const single = value === ALL || tableOf(value) ? undefined : rows[0]
-    const picked = rows.some((row) => row.pick !== null)
     const title = value === ALL ? "all rows" : (tableOf(value)?.all.toLowerCase() ?? rows[0].name)
     const label = (pick: TuiSubtaskModelPick) => modelAndVariant(subtaskModelLabel(models, pick.model), pick.variant)
     const set = (pick: TuiSubtaskModelPick | null) =>
@@ -106,11 +105,10 @@ export function DialogSubtaskModels(props: Props) {
       <DialogSelect<string>
         title={shortTitle(60, `Subtask models: ${title}`)}
         current={single?.pick?.model}
-        // Without a pick the first line is a provider's name, which alone would fill the list of a very short terminal.
-        initialCursor={initialCursor ?? (picked ? undefined : models.models[0]?.id)}
+        initialCursor={initialCursor}
         bindings={escapeBack(() => reopen(value))}
         options={[
-          ...(picked
+          ...(rows.some((row) => row.pick !== null)
             ? [
                 {
                   title: OMO_SETTING,

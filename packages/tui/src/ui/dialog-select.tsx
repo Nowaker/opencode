@@ -306,7 +306,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         if (cursorIndex >= 0) return moveTo(cursorIndex, true)
         if (filter.length > 0) return moveTo(0, true, false)
         const currentIndex = current ? flat().findIndex((opt) => isDeepEqual(opt.value, current)) : -1
-        if (currentIndex >= 0) moveTo(currentIndex, true)
+        if (currentIndex >= 0) return moveTo(currentIndex, true)
+        // In a list one line high the heading over the first row would hide it.
+        scrollToSelection(true)
       }, 0)
     }),
   )
@@ -333,7 +335,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   }
 
   function scrollToSelection(center: boolean) {
-    if (!scroll) return
+    if (!scroll || scroll.isDestroyed) return
     let remaining = store.selected
     let index = 0
     // Locate the row by position because a unique renderable ID cannot currently be ensured.
@@ -358,7 +360,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       }
       if (y < 0) {
         scroll.scrollBy(y)
-        if (isDeepEqual(flat()[0].value, selected()?.value)) {
+        // Up to the heading over the first row, where both fit.
+        if (index < scroll.height && isDeepEqual(flat()[0].value, selected()?.value)) {
           scroll.scrollTo(0)
         }
       }
