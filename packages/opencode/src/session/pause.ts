@@ -266,6 +266,25 @@ function string(value: unknown) {
   return typeof value === "string" ? value : undefined
 }
 
+function noticeSource(part: { readonly type: string } | undefined) {
+  const metadata = part && "metadata" in part ? part.metadata : undefined
+  const pause = isRecord(metadata) ? metadata.pause : undefined
+  if (isRecord(metadata) && isRecord(pause) && isRecord(pause.source)) return { metadata, pause, source: pause.source }
+}
+
+/**
+ * A part that came in over the API, which cannot say who lifted a pause: only the engine writes `source.origin`, on
+ * notices of its own. An edit of a `stored` notice keeps the origin that one has.
+ */
+export function withoutClaimedOrigin<T extends { readonly type: string }>(part: T, stored?: { readonly type: string }): T {
+  const notice = noticeSource(part)
+  if (!notice) return part
+  const { origin: _origin, ...source } = notice.source
+  const origin = noticeSource(stored)?.source.origin
+  const pause = { ...notice.pause, source: { ...source, ...(origin !== undefined && { origin }) } }
+  return { ...part, metadata: { ...notice.metadata, pause } }
+}
+
 export type Action = "pause" | "unpause" | "discard"
 
 /**
