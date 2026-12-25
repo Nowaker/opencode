@@ -5096,6 +5096,38 @@ it.instance("an unpause runs the deferred calls of a turn though every held prom
   60_000,
 )
 
+it.instance("an unpause goes on with a turn cut between two steps though every held prompt was unqueued", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    // The tool has run when the pause comes, so the turn is cut with nothing deferred.
+    const running = path.join(ctx.directory, "running")
+    const go = path.join(ctx.directory, "go")
+    yield* ctx.llm.tool("bash", { command: `touch '${running}'; until [ -e '${go}' ]; do sleep 0.05; done; printf done`, description: "work" })
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "do the work")).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.promise(() => Bun.file(running).exists()).pipe(Effect.map((ran) => ran || undefined)), "the tool never ran", "30 seconds")
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const held = text(sessionID, "never mind")
+    yield* ctx.prompt.prompt(held)
+    yield* ctx.prompt.unqueue({ sessionID, messageID: held.messageID })
+    yield* Effect.promise(() => Bun.write(go, ""))
+    yield* awaitWithTimeout(Fiber.await(turn), "the paused turn never ended", "30 seconds")
+    yield* stoppedAtBoundary(ctx.pauses, sessionID)
+    yield* idle(sessionID)
+    expect(toolParts(yield* ctx.sessions.messages({ sessionID })).map((part) => part.state.status)).toEqual(["completed"])
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    for (const words of ["the work is done", "unexpected"]) yield* ctx.llm.text(words)
+    yield* ctx.prompt.unpause({ sessionID, selection: { agent: "build", model: ref } })
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the turn never went on", "30 seconds")
+    yield* idle(sessionID)
+    expect(answerTexts(yield* ctx.sessions.messages({ sessionID }))).toEqual(["the work is done"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("send now answers what is left while the deletion of an unqueued prompt still waits", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
