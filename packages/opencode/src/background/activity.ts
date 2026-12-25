@@ -8,8 +8,10 @@ import { and, eq, gt, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
+import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { MessageID, type SessionID } from "@/session/schema"
+import { Session } from "@/session/session"
 import { ShellID } from "@/tool/shell/id"
 import { BackgroundJob } from "./job"
 
@@ -43,6 +45,7 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const events = yield* EventV2Bridge.Service
     const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
     const { db } = yield* Database.Service
 
     // Any step that began after the result was stored had it in its input.
@@ -63,6 +66,13 @@ const layer = Layer.effect(
           Effect.orDie,
           Effect.map((rows) => rows.length > 0),
         )
+
+    const resultOf = (sessionID: SessionID, messageID: string) =>
+      MessageV2.get({ sessionID, messageID: MessageID.make(messageID) }).pipe(
+        Effect.provideService(Database.Service, { db }),
+        Effect.map(({ info }) => (info.role === "user" ? info : undefined)),
+        Effect.catchTag("NotFoundError", () => Effect.succeed(undefined)),
+      )
 
     const list = Effect.fn("BackgroundActivity.list")(function* (sessionID: SessionID) {
       const commands = (yield* jobs.list())
@@ -89,10 +99,17 @@ const layer = Layer.effect(
           sessionID,
           dropped: output.items.length - items.length,
         })
-      return yield* Effect.filter(items, (item) =>
+      const unread = yield* Effect.filter(items, (item) =>
         item.resultMessageID === undefined
           ? Effect.succeed(true)
           : isRead(sessionID, item.resultMessageID).pipe(Effect.map((read) => !read)),
+      )
+      return yield* Effect.forEach(unread, (item) =>
+        item.wake !== "queue" || item.resultMessageID === undefined
+          ? Effect.succeed(item)
+          : resultOf(sessionID, item.resultMessageID).pipe(
+              Effect.map((result) => (result && result.noReply !== true ? { ...item, wake: "turn" as const } : item)),
+            ),
       )
     })
 
@@ -104,14 +121,25 @@ const layer = Layer.effect(
       const item = (yield* list(input.sessionID)).find((item) => item.id === input.id)
       if (item?.wake && item.resultMessageID !== undefined) {
         if (input.wake === "queue") return { wake: item.wake, late: item.wake === "turn" }
-        const late = yield* prompt.sendNow(input.sessionID).pipe(
-          Effect.as(false),
-          Effect.catchTag("SessionSendNowRefusedError", (error) => {
-            // The running turn reads it at its next step; with nothing left unread, one already has.
-            if (error.reason === "busy" || error.reason === "empty") return Effect.succeed(error.reason === "empty")
-            return Effect.fail(error)
-          }),
+        const send = prompt.sendNow(input.sessionID).pipe(
+          Effect.as("sent" as const),
+          Effect.catchTag("SessionSendNowRefusedError", (error) =>
+            error.reason === "busy" || error.reason === "empty" ? Effect.succeed(error.reason) : Effect.fail(error),
+          ),
         )
+        const outcome = yield* send
+        if (outcome === "busy") {
+          // The running turn may be in its last step, which leaves notes for the next turn, so this is no note anymore.
+          const result = yield* resultOf(input.sessionID, item.resultMessageID)
+          if (result) {
+            const { noReply: _note, ...asked } = result
+            yield* sessions.updateMessage(asked)
+          }
+          // That turn may have ended meanwhile.
+          yield* send
+        }
+        // With nothing left unread, a turn already read it.
+        const late = outcome === "empty"
         yield* changed(input.sessionID)
         return { wake: "turn", late }
       }
@@ -129,5 +157,5 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, Database.node],
+  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, Session.node, Database.node],
 })

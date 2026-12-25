@@ -110,6 +110,7 @@ const stored = Effect.fnUntraced(function* (wake: "turn" | "queue") {
     role: "user",
     agent: "build",
     model,
+    ...(wake === "queue" ? { noReply: true as const } : {}),
     time: { created: Date.now() },
   })
   const test = yield* TestInstance
@@ -167,18 +168,31 @@ describe("background activity", () => {
     ),
   )
 
-  it.instance("switching a stored result to start a turn sends it now; a running turn reads it anyway", () =>
+  it.instance("switching a stored result to start a turn sends it now", () =>
     withPlugin(
       storing,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
         const { sessionID } = yield* stored("queue")
-        for (const reason of [undefined, "busy"] as const) {
-          sent.length = 0
-          refusal = reason
-          expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
-          expect(sent).toEqual([sessionID])
-        }
+        sent.length = 0
+        refusal = undefined
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
+        expect(sent).toEqual([sessionID])
+      }),
+    ),
+  )
+
+  it.instance("a stored result switched while a turn runs is one that turn has to answer, and is listed as such", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const sessions = yield* Session.Service
+        const { sessionID } = yield* stored("queue")
+        refusal = "busy"
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
+        expect((yield* sessions.messages({ sessionID })).at(-1)?.info).not.toHaveProperty("noReply")
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "turn" }])
       }),
     ),
   )
