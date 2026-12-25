@@ -1047,7 +1047,8 @@ const layer = Layer.effect(
           const { user } = MessageV2.latest(history.filter(({ info }) => !MessageV2.isOneTurn(info)))
           if (ids.length === 0 || !user) return
           const notice = yield* sessions.createMessage({
-            id: MessageID.ascending(), role: "user", sessionID, agent: user.agent, model: user.model, time: { created: Date.now() },
+            id: MessageID.ascending(), role: "user", sessionID, agent: user.agent, model: user.model,
+            time: { created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) },
           })
           yield* sessions.updatePart({
             id: PartID.ascending(), messageID: notice.id, sessionID, type: "text", ignored: true, metadata: { lost_tasks: ids },
@@ -1556,11 +1557,16 @@ const layer = Layer.effect(
           : undefined
       const variant = requestedVariant ?? (ag.variant && full?.variants?.[ag.variant] ? ag.variant : undefined)
 
+      // A notice says what the engine did, so it comes behind the history like everything else the engine stores.
+      const isNotice = input.parts.length > 0 && input.parts.every((part) => part.type === "text" && part.ignored)
+      const created = isNotice
+        ? yield* MessageV2.nextTime(input.sessionID).pipe(Effect.provideService(Database.Service, database))
+        : Date.now()
       const info: SessionV1.User = {
         id: input.messageID ?? MessageID.ascending(),
         role: "user",
         sessionID: input.sessionID,
-        time: { created: Date.now() },
+        time: { created },
         tools: input.tools,
         agent: ag.name,
         model: {
