@@ -741,8 +741,9 @@ export interface Interface {
 }
 
 /**
- * Send now was refused. `busy`: a turn is running, and it reads the queued messages itself. `empty`: nothing waits
- * after the last assistant message. `paused` and `archived`: the session must be resumed or unarchived first.
+ * Send now was refused. `busy`: a turn is running, and it reads the queued messages itself; for a note asked for by name,
+ * the session kept changing while it was checked, so ask again. `empty`: nothing waits after the last assistant message.
+ * `paused` and `archived`: the session must be resumed or unarchived first.
  */
 export class SendNowRefusedError extends Schema.TaggedErrorClass<SendNowRefusedError>()("SessionSendNowRefusedError", {
   sessionID: SessionID,
@@ -2317,6 +2318,57 @@ const layer = Layer.effect(
       return yield* new NotQueuedError({ ...input, reason: "started" })
     })
 
+    const admitSendNow = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
+      if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
+    })
+
+    const unreadNow = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      const queued = MessageV2.unread(history).map((msg) => msg.info.id)
+      if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
+      yield* admitSendNow(sessionID)
+      return queued
+    })
+
+    // Makes an unread note one that asks for a turn. A pause, or a turn that reads the note, can come at any time, so that is
+    // decided with the write. The history is read before it, since a long one would hold the database's writer for as long
+    // as it takes, and read again when the session changed meanwhile.
+    const askForTurn = Effect.fnUntraced(function* (sessionID: SessionID, messageID: MessageID) {
+      const revision = MessageV2.revisionFrom({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database))
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const before = yield* revision
+        const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.orDie,
+        )
+        if (MessageV2.isRead(history, messageID)) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
+        yield* admitSendNow(sessionID)
+        const asked = yield* pauses
+          .mutate({ sessionID }, (pause) =>
+            Effect.gen(function* () {
+              if (pause) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
+              if ((yield* revision) !== before) return false
+              const { info: note } = yield* MessageV2.get({ sessionID, messageID }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.orDie,
+              )
+              if (note.role !== "user" || note.noReply !== true)
+                return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
+              const { noReply: _note, ...asked } = note
+              yield* sessions.updateMessage(asked)
+              return true
+            }),
+          )
+          .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+        if (asked) return [messageID]
+      }
+      return yield* new SendNowRefusedError({ sessionID, reason: "busy" })
+    })
+
     // Runs over the messages already stored, without adding a user message or replacing queued notes.
     const sendNow = Effect.fn("SessionPrompt.sendNow")(function* (sessionID: SessionID, messageID?: MessageID) {
       const session = yield* sessions.requireExecutionHome(sessionID)
@@ -2324,44 +2376,7 @@ const layer = Layer.effect(
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
       if (messageID === undefined && (runs.has(sessionID) || (yield* status.get(sessionID)).type !== "idle"))
         return yield* new SendNowRefusedError({ sessionID, reason: "busy" })
-      const read = MessageV2.filterCompactedEffect(sessionID).pipe(
-        Effect.provideService(Database.Service, database),
-        Effect.orDie,
-      )
-      const history = yield* read
-      const queued =
-        messageID === undefined
-          ? MessageV2.unread(history).map((msg) => msg.info.id)
-          : MessageV2.isRead(history, messageID)
-            ? []
-            : [messageID]
-      if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-      const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
-      if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
-      // A pause, or a turn that read the note, can have come since the checks above: decided again with the write.
-      if (messageID !== undefined)
-        yield* pauses
-          .mutate({ sessionID }, (pause) =>
-            Effect.gen(function* () {
-              if (pause) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
-              const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
-                Effect.provideService(Database.Service, database),
-                Effect.option,
-              )
-              const note = Option.isSome(stored) && stored.value.info.role === "user" ? stored.value.info : undefined
-              if (note?.noReply !== true) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-              const reply = yield* sessions
-                .findMessage(sessionID, (msg) => msg.info.role === "assistant")
-                .pipe(Effect.orDie)
-              // The whole history again only when a step or a summary came since: this holds the database's writer.
-              if (Option.isSome(reply) && !history.some((msg) => msg.info.id === reply.value.info.id) &&
-                MessageV2.isRead(yield* read, messageID))
-                return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
-              const { noReply: _note, ...asked } = note
-              yield* sessions.updateMessage(asked)
-            }),
-          )
-          .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+      const queued = messageID === undefined ? yield* unreadNow(sessionID) : yield* askForTurn(sessionID, messageID)
       const requests = queued.map((id): Request => ({ messageID: id, run: runs.get(sessionID) }))
       const pending = requested.get(sessionID) ?? new Set<Request>()
       requested.set(sessionID, pending)
@@ -3946,11 +3961,14 @@ const layer = Layer.effect(
             rule, chosen, retry: paused?.error?.retryMessageID, canceled: canceledTurn,
           })
           // What the summary took is gone from the history; what it held back is there, and read like any other input.
-          for (const id of run.summarizing)
-            if (!history.some((msg) => msg.info.id === id)) {
+          if (run.summarizing.size > 0) {
+            const visible = new Set(history.map((msg) => msg.info.id))
+            for (const id of run.summarizing) {
+              if (visible.has(id)) continue
               run.seen.add(id)
               run.arrivals.delete(id)
             }
+          }
           run.summarizing.clear()
 
           const turn = turnAt(msgs)
