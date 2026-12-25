@@ -1,0 +1,54 @@
+# The prompt always names the variant it runs with
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `prompt-info-line`
+- First local commit: the commit that added this file
+- Current local commit(s): the same
+- Upstream base when introduced: `e351c93275` (`dev-nowaker`, vt-1398)
+- Last checked against upstream: `e351c93275`
+
+## Original request
+
+> also, i noticed that sometimes, when session or new prompt loaded, i don't see the selector for variant. maybe if variant is set to default, it won't show up? it's a bug. (it shows only after i do ctrl-alt-shift-v and select variant explicitly)
+
+(Damian, 2026-12-25 00:08Z.)
+
+## Goals
+
+- A model with variants always has one named under the prompt, and a click on it opens the picker.
+- It is the one the next prompt runs with: the picked one, else the agent's own when the agent is pinned to this model, else `default`.
+- Dimmed when nobody picked it, highlighted as before when somebody did.
+
+## Non-goals
+
+- Showing it is not picking it: `model.json`, the prompt request, `api.prompt.profile()` and the startup selection carry a variant only when one was picked, as before.
+
+## Rationale and constraints
+
+- The line showed only `local.model.variant.current()`, which is empty until somebody picks a variant.
+- The engine applies the agent's own variant to a prompt that names none only when the agent's model is the prompt's (`createUserMessage` in `opencode/src/session/prompt.ts`); `shown()` follows that rule.
+- After a turn that ran on the agent's own variant, the engine stores that variant on the message and the TUI follows it, so from then on the line shows it highlighted. Nothing records whether a person chose it.
+- `model.json` is read synchronously, before the first frame. Read asynchronously, the line was drawn for a frame without the picked variant when the instant screen handed over (2 of 3 warm starts).
+- The line's parts no longer shrink into each other: in a terminal too narrow for them it is cut at its end, on the instant screen too. Squeezed, it read `Claude Opus 5.6 Anthr·phigh` at 44 columns.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| the commit that added this file | 2026-12-25 | the shown variant, its startup cache field and the instant frame | `local.model.variant.shown()` in `context/local.tsx`; `shownVariant` in `component/prompt/index.tsx`; `Selected.defaultVariant` in `instant/cache.ts`; `paintPrompt` in `instant/frame.ts`; `readJsonSync` in `util/persistence.ts` |
+
+## Verification
+
+- `packages/tui`: `test/component/prompt-variant.test.tsx`, `test/instant` - failed before the change, pass after it. `test/routes/home-layout.test.tsx` compares the line with the instant screen's from 100 down to 24 columns.
+- Real terminal (scratch homes, throwaway tmux socket, screen sampled every 15 ms from launch): an agent pinned to its model at `high` shows no variant on the old build and a dimmed `high` from the first frame on the new one, unchanged through the handover on the home screen and in a session.
+
+## Timeline
+
+- 2026-12-25 `ses_d8364b730ffe2xuuSleKn2rg0g` - built on `prompt-info-line`.
+
+## Current maintenance notes
+
+- `8ee3cce551` (`advanced-control-model-defaults-r3`, not on `dev-nowaker`) sends a picked "Default" as `"default"`, which keeps the agent's own variant from applying. On that merge `shown()` must name `default` whenever `variant.submitted()` is `"default"`, before it looks at the agent.

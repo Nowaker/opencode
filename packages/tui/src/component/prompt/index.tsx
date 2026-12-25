@@ -2633,12 +2633,7 @@ export function Prompt(props: PromptProps) {
     return local.agent.color(agent.name)
   })
 
-  const showVariant = createMemo(() => {
-    const variants = local.model.variant.list()
-    if (variants.length === 0) return false
-    const current = local.model.variant.current()
-    return !!current
-  })
+  const shownVariant = createMemo(() => local.model.variant.shown())
 
   // Enter pressed on the instant startup prompt submits once the TUI has
   // resolved the agent, model and variant, and only if they are the ones the
@@ -2959,7 +2954,7 @@ export function Prompt(props: PromptProps) {
       agent: agent.name,
       providerID: model.providerID,
       modelID: model.modelID,
-      variant: showVariant() ? local.model.variant.current() : undefined,
+      variant: local.model.variant.current(),
     }
   })
   function sameStartupSelection(expected: InstantCache.Selection, current: ReturnType<typeof startupSelection>) {
@@ -3102,6 +3097,7 @@ export function Prompt(props: PromptProps) {
         provider: currentProviderLabel(),
       },
       variant: selection.variant,
+      defaultVariant: shownVariant()?.picked === false ? shownVariant()?.name : undefined,
       auto: local.permission.mode === "auto",
     }
     const session = props.sessionID ? sync.session.get(props.sessionID) : undefined
@@ -3146,7 +3142,7 @@ export function Prompt(props: PromptProps) {
   }
   const modelMetaAlpha = createFadeIn(() => !!local.agent.current() && store.mode === "normal", animationsEnabled)
   const variantMetaAlpha = createFadeIn(
-    () => !!local.agent.current() && store.mode === "normal" && showVariant(),
+    () => !!local.agent.current() && store.mode === "normal" && !!shownVariant(),
     animationsEnabled,
   )
   const borderHighlight = createMemo(() => tint(theme.border, highlight(), agentMetaAlpha()))
@@ -3350,13 +3346,15 @@ export function Prompt(props: PromptProps) {
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
             gap={TuiLayout.Prompt.metaGap}
           >
-            <box flexDirection="row" gap={1} flexGrow={1}>
+            <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0} overflow="hidden">
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
                     <Show when={agentMeta(agent().name)}>
                       {(text) => (
                         <text
+                          wrapMode="none"
+                          flexShrink={0}
                           fg={fadeColor(highlight(), agentMetaAlpha())}
                           {...onClick(() => keymap.dispatchCommand("agent.list"))}
                         >
@@ -3365,31 +3363,41 @@ export function Prompt(props: PromptProps) {
                       )}
                     </Show>
                     <Show when={store.mode === "normal" && local.permission.mode === "auto"}>
-                      <text fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
+                      <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, agentMetaAlpha())}>auto</text>
                     </Show>
                     <Show when={store.mode === "normal"}>
                       <box flexDirection="row" gap={1}>
                         <Show when={agentMeta(agent().name) || local.permission.mode === "auto"}>
-                          <text fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
+                          <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>·</text>
                         </Show>
-                        <box flexDirection="row" gap={1} {...onClick(() => keymap.dispatchCommand("model.list"))}>
+                        <box flexDirection="row" gap={1} flexShrink={0} {...onClick(() => keymap.dispatchCommand("model.list"))}>
                           <text
+                            wrapMode="none"
                             flexShrink={0}
                             fg={fadeColor(leader() ? theme.textMuted : theme.text, modelMetaAlpha())}
                           >
                             {currentModelID() ?? local.model.parsed().model}
                           </text>
                           <Show when={!currentModelID()}>
-                            <text flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
+                            <text wrapMode="none" flexShrink={0} fg={fadeColor(theme.textMuted, modelMetaAlpha())}>{currentProviderLabel()}</text>
                           </Show>
                         </box>
-                        <Show when={showVariant()}>
-                          <text fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
-                          <text {...onClick(() => keymap.dispatchCommand("variant.list"))}>
-                            <span style={{ fg: fadeColor(theme.warning, variantMetaAlpha()), bold: true }}>
-                              {local.model.variant.current()}
-                            </span>
-                          </text>
+                        <Show when={shownVariant()}>
+                          {(variant) => (
+                            <>
+                              <text flexShrink={0} fg={fadeColor(theme.textMuted, variantMetaAlpha())}>·</text>
+                              <text wrapMode="none" flexShrink={0} {...onClick(() => keymap.dispatchCommand("variant.list"))}>
+                                <span
+                                  style={{
+                                    fg: fadeColor(variant().picked ? theme.warning : theme.textMuted, variantMetaAlpha()),
+                                    bold: variant().picked,
+                                  }}
+                                >
+                                  {variant().name}
+                                </span>
+                              </text>
+                            </>
+                          )}
                         </Show>
                         <Show when={props.sessionID ? autoSwitch.view().notice : undefined}>
                           {(notice) => (

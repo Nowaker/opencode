@@ -235,7 +235,7 @@ describe("home screen layout", () => {
 
   test("in a narrow terminal Advanced gives way to the model, as on the instant screen", async () => {
     const seen: string[] = []
-    for (const width of [100, 48, 44, 40, 34, 31, 30, 28]) {
+    for (const width of [100, 48, 44, 40, 34, 31, 30, 28, 26, 24]) {
       const options: Options = { width, height: 24, config: { prompt: { options_summary: "always" }, home: { tips: false } } }
       const screen = await home(options)
       const input = instantInput(options)
@@ -249,8 +249,10 @@ describe("home screen layout", () => {
       }).grid
       const painted = measure(grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n"))
       expect({ width, line: screen.line }).toEqual({ width, line: painted.line })
-      expect(screen.line).toContain("Build · Model Test")
-      seen.push(screen.line!.split("Model Test")[1].trim())
+      // Narrower still, the line is cut at its end rather than squeezed into its parts.
+      const room = width - 2 * 2 - 1 - 2 * 2
+      if (room < 18) expect(screen.line).toBe("Build · Model Test".slice(0, room).trim())
+      else seen.push(screen.line!.split("Build · Model Test")[1].trim())
     }
     expect(new Set(seen)).toEqual(new Set(["≡ Advanced ctrl+o", "≡ ctrl+o", "≡", ""]))
   }, 60_000)

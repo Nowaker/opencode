@@ -33,6 +33,8 @@ export type Selected = {
   agent?: { name: string; label: string; short?: string; color: string }
   model?: { providerID: string; modelID: string; label: string; provider: string }
   variant?: string
+  // What the prompt named, dimmed, when no variant was picked. A queued submit never carries it.
+  defaultVariant?: string
   auto?: boolean
 }
 
@@ -190,6 +192,7 @@ function selected(input: Record<string, unknown>): Selected {
       provider: text,
     }),
     variant: text(input.variant),
+    defaultVariant: text(input.defaultVariant),
     auto: typeof input.auto === "boolean" ? input.auto : undefined,
   }
 }

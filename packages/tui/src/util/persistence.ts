@@ -1,4 +1,5 @@
 import path from "path"
+import { readFileSync } from "fs"
 import { appendFile, mkdir, rename, rm } from "fs/promises"
 
 export function readText(filePath: string) {
@@ -7,6 +8,15 @@ export function readText(filePath: string) {
 
 export function readJson<T>(filePath: string) {
   return Bun.file(filePath).json() as Promise<T>
+}
+
+/** For a small file the first frame needs. Undefined when it is missing or damaged. */
+export function readJsonSync<T>(filePath: string) {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T
+  } catch {
+    return undefined
+  }
 }
 
 export async function writeText(filePath: string, content: string) {

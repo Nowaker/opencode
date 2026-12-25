@@ -235,10 +235,12 @@ function canvas(input: Input) {
     target(x: number, y: number, end: number, command: string) {
       if (end > x) targets.push({ x, y, width: end - x, command })
     },
-    put(x: number, y: number, value: string, style: Omit<Cell, "ch"> = {}) {
+    // Text from x on, whole characters only up to `end`. Returns the cell after it.
+    put(x: number, y: number, value: string, style: Omit<Cell, "ch"> = {}, end?: number) {
       if (y < 0 || y >= input.height) return x
       for (const char of value) {
         const w = width(char)
+        if (end !== undefined && x + w > end) return Math.min(x, end)
         if (x >= 0 && x + w <= input.width) {
           grid[y][x] = { ...style, bg: style.bg ?? grid[y][x].bg, ch: char, wide: w > 1 }
           if (w > 1) grid[y][x + 1] = { ch: "", bg: grid[y][x].bg }
@@ -293,6 +295,9 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     }
   }
 
+  const lineEnd = contentX + contentWidth - P.paddingX
+  const identity = (x: number, value: string, style: Omit<Cell, "ch" | "bg">) =>
+    c.put(x, metaY, value, { ...style, bg: element }, lineEnd)
   let identityEnd = prompt.textX - P.advancedGap
   if (selected?.agent) {
     // As the TUI's row draws it under tui.json agent_display.prompt: square, name, both or nothing.
@@ -307,19 +312,20 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
     ]
       .filter(Boolean)
       .join(" ")
-    let x = agentText ? c.put(prompt.textX, metaY, agentText, { fg: border, bg: element }) : prompt.textX - P.metaGap
+    let x = agentText ? identity(prompt.textX, agentText, { fg: border }) : prompt.textX - P.metaGap
     if (agentText) c.target(prompt.textX, metaY, x, "agent.list")
-    if (selected.auto) x = c.put(x + P.metaGap, metaY, "auto", { fg: muted, bg: element })
+    if (selected.auto) x = identity(x + P.metaGap, "auto", { fg: muted })
     if (selected.model) {
-      if (agentText || selected.auto) x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
+      if (agentText || selected.auto) x = identity(x + P.metaGap, "·", { fg: muted })
       const modelX = x + P.metaGap
-      x = c.put(modelX, metaY, selected.model.label, { fg: text, bg: element })
-      x = c.put(x + P.metaGap, metaY, selected.model.provider, { fg: muted, bg: element })
+      x = identity(modelX, selected.model.label, { fg: text })
+      x = identity(x + P.metaGap, selected.model.provider, { fg: muted })
       c.target(modelX, metaY, x, "model.list")
-      if (selected.variant) {
-        x = c.put(x + P.metaGap, metaY, "·", { fg: muted, bg: element })
+      const variant = selected.variant ?? selected.defaultVariant
+      if (variant) {
+        x = identity(x + P.metaGap, "·", { fg: muted })
         const variantX = x + P.metaGap
-        x = c.put(variantX, metaY, selected.variant, { fg: warning, bg: element, bold: true })
+        x = identity(variantX, variant, selected.variant ? { fg: warning, bold: true } : { fg: muted })
         c.target(variantX, metaY, x, "variant.list")
       }
     }
@@ -328,12 +334,11 @@ function paintPrompt(c: Canvas, input: Input, prompt: PromptBox, selected: Insta
 
   // Nothing has been chosen before the TUI loads, so Advanced names no change.
   if (showsOptionsSummary(input.config.optionsSummary, [])) {
-    const right = contentX + contentWidth - P.paddingX
-    const parts = advancedLine([], input.optionsKey, right - identityEnd - P.advancedGap, width)
-    const start = right - advancedWidth(parts, width)
+    const parts = advancedLine([], input.optionsKey, lineEnd - identityEnd - P.advancedGap, width)
+    const start = lineEnd - advancedWidth(parts, width)
     let x = start
     for (const part of parts) x = c.put(x, metaY, part.text, { fg: part.tone === "key" ? text : muted, bg: element }) + 1
-    c.target(start, metaY, right, "prompt.options")
+    c.target(start, metaY, lineEnd, "prompt.options")
   }
 
   const bottomY = metaY + 1

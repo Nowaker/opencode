@@ -205,6 +205,21 @@ describe("instant session", () => {
     expect(always.action).toBe("prompt.options")
   })
 
+  test("a variant nobody picked is painted dimmed, opens the picker, and stays out of the queued selection", () => {
+    const init = create().init
+    const entry = { ...init.entry!, variant: undefined, defaultVariant: "high" }
+    const session = InstantSession.create({ ...init, entry })
+    const frame = session.compute(120, 40)
+    const target = frame.targets.find((item) => item.command === "variant.list")!
+    const cells = frame.grid[target.y].slice(target.x, target.x + target.width)
+    const provider = frame.targets.find((item) => item.command === "model.list")!
+    expect(cells.map((cell) => cell.ch).join("")).toBe("high")
+    expect(cells.every((cell) => !cell.bold)).toBe(true)
+    expect(cells[0].fg).toEqual(frame.grid[provider.y][provider.x + provider.width - 1].fg)
+    session.input(bytes("hello\r"))
+    expect(session.queued).toMatchObject({ selection: { variant: undefined } })
+  })
+
   test("an unbound prompt_options key leaves Advanced without a key hint", () => {
     const init = create().init
     const unbound = InstantSession.create({
