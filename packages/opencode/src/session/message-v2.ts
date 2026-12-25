@@ -1500,6 +1500,15 @@ export function answered(msgs: WithParts[], messageID: string) {
   })
 }
 
+// Whether the model has the message: `answered`, but not by a summary that failed or is still being written. Such a
+// summary can hold a message back, and leaves the history as it was when it fails.
+export function isRead(msgs: WithParts[], messageID: string) {
+  return answered(
+    msgs.filter(({ info }) => !(info.role === "assistant" && info.summary && (info.error || !info.finish))),
+    messageID,
+  )
+}
+
 // A user message whose every part is an ignored text is a notice for the reader (a background fork's
 // receipt, Vibeterm's user_message): the model never sees it, so it must not count as the prompt a turn answers.
 export function isNotice(msg: WithParts) {

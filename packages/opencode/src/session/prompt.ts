@@ -686,7 +686,8 @@ export interface Interface {
   }) => Effect.Effect<SessionV1.WithParts, NotQueuedError | NotFoundError | MessageHistoryState.Error>
   /**
    * Starts a turn that reads the queued notes. With `messageID`, that note asks for a turn from now on, also while one
-   * runs: the running turn answers it, or goes again as it ends when it had read the history for the last time.
+   * runs: the running turn answers it, or goes again as it ends when it had read the history for the last time. A
+   * refusal changes nothing; `empty` then means that a step has read the note.
    */
   readonly sendNow: (
     sessionID: SessionID,
@@ -2052,6 +2053,8 @@ const layer = Layer.effect(
     }
     type Run = {
       readonly seen: Set<MessageID>
+      /** Handed to a summary that is not written yet. It can hold them back, or fail, and then no step has read them. */
+      readonly summarizing: Set<MessageID>
       readonly withdrawn: Set<MessageID>
       continuation?: SessionV1.TextPart
       resume?: PendingResume
@@ -2059,6 +2062,9 @@ const layer = Layer.effect(
       pauseRead?: boolean
     }
     const runs = new Map<SessionID, Run>()
+    // Notes a person asked a turn for, each with the run that has to read it: the one going then, or the next to start.
+    type Request = { readonly messageID: MessageID; run?: Run }
+    const requested = new Map<SessionID, Set<Request>>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -2099,8 +2105,9 @@ const layer = Layer.effect(
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
+        const run: Run = { seen: new Set(), summarizing: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
+        for (const request of requested.get(sessionID) ?? []) request.run ??= run
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
@@ -2154,7 +2161,8 @@ const layer = Layer.effect(
           Effect.orDie,
         )
         if (runs.get(input.sessionID) !== run) continue
-        if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
+        if (run.seen.has(input.messageID) || run.summarizing.has(input.messageID))
+          return yield* new NotQueuedError({ ...input, reason: "started" })
         if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
         run.withdrawn.add(input.messageID)
         yield* sessions.removeMessage(input)
@@ -2170,33 +2178,50 @@ const layer = Layer.effect(
       if (yield* pauses.get(sessionID)) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
       if (messageID === undefined && (runs.has(sessionID) || (yield* status.get(sessionID)).type !== "idle"))
         return yield* new SendNowRefusedError({ sessionID, reason: "busy" })
-      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+      const read = MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
       )
+      const history = yield* read
       const queued =
         messageID === undefined
           ? MessageV2.unread(history).map((msg) => msg.info.id)
-          : MessageV2.answered(history, messageID)
+          : MessageV2.isRead(history, messageID)
             ? []
             : [messageID]
       if (queued.length === 0) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
       const admitted = yield* sessions.recordExecution(sessionID, (row) => Effect.succeed(row.time.archived === undefined))
       if (!admitted) return yield* new SendNowRefusedError({ sessionID, reason: "archived" })
+      // A pause, or a turn that read the note, can have come since the checks above: decided again with the write.
       if (messageID !== undefined)
-        yield* live.guard(
-          sessionID,
-          Effect.gen(function* () {
-            const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
-              Effect.provideService(Database.Service, database),
-              Effect.option,
-            )
-            if (Option.isNone(stored) || stored.value.info.role !== "user") return
-            const { noReply: _note, ...asked } = stored.value.info
-            yield* sessions.updateMessage(asked)
-          }),
-        )
-      yield* drive(sessionID, queued.at(-1), undefined, true).pipe(
+        yield* pauses
+          .mutate({ sessionID }, (pause) =>
+            Effect.gen(function* () {
+              if (pause) return yield* new SendNowRefusedError({ sessionID, reason: "paused" })
+              const stored = yield* MessageV2.get({ sessionID, messageID }).pipe(
+                Effect.provideService(Database.Service, database),
+                Effect.option,
+              )
+              const note = Option.isSome(stored) && stored.value.info.role === "user" ? stored.value.info : undefined
+              if (note?.noReply !== true) return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
+              const reply = yield* sessions
+                .findMessage(sessionID, (msg) => msg.info.role === "assistant")
+                .pipe(Effect.orDie)
+              // The whole history again only when a step or a summary came since: this holds the database's writer.
+              if (Option.isSome(reply) && !history.some((msg) => msg.info.id === reply.value.info.id) &&
+                MessageV2.isRead(yield* read, messageID))
+                return yield* new SendNowRefusedError({ sessionID, reason: "empty" })
+              const { noReply: _note, ...asked } = note
+              yield* sessions.updateMessage(asked)
+            }),
+          )
+          .pipe(Effect.catchTag("PauseChangedError", Effect.die))
+      const requests = queued.map((id): Request => ({ messageID: id, run: runs.get(sessionID) }))
+      const pending = requested.get(sessionID) ?? new Set<Request>()
+      requested.set(sessionID, pending)
+      for (const request of requests) pending.add(request)
+      const unmet = () => requests.some(({ messageID, run }) => !run || (!run.seen.has(messageID) && !run.withdrawn.has(messageID)))
+      yield* drive(sessionID, undefined, unmet, true, undefined, true).pipe(
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
             yield* Effect.logError("send now failed", { sessionID, cause })
@@ -2208,6 +2233,10 @@ const layer = Layer.effect(
             })
           }),
         ),
+        Effect.ensuring(Effect.sync(() => {
+          for (const request of requests) pending.delete(request)
+          if (pending.size === 0 && requested.get(sessionID) === pending) requested.delete(sessionID)
+        })),
         (work) => OwnerQuiescence.fork(work, scope, true),
       )
       return queued
@@ -2837,7 +2866,8 @@ const layer = Layer.effect(
       const run = runs.get(input.sessionID)
       const over = current.stoppedAt !== undefined || !run || run.drained === true
       const unreadHeld = () => !!current.held?.some(({ messageID }) =>
-        !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
+        !run?.seen.has(MessageID.make(messageID)) && !run?.summarizing.has(MessageID.make(messageID)) &&
+        !run?.withdrawn.has(MessageID.make(messageID)))
       if (
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
@@ -3539,15 +3569,18 @@ const layer = Layer.effect(
           const msgs = projectTurnHistory(
             history, rule, released ?? nextInput ?? paused?.error?.retryMessageID, chosen, canceledTurn,
           )
-          if (!paused && !resume) pickUp(run, msgs)
+          // What the summary took is gone from the history; what it held back is there, and read like any other input.
+          for (const id of run.summarizing) if (!history.some((msg) => msg.info.id === id)) run.seen.add(id)
+          run.summarizing.clear()
 
           const turn = turnAt(msgs)
           const { user: lastUser, assistant: lastAssistant, finished: lastFinished, tasks } = turn.latest
           const lastCounted = lastCountedStep(msgs)
           // A compaction step hands the summarizer the stored history, wider than this step's projection, and yields
-          // before it does. Every prompt in that history counts as read from here, so an unqueue cannot remove one
-          // the summary already holds.
-          if (tasks[0]?.type === "compaction") pickUp(run, history)
+          // before it does. No prompt in that history can be unqueued from here, as the summary may already hold it.
+          if (tasks[0]?.type === "compaction") {
+            for (const { info } of history) if (info.role === "user" && !run.seen.has(info.id)) run.summarizing.add(info.id)
+          } else if (!paused && !resume) pickUp(run, msgs)
           const { assistantMessage: lastAssistantMsg, hasToolCalls } = turn
           // Whether a pause here cuts a turn. A run that only finds one cuts nothing, unless it took up a turn that an
           // earlier pause had cut.
@@ -4707,16 +4740,24 @@ const layer = Layer.effect(
       again?: () => boolean,
       executionRecorded = false,
       start?: { stopped: boolean },
+      onRequest = false,
     ) {
       if (start?.stopped) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
-        tracked(sessionID, (run) => runLoop(sessionID, run).pipe(
-          Effect.provideService(AutoSwitch.Providers, provider),
-          Busy.track("session.turn", { session: sessionID, root: true }),
-        )),
+        tracked(sessionID, (run) =>
+          (onRequest ? requestsMet(sessionID) : Effect.succeed(false)).pipe(
+            Effect.flatMap((met) =>
+              met
+                ? lastAssistant(sessionID)
+                : runLoop(sessionID, run).pipe(
+                    Effect.provideService(AutoSwitch.Providers, provider),
+                    Busy.track("session.turn", { session: sessionID, root: true }),
+                  ),
+            ),
+          )),
         unanswered && (() => !start?.stopped && unanswered()),
         executionRecorded,
         () => {
@@ -4730,11 +4771,24 @@ const layer = Layer.effect(
       )
     })
 
+    // Whether another turn answered every requested note before the run for them began, and nothing but notes waits
+    // since. That run would start a turn on those notes, which nobody asked one for.
+    const requestsMet = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
+      )
+      if (![...(requested.get(sessionID) ?? [])].every(({ messageID }) => MessageV2.isRead(history, messageID))) return false
+      const turn = turnAt(history)
+      return turn.finished || turn.leavesNotes
+    })
+
     // Asked when the joined run ends. A run between being started and its first read has no entry yet; it would
     // read the prompt, but going again costs one history read, so that rare case is not told apart.
     const unread = (sessionID: SessionID, messageID: MessageID) => {
       const joined = runs.get(sessionID)
-      return () => !joined || (!joined.seen.has(messageID) && !joined.withdrawn.has(messageID))
+      return () => !joined ||
+        (!joined.seen.has(messageID) && !joined.summarizing.has(messageID) && !joined.withdrawn.has(messageID))
     }
 
     const receiptApprovedAction: Interface["receiptApprovedAction"] = Effect.fn("SessionPrompt.receiptApprovedAction")(
