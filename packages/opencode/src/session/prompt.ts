@@ -659,13 +659,13 @@ function heldWhilePaused(input: PromptInput) {
  * waited behind a park on the cybersec route until a person unpaused it).
  */
 function liftedByRoute(session: Session.Info, pause: SessionPause.Info, prompt: SessionV1.User) {
-  // Only opencode's own park holds just its route. A person's or a parent's pause may carry a refusal's evidence, but it
-  // still holds the whole session, and a pause over an unsent linked input (a recovery, or a park that proves it) holds
-  // that input: lifting it has to send the input, which only an unpause or a resubmission asks for. A park a linked turn
-  // waits in is not escaped either: that turn goes first.
-  const own = SessionPause.isPark(pause) && !ParkedChildRecovery.reopensReceipt(session, pause)
+  // A pause that names a route holds only that route: a person who takes a park over takes the route out of it. One over a
+  // linked input (a recovery, or a refusal that proves the input unsent) holds that input, whoever set it: lifting it has
+  // to send the input, which only an unpause or a resubmission asks for. A park a linked turn waits in is not escaped
+  // either: that turn goes first.
+  const holdsInput = ParkedChildRecovery.isRecovery(pause) || ParkedChildRecovery.reopensReceipt(session, pause)
   const refused = pause.error?.model
-  return own && refused !== undefined && pause.root === undefined && !pause.error?.linkedMessageID && !sameRoute(refused, prompt.model)
+  return !holdsInput && refused !== undefined && pause.root === undefined && !pause.error?.linkedMessageID && !sameRoute(refused, prompt.model)
 }
 
 type DeferredToolPart = SessionV1.ToolPart & { state: SessionV1.ToolStatePending }
