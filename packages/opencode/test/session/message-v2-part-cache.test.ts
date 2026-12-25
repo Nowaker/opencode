@@ -403,3 +403,54 @@ test("forgets a removed message's parts, and only those, whichever way they came
   cache.forgetMessage(messageID)
   expect([...inMessage, kept!].map((row) => cache.has(row.id))).toEqual([false, false, true])
 })
+
+/** The same database, but `then` runs between the answer to each query for rows and whoever asked for it. */
+function answeredBefore<T extends object>(query: T, then: () => void): T {
+  return new Proxy(query, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key)
+      if (typeof value !== "function") return value
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(value, target, args)
+        if (key === "all") return (result as Effect.Effect<unknown>).pipe(Effect.tap(() => Effect.sync(then)))
+        return typeof result === "object" && result !== null ? answeredBefore(result, then) : result
+      }
+    },
+  })
+}
+
+for (const [name, read] of [
+  ["one message's parts", (message: SessionV1.Info) => MessageV2.parts(message.id)],
+  ["a page", (message: SessionV1.Info) => MessageV2.page({ sessionID: message.sessionID, limit: 1 }).pipe(Effect.map(({ items }) => items[0]!.parts))],
+] as const)
+  for (const [invalidation, forget] of [
+    ["the part was rewritten", (message: SessionV1.Info, id: PartID) => MessageV2.forgetPart(id)],
+    ["its message was removed", (message: SessionV1.Info) => MessageV2.forgetMessageParts(message.id)],
+    ["its session was removed", (message: SessionV1.Info) => MessageV2.forgetSessionParts(new Set([message.sessionID]))],
+  ] as const)
+    it.instance(`a read of ${name} does not put back what it fetched before ${invalidation}`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const message = yield* createMessage()
+        const rows = ["old", "other"].map((text) => ({
+          id: PartID.ascending(), session_id: message.sessionID, message_id: message.id, time_created: 1, time_updated: 1,
+          data: { type: "text" as const, text },
+        }))
+        for (const row of rows) yield* database.db.insert(PartTable).values(row).run().pipe(Effect.orDie)
+        const [changed, other] = rows
+        const stale = yield* read(message).pipe(
+          Effect.provideService(Database.Service, { ...database, db: answeredBefore(database.db, () => forget(message, changed!.id)) }),
+        )
+        expect(stale.map((part) => part.id)).toEqual(rows.map((row) => row.id))
+
+        // The same size and time, as a write within the same millisecond leaves it.
+        const data = { type: "text" as const, text: "new" }
+        yield* database.db.update(PartTable).set({ data, time_updated: 1 }).where(eq(PartTable.id, changed!.id)).run().pipe(Effect.orDie)
+        const fresh = yield* read(message)
+        expect(fresh[0]).toMatchObject({ text: "new" })
+        // Only what was invalidated is read again.
+        expect(fresh[1] === stale[1]).toBe(invalidation === "the part was rewritten")
+        expect((yield* read(message))[0] === fresh[0]).toBe(true)
+        expect(other!.id).toBe(fresh[1]!.id)
+      }),
+    )

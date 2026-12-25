@@ -18,11 +18,19 @@ const IDLE_MS = 5 * 60 * 1000
  */
 export type Admission = "evict" | "fill"
 
+/** A read of rows in progress, and what was invalidated since it began: such a row may be from before the change. */
+export type Reading = { readonly changed: Array<(row: PartRow) => boolean> }
+
 export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.now) {
   const entries = new Map<PartRow["id"], Entry>()
   // The cached parts of each message, so a removed message takes its parts along without a search of the whole cache.
   const byMessage = new Map<PartRow["message_id"], Set<PartRow["id"]>>()
+  const readings = new Set<Reading>()
   let totalWeight = 0
+
+  function changed(match: (row: PartRow) => boolean) {
+    for (const reading of readings) reading.changed.push(match)
+  }
 
   function forget(id: PartRow["id"]) {
     const entry = entries.get(id)
@@ -54,21 +62,34 @@ export function createPartCache(buildPart: (row: PartRow) => Part, now = Date.no
   }
 
   return {
-    forget,
+    /** Before the rows are asked for. What is forgotten until `end` is not let in from this read. */
+    begin(): Reading {
+      const reading = { changed: [] }
+      readings.add(reading)
+      return reading
+    },
+    end: (reading: Reading) => void readings.delete(reading),
+    forget(id: PartRow["id"]) {
+      changed((row) => row.id === id)
+      forget(id)
+    },
     /** By what is cached, not by what is stored: a part can be gone from the database and still be here. */
     forgetMessage(messageID: PartRow["message_id"]) {
+      changed((row) => row.message_id === messageID)
       for (const id of [...(byMessage.get(messageID) ?? [])]) forget(id)
     },
-    forgetWhere(match: (part: Part) => boolean) {
-      for (const [id, entry] of entries) if (match(entry.part)) forget(id)
+    forgetSessions(sessionIDs: ReadonlySet<PartRow["session_id"]>) {
+      changed((row) => sessionIDs.has(row.session_id))
+      for (const [id, entry] of entries) if (sessionIDs.has(entry.part.sessionID)) forget(id)
     },
     has: (id: PartRow["id"]) => entries.has(id),
     cached: hit,
-    read(row: PartRow & PartKey, admission: Admission = "evict") {
+    read(row: PartRow & PartKey, admission: Admission = "evict", reading?: Reading) {
       const cached = hit(row)
       if (cached) return cached
 
       const part = buildPart(row)
+      if (reading?.changed.some((match) => match(row))) return part
       const weight = row.dataBytes + ENTRY_OVERHEAD
       forget(row.id)
       if (weight > MAX_WEIGHT) return part
