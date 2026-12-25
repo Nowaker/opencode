@@ -5358,13 +5358,18 @@ const layer = Layer.effect(
         yield* compaction.prune({ sessionID }).pipe(Effect.ignore, (work) => OwnerQuiescence.fork(work, scope))
         const result = handoffResult ?? (yield* lastAssistant(sessionID))
         if (handoffResult || (carriesLinked && result.info.role === "assistant" && (result.info.error || !hasOutstandingTurn(result)))) {
-          const waits = !pending && result.info.role === "assistant" && !result.info.error &&
-            (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database), Effect.map((history) =>
-              history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
-                !isLoopTask(msg) && !run.withdrawn.has(msg.info.id) && !MessageV2.answered(history, msg.info.id)))))
+          const last = result.info.role === "assistant" && !result.info.error && result.info.ended !== "cancel" ? result.info : undefined
+          const history = !pending && last ? (yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+            Effect.provideService(Database.Service, database))).filter(({ info }) => !run.withdrawn.has(info.id)) : []
+          const prompted = history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
+            !isLoopTask(msg) && !MessageV2.answered(history, msg.info.id))
+          // Commands and /compacts stored during the last step run now, as they do behind an ordinary turn's last step. After a
+          // rejected tool they wait for a run of their own there too, and a compaction the turn asked for waits for the next.
+          const tasks = last?.ended ? [] : MessageV2.latest(history).tasks.filter((task) => task.type === "subtask" || !task.auto)
           // Only now: until the run is over, the old ID of a moved input counts as read, so that nobody unqueues it.
           for (const id of [...run.seen].filter((id) => !wasRead(id))) run.seen.delete(id)
-          input?.finishBeforeRerun(waits)
+          for (const { messageID } of tasks) run.seen.delete(messageID)
+          input?.finishBeforeRerun(prompted || tasks.length > 0)
         }
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
           const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
