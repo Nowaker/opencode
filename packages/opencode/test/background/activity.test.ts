@@ -18,7 +18,7 @@ import { RuntimeFlags } from "../../src/effect/runtime-flags"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionPrompt } from "../../src/session/prompt"
-import { MessageID, SessionID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { Session } from "../../src/session/session"
 import { ShellJobRecord } from "../../src/tool/shell/job-record"
 import { AccountTest } from "../fake/account"
@@ -232,6 +232,28 @@ describe("background activity", () => {
         expect(yield* activity.list(sessionID)).toEqual([])
         yield* sessions.removeMessage({ sessionID, messageID: step.id })
         yield* sessions.updateMessage({ ...step, id: MessageID.ascending(), summary: true })
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
+      }),
+    ),
+  )
+
+  it.instance("a shell command a person ran has read nothing", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const sessions = yield* Session.Service
+        const { sessionID, read } = yield* stored("queue")
+        const step = yield* read
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: step.id,
+          sessionID,
+          type: "tool",
+          tool: "bash",
+          callID: "call_1",
+          state: { status: "running", input: { command: "ls" }, time: { start: 1 } },
+        })
         expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
       }),
     ),

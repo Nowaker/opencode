@@ -237,13 +237,16 @@ export class SendNowRefusedError extends Schema.TaggedErrorClass<SendNowRefusedE
   { httpApiStatus: 409 },
 ) {}
 
-export function sendNowRefused(error: Pick<SendNowRefusedError, "sessionID" | "reason">) {
+export function sendNowRefused(
+  error: Pick<SendNowRefusedError, "sessionID" | "reason">,
+  busy = "A turn is already running; it reads the queued messages itself",
+) {
   return new SendNowRefusedError({
     sessionID: error.sessionID,
     reason: error.reason,
     message: {
       archived: "The session is archived; unarchive it first",
-      busy: "A turn is already running; it reads the queued messages itself",
+      busy,
       empty: "Nothing is queued: every message has already been read",
       paused: "The session is paused; unpause it first",
     }[error.reason],

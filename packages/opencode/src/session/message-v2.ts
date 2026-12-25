@@ -1500,14 +1500,46 @@ export function answered(msgs: WithParts[], messageID: string) {
   })
 }
 
-// Whether the model has the message: `answered`, but not by a summary that failed or is still being written. Such a
-// summary can hold a message back, and leaves the history as it was when it fails.
+// Whether the model has the message: `answered`, but not by a summary that failed or is still being written, nor by a
+// record no model wrote. Such a summary can hold a message back, and leaves the history as it was when it fails.
 export function isRead(msgs: WithParts[], messageID: string) {
   return answered(
-    msgs.filter(({ info }) => !(info.role === "assistant" && info.summary && (info.error || !info.finish))),
+    msgs.filter((msg) =>
+      !(msg.info.role === "assistant" && msg.info.summary && (msg.info.error || !msg.info.finish)) && !isRecord(msg, msgs)),
     messageID,
   )
 }
+
+/** Whether an assistant message only records what a person ran, a shell command or a stored subtask command. */
+function isRecord(msg: WithParts, msgs: readonly WithParts[]) {
+  // A model step stores its step-start before any call.
+  if (msg.info.role !== "assistant" || msg.parts.some((part) => part.type === "step-start")) return false
+  return msg.parts.some((part) => part.type === "tool") || answersSubtask(msg, msgs)
+}
+
+/**
+ * Differs once a message from this one on was stored, updated or removed. Whatever reads a message is stored after it, so
+ * as long as this stays the same, so does the answer of `isRead`.
+ */
+export const revisionFrom = Effect.fnUntraced(function* (input: { sessionID: SessionID; messageID: MessageID }) {
+  const { db } = yield* Database.Service
+  const row = yield* db
+    .select({
+      messages: count(),
+      newest: sql<string | null>`max(${MessageTable.id})`,
+      updated: sql<number | null>`max(${MessageTable.time_updated})`,
+      // For a second update within one millisecond. SQLite takes the size from the row's header, without loading the data.
+      size: sql<number | null>`sum(octet_length(${MessageTable.data}))`,
+    })
+    .from(MessageTable)
+    .where(and(
+      eq(MessageTable.session_id, input.sessionID),
+      sql`${MessageTable.time_created} >= (select time_created from ${MessageTable} as target where target.id = ${input.messageID})`,
+    ))
+    .get()
+    .pipe(Effect.orDie)
+  return Object.values(row ?? {}).join(":")
+})
 
 // A user message whose every part is an ignored text is a notice for the reader (a background fork's
 // receipt, Vibeterm's user_message): the model never sees it, so it must not count as the prompt a turn answers.
