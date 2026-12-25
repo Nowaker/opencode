@@ -8313,6 +8313,36 @@ it.instance("a person's Stop right after a program's abort still marks the turn 
   30_000,
 )
 
+// Stop, a new prompt, and Stop again while the first run still closes its step: the marks of the second Stop are for that
+// step too, and what the first run stored can land between their read and their write.
+for (const [name, change] of [
+  ["keeps the error of a step that another run closed after the marks were read", "closed"],
+  ["does not bring back a step that was removed after the marks were read", "removed"],
+  ["marks the step as it is by then", "counted"],
+] as const) it.instance(`a Stop ${name}`, () =>
+  Effect.gen(function* () {
+    const { sessions, sessionID, cancel, lastStep } = yield* heldBetweenSteps()
+    const step = yield* lastStep
+    const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
+    const store: Effect.Effect<unknown> = change === "removed"
+      ? sessions.removeMessage({ sessionID, messageID: step.id })
+      : sessions.updateMessage({ ...step, ...(change === "closed" ? { error: aborted } : { cost: 7 }), time: { ...step.time, completed: 1 } })
+    const original = MessageV2.filterCompactedEffect
+    const read = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        original(id).pipe(Effect.tap(() => store)))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* cancel({ requester: "tui", endsTurn: true })
+    expect(read).toHaveBeenCalled()
+    const stored = (yield* sessions.messages({ sessionID })).find(({ info }) => info.id === step.id)?.info
+    if (change === "removed") return expect(stored).toBeUndefined()
+    expect(stored).toMatchObject({ time: { completed: 1 }, ...(change === "closed" ? { error: aborted } : { cost: 7, ended: "cancel" }) })
+    if (change === "closed") expect(stored).not.toHaveProperty("ended")
+  }),
+  30_000,
+)
+
 it.instance("a turn that ended by itself is not marked by a cancel that comes too late", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

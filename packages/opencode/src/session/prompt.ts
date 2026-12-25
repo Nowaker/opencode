@@ -2161,7 +2161,12 @@ const layer = Layer.effect(
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
         if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
-        if (cut) yield* sessions.updateMessage({ ...cut, ended: "cancel" })
+        // Read again: a run stopped before this one may have closed the step since, or a revert removed it.
+        const step = cut && (yield* MessageV2.get({ sessionID, messageID: cut.id }).pipe(
+          Effect.provideService(Database.Service, database),
+          Effect.option,
+        )).pipe(Option.getOrUndefined)?.info
+        if (step?.role === "assistant" && !step.error) yield* sessions.updateMessage({ ...step, ended: "cancel" })
         for (const { info } of due) yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume }))
       }))).pipe(Effect.catchTag("SqlError", Effect.die))
     }, (work, sessionID, canceled) => work.pipe(
