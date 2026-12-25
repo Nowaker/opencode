@@ -849,6 +849,8 @@ const layer = Layer.effect(
       readonly endsTurn: boolean
       readonly run: Run | undefined
       readonly done: Deferred.Deferred<void>
+      /** Also ends a turn that rests in a pause. */
+      readonly resting: boolean
       tried: boolean
     }
     const marking = new Set<Marking>()
@@ -886,6 +888,8 @@ const layer = Layer.effect(
     ) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       const done = yield* Deferred.make<void>()
+      const free = yield* state.assertNotBusy(sessionID).pipe(Effect.isSuccess)
+      const paused = (yield* status.get(sessionID)).paused !== undefined
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
@@ -894,13 +898,16 @@ const layer = Layer.effect(
       // One that is only finishing its snapshots stores no marks any more.
       const run = current?.closing ? undefined : current
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      // Busy without an entry in `runs`: a shell command, which the Stop is meant for, or a run that stores its own marks.
+      const resting = canceled.endsTurn && (free || !!current)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
       // Before the session is free, and only when there may be marks to wait for: a run that ended by itself and is saving
-      // its snapshots has none, but behind a canceled one another run may be waiting to begin.
-      const entry: Marking = { sessionID, ...canceled, run, done, tried: false }
-      if (!current?.closing || current.abort?.metadata || pause || starts.length) marking.add(entry)
+      // its snapshots has none, but it may have stopped for a pause, and behind a canceled one another run may be waiting
+      // to begin.
+      const entry: Marking = { sessionID, ...canceled, run, done, resting, tried: false }
+      if (!current?.closing || current.abort?.metadata || pause || starts.length || (resting && paused)) marking.add(entry)
       yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
         Effect.ensuring(marksDone((open) => open === entry)),
       )
@@ -928,9 +935,9 @@ const layer = Layer.effect(
             return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
         }
         // A run stores what the cancel ended as it stops. Before one began, nobody else does, nor for a turn that rests in a
-        // pause: what it left would go on with the unpause.
+        // pause: what it left would go on with the unpause, or with a prompt that has lifted the pause since.
         else if (entry.run && !entry.run.drained) return
-        else if (!pause && !starts && !(entry.endsTurn && (yield* pauses.get(sessionID)))) return
+        else if (!pause && !starts && !(entry.resting && ((yield* pauses.get(sessionID)) || takingUp.has(sessionID)))) return
         // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
         if (entry.tried) return
         // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -3345,15 +3352,22 @@ const layer = Layer.effect(
 
       for (const [index, part] of input.parts.entries()) {
         const execute = tools[part.tool]?.execute
-        yield* sessions.updatePart({
-          ...part,
-          state: {
-            status: "running",
-            input: part.state.input,
-            metadata: part.state.metadata,
-            time: { start: Date.now() },
-          },
-        } satisfies SessionV1.ToolPart)
+        // A Stop may have settled it since the history was read.
+        const starts = yield* DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
+          const stored = yield* findPart(part.callID)
+          if (!stored || !isDeferredToolPart(stored)) return false
+          yield* sessions.updatePart({
+            ...part,
+            state: {
+              status: "running",
+              input: part.state.input,
+              metadata: part.state.metadata,
+              time: { start: Date.now() },
+            },
+          } satisfies SessionV1.ToolPart)
+          return true
+        })).pipe(Effect.catchTag("SqlError", Effect.die), (work) => live.guard(input.sessionID, work))
+        if (!starts) continue
         const exit = execute
           ? yield* Effect.tryPromise({
               try: (signal) =>
@@ -3701,7 +3715,11 @@ const layer = Layer.effect(
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
 
           if (turn.finished) {
-            if (released) releasedInput.delete(sessionID)
+            // The turn a lifted pause was to go on with is over, as after a Stop. What came in behind it is still unread.
+            if (released) {
+              if (releasedInput.get(sessionID) === released) releasedInput.delete(sessionID)
+              continue
+            }
             const orphan = lastAssistantMsg?.parts.find(
               (part): part is SessionV1.ToolPart => part.type === "tool" && isOrphanedInterruptedTool(part),
             )
