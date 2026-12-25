@@ -37,6 +37,7 @@ import {
   type BashBackground,
 } from "./bash-background-action"
 import { createBackgroundEnds } from "./background-ends"
+import { backgroundHeight, BackgroundSection, DialogBackground } from "./background-section"
 import type { ApprovedActionActivity } from "@opencode-ai/plugin"
 import { activityShown, approvedPreviewLines, describeActivity, isReceipt } from "./approved-action"
 import { useEvent } from "../../context/event"
@@ -293,6 +294,7 @@ const sessionBindingCommands = [
   "session.toggle.machine_messages",
   "session.toggle.scrollbar",
   "session.toggle.generic_tool_output",
+  "background.activity",
   "session.transcript_filter",
   "session.first",
   "session.last",
@@ -476,9 +478,17 @@ export function Session(props: {
     () => (!session()?.parentID || subagentPrompt()) && permissions().length === 0 && questions().length === 0,
   )
   const [columnHeight, setColumnHeight] = createSignal<number>()
+  const showBackground = () => tuiConfig.background_activity?.show ?? true
+  createEffect(() => {
+    if (showBackground()) sdk.background.watch(route.sessionID)
+  })
   const promptSpace = createMemo(() => {
     const height = columnHeight()
-    if (height !== undefined) return TuiLayout.sessionPromptSpace(height, find.find.isOpen() ? chatFindBarRows(contentWidth()) : undefined)
+    if (height === undefined) return
+    const background = showBackground()
+      ? backgroundHeight(sdk.background.items().length, tuiConfig.background_activity?.max_rows)
+      : 0
+    return TuiLayout.sessionPromptSpace(height, find.find.isOpen() ? chatFindBarRows(contentWidth()) : undefined) - background
   })
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
 
@@ -1432,6 +1442,16 @@ export function Session(props: {
         toggleMachineMessages()
         dialog.clear()
       },
+    },
+    {
+      title: "Background activity",
+      value: "background.activity",
+      category: "Session",
+      enabled: showBackground(),
+      slash: {
+        name: "background",
+      },
+      run: () => dialog.replace(() => <DialogBackground sessionID={route.sessionID} />),
     },
     {
       title: "Chat visibility",
@@ -2529,6 +2549,13 @@ export function Session(props: {
                   setBottomRows(this.height)
                 }}
               >
+                <Show when={showBackground()}>
+                  <BackgroundSection
+                    sessionID={route.sessionID}
+                    width={contentWidth()}
+                    busy={(sync.data.session_status[route.sessionID]?.type ?? "idle") !== "idle"}
+                  />
+                </Show>
                 <Show when={permissions().length > 0}>
                   <PermissionPrompt
                     request={permissions()[0]}
