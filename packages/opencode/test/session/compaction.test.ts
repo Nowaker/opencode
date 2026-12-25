@@ -2199,6 +2199,16 @@ describe("session.compaction of a conversation larger than the model", () => {
       metadata: { vibeterm: { schema: 1, provenance: { block, entries: parseProvenanceBlock(block), modelText: text } } },
     })
   })
+  const taskContinuation = Effect.fnUntraced(function* (sessionID: SessionID) {
+    const ssn = yield* SessionNs.Service
+    const message = yield* ssn.updateMessage({
+      id: MessageID.ascending(), role: "user", sessionID, agent: "build", model: ref, time: { created: Date.now() },
+    })
+    yield* ssn.updatePart({
+      id: PartID.ascending(), messageID: message.id, sessionID, type: "text", text: "go on with the task",
+      metadata: { omoInternal: true },
+    })
+  })
   const summaries = (sessionID: SessionID) => SessionNs.use.messages({ sessionID }).pipe(
     Effect.map((all) => all.filter((msg) => msg.info.role === "assistant" && msg.info.summary)),
   )
@@ -2312,6 +2322,7 @@ describe("session.compaction of a conversation larger than the model", () => {
   for (const [name, { auto, needed, write, stops }] of Object.entries({
     "is put off once a person sends a prompt": { auto: true, needed: false, write: undefined, stops: true },
     "is put off once a person's answer is delivered": { auto: true, needed: false, write: answer, stops: true },
+    "goes on being asked for after OMO continues a background task": { auto: true, needed: false, write: taskContinuation, stops: false },
     "goes on being asked for after a prompt when the turn needs it": { auto: true, needed: true, write: undefined, stops: false },
     "goes on being asked for after a prompt when a person wanted it": { auto: false, needed: false, write: undefined, stops: false },
   })) itCompaction.instance(
