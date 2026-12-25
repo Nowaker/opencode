@@ -1320,8 +1320,10 @@ export function Prompt(props: PromptProps) {
           auto()?.close()
           // A command runs as if picked in the popup, once the server's commands are known, and a name nothing has is
           // not sent to the model: the same as for an Enter pressed while OpenCode loaded.
-          if (store.mode === "normal" && expected.input.startsWith("/"))
+          if (store.mode === "normal" && expected.input.startsWith("/")) {
+            checkedCommand = edits()
             return queueMountedEnter(startupSelection())
+          }
           void submit({ expected, skipDuplicateGuard: true })
         },
         // A composer's preset fills the visible control, where later edits keep it and the person can change it.
@@ -2658,6 +2660,9 @@ export function Prompt(props: PromptProps) {
   const [startupSubmission, setStartupSubmission] = createSignal<number>()
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
+  // The edit count of slash text whose Enter waits for the server's commands. Until it is edited, a further Enter does
+  // the same, so that none sends it to the model unchecked.
+  let checkedCommand: number | undefined
   // The session the text was typed for, the edit count it was taken over at, and whether this prompt has loaded.
   let startupFrom: StashedStartup["from"]
   let startupEdits: number | undefined
@@ -2867,10 +2872,11 @@ export function Prompt(props: PromptProps) {
     // Text the instant screen handed over with an Enter: until it is edited, every Enter is queued like the first while
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
     // after loading too: submitting it from here would send a command of the TUI to the model.
-    if (!request && startupTaken && edits() === 0 && store.mode === "normal" &&
-      (input.plainText.startsWith("/") || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)) {
+    const slash = input.plainText.startsWith("/")
+    if (store.mode === "normal" && ((slash && checkedCommand === edits()) || (!request && startupTaken && edits() === 0 &&
+      (slash || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)))) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
-        queueMountedEnter(startupSelection() ?? startupTaken.selection)
+        queueMountedEnter(startupSelection() ?? startupTaken?.selection)
       return true
     }
     if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
@@ -2880,7 +2886,25 @@ export function Prompt(props: PromptProps) {
     return true
   }
 
+  // Enter in the popup on a name only the server can know, before it has listed its commands: the closest command of the
+  // TUI would run instead. The popup closes and the Enter waits, like one pressed while OpenCode loaded.
+  function holdCommand() {
+    if (store.mode !== "normal" || sync.data.command.length || sync.data.command_status === "ready") return false
+    void whilePending(async () => {
+      // The last keys reach the prompt a moment after they are typed, and would count as an edit.
+      await Bun.sleep(0)
+      await Bun.sleep(0)
+      if (!input || input.isDestroyed || disabled() || !auto()?.visible || !input.plainText.startsWith("/")) return
+      auto()?.close()
+      checkedCommand = edits()
+      queueStartupEnter()
+    })
+    return true
+  }
+
   function queueMountedEnter(selection: InstantCache.Selection | undefined) {
+    // A handed-over draft that was sent or replaced has no say in this text, and would take the Enter back.
+    if (startupDraft() && startupDraft()?.draftID !== typing.draftID) setStartupDraft(undefined)
     // Asks for the commands again when the last answer was a failure or never came.
     if (input.plainText.startsWith("/") && (sync.data.command_status === "failed" || startupNotice()?.type === "commands"))
       void sync.loadCommands()
@@ -3768,6 +3792,7 @@ export function Prompt(props: PromptProps) {
         fileStyleId={fileStyleId}
         agentStyleId={agentStyleId}
         promptPartTypeId={() => promptPartTypeId}
+        holdCommand={holdCommand}
       />
     </>
   )

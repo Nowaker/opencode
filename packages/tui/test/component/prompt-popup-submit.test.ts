@@ -108,6 +108,80 @@ test("a command nothing has stays in the prompt with a message", async () => {
   })
 })
 
+// `/mode` is a command of the server here; the TUI's own closest match is `/models`, which opens a dialog.
+const mode = () => Response.json([{ name: "mode", template: "", hints: [] }])
+
+test("Enter in the popup waits for the server's commands instead of running the closest one so far", async () => {
+  const ran: string[] = []
+  const list = Promise.withResolvers<Response>()
+  await whileRunning({ commands: () => list.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
+    await rig.input.typeText("/mode")
+    await shows(rig, "/models")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    // An impatient second Enter changes nothing.
+    rig.input.pressEnter()
+    await rig.advance(1_000)
+    expect(await rig.show()).not.toContain("Select model")
+    expect(rig.api.prompt.read().input).toBe("/mode")
+    list.resolve(mode())
+    await reaches(rig, () => ran.length > 0)
+    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["mode"])
+    expect(await rig.show()).not.toContain("Select model")
+    expect(rig.prompts).toHaveLength(0)
+  })
+})
+
+test("a name typed in the popup is not sent to the model when the server's commands never come", async () => {
+  await whileRunning({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
+    await rig.input.typeText("/mode")
+    await shows(rig, "/models")
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    await rig.advance(15_000)
+    await shows(rig, TuiLayout.StartupNotice.commands)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.queued)
+    expect(rig.api.prompt.read().input).toBe("/mode")
+    expect(rig.prompts).toHaveLength(0)
+    await empty(rig)
+  })
+})
+
+test("a command of the TUI typed in full runs without waiting for the server's", async () => {
+  await whileRunning({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
+    await rig.input.typeText("/models")
+    await reaches(rig, () => rig.api.prompt.read().input === "/models")
+    rig.input.pressEnter()
+    await shows(rig, "Select model")
+    expect(rig.api.prompt.read().input).toBe("")
+  })
+})
+
+test("Enter right behind a name typed in full takes that command, not what the popup still shows", async () => {
+  await whileRunning({ commands: mode }, async (rig) => {
+    // The list with the server's command in it is there first.
+    await rig.input.typeText("/")
+    await reaches(rig, async () => /\/mode\s/.test(await rig.show()))
+    await rig.input.typeText("mode")
+    rig.input.pressEnter()
+    await reaches(rig, () => rig.api.prompt.read().input === "/mode ")
+    expect(await rig.show()).not.toContain("Select model")
+    await empty(rig)
+  })
+})
+
+test("an entry moved to by hand is taken, also when the typed name is a command", async () => {
+  await whileRunning({ commands: mode }, async (rig) => {
+    await rig.input.typeText("/mode")
+    await shows(rig, "/models")
+    await reaches(rig, async () => /\/mode\s/.test(await rig.show()))
+    rig.input.pressArrow("down")
+    rig.input.pressEnter()
+    await shows(rig, "Select model")
+  })
+})
+
 test("an Enter pressed before any agent or model was shown asks to check them, and the next one sends", async () => {
   const claims = [{ screen: true, text: "first start", caret: 11, placeholder: 0, queued: {}, revision: 1, homeBottomRows: 3 }]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
