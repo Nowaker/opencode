@@ -1,15 +1,8 @@
 /** @jsxImportSource @opentui/solid */
-import { InputRenderable, type Renderable } from "@opentui/core"
-import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
-import { testRender, useRenderer } from "@opentui/solid"
 import { expect, setDefaultTimeout, test } from "bun:test"
 import type { TuiSessionModelDefaultProfile, TuiSessionModelDefaultRow } from "@opencode-ai/plugin/tui"
-import { mkdir } from "node:fs/promises"
-import path from "node:path"
-import { createSignal, onCleanup, onMount } from "solid-js"
-import { tmpdir } from "../fixture/fixture"
-import { createTuiResolvedConfig } from "../fixture/tui-runtime"
-import { TestTuiContexts } from "../fixture/tui-environment"
+import { createSignal } from "solid-js"
+import { mountDialog } from "../fixture/dialog"
 
 setDefaultTimeout(30_000)
 
@@ -28,133 +21,27 @@ const catalog = {
 
 // A stand-in for the owner: it keeps what was written and answers with `answer`, true unless a test says otherwise.
 async function mount(stored: TuiSessionModelDefaultProfile | null, answer?: (profile: TuiSessionModelDefaultProfile | null) => Promise<boolean>) {
-  const tmp = await tmpdir()
-  const state = path.join(tmp.path, "state")
-  await mkdir(state, { recursive: true })
-  await Bun.write(path.join(state, "kv.json"), "{}")
-  const [
-    { DialogProvider, useDialog },
-    { DialogSessionModelDefault },
-    { KVProvider },
-    { ThemeProvider },
-    { TuiConfigProvider },
-    { ToastProvider },
-    { OpencodeKeymapProvider, registerOpencodeKeymap },
-  ] = await Promise.all([
-    import("../../src/ui/dialog"),
-    import("../../src/component/dialog-session-model-default"),
-    import("../../src/context/kv"),
-    import("../../src/context/theme"),
-    import("../../src/config"),
-    import("../../src/ui/toast"),
-    import("../../src/keymap"),
-  ])
+  const { DialogSessionModelDefault } = await import("../../src/component/dialog-session-model-default")
   const [row, setRow] = createSignal<TuiSessionModelDefaultRow | undefined>({ ...catalog, stored })
   const writes: (TuiSessionModelDefaultProfile | null)[] = []
   let backs = 0
-  let dialogs: ReturnType<typeof useDialog> | undefined
-
-  function Open() {
-    const dialog = useDialog()
-    dialogs = dialog
-    onMount(() =>
-      dialog.replace(() => (
-        <DialogSessionModelDefault
-          row={row}
-          write={async (profile) => {
-            writes.push(profile)
-            const applied = answer ? await answer(profile) : true
-            const current = row()
-            if (applied && current) setRow({ ...current, stored: profile })
-            return applied
-          }}
-          onBack={() => {
-            backs++
-            dialog.clear()
-          }}
-        />
-      )),
-    )
-    return <text>prompt</text>
-  }
-
-  function Harness() {
-    const renderer = useRenderer()
-    const keymap = createDefaultOpenTuiKeymap(renderer)
-    const config = createTuiResolvedConfig({ leader_timeout: 1000 })
-    onCleanup(registerOpencodeKeymap(keymap, renderer, config))
-    return (
-      <TestTuiContexts directory={tmp.path} paths={{ home: tmp.path, state, worktree: tmp.path }}>
-        <OpencodeKeymapProvider keymap={keymap}>
-          <TuiConfigProvider config={config}>
-            <KVProvider>
-              <ThemeProvider mode="dark">
-                <ToastProvider>
-                  <DialogProvider>
-                    <Open />
-                  </DialogProvider>
-                </ToastProvider>
-              </ThemeProvider>
-            </KVProvider>
-          </TuiConfigProvider>
-        </OpencodeKeymapProvider>
-      </TestTuiContexts>
-    )
-  }
-
-  const app = await testRender(() => <Harness />, { width: 100, height: 40, kittyKeyboard: true })
-  const frame = () => app.captureCharFrame()
-  const until = async (what: string, ready: () => boolean) => {
-    const start = Date.now()
-    while (true) {
-      await app.renderOnce()
-      if (ready()) return
-      if (Date.now() - start > 3000) throw new Error(`timed out waiting for ${what}:\n${frame()}`)
-      await Bun.sleep(10)
-    }
-  }
-  const attached = (node: Renderable | null): boolean => node === app.renderer.root || (node !== null && attached(node.parent))
-  const line = (label: string) => frame().split("\n").find((item) => item.includes(label)) ?? ""
-  const rig = {
-    frame,
-    until,
-    line,
-    writes,
-    backs: () => backs,
-    setRow,
-    /** Closes the editor from outside, as Ctrl+C and a click beside it do, and opens an unrelated dialog. */
-    openOther(text: string) {
-      dialogs!.clear()
-      dialogs!.replace(() => <text>{text}</text>)
-    },
-    async press(key: "enter" | "escape" | "up" | "down") {
-      if (key === "enter") app.mockInput.pressEnter()
-      if (key === "escape") app.mockInput.pressEscape()
-      if (key === "up" || key === "down") app.mockInput.pressArrow(key)
-      await app.renderOnce()
-    },
-    // Types into a picker's filter, which takes focus a tick after the picker mounts, and takes the first match.
-    // `gone` is a choice the filter must have hidden before Enter, so Enter takes the match. A replaced screen's
-    // filter keeps the focus, neither destroyed nor blurred, until the new screen's filter takes it a tick after
-    // mounting, so only a focused filter still attached to the rendered tree counts.
-    async pick(title: string, text: string, gone: string) {
-      await until(title, () => {
-        const focused = app.renderer.currentFocusedRenderable
-        return frame().includes(title) && focused instanceof InputRenderable && focused.focused && attached(focused)
-      })
-      await app.mockInput.typeText(text)
-      await until(`"${text}" filtered`, () => !frame().includes(gone))
-      app.mockInput.pressEnter()
-      await until(`back from ${title}`, () => !frame().includes(title))
-    },
-  }
-  return {
-    rig,
-    async [Symbol.asyncDispose]() {
-      app.renderer.destroy()
-      await tmp[Symbol.asyncDispose]()
-    },
-  }
+  const mounted = await mountDialog((dialog) => () => (
+    <DialogSessionModelDefault
+      row={row}
+      write={async (profile) => {
+        writes.push(profile)
+        const applied = answer ? await answer(profile) : true
+        const current = row()
+        if (applied && current) setRow({ ...current, stored: profile })
+        return applied
+      }}
+      onBack={() => {
+        backs++
+        dialog.clear()
+      }}
+    />
+  ))
+  return { ...mounted, rig: { ...mounted.rig, writes, backs: () => backs, setRow } }
 }
 
 test("shows the saved profile and what is in effect, and never offers a saved choice the owner no longer has", async () => {
