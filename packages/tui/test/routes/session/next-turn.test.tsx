@@ -101,6 +101,25 @@ test("an engine without the override shows no Next turn row and nothing in the t
   })
 })
 
+test("the prompt's line names what the next turn runs on while an override waits, then the session's own again", async () => {
+  const other = { providerID: "test", modelID: "other" }
+  for (const [pending, line] of [
+    [{ agent: "plan", model: other, variant: "max" }, "Plan · Other Test · max"],
+    [{ model: other }, "Build · Other Test · default"],
+    [{ agent: "plan" }, "Plan · Model Test"],
+  ] as const) {
+    const fake = owner(pending)
+    // Without Advanced to name the override, the line alone has to be right.
+    await withApp({ width: 120, choices: true, nextTurn: fake.source, config: { prompt: { options_summary: "never" } } }, async (rig) => {
+      await rig.ready("second answer")
+      const own = () => lines(rig.frame()).findLast((row) => row.includes("Model Test") || row.includes("Other Test"))?.replace(/[┃│█]/g, "").trim()
+      await rig.until("the override on the line", () => own()?.startsWith(line) === true)
+      fake.use(rig, "msg_0009")
+      await rig.until("the session's own choice again", () => own()?.startsWith("Build · Model Test") === true)
+    })
+  }
+})
+
 test("the override is set from the modal, waits at the bottom of the transcript, and becomes the used event", async () => {
   const fake = owner()
   await withApp({ width: 120, choices: true, nextTurn: fake.source }, async (rig) => {

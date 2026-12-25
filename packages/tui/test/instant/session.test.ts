@@ -220,6 +220,14 @@ describe("instant session", () => {
     expect(session.queued).toMatchObject({ selection: { variant: undefined } })
   })
 
+  test("a name of several code points is painted in the cells a terminal gives it", () => {
+    const init = create().init
+    const entry = { ...init.entry!, model: { providerID: "p", modelID: "m", label: "👩‍💻 M", provider: "P" } }
+    const frame = InstantSession.create({ ...init, entry }).compute(120, 40)
+    const model = frame.targets.find((item) => item.command === "model.list")!
+    expect(frame.grid[model.y].slice(model.x, model.x + model.width).map((cell) => cell.ch)).toEqual(["👩‍💻", "", " ", "M", " ", "P"])
+  })
+
   test("an unbound prompt_options key leaves Advanced without a key hint", () => {
     const init = create().init
     const unbound = InstantSession.create({

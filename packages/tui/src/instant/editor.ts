@@ -169,7 +169,7 @@ export type Line = { start: number; end: number; cells: Cell[] }
 const BREAK_AFTER = new Set([..."/\\.,;:-()[]{}!?"])
 let segmenter: Intl.Segmenter | undefined
 
-function graphemes(text: string, from: number, to: number) {
+export function graphemes(text: string, from = 0, to = text.length) {
   const slice = text.slice(from, to)
   // ASCII needs no segmentation, which keeps keystrokes cheap in the common case.
   if (/^[\x20-\x7e]*$/.test(slice)) return Array.from(slice, (char, index) => ({ segment: char, index: from + index }))

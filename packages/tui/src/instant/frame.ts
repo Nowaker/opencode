@@ -238,7 +238,7 @@ function canvas(input: Input) {
     // Text from x on, whole characters only up to `end`. Returns the cell after it.
     put(x: number, y: number, value: string, style: Omit<Cell, "ch"> = {}, end?: number) {
       if (y < 0 || y >= input.height) return x
-      for (const char of value) {
+      for (const { segment: char } of InstantEditor.graphemes(value)) {
         const w = width(char)
         if (end !== undefined && x + w > end) return Math.min(x, end)
         if (x >= 0 && x + w <= input.width) {

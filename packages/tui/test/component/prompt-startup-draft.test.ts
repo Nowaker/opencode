@@ -97,16 +97,16 @@ async function empty(rig: Rig) {
 
 // What the instant screen hands the real prompt, once: the text typed there and an Enter queued on `agent`.
 async function takenOver(
-  input: { text: string; agent?: string; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
+  input: { text: string; agent?: string; variants?: { shown?: string; pinned: string }; enter?: boolean; sessionID?: string; expired?: { sessionID: string | null | undefined }; session?: () => Promise<Response>; commands?: () => Promise<Response>; onCommand?: (body: string) => void },
   body: Parameters<typeof whileRunning>[1],
 ) {
-  const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined }
+  const selection = { agent: input.agent ?? "build", providerID: "test", modelID: "model", variant: undefined, defaultVariant: input.variants?.shown }
   const claims = [
     { screen: true, text: input.text, caret: input.text.length, placeholder: 0, queued: input.enter === false ? undefined : { selection }, revision: 1, homeBottomRows: 3, expired: input.expired },
   ]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
-    await whileRunning(input.sessionID ? { hydrate: true, session: input.session, commands: input.commands, onCommand: input.onCommand } : { home: true, slowPlugins: true, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
+    await whileRunning(input.sessionID ? { hydrate: true, session: input.session, commands: input.commands, onCommand: input.onCommand } : { home: true, slowPlugins: true, pinned: input.variants?.pinned, commands: input.commands, onCommand: input.onCommand }, async (rig) => {
       await body(rig).finally(() => empty(rig))
     })
   } finally {
@@ -167,6 +167,18 @@ test("a queued Enter on a lone unknown command says so, and further ones pick no
     await shows(rig, "/review")
     expect(await rig.show()).not.toContain(TuiLayout.StartupNotice.unknown)
   })
+})
+
+test("a queued Enter is not sent on another default variant than the instant screen named", async () => {
+  await takenOver({ text: "changed default", variants: { shown: "high", pinned: "max" } }, async (rig) => {
+    await shows(rig, TuiLayout.StartupNotice.changed)
+    expect(rig.prompts).toHaveLength(0)
+  })
+  // The same default, and a cache from before it was recorded, send as before, and without a variant.
+  for (const shown of ["max", undefined])
+    await takenOver({ text: "same default", variants: { shown, pinned: "max" } }, async (rig) => {
+      expect((await rig.post()).sent).not.toHaveProperty("variant")
+    })
 })
 
 test("a queued Enter whose agent changed says so until the draft is edited, and sends nothing", async () => {

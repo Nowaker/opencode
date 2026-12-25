@@ -201,7 +201,7 @@ You can override existing variants or add your own:
 
 Use the keybind `variant_cycle` to quickly switch between variants. [Learn more](/docs/keybinds).
 
-The line below the TUI's prompt always names the variant the next prompt runs with when the model has any: highlighted when you picked it, dimmed when you did not. A dimmed one is the agent's own [variant](/docs/agents) if the agent is configured with this model, and `default` otherwise.
+The line below the TUI's prompt names the agent, model and, for a model with variants, the variant your next prompt asks for: highlighted when you picked it, dimmed when you did not. A dimmed one is the agent's own [variant](/docs/agents) if the agent is configured with this model, and `default` otherwise. While a [next-turn override](/docs/tui#advanced-options) waits, the line names that instead. Auto-switch can still move the turn to another provider's model once it starts.
 
 ---
 
