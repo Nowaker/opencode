@@ -2564,7 +2564,11 @@ const layer = Layer.effect(
       if (existing && stays(existing)) return { sessionID: input.sessionID, pause: existing, changed: false }
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
       const { announce, ...result } = yield* pauses
-        .mutate({ sessionID: input.sessionID }, (current) => {
+        .mutate({ sessionID: input.sessionID }, (current): Effect.Effect<{
+          readonly pause: SessionPause.Info
+          readonly changed: boolean
+          readonly announce: { readonly next: SessionPause.Info; readonly replaced: SessionPause.Info | undefined } | undefined
+        }> => {
           if (current && stays(current)) return Effect.succeed({ pause: current, changed: false, announce: undefined })
           const next = pauseRecord(input, error)
           const pause = current
