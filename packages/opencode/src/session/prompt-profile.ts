@@ -55,13 +55,15 @@ export function isDerivedInput(parts: ReadonlyArray<{ readonly type: string; rea
 /*
  * Input a machine queued for the session, stamped with the profile its sender saw when it queued it. A Vibeterm
  * delivery (finish and bash notices, schedules, other sessions' prompts) binds Vibeterm provenance to its text and
- * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker; an approved action's
- * outcome carries its receipt marker.
+ * gains an inbox receipt part; an OMO background notice carries OMO's internal-initiator marker; OMO's continuation of a
+ * background task carries `omoInternal` in its metadata, not that marker, because it names its own route for one turn and
+ * so is no derived input; an approved action's outcome carries its receipt marker.
  */
 export function isMachineInput(msg: SessionV1.WithParts) {
   return isDerivedInput(msg.parts) || msg.parts.some((part) => ApprovedActionReceiptPart.ownsPart(part) ||
     part.type === "text" && (
       part.metadata?.vibetermInboxReceipt !== undefined ||
+      part.metadata?.omoInternal === true ||
       (isRecord(part.metadata?.vibeterm) && part.metadata.vibeterm.provenance !== undefined)
     ),
   )
