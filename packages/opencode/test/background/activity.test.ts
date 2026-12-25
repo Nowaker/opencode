@@ -28,12 +28,12 @@ import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 // What sending now answers; the turn itself is SessionPrompt's own business.
-const sent: SessionID[] = []
-let refusal: "busy" | "empty" | "paused" | undefined
+const sent: (MessageID | undefined)[] = []
+let refusal: "empty" | "paused" | undefined
 const sendNow = Layer.mock(SessionPrompt.Service)({
-  sendNow: (sessionID) =>
+  sendNow: (sessionID, messageID) =>
     Effect.suspend(() => {
-      sent.push(sessionID)
+      sent.push(messageID)
       if (refusal) return Effect.fail(new SessionPrompt.SendNowRefusedError({ sessionID, reason: refusal }))
       return Effect.succeed([])
     }),
@@ -101,7 +101,10 @@ const owner = `export default { id: "owner", async server() {
 } }`
 
 const switching = `export default { id: "owner", async server() {
-  return { "background.wake": async (input, output) => { output.wake = input.wake } }
+  return {
+    "background.list": async (_, output) => { for (const item of output.items) item.wake = "turn" },
+    "background.wake": async (input, output) => { output.wake = input.wake },
+  }
 } }`
 
 // What a command that may outlive its opencode leaves on disk.
@@ -125,10 +128,19 @@ const recorded = (id: string) =>
 
 const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("model") }
 
-// A session holding one result, stored without a turn, as `item` names it; `read` adds the step that read it.
+// A session holding a prompt and one result after it, as `item.json` names it; `read` adds the step that read the
+// result, `older` one that began as late and answers the prompt.
 const stored = Effect.fnUntraced(function* (wake: "turn" | "queue") {
   const sessions = yield* Session.Service
   const session = yield* sessions.create({ title: "stored result" })
+  const prompt = yield* sessions.updateMessage({
+    id: MessageID.ascending(),
+    sessionID: session.id,
+    role: "user",
+    agent: "build",
+    model,
+    time: { created: Date.now() - 1 },
+  })
   const result = yield* sessions.updateMessage({
     id: MessageID.ascending(),
     sessionID: session.id,
@@ -150,16 +162,16 @@ const stored = Effect.fnUntraced(function* (wake: "turn" | "queue") {
         endedAt: 9,
         status: "completed",
         wake,
+        wakeFixed: true,
         resultMessageID: result.id,
       }),
     ),
   )
-  return {
-    sessionID: session.id,
-    read: sessions.updateMessage({
+  const step = (parentID: MessageID) =>
+    sessions.updateMessage({
       id: MessageID.ascending(),
       sessionID: session.id,
-      parentID: result.id,
+      parentID,
       role: "assistant",
       agent: "build",
       mode: "build",
@@ -168,8 +180,8 @@ const stored = Effect.fnUntraced(function* (wake: "turn" | "queue") {
       cost: 0,
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       time: { created: Date.now() },
-    }),
-  }
+    })
+  return { sessionID: session.id, resultID: result.id, read: step(result.id), older: step(prompt.id) }
 })
 
 const storing = `import { readFile } from "node:fs/promises"
@@ -198,26 +210,54 @@ describe("background activity", () => {
       storing,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
-        const { sessionID } = yield* stored("queue")
+        const { sessionID, resultID } = yield* stored("queue")
         sent.length = 0
         refusal = undefined
         expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
-        expect(sent).toEqual([sessionID])
+        expect(sent).toEqual([resultID])
       }),
     ),
   )
 
-  it.instance("a stored result switched while a turn runs is one that turn has to answer, and is listed as such", () =>
+  it.instance("a stored result a turn is already reading is too late to switch", () =>
     withPlugin(
       storing,
       Effect.gen(function* () {
         const activity = yield* BackgroundActivity.Service
-        const sessions = yield* Session.Service
         const { sessionID } = yield* stored("queue")
-        refusal = "busy"
-        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
-        expect((yield* sessions.messages({ sessionID })).at(-1)?.info).not.toHaveProperty("noReply")
-        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "turn" }])
+        refusal = "empty"
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: true })
+      }),
+    ),
+  )
+
+  it.instance("a step that began later but answers an older prompt has not read the result", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const { sessionID, older } = yield* stored("queue")
+        yield* older
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
+      }),
+    ),
+  )
+
+  it.instance("a fixed choice is answered too late without asking the owner, unless it is a queued result in the session", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const test = yield* TestInstance
+        const { sessionID } = yield* stored("queue")
+        expect((yield* activity.list(sessionID))[0]).not.toHaveProperty("wakeFixed", true)
+
+        const file = Bun.file(path.join(test.directory, "item.json"))
+        const { resultMessageID: _stored, ...offered } = yield* Effect.promise(() => file.json())
+        yield* Effect.promise(() => Bun.write(file, JSON.stringify(offered)))
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue", wakeFixed: true }])
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "queue", late: true })
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "queue" })).toEqual({ wake: "queue", late: false })
       }),
     ),
   )
@@ -273,6 +313,9 @@ describe("background activity", () => {
         expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_followed", startedAt: 5_000 }])
         yield* activity.setWake({ sessionID, id: "bash_followed", wake: "queue" })
         expect(record.read()?.wake).toBe("queue")
+
+        record.update({ state: "stopping", stopReason: "timeout" })
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_followed", wakeFixed: true }])
       }),
     ),
   )

@@ -26789,6 +26789,9 @@
           "wake": {
             "$ref": "#/components/schemas/BackgroundWake"
           },
+          "wakeFixed": {
+            "type": "boolean"
+          },
           "resultMessageID": {
             "type": "string"
           },

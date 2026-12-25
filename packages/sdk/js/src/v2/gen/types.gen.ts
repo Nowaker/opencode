@@ -2587,6 +2587,7 @@ export type BackgroundItem = {
   status: "running" | "paused" | "completed" | "failed" | "cancelled"
   note?: string
   wake?: BackgroundWake
+  wakeFixed?: boolean
   resultMessageID?: string
   failureStartsTurn?: boolean
 }

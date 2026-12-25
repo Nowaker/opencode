@@ -2,16 +2,13 @@ export * as BackgroundActivity from "./activity"
 
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
-import { MessageTable } from "@opencode-ai/core/session/sql"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
-import { and, eq, gt, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
 import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { MessageID, type SessionID } from "@/session/schema"
-import { Session } from "@/session/session"
 import { ShellID } from "@/tool/shell/id"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { BackgroundJob } from "./job"
@@ -20,8 +17,8 @@ export interface Interface {
   /** What runs for the session outside its turn: its own commands and whatever plugins run. */
   readonly list: (sessionID: SessionID) => Effect.Effect<BackgroundActivityEvent.Item[]>
   /**
-   * Changes what an item's result does: its owner's to change until the result is stored in the session, and a turn to
-   * start from then on. Undefined when no owner knows the item.
+   * Changes what an item's result does, which is its owner's to change until the result is handed over. Of a queued
+   * result stored in the session it makes one that starts a turn. Undefined when no owner knows the item.
    */
   readonly setWake: (input: {
     sessionID: SessionID
@@ -46,34 +43,10 @@ const layer = Layer.effect(
     const plugin = yield* Plugin.Service
     const events = yield* EventV2Bridge.Service
     const prompt = yield* SessionPrompt.Service
-    const sessions = yield* Session.Service
-    const { db } = yield* Database.Service
+    const database = yield* Database.Service
 
-    // Any step that began after the result was stored had it in its input.
-    const isRead = (sessionID: SessionID, messageID: string) =>
-      db
-        .select({ id: MessageTable.id })
-        .from(MessageTable)
-        .where(
-          and(
-            eq(MessageTable.session_id, sessionID),
-            gt(MessageTable.id, MessageID.make(messageID)),
-            sql`json_extract(${MessageTable.data}, '$.role') = 'assistant'`,
-          ),
-        )
-        .limit(1)
-        .all()
-        .pipe(
-          Effect.orDie,
-          Effect.map((rows) => rows.length > 0),
-        )
-
-    const resultOf = (sessionID: SessionID, messageID: string) =>
-      MessageV2.get({ sessionID, messageID: MessageID.make(messageID) }).pipe(
-        Effect.provideService(Database.Service, { db }),
-        Effect.map(({ info }) => (info.role === "user" ? info : undefined)),
-        Effect.catchTag("NotFoundError", () => Effect.succeed(undefined)),
-      )
+    // Results the model has read, by message. Their owners cannot tell, and keep listing them for a while.
+    const read = new Set<string>()
 
     const list = Effect.fn("BackgroundActivity.list")(function* (sessionID: SessionID) {
       const commands = (yield* Effect.forEach(
@@ -95,6 +68,8 @@ const layer = Layer.effect(
             // The job of a command followed again after a restart began with that restart.
             startedAt: record?.startedAt ?? job.started_at,
             status: "running",
+            // What was chosen before it was told to stop goes out with its end.
+            ...(record?.state === "stopping" || record?.state === "ended" ? { wakeFixed: true } : {}),
           }
           return [item]
         }),
@@ -106,18 +81,22 @@ const layer = Layer.effect(
           sessionID,
           dropped: output.items.length - items.length,
         })
-      const unread = yield* Effect.filter(items, (item) =>
-        item.resultMessageID === undefined
-          ? Effect.succeed(true)
-          : isRead(sessionID, item.resultMessageID).pipe(Effect.map((read) => !read)),
+      const waiting = items.flatMap(({ resultMessageID: id }) => (id === undefined || read.has(id) ? [] : [id]))
+      if (waiting.length === 0) return items.filter(({ resultMessageID: id }) => id === undefined)
+      const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
+        Effect.provideService(Database.Service, database),
+        Effect.orDie,
       )
-      return yield* Effect.forEach(unread, (item) =>
-        item.wake !== "queue" || item.resultMessageID === undefined
-          ? Effect.succeed(item)
-          : resultOf(sessionID, item.resultMessageID).pipe(
-              Effect.map((result) => (result && result.noReply !== true ? { ...item, wake: "turn" as const } : item)),
-            ),
-      )
+      for (const id of waiting) if (MessageV2.answered(history, id)) read.add(id)
+      return items.flatMap((item): BackgroundActivityEvent.Item[] => {
+        const { wakeFixed: _fixed, ...rest } = item
+        if (item.resultMessageID === undefined) return [item]
+        if (read.has(item.resultMessageID)) return []
+        const info = history.find(({ info }) => info.id === item.resultMessageID)?.info
+        // A queued result may still start a turn, since that only means starting one now.
+        const queued = item.wake === "queue" && info?.role === "user" && info.noReply === true
+        return [queued || item.wake === undefined ? rest : { ...rest, wake: "turn", wakeFixed: true }]
+      })
     })
 
     const changed = Effect.fn("BackgroundActivity.changed")(function* (sessionID: SessionID) {
@@ -126,41 +105,38 @@ const layer = Layer.effect(
 
     const setWake: Interface["setWake"] = Effect.fn("BackgroundActivity.setWake")(function* (input) {
       const item = (yield* list(input.sessionID)).find((item) => item.id === input.id)
+      if (item?.wake && (item.wakeFixed || (item.resultMessageID !== undefined && item.wake === input.wake)))
+        return { wake: item.wake, late: item.wake !== input.wake }
       if (item?.wake && item.resultMessageID !== undefined) {
-        if (input.wake === "queue") return { wake: item.wake, late: item.wake === "turn" }
-        const send = prompt.sendNow(input.sessionID).pipe(
-          Effect.as("sent" as const),
+        const late = yield* prompt.sendNow(input.sessionID, MessageID.make(item.resultMessageID)).pipe(
+          Effect.as(false),
+          // A step has read it already.
           Effect.catchTag("SessionSendNowRefusedError", (error) =>
-            error.reason === "busy" || error.reason === "empty" ? Effect.succeed(error.reason) : Effect.fail(error),
+            error.reason === "empty" ? Effect.succeed(true) : Effect.fail(error),
           ),
         )
-        const outcome = yield* send
-        if (outcome === "busy") {
-          // The running turn may be in its last step, which leaves notes for the next turn, so this is no note anymore.
-          const result = yield* resultOf(input.sessionID, item.resultMessageID)
-          if (result) {
-            const { noReply: _note, ...asked } = result
-            yield* sessions.updateMessage(asked)
-          }
-          // That turn may have ended meanwhile.
-          yield* send
-        }
-        // With nothing left unread, a turn already read it.
-        const late = outcome === "empty"
         yield* changed(input.sessionID)
         return { wake: "turn", late }
+      }
+      // The record of a command that may outlive its opencode decides first, so whoever follows the command next and
+      // the notice of its end go by the same choice.
+      if (item?.wake && item.tool === ShellID.ToolID && (yield* ShellJobRecord.find(item.id))) {
+        const kept = yield* Effect.try({
+          try: () => ShellJobRecord.setWake(input.id, input.wake),
+          catch: (error) => error,
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("what a command's result does could not be stored for a restart", {
+              id: input.id,
+              error,
+            }).pipe(Effect.as(true)),
+          ),
+        )
+        if (!kept) return { wake: item.wake, late: item.wake !== input.wake }
       }
       const unanswered: { wake?: BackgroundActivityEvent.Wake; late?: boolean } = {}
       const output = yield* plugin.trigger("background.wake", input, unanswered)
       if (output.wake === undefined) return
-      // For whoever follows the command after a restart. One that ended meanwhile has no use for it.
-      const wake = output.wake
-      if (item?.tool === ShellID.ToolID && item.status === "running")
-        yield* Effect.try({ try: () => ShellJobRecord.setWake(input.id, wake), catch: (error) => error }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("what a command's result does could not be stored for a restart", { id: input.id, error }),
-          ),
-        )
       yield* changed(input.sessionID)
       return { wake: output.wake, late: output.late === true }
     })
@@ -172,5 +148,5 @@ const layer = Layer.effect(
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, Session.node, Database.node],
+  deps: [BackgroundJob.node, Plugin.node, EventV2Bridge.node, SessionPrompt.node, Database.node],
 })
