@@ -2,7 +2,9 @@ export * as BackgroundActivity from "./activity"
 
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Database } from "@opencode-ai/core/database/database"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
+import { SessionCompactionEvent } from "@opencode-ai/schema/session-compaction-event"
 import { Context, Effect, Layer, Schema } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Plugin } from "@/plugin"
@@ -34,6 +36,11 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/BackgroundActivity") {}
 
+/** How many sessions' read results are remembered, and how many of each: more than all owners together list. */
+const READ_SESSIONS = 50
+const READ_RESULTS = 1_000
+
+const isInSession = Schema.is(Schema.Struct({ sessionID: Schema.String }))
 const isItem = Schema.is(BackgroundActivityEvent.Item)
 
 const layer = Layer.effect(
@@ -45,8 +52,23 @@ const layer = Layer.effect(
     const prompt = yield* SessionPrompt.Service
     const database = yield* Database.Service
 
-    // Results the model has read, by message. Their owners cannot tell, and keep listing them for a while.
-    const read = new Set<string>()
+    // Results the model has read, by session and message. Their owners cannot tell, and keep listing them for a while.
+    const reads = new Map<string, Set<string>>()
+    const readIn = (sessionID: SessionID) => {
+      const read = reads.get(sessionID) ?? new Set<string>()
+      reads.delete(sessionID)
+      reads.set(sessionID, read)
+      for (const old of [...reads.keys()].slice(0, Math.max(0, reads.size - READ_SESSIONS))) reads.delete(old)
+      return read
+    }
+    // An undo can take back the step that read a result, and a compaction moves what it holds back.
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => {
+        if (event.type !== SessionV1.Event.MessageRemoved.type && event.type !== SessionCompactionEvent.Compacted.type) return
+        if (isInSession(event.data)) reads.delete(event.data.sessionID)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
 
     const list = Effect.fn("BackgroundActivity.list")(function* (sessionID: SessionID) {
       const commands = (yield* Effect.forEach(
@@ -81,13 +103,15 @@ const layer = Layer.effect(
           sessionID,
           dropped: output.items.length - items.length,
         })
+      const read = readIn(sessionID)
       const waiting = items.flatMap(({ resultMessageID: id }) => (id === undefined || read.has(id) ? [] : [id]))
       if (waiting.length === 0) return items.filter(({ resultMessageID: id }) => id === undefined)
       const history = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
         Effect.provideService(Database.Service, database),
         Effect.orDie,
       )
-      for (const id of waiting) if (MessageV2.answered(history, id)) read.add(id)
+      for (const id of waiting) if (MessageV2.isRead(history, id)) read.add(id)
+      for (const old of [...read].slice(0, Math.max(0, read.size - READ_RESULTS))) read.delete(old)
       return items.flatMap((item): BackgroundActivityEvent.Item[] => {
         const { wakeFixed: _fixed, ...rest } = item
         if (item.resultMessageID === undefined) return [item]

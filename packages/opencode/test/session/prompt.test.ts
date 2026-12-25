@@ -6728,6 +6728,128 @@ it.instance("send now refuses when nothing is queued, or only notices the model 
   }),
 )
 
+// A session with one answered prompt and a note after it. `at` acts within the step of `sendNow` that publishes the event.
+const withNote = Effect.fnUntraced(function* (at?: {
+  readonly event: (event: { type: string; data: unknown }, noteID: MessageID) => boolean
+  readonly act: (sessionID: SessionID, noteID: MessageID) => Effect.Effect<void>
+}) {
+  const { llm } = yield* useServerConfig(providerCfg)
+  const events = yield* EventV2Bridge.Service
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const { id: sessionID } = yield* sessions.create({ title: "Notes" })
+  yield* llm.text("first answer")
+  yield* prompt.prompt(queuedPrompt(sessionID, MessageID.ascending(), "first"))
+  const noteID = MessageID.ascending()
+  yield* prompt.prompt({ ...queuedPrompt(sessionID, noteID, "the note"), noReply: true })
+  let acted = false
+  if (at) {
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.suspend(() => {
+        if (acted || !at.event(event, noteID)) return Effect.void
+        acted = true
+        return at.act(sessionID, noteID)
+      }),
+    )
+    yield* Effect.addFinalizer(() => unsubscribe)
+  }
+  const note = MessageV2.get({ sessionID, messageID: noteID }).pipe(Effect.map(({ info }) => info))
+  return { llm, prompt, sessions, sessionID, noteID, note, acted: () => acted }
+})
+
+const replyTo = Effect.fnUntraced(function* (sessionID: SessionID, parentID: MessageID) {
+  const sessions = yield* Session.Service
+  yield* sessions.createMessage({
+    id: MessageID.ascending(), sessionID, role: "assistant", parentID, finish: "stop",
+    mode: "build", agent: "build", modelID: ref.modelID, providerID: ref.providerID, cost: 0,
+    path: { cwd: "/", root: "/" }, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: Date.now(), completed: Date.now() },
+  })
+})
+
+const recorded = (event: { type: string }) => event.type === "session.updated"
+
+it.instance("a note asked for as the session is paused stays a note, and the answer says why", () =>
+  Effect.gen(function* () {
+    const pauses = yield* SessionPause.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID) => pauses.write(sessionID, { at: Date.now(), mode: "soft", state: "paused", source: { kind: "api" } }),
+    })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("paused")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for as another turn reads it stays as it is", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const run = yield* withNote({
+      event: recorded,
+      act: (sessionID, noteID) => replyTo(sessionID, noteID).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    expect(sendNowReason(yield* run.prompt.sendNow(run.sessionID, run.noteID).pipe(Effect.exit))).toBe("empty")
+    expect(run.acted()).toBe(true)
+    expect(yield* run.note).toHaveProperty("noReply", true)
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a turn that answers the note before its own run begins leaves no second turn, also with a later note waiting", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const status = yield* SessionStatus.Service
+    const run = yield* withNote({
+      event: (event, noteID) =>
+        event.type === "message.updated" && (event.data as { info: { id: string } }).info.id === noteID,
+      act: (sessionID, noteID) =>
+        Effect.gen(function* () {
+          yield* replyTo(sessionID, noteID)
+          yield* sessions.updateMessage({
+            id: MessageID.ascending(), sessionID, role: "user", agent: "build", model: ref, noReply: true, time: { created: Date.now() + 1 },
+          })
+        }).pipe(Effect.provideService(Session.Service, sessions), Effect.orDie),
+    })
+    yield* run.llm.text("unexpected second turn")
+    const idles: unknown[] = []
+    const events = yield* EventV2Bridge.Service
+    const unsubscribe = yield* events.listen((event) =>
+      Effect.sync(() => { if (event.type === "session.idle") idles.push(event.data) }))
+    yield* Effect.addFinalizer(() => unsubscribe)
+    yield* run.prompt.sendNow(run.sessionID, run.noteID)
+    expect(run.acted()).toBe(true)
+    yield* pollWithTimeout(Effect.sync(() => (idles.length > 0 ? true : undefined)), "the run never ended")
+    expect((yield* status.get(run.sessionID)).type).toBe("idle")
+    expect(yield* run.llm.calls).toBe(1)
+  }),
+)
+
+it.instance("a note asked for while a summary that then fails is written is answered", () =>
+  Effect.gen(function* () {
+    const compaction = yield* SessionCompaction.Service
+    const run = yield* withNote()
+    const gate = yield* Deferred.make<void>()
+    yield* run.llm.push(reply().wait(deferredAsPromise(gate)).streamError("the summary broke"))
+    yield* run.llm.text("answer to the note")
+    yield* compaction.create({ sessionID: run.sessionID, agent: "build", model: ref, auto: false })
+    const compact = yield* run.prompt.loop({ sessionID: run.sessionID }).pipe(Effect.forkChild)
+    yield* run.llm.wait(2)
+    expect(yield* run.prompt.sendNow(run.sessionID, run.noteID)).toEqual([run.noteID])
+    yield* Deferred.succeed(gate, void 0)
+    yield* Fiber.await(compact)
+    yield* pollWithTimeout(
+      run.sessions.messages({ sessionID: run.sessionID }).pipe(
+        Effect.map((msgs) =>
+          msgs.some((msg) => msg.parts.some((part) => part.type === "text" && part.text === "answer to the note")) ? true : undefined),
+      ),
+      "the note was never answered",
+    )
+  }),
+  30_000,
+)
+
 it.instance("send now refuses while a turn is running, which reads the notes itself", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
