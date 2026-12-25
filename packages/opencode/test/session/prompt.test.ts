@@ -8319,14 +8319,25 @@ for (const [name, change] of [
   ["keeps the error of a step that another run closed after the marks were read", "closed"],
   ["does not bring back a step that was removed after the marks were read", "removed"],
   ["marks the step as it is by then", "counted"],
+  ["does not mark a step that another run finished after the marks were read", "finished"],
+  ["keeps the mark of a step that a rejection ended after the marks were read", "rejected"],
 ] as const) it.instance(`a Stop ${name}`, () =>
   Effect.gen(function* () {
     const { sessions, sessionID, cancel, lastStep } = yield* heldBetweenSteps()
     const step = yield* lastStep
     const aborted = new SessionV1.AbortedError({ message: "Aborted" }).toObject()
-    const store: Effect.Effect<unknown> = change === "removed"
-      ? sessions.removeMessage({ sessionID, messageID: step.id })
-      : sessions.updateMessage({ ...step, ...(change === "closed" ? { error: aborted } : { cost: 7 }), time: { ...step.time, completed: 1 } })
+    const changed = {
+      closed: { error: aborted }, counted: { cost: 7 }, finished: { finish: "stop" }, rejected: { ended: "reject" as const }, removed: {},
+    }[change]
+    const store = Effect.gen(function* () {
+      if (change === "removed") return yield* sessions.removeMessage({ sessionID, messageID: step.id })
+      yield* sessions.updateMessage({ ...step, ...changed, time: { ...step.time, completed: 1 } })
+      if (change !== "finished") return
+      // A finished step has no tool call whose result nobody read.
+      for (const { info, parts } of yield* sessions.messages({ sessionID }))
+        for (const part of parts)
+          if (info.id === step.id && part.type === "tool") yield* sessions.removePart({ sessionID, messageID: step.id, partID: part.id })
+    }).pipe(Effect.orDie)
     const original = MessageV2.filterCompactedEffect
     const read = yield* Effect.acquireRelease(
       Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
@@ -8337,8 +8348,9 @@ for (const [name, change] of [
     expect(read).toHaveBeenCalled()
     const stored = (yield* sessions.messages({ sessionID })).find(({ info }) => info.id === step.id)?.info
     if (change === "removed") return expect(stored).toBeUndefined()
-    expect(stored).toMatchObject({ time: { completed: 1 }, ...(change === "closed" ? { error: aborted } : { cost: 7, ended: "cancel" }) })
-    if (change === "closed") expect(stored).not.toHaveProperty("ended")
+    expect(stored).toMatchObject({ time: { completed: 1 }, ...changed })
+    expect(stored?.role === "assistant" && stored.ended).toBe(
+      change === "counted" ? "cancel" : change === "rejected" ? "reject" : undefined)
   }),
   30_000,
 )
