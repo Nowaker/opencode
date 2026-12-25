@@ -205,6 +205,38 @@ describe("background activity", () => {
     ),
   )
 
+  it.instance("a result whose reading step was undone is listed again", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const sessions = yield* Session.Service
+        const { sessionID, read } = yield* stored("queue")
+        const step = yield* read
+        expect(yield* activity.list(sessionID)).toEqual([])
+        yield* sessions.removeMessage({ sessionID, messageID: step.id })
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
+      }),
+    ),
+  )
+
+  it.instance("a summary that failed has read nothing", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const sessions = yield* Session.Service
+        const { sessionID, older } = yield* stored("queue")
+        const step = yield* older
+        yield* sessions.updateMessage({ ...step, summary: true, finish: "stop" })
+        expect(yield* activity.list(sessionID)).toEqual([])
+        yield* sessions.removeMessage({ sessionID, messageID: step.id })
+        yield* sessions.updateMessage({ ...step, id: MessageID.ascending(), summary: true })
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
+      }),
+    ),
+  )
+
   it.instance("switching a stored result to start a turn sends it now", () =>
     withPlugin(
       storing,
