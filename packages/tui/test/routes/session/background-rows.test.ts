@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { backgroundRows, type BackgroundItem, type BackgroundRow } from "../../../src/routes/session/background-rows"
+import { backgroundRows, toggleText, type BackgroundItem, type BackgroundRow } from "../../../src/routes/session/background-rows"
 import { stringWidth } from "../../../src/util/tool-input"
 
 // A past day, so no test depends on the day it runs on.
@@ -19,7 +19,7 @@ const item = (input: Partial<BackgroundItem> & { id: string }): BackgroundItem =
 const rows = (items: BackgroundItem[], width = 100, maxRows = 4) =>
   backgroundRows({ items, width, maxRows, now, datetime })
 const line = (row: BackgroundRow) =>
-  ["*", row.tool, row.title, row.elapsed, row.since, row.toggle && `${row.toggle.mark} ${row.toggle.label}`]
+  ["*", row.tool, row.title, row.elapsed, row.since, row.toggle && toggleText(row.toggle.mark, row.toggle.label)]
     .filter(Boolean)
     .join(" ")
 
@@ -32,7 +32,7 @@ describe("background rows", () => {
     const [row] = rows([item({ id: "a" })]).rows
     expect(row).toMatchObject({ glyph: "running", tool: "bash", elapsed: "4m 0s", since: "since 19:02" })
     expect(row?.title.trimEnd()).toBe("bun test --watch packages/tui")
-    expect(row?.toggle).toEqual({ mark: "●", label: "starts turn" })
+    expect(row?.toggle).toEqual({ mark: "●", label: "starts turn", fixed: false })
   })
 
   test("a start on another day shows its date", () => {
@@ -73,12 +73,16 @@ describe("background rows", () => {
 
   test("a queued result that arrived says what it waits for", () => {
     const [row] = rows([item({ id: "a", status: "completed", endedAt: now, wake: "queue" })]).rows
-    expect(row?.toggle).toEqual({ mark: "○", label: "queued, read with your next message" })
+    expect(row?.toggle).toEqual({ mark: "○", label: "queued, read with your next message", fixed: false })
   })
 
   test("a queued item whose failure still starts a turn says so", () => {
     const [row] = rows([item({ id: "a", wake: "queue", failureStartsTurn: true })]).rows
-    expect(row?.toggle).toEqual({ mark: "○", label: "queued, errors start a turn" })
+    expect(row?.toggle).toEqual({ mark: "○", label: "queued, errors start a turn", fixed: false })
+  })
+
+  test("a choice that no longer changes is marked as fixed", () => {
+    expect(rows([item({ id: "a", wakeFixed: true })]).rows[0]?.toggle).toEqual({ mark: "●", label: "starts turn", fixed: true })
   })
 
   test("an item nobody delivers a result for has no toggle", () => {
@@ -101,8 +105,9 @@ describe("background rows", () => {
     expect(at(50)).toMatchObject({ since: "", elapsed: "4m 0s" })
     expect(at(50).title).not.toBe("")
     expect(at(24)).toMatchObject({ tool: "bash", title: "", since: "", elapsed: "4m 0s" })
-    expect(at(24).toggle).toEqual({ mark: "●", label: "turn" })
+    expect(at(24).toggle).toEqual({ mark: "●", label: "turn", fixed: false })
     expect(at(16)).toMatchObject({ tool: "", title: "", elapsed: "4m 0s", toggle: { mark: "●", label: "turn" } })
+    expect(at(12)).toMatchObject({ tool: "", title: "", elapsed: "4m 0s", toggle: { mark: "●", label: "" } })
   })
 
   test("no row is wider than the room it has, and the columns line up", () => {
@@ -111,7 +116,7 @@ describe("background rows", () => {
       item({ id: "b", tool: "monitor", title: "errors", startedAt: minutes(63), wake: "queue" }),
       item({ id: "c", tool: "task", title: "x".repeat(200), status: "completed", endedAt: now, wake: "queue" }),
     ]
-    for (let width = 18; width <= 160; width++) {
+    for (let width = 13; width <= 160; width++) {
       const shown = rows(items, width).rows
       for (const row of shown) expect(`${width}: ${stringWidth(line(row)) <= width}`).toBe(`${width}: true`)
       for (const column of ["tool", "title", "elapsed", "since"] as const)

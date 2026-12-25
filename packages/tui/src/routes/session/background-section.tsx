@@ -1,4 +1,4 @@
-import { MouseButton, type MouseEvent } from "@opentui/core"
+import { MouseButton, TextAttributes, type MouseEvent } from "@opentui/core"
 import { createMemo, createSignal, Index, Match, Show, Switch } from "solid-js"
 import { SPINNER_FRAMES, Spinner } from "../../component/spinner"
 import { useTuiConfig } from "../../config"
@@ -11,7 +11,7 @@ import { DialogSelect } from "../../ui/dialog-select"
 import { useToast } from "../../ui/toast"
 import { Locale } from "../../util/locale"
 import { secondTicker } from "../../util/ticker"
-import { backgroundRows, COLUMN_GAP, isEnded, sortBackground, wakeLabel, type BackgroundRow } from "./background-rows"
+import { backgroundRows, COLUMN_GAP, isEnded, sortBackground, toggleText, wakeLabel, type BackgroundRow } from "./background-rows"
 
 export const BACKGROUND_MAX_ROWS = 4
 
@@ -28,7 +28,7 @@ function useSwitchWake(sessionID: () => string) {
     if (!wake) return
     void sdk.background.setWake(sessionID(), id, wake === "turn" ? "queue" : "turn").then(
       ({ late }) => {
-        if (late) toast.show({ message: "Too late: its result had already reached the session.", variant: "info" })
+        if (late) toast.show({ message: "Too late: its result was already handed over.", variant: "info" })
       },
       (error: unknown) =>
         toast.show({ message: error instanceof Error ? error.message : String(error), variant: "error" }),
@@ -98,7 +98,7 @@ function Row(props: { row: BackgroundRow; busy: boolean; now: number; onToggle: 
           <box
             marginLeft={COLUMN_GAP}
             flexShrink={0}
-            backgroundColor={hover() ? theme.backgroundMenu : undefined}
+            backgroundColor={hover() && !toggle().fixed ? theme.backgroundMenu : undefined}
             onMouseOver={() => setHover(true)}
             onMouseOut={() => setHover(false)}
             onMouseDown={(event) => {
@@ -108,8 +108,12 @@ function Row(props: { row: BackgroundRow; busy: boolean; now: number; onToggle: 
             }}
             onMouseUp={click.onMouseUp}
           >
-            <text fg={toggle().mark === "●" ? theme.text : theme.textMuted} wrapMode="none">
-              {`${toggle().mark} ${toggle().label}`}
+            <text
+              fg={toggle().mark === "●" && !toggle().fixed ? theme.text : theme.textMuted}
+              attributes={toggle().fixed ? TextAttributes.DIM : undefined}
+              wrapMode="none"
+            >
+              {toggleText(toggle().mark, toggle().label)}
             </text>
           </box>
         )}
