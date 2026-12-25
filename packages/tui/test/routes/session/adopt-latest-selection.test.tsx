@@ -632,3 +632,20 @@ test("a prompt compaction copies under a new ID does not take back a model bump"
     expect(await picked(rig, 1)).toEqual(bumped("max"))
   })
 })
+
+test("history that loads after the session's row does not take back a model bump made since its last prompt", async () => {
+  const loaded = Promise.withResolvers<void>()
+  const row = { agent: "build", model: { id: "other", providerID: "test", variant: "max" } }
+  const history = (_url: URL, messages: readonly unknown[]) => loaded.promise.then(() => json(messages))
+  await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
+    const model = () => rig.api.prompt.profile?.().model?.modelID
+    await rig.until("the prompt to take the row's model", () => model() === "other")
+    expect(rig.messageIDs()).toEqual([])
+    loaded.resolve()
+    await rig.ready("second answer")
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
+    // A change after that is followed as before.
+    bump(rig, "model")
+    await rig.until("the prompt to follow the next bump", () => model() === "model")
+  })
+})

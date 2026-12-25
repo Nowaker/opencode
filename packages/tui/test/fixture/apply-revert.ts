@@ -103,7 +103,9 @@ export async function withApp(
     plugins?: BuiltinTuiPlugin[]
     /** tui.json settings the scenario runs under, beside the defaults. */
     config?: Parameters<typeof createTuiResolvedConfig>[0]
-    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response
+    history?: (url: URL, messages: readonly (typeof transcript)[number][]) => Response | Promise<Response>
+    /** The agent and model the server has on the session's row; none without it. */
+    row?: Pick<Session, "agent" | "model">
     /** Messages the server holds that no page of `history` returned yet. */
     unread?: readonly { readonly info: { readonly id: string } }[]
     /** A message the server fails to read by its ID. */
@@ -124,7 +126,7 @@ export async function withApp(
     },
   }))
   const server = {
-    session: { ...session, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
+    session: { ...session, ...options.row, revert: options.reverted ? { messageID: "msg_0003" } : undefined },
     messages: transcript,
   }
   const events = createEventSource()

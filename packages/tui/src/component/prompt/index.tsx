@@ -801,8 +801,10 @@ export function Prompt(props: PromptProps) {
     // Applying a revert leaves an older message as the newest; that is not a choice made now.
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
-    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant.
-    const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
+    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant. The first
+    // message known is only history that loaded after the row: a model bump since then is on the row alone.
+    const repeats = !moved && row !== undefined && message !== undefined && (adopted.message === undefined ||
+      choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
     const next = due ?? (moved ? (row ?? message) : message)
@@ -810,7 +812,7 @@ export function Prompt(props: PromptProps) {
       sessionID,
       ...keys,
       at: message?.at ?? known?.at,
-      choice: repeats ? adopted.choice : (choice ?? known?.choice),
+      choice: repeats ? (adopted.choice ?? choice) : (choice ?? known?.choice),
       ...(switched ? { missed: undefined } : {}),
     })
     if (!next || (!due && (older || repeats))) return
