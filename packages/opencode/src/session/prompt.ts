@@ -4131,6 +4131,15 @@ const layer = Layer.effect(
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !!reply.finish && !reply.error && !!replied && hasOutstandingTurn(replied)
+          // A linked input is never sent again once a step of it ended the turn. The step's parent says so, not its time: with
+          // the clock set back since, that step sorts before older rows.
+          const ending = lastUser.resubmittedFrom && !turn.finished ? history.findLast((msg) => msg.info.role === "assistant" &&
+            msg.info.parentID === lastUser.id && !!msg.info.finish && !msg.info.error && !hasOutstandingTurn(msg)) : undefined
+          if (ending) {
+            if (handoff) yield* settleHandoff(sessionID, handoff, run)
+            handoffResult = ending
+            break
+          }
           // A /compact stored behind a linked step that ran: the step was delivered, so its receipt settles, and the
           // request runs as the turn's own compaction does, linked to the input where it runs.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {
