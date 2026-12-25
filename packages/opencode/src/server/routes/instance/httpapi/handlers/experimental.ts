@@ -196,7 +196,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       )
       if (stopped?.type !== ShellID.ToolID) return stopped !== undefined
       // A command that could not be ended yet, or had ended by itself, is reported to its session when it is over.
-      const info = ShellJobRecord.open(stopped.id).read()
+      const info = yield* ShellJobRecord.find(stopped.id)
       return info === undefined || info.ended?.status === "cancelled"
     })
 

@@ -5,14 +5,17 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Database } from "@opencode-ai/core/database/database"
+import { ModelV2 } from "@opencode-ai/core/model"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Effect, Layer } from "effect"
-import { existsSync, readFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync } from "node:fs"
 import path from "node:path"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceStore } from "@/project/instance-store"
+import { SessionRunState } from "@/session/run-state"
 import { Session } from "@/session/session"
 import { Truncate } from "@/tool/truncate"
 import { Tool } from "@/tool/tool"
@@ -33,7 +36,7 @@ const it = testEffectShared(
     LayerNode.compile(
       LayerNode.group([
         CrossSpawnSpawner.node, FSUtil.node, Plugin.node, Truncate.node, Config.node, Agent.node, RuntimeFlags.node,
-        BackgroundJob.node, Database.node, EventV2Bridge.node, Session.node, SessionProjector.node,
+        BackgroundJob.node, Database.node, EventV2Bridge.node, Session.node, SessionProjector.node, SessionRunState.node,
       ]),
     ),
     testInstanceStoreLayer,
@@ -117,6 +120,41 @@ describe.skipIf(process.platform === "win32")("a background command that ends wi
       yield* p.end
       yield* gone(pid)
       expect(existsSync(path.join(Global.Path.data, "shell-jobs"))).toBe(false)
+    }), 40_000)
+
+  // As it may be left by a time when the setting was on; there is none on a machine that never had it on.
+  it.live("does not notice that the records of commands that could outlive an opencode cannot be read", () =>
+    Effect.gen(function* () {
+      const p = yield* setup()
+      const records = path.join(Global.Path.data, "shell-jobs")
+      mkdirSync(records, { mode: 0o000 })
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          chmodSync(records, 0o700)
+          rmSync(records, { recursive: true })
+        }),
+      )
+      const id = yield* p.start(waits)
+      const pid = yield* p.pid
+      const info = yield* p.inside(Session.Service.use((sessions) => sessions.createMessage({
+        id: MessageID.ascending(), sessionID: p.session.id, role: "user", time: { created: 1 }, agent: "build",
+        model: { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test") },
+      })))
+      const reply = { info, parts: [] }
+      const turn = SessionRunState.Service.use((state) => state.ensureRunning(p.session.id, Effect.succeed(reply), Effect.succeed(reply)))
+      expect(yield* p.inside(turn)).toEqual(reply)
+
+      const old = path.join(Global.Path.data, "tool-output", "tool_unrelated")
+      yield* Effect.promise(() => Bun.write(old, ""))
+      utimesSync(old, 1, 1)
+      yield* Truncate.Service.use((truncate) => truncate.cleanup())
+      expect(existsSync(old)).toBe(false)
+
+      yield* p.inside(Session.Service.use((sessions) => sessions.setArchived({ sessionID: p.session.id, time: Date.now() })))
+      expect(alive(pid)).toBe(true)
+      yield* p.inside(Session.Service.use((sessions) => sessions.remove(p.session.id).pipe(Effect.orDie)))
+      yield* gone(pid)
+      expect(yield* p.exited(id)).toMatchObject({ status: "cancelled" })
     }), 40_000)
 
   it.live("is cancelled by the job list", () =>

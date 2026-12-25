@@ -76,7 +76,7 @@ const layer = Layer.effect(
     })
 
     const recordsOf = (sessionID: SessionID) =>
-      Effect.sync(ShellJobRecord.list).pipe(
+      ShellJobRecord.list.pipe(
         Effect.flatMap(Effect.filter(({ info }) => within(info.sessionID, sessionID))),
       )
 
@@ -267,7 +267,7 @@ const layer = Layer.effect(
       const cfg = yield* config.get()
       const keeps = cfg.bash_background?.keep_on_restart === true
       // Switched off, only what was started before that is still followed.
-      if (!keeps && ShellJobRecord.list().length === 0) return
+      if (!keeps && (yield* ShellJobRecord.list).length === 0) return
       data.open.add(sessionID)
       yield* Effect.gen(function* () {
         let released = Deferred.makeUnsafe<void>()

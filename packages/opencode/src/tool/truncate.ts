@@ -58,7 +58,7 @@ const layer = Layer.effect(
         Effect.catch(() => Effect.succeed([])),
       )
       // A quiet command's output is as old as its last line, and is still to be read as long as its record is there.
-      const recorded = new Set(ShellJobRecord.list().map(({ info }) => info.outputPath))
+      const recorded = new Set((yield* ShellJobRecord.list).map(({ info }) => info.outputPath))
       for (const entry of entries) {
         const file = path.join(TRUNCATION_DIR, entry)
         if (recorded.has(file)) continue

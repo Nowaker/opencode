@@ -4,7 +4,7 @@ import { Flock } from "@opencode-ai/core/util/flock"
 import { Global } from "@opencode-ai/core/global"
 import { ProcessIdentity } from "@opencode-ai/core/util/process-identity"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
-import { Option, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -184,19 +184,32 @@ export function create(
 /** Differs once a record came or went: a cheap look for whoever waits for one another process makes. */
 export const changedAt = () => statSync(root(), { throwIfNoEntry: false })?.mtimeMs
 
-/** The commands that may outlive their opencode. */
-export function list() {
-  try {
-    return readdirSync(root()).flatMap((id) => {
+/** What cannot be read is logged and counts as absent: no prompt, archive, deletion or cleanup may fail over it. */
+const readable = <A>(file: string, read: () => A) =>
+  Effect.try({ try: read, catch: (error) => error }).pipe(
+    Effect.catch((error) =>
+      error instanceof Error && "code" in error && error.code === "ENOENT"
+        ? Effect.succeed(undefined)
+        : Effect.logWarning("what is kept about background commands could not be read", { file, error }).pipe(Effect.as(undefined)),
+    ),
+  )
+
+/** What is stored about one command, if anything is and it can be read. */
+export const find = (id: string) => Effect.suspend(() => readable(path.join(root(), id), open(id).read))
+
+/** The commands that may outlive their opencode, without those whose files cannot be read. */
+export const list = Effect.suspend(() => readable(root(), () => readdirSync(root()))).pipe(
+  Effect.flatMap((ids = []) =>
+    Effect.forEach(ids, (id) => {
       const record = open(id)
-      const info = record.read()
-      return info && record.handle() ? [{ record, info }] : []
-    })
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return []
-    throw error
-  }
-}
+      return readable(record.dir, () => {
+        const info = record.read()
+        return info && record.handle() ? [{ record, info }] : []
+      })
+    }),
+  ),
+  Effect.map((found) => found.flatMap((entry) => entry ?? [])),
+)
 
 export function follower(info: Info): "self" | "other" | "none" {
   if (!info.owner) return "none"
@@ -262,8 +275,8 @@ export async function end(record: Record) {
  * away: those it does not follow, and one it claimed but has not registered yet. Nothing waits for a command that takes
  * its time to stop.
  */
-export function stopRemaining(sessionIDs: ReadonlySet<string>) {
-  for (const { record, info } of list()) {
+export const stopRemaining = Effect.fnUntraced(function* (sessionIDs: ReadonlySet<string>) {
+  for (const { record, info } of yield* list) {
     if (!sessionIDs.has(info.sessionID) || info.machine !== machine()) continue
     if (info.state !== "background" && (info.state !== "stopping" || follower(info) === "self")) continue
     const handle = record.handle()
@@ -271,7 +284,7 @@ export function stopRemaining(sessionIDs: ReadonlySet<string>) {
     record.stopping("cancelled")
     stop(record, handle)
   }
-}
+})
 
 /**
  * Chooses what the result of a background command that may outlive its opencode does to its session. False for any other

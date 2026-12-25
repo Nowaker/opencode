@@ -355,6 +355,25 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       expect([outputPath, old].map((file) => existsSync(file))).toEqual([true, false])
     }), 40_000)
 
+  it.live("is followed again although another one's record cannot be read", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id: unreadableID, record: unreadable } = yield* p.start(until("go"))
+      const { id } = yield* p.start(until("go"))
+      yield* p.wait("kept", unreadableID)
+      yield* p.wait("kept", id)
+      yield* p.end
+      p.seen.length = 0
+      const handle = path.join(unreadable.dir, "handle.json")
+      chmodSync(handle, 0o000)
+      yield* p.open()
+      yield* p.wait("started", id)
+      expect(p.seen.filter((event) => event.data.id === unreadableID)).toEqual([])
+      chmodSync(handle, 0o600)
+      yield* p.touch("go")
+      yield* p.wait("exited", id)
+    }), 40_000)
+
   it.live("is reported lost, without an exit code, when nothing knows how it ended", () =>
     Effect.gen(function* () {
       const p = yield* project()

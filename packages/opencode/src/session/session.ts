@@ -884,7 +884,7 @@ const layer: Layer.Layer<
         // A broken session can be removed without instance state; job cancellation must precede the SQL write lock.
         const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
         if (hasInstance) yield* Effect.forEach(ids, (id) => cancelBackgroundJobs(background, id), { discard: true })
-        yield* Effect.sync(() => ShellJobRecord.stopRemaining(ids))
+        yield* ShellJobRecord.stopRemaining(ids)
 
         // Acquire the publication guards before SQLite. The bridge reuses them for every deletion event.
         const batch = DatabaseTransaction.batch(db, Effect.gen(function* () {
@@ -1139,7 +1139,7 @@ const layer: Layer.Layer<
 
     /** Background commands that may outlive their opencode would run on for an archived session, which nobody opens. */
     const stopKeptCommands = Effect.fnUntraced(function* (sessionID: SessionID) {
-      const kept = new Set(ShellJobRecord.list().map(({ info }) => info.id))
+      const kept = new Set((yield* ShellJobRecord.list).map(({ info }) => info.id))
       if (kept.size === 0) return
       const ids = new Set<SessionID>()
       const visit = (id: SessionID): Effect.Effect<void> =>
@@ -1157,7 +1157,7 @@ const layer: Layer.Layer<
         (job) => background.cancel(job.id),
         { concurrency: "unbounded", discard: true },
       )
-      ShellJobRecord.stopRemaining(ids)
+      yield* ShellJobRecord.stopRemaining(ids)
     })
 
     const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>
