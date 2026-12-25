@@ -7,6 +7,7 @@ import { SessionArchive } from "@/session/archive"
 import { MessageHistoryState } from "@/session/message-history-state"
 import { SessionCompaction } from "@/session/compaction"
 import { SessionPause } from "@/session/pause"
+import { SessionPrompt } from "@/session/prompt"
 import { MachineProvenance } from "@/session/machine-provenance"
 import type { SessionID } from "@/session/schema"
 import * as ApiError from "../errors"
@@ -109,7 +110,9 @@ export function mapPauseChanged<A, E, R>(self: Effect.Effect<A, SessionPause.Cha
       error instanceof SessionPause.ChangedError
         ? new ApiError.PauseChangedError({
             sessionID: error.sessionID,
-            message: "The pause changed; no action was taken",
+            message: error instanceof SessionPrompt.HistoryMoved
+              ? "The session kept changing; no action was taken. Try again."
+              : "The pause changed; no action was taken",
           })
         : error,
     ),

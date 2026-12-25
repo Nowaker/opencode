@@ -9,7 +9,7 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect, spyOn } from "bun:test"
-import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schedule, Tracer } from "effect"
+import { Cause, Clock, Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Result, Schedule, Tracer } from "effect"
 import path from "path"
 import { Busy } from "@/busy"
 import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
@@ -3541,6 +3541,7 @@ fileBacked.instance(
       )
 
       expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+      if (Result.isFailure(result)) expect(result.failure).toBeInstanceOf(SessionPrompt.HistoryMoved)
       expect(moved).toBeLessThan(50)
       expect(Math.max(...heldBy(holds, "SessionPrompt.unpause"))).toBeLessThanOrEqual(80)
       expect(yield* ctx.pauses.get(ctx.sessionID)).toEqual(pause)
@@ -3622,6 +3623,7 @@ for (const moves of [1, 50])
           .find((item) => item.id === part.id)
         if (moves > 1) {
           expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "PauseChangedError" } })
+          if (Result.isFailure(result)) expect(result.failure).toBeInstanceOf(SessionPrompt.HistoryMoved)
           expect(moved).toBeLessThan(moves)
           expect(stored).toMatchObject({ state: { status: "pending" } })
           return

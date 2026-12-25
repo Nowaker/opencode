@@ -714,8 +714,8 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 }) {}
 
 class SupersededPauseNotice extends AdmissionRejected {}
-// The history moved between its read and the write lock (`withObservedHistory`).
-class HistoryMoved extends SessionPause.ChangedError {}
+/** The session changed each time between the read of its history and the write lock (`withObservedHistory`). */
+export class HistoryMoved extends SessionPause.ChangedError {}
 const HISTORY_OBSERVATIONS = 5
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
