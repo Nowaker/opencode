@@ -3896,8 +3896,8 @@ for (const kind of ["a note stored while the child was idle", "a queued input a 
   }
 }
 
-// A note stored after a refused linked input competes: nothing has read it, and the linked input is dated after its whole
-// history, so with a history ahead of this machine's clock the note sorts before it.
+// A note stored after a refused linked input competes: nothing has read it. With the clock set back since, the note sorts
+// before that input, and the history ahead of the clock alone refuses the resubmission.
 for (const clock of clocks) {
   it.instance(`a note stored after a refused linked input keeps its resubmission refused, with ${clock}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -3912,18 +3912,87 @@ for (const clock of clocks) {
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
       const first = yield* request(child.id, originalID, { model: target, operationID: `linked-retry-${clock}`, waiter })
       expect(yield* prompts.resubmitParkedChild(first)).toMatchObject({ kind: "accepted", messageID: first.messageID })
+      yield* request(child.id, first.messageID, { model: source, operationID: "refused-again", waiter })
       yield* shiftHistory(child.id, clock === "a history an hour ahead" ? HOUR : 0)
-      const note = (yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, variant: source.variant, agent: "general",
-        parts: [{ type: "text", text: NOTICE }] })).info
-      const linked = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === first.messageID)?.info
-      if (clock === "a history an hour ahead") expect(linked && MessageV2.isAfter(linked, note)).toBe(true)
+      yield* prompts.prompt({ sessionID: child.id, noReply: true, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: NOTICE }] })
       const second = yield* request(child.id, first.messageID, { model: source, operationID: `second-${clock}`, waiter })
-      expect(yield* prompts.resubmitParkedChild(second)).toEqual({ kind: "refused", code: "competing-input" })
+      expect(yield* prompts.resubmitParkedChild(second))
+        .toEqual({ kind: "refused", code: clock === "a history an hour ahead" ? "unsafe" : "competing-input" })
       expect(postsOf(fixture)).toEqual(["openai", "anthropic"])
     })),
   )
 }
 
+// Rows dated ahead of this machine's clock sort after everything the linked turn would store, its finished step included: the
+// turn would never look over. Such a child is not resubmitted.
+it.instance("a resubmission behind a history dated ahead of this machine's clock is refused, and nothing is sent to the chosen route", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" })
+    fixture.enqueue("anthropic", { claudeFailure: "invalid-request" })
+    yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "An earlier request" }] })
+    const earlier = yield* sessions.messages({ sessionID: child.id })
+    const originalID = MessageID.ascending()
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "history-ahead", waiter })
+    for (const { info } of earlier) yield* restamp(info.id, info.time.created + HOUR)
+    const parked = yield* pauses.get(child.id)
+    expect(yield* prompts.resubmitParkedChild(handoff)).toEqual({ kind: "refused", code: "unsafe" })
+    expect(yield* pauses.get(child.id)).toEqual(parked)
+    expect(postsOf(fixture)).toEqual(["openai", "openai"])
+  })),
+)
+
+// The clock can also be set back after the admission. The step that ends the linked turn then sorts before older rows, but its
+// parent says what it answered: the input is not sent again, and the caller gets that step.
+for (const step of ["its first step", "a later step", "a later step, its receipt settled before,"] as const) {
+  it.instance(`a linked turn that ends with ${step} after the clock was set back is over: one answer, nothing sent again`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const first = yield* Latch.make()
+      const last = yield* Latch.make()
+      yield* Effect.addFinalizer(() => Effect.all([first.open, last.open]))
+      fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" })
+      // An input sent again gets an error after one more answer, so that a turn that never looks over still ends.
+      fixture.enqueue("anthropic", ...(step === "its first step" ? [] : [{ tool: glob, wait: Effect.runPromise(first.await) }]),
+        { text: "Linked answer", wait: Effect.runPromise(last.await) }, "Linked answer again", { claudeFailure: "invalid-request" })
+      yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "An earlier request" }] })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `clock-set-back-${step}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      if (step === "a later step, its receipt settled before,") {
+        yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= 3 ? true : undefined), "the linked step never started", "10 seconds")
+        yield* settleAfterFirstStep(fixture, child.id, handoff.messageID, first)
+      } else yield* first.open
+      const sent = ["openai", "openai", "anthropic", ...(step === "its first step" ? [] : ["anthropic"])]
+      yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= sent.length ? true : undefined), "the last linked step never started", "10 seconds")
+      yield* shiftHistory(child.id, HOUR)
+      yield* last.open
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
+      expect(postsOf(fixture)).toEqual(sent)
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
+      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
+      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+      expect(receipt?.state).toBe("settled")
+      expect(receipt?.recovery).toBeUndefined()
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    })),
+  )
+}
 
 // A person's prompt stored while a linked step runs waits for that turn to end, so the refused request did not hold it: a
 // resubmission is refused while it waits, and it stays stored for its own turn. A prompt the park holds is refused too.
