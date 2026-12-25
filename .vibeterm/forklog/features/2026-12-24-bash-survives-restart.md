@@ -2,11 +2,11 @@
 
 ## Identity
 
-- Status: active, second review answered, waiting for the third
+- Status: active, for landing switched off; not to be switched on before the open points of the third review are done
 - Integration branch: `dev-nowaker`
 - Development branch(es): `bash-survives-restart` (cut from `dev-nowaker` `e351c93275`)
 - First local commit: `c5ad5c6c4a`
-- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`
+- Current local commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 - Other halves: opencode-tools and Oh My OpenAgent, branch `bash-survives-restart` in each
@@ -61,6 +61,7 @@ One directory per command that may, `<data>/shell-jobs/<id>/` (0700, files 0600)
 | `5a1ac8780c` | 2026-12-24 | Ends told only when certain, and until the session has them | `ending`, `pendingStop`, `stopLater` in `tool/shell/job-record.ts`; `forgetLater` in `job-end.ts`; `tool/truncate.ts`; `backgroundCancel` in `httpapi/handlers/experimental.ts` |
 | `46eff90dc0` | 2026-12-24 | A record only for a command that may outlive its opencode; the look every 10 s; exact process identity | `list`, `changedAt` in `job-record.ts`; `releaseKept` and `publishExited` in `tool/shell.ts`; `stopKeptCommands` in `session/session.ts`; `packages/core/src/util/process-identity.ts` |
 | `f576ee0af5` | 2026-12-24 | `shellJobs` in the plugin input | `packages/plugin/src/index.ts`, `packages/opencode/src/plugin/index.ts` |
+| `7c672f0206` | 2026-12-24 | Records that cannot be read fail nothing else | `readable`, `list`, `find` in `tool/shell/job-record.ts` |
 
 ## Accepted limits
 
@@ -78,7 +79,7 @@ See the [session record](../sessions/2026-12-24-bash-survives-restart.md).
 
 ## Timeline
 
-- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for two reviews. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`.
+- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](https://portal.vibeterm.hania-arch.ts.nowaker.net/session/ses_d5e1871a6ffeFMW9nm2j0ecrSn) ([record](../sessions/2026-12-24-bash-survives-restart.md)) - initial build, then the fixes for two reviews and the first part of the third. Evidence: `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`.
 
 ## Current maintenance notes
 

@@ -9,7 +9,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `bash-survives-restart`, on `e351c93275`
 - Upstream base: `f5019b302d`
-- Source result commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`
+- Source result commit(s): `c5ad5c6c4a`, `5a1ac8780c`, `f576ee0af5`, `46eff90dc0`, `7c672f0206`
 - Forklog commit: this file's introducing commit
 
 ## User requests
@@ -31,9 +31,9 @@
 
 | Repository | Branch | Before | After | Action |
 |---|---|---|---|---|
-| opencode fork | `bash-survives-restart` | `e351c93275` | `46eff90dc0` | commits |
-| opencode-tools | `bash-survives-restart` | `2915b0d63` | `4a6d2562a` | commits |
-| Oh My OpenAgent fork | `bash-survives-restart` | `5cf434740c` | `b1fa1ea776` | commits |
+| opencode fork | `bash-survives-restart` | `e351c93275` | `7c672f0206` | commits |
+| opencode-tools | `bash-survives-restart` | `2915b0d63` | `a7ac7f8127` | commits |
+| Oh My OpenAgent fork | `bash-survives-restart` | `5cf434740c` | `d60fab1ddf` | commits |
 
 ## Features touched
 
@@ -68,6 +68,15 @@ Rejected again, mainly because the setting switched off did not mean the old beh
 
 The second step (`restart-moves-commands`) is set aside until this one is live.
 
+## Third review
+
+opencode-tools `a7ac7f8127` was accepted switched off; the fork and OMO were not, for one fault each. Nothing may be switched on yet.
+
+- With the setting off, an unreadable `shell-jobs` directory failed an ordinary prompt. Archiving, deleting, the output cleanup and the cancel route read the same directory. `7c672f0206` logs what cannot be read and leaves it out, record by record.
+- OMO removed a session's list of unfinished jobs before it read the commands' records, so one unreadable record lost the notices of the tasks and monitors beside it (`d60fab1ddf`).
+
+Open, and needed before the setting may be switched on: the identity of a command stored by the command itself before it starts and checked before every signal; the stop lock outside the directory that cleanup removes, and the reason stored with the stop; the version checked at each command's start; a look that cannot miss a new handle, and foreground records without an owner stopped; one delivery key for the exit notice, also through a session move.
+
 ## Other delivered work
 
 - The second step, on its own branch `restart-moves-commands` in the fork (`c6d37104e2`) and in opencode-tools (`f4a413e2b`): a pause taken for a tab restart moves the session's running foreground bash commands to the background, so the restart does not wait for them.
@@ -78,6 +87,8 @@ The second step (`restart-moves-commands`) is set aside until this one is live.
 - `shell-background` 31, `shell` 25, `session` 18, `execution-home` 13, `background/job` 11, `archive` 8, `run-state` 6 and core `background-job` 4, `session-maintenance*` 16: all pass.
 - After the review fixes: `shell-survival` 20, `shell-background` 31, `shell` 25, `truncation` 19, `session` 18, `background/job` 11, `archive` 8, `run-state` 6, `shell-drain` 3: all pass. The real-tab runs below are from before these fixes.
 - After the second review, on `46eff90dc0`: `shell-survival` 22, `shell-ordinary` 4, and the others as above. `shell-ordinary.test.ts` passes on `e351c93275` too, and the test files of `e351c93275` for `shell-background`, `shell`, `archive`, `session`, `run-state` and `truncation` pass on this code.
+- After the third review, on `7c672f0206`: `shell-ordinary` 5, `shell-survival` 23, and `shell-background`, `shell`, `run-state`, `archive`, `session`, `truncation`, `background/job` as above. The new case of `shell-ordinary`, records that cannot be read, passes on `e351c93275` and failed on `8ad1ee81a2`.
+- Real tabs, 06:58Z to 07:29Z Dec 25, one run each, on `8ad1ee81a2`, opencode-tools `a7ac7f8127` and OMO `b1fa1ea776`: 12 of 12 pass. Restart by TERM and by KILL, an end with no tab open, two tabs, both tabs open before the start, a session opened past the time limit, an inbox that could not be written, archiving a command that ignores TERM; and with the setting off, an older opencode, an older OMO or an older shell, the command ends with its tab and is reported lost once. The code of the third review's fixes has not run in a real tab.
 - Process identity on macOS: on m2pro and m1pro it equals what Vibeterm computes, in two time zones.
 - `bun typecheck` clean in `opencode`, `core`, `schema`, `tui`. The SDK was regenerated; a second run changed nothing.
 - Real tab, 03:48Z to 04:02Z Dec 25, with OMO `cafb1046de`, the real shell, a scripted model and a throwaway tmux server (opencode-tools `bash-survives-restart.e2e.test.ts`). On a build of `c5ad5c6c4a`, 4 of 4 pass: restart by TERM, restart by KILL, an end with no tab open, two tabs on one session. Each had the whole output, exit code 3 and exactly one notice.
