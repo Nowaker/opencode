@@ -1,5 +1,6 @@
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
+import { BackgroundActivity } from "@/background/activity"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
@@ -15,7 +16,9 @@ import { Worktree } from "@/worktree"
 import { Effect, Option } from "effect"
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
+import type { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { InstanceHttpApi } from "../api"
+import { notFound } from "../errors"
 import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
@@ -41,6 +44,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
     const worktreeSvc = yield* Worktree.Service
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
+    const activity = yield* BackgroundActivity.Service
     const flags = yield* RuntimeFlags.Service
 
     const capabilities = Effect.fn("ExperimentalHttpApi.capabilities")(function* () {
@@ -178,6 +182,32 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       return promoted.some((job) => job !== undefined)
     })
 
+    const sessionBackgroundList = Effect.fn("ExperimentalHttpApi.sessionBackgroundList")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      return yield* activity.list(ctx.params.sessionID)
+    })
+
+    const sessionBackgroundChanged = Effect.fn("ExperimentalHttpApi.sessionBackgroundChanged")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      yield* activity.changed(ctx.params.sessionID)
+      return true
+    })
+
+    const sessionBackgroundWake = Effect.fn("ExperimentalHttpApi.sessionBackgroundWake")(function* (ctx: {
+      params: { sessionID: SessionID; itemID: string }
+      payload: { wake: BackgroundActivityEvent.Wake }
+    }) {
+      const switched = yield* activity.setWake({
+        sessionID: ctx.params.sessionID,
+        id: ctx.params.itemID,
+        wake: ctx.payload.wake,
+      })
+      if (!switched) return yield* notFound(`Nobody delivers a result for background item ${ctx.params.itemID}`)
+      return switched
+    })
+
     const backgroundCancel = Effect.fn("ExperimentalHttpApi.backgroundCancel")(function* (ctx: {
       params: { jobID: string }
       query: typeof BackgroundCancelQuery.Type
@@ -213,6 +243,9 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("worktreeReset", worktreeReset)
       .handle("session", session)
       .handle("sessionBackground", sessionBackground)
+      .handle("sessionBackgroundList", sessionBackgroundList)
+      .handle("sessionBackgroundChanged", sessionBackgroundChanged)
+      .handle("sessionBackgroundWake", sessionBackgroundWake)
       .handle("backgroundCancel", backgroundCancel)
       .handle("resource", resource)
   }),

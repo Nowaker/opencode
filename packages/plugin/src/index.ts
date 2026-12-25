@@ -301,6 +301,24 @@ export type AutoSwitchContext = {
   readonly effective: AutoSwitchRoute
 }
 
+/** Something that runs for a session outside its turn, as `background.list` lists it. */
+export type BackgroundItem = {
+  id: string
+  /** The tool that started it. */
+  tool: string
+  /** Its description or command. */
+  title: string
+  startedAt: number
+  endedAt?: number
+  status: "running" | "paused" | "completed" | "failed" | "cancelled"
+  /** Why it is in this status, such as the reason of a pause. */
+  note?: string
+  /** Whether its result starts a turn or is read with the next message. Absent when nobody delivers it. */
+  wake?: "turn" | "queue"
+  /** A queued item whose failure starts a turn all the same. */
+  failureStartsTurn?: boolean
+}
+
 export interface Hooks {
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
@@ -479,5 +497,23 @@ export interface Hooks {
   "tool.deferral"?: (
     input: { toolID: string; providerID: string; modelID: string; npm: string },
     output: { deferred: boolean },
+  ) => Promise<void>
+  /**
+   * List what runs for a session outside its turn. `items` starts with the
+   * session's own background commands; add what this plugin runs, and set
+   * `wake` on a command whose result this plugin delivers. List an ended item
+   * until its result has reached the session. Call the
+   * `experimental.session.background.changed` route when the list changes.
+   */
+  "background.list"?: (input: { sessionID: string }, output: { items: BackgroundItem[] }) => Promise<void>
+  /**
+   * The person switched what an item's result does. The plugin that delivers
+   * it changes that and sets `wake` to what will really happen, with
+   * `late: true` when the result had already reached the session. Leave
+   * `output` alone for an item of someone else.
+   */
+  "background.wake"?: (
+    input: { sessionID: string; id: string; wake: "turn" | "queue" },
+    output: { wake?: "turn" | "queue"; late?: boolean },
   ) => Promise<void>
 }

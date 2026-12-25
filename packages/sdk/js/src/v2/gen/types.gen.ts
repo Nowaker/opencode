@@ -98,6 +98,7 @@ export type Event =
   | EventShellBackgroundStarted
   | EventShellBackgroundLines
   | EventShellBackgroundExited
+  | EventSessionBackgroundChanged
   | EventVibetermSessionCybersecPreservationUpdated
   | EventServerInstanceDisposed
 
@@ -1815,6 +1816,13 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "session.background.changed"
+        properties: {
+          sessionID: string
+        }
+      }
+    | {
+        id: string
         type: "vibeterm.session.cybersec_preservation.updated"
         properties: {
           version: 1
@@ -2554,6 +2562,32 @@ export type GlobalSession = {
   project: ProjectSummary | null
 }
 
+export type BackgroundWake = "turn" | "queue"
+
+export type BackgroundItem = {
+  id: string
+  tool: string
+  title: string
+  startedAt: number
+  endedAt?: number
+  status: "running" | "paused" | "completed" | "failed" | "cancelled"
+  note?: string
+  wake?: BackgroundWake
+  failureStartsTurn?: boolean
+}
+
+export type BackgroundWakeSwitched = {
+  wake: BackgroundWake
+  late: boolean
+}
+
+export type NotFoundError = {
+  name: "NotFoundError"
+  data: {
+    message: string
+  }
+}
+
 export type McpResource = {
   name: string
   uri: string
@@ -2870,13 +2904,6 @@ export type ProviderAuthError1 = {
     field?: string
     message?: string
     kind?: string
-  }
-}
-
-export type NotFoundError = {
-  name: "NotFoundError"
-  data: {
-    message: string
   }
 }
 
@@ -3591,6 +3618,7 @@ export type V2Event =
   | ShellBackgroundStarted
   | ShellBackgroundLines
   | ShellBackgroundExited
+  | SessionBackgroundChanged
 
 export type V2EventStream = string
 
@@ -6882,6 +6910,23 @@ export type ShellBackgroundExited = {
   }
 }
 
+export type SessionBackgroundChanged = {
+  id: string
+  metadata?: {
+    [key: string]: unknown
+  }
+  type: "session.background.changed"
+  durable?: {
+    aggregateID: string
+    seq: number
+    version: number
+  }
+  location?: LocationRef
+  data: {
+    sessionID: string
+  }
+}
+
 export type QuestionV2Request = {
   id: string
   sessionID: string
@@ -7900,6 +7945,14 @@ export type EventShellBackgroundExited = {
   }
 }
 
+export type EventSessionBackgroundChanged = {
+  id: string
+  type: "session.background.changed"
+  properties: {
+    sessionID: string
+  }
+}
+
 export type EventVibetermSessionCybersecPreservationUpdated = {
   id: string
   type: "vibeterm.session.cybersec_preservation.updated"
@@ -8862,6 +8915,38 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
+export type ExperimentalSessionBackgroundListData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background"
+}
+
+export type ExperimentalSessionBackgroundListErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalSessionBackgroundListError =
+  ExperimentalSessionBackgroundListErrors[keyof ExperimentalSessionBackgroundListErrors]
+
+export type ExperimentalSessionBackgroundListResponses = {
+  /**
+   * What runs outside the session's turn
+   */
+  200: Array<BackgroundItem>
+}
+
+export type ExperimentalSessionBackgroundListResponse =
+  ExperimentalSessionBackgroundListResponses[keyof ExperimentalSessionBackgroundListResponses]
+
 export type ExperimentalSessionBackgroundData = {
   body?: never
   path: {
@@ -8893,6 +8978,77 @@ export type ExperimentalSessionBackgroundResponses = {
 
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
+
+export type ExperimentalSessionBackgroundChangedData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/changed"
+}
+
+export type ExperimentalSessionBackgroundChangedErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type ExperimentalSessionBackgroundChangedError =
+  ExperimentalSessionBackgroundChangedErrors[keyof ExperimentalSessionBackgroundChangedErrors]
+
+export type ExperimentalSessionBackgroundChangedResponses = {
+  /**
+   * Viewers were told
+   */
+  200: boolean
+}
+
+export type ExperimentalSessionBackgroundChangedResponse =
+  ExperimentalSessionBackgroundChangedResponses[keyof ExperimentalSessionBackgroundChangedResponses]
+
+export type ExperimentalSessionBackgroundWakeData = {
+  body?: {
+    wake: BackgroundWake
+  }
+  path: {
+    sessionID: string
+    itemID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/experimental/session/{sessionID}/background/{itemID}/wake"
+}
+
+export type ExperimentalSessionBackgroundWakeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type ExperimentalSessionBackgroundWakeError =
+  ExperimentalSessionBackgroundWakeErrors[keyof ExperimentalSessionBackgroundWakeErrors]
+
+export type ExperimentalSessionBackgroundWakeResponses = {
+  /**
+   * What the item's result does now
+   */
+  200: BackgroundWakeSwitched
+}
+
+export type ExperimentalSessionBackgroundWakeResponse =
+  ExperimentalSessionBackgroundWakeResponses[keyof ExperimentalSessionBackgroundWakeResponses]
 
 export type ExperimentalBackgroundCancelData = {
   body?: never

@@ -52,6 +52,13 @@ describe("getWorkspaceRouteSessionID", () => {
     expect(getWorkspaceRouteSessionID(url)).toBe(SessionID.make("ses_bg"))
   })
 
+  test("extracts session ID from the routes below the experimental background path", () => {
+    for (const rest of ["changed", "bash_1/wake"]) {
+      const url = new URL(`http://localhost/experimental/session/ses_bg/background/${rest}`)
+      expect(getWorkspaceRouteSessionID(url)).toBe(SessionID.make("ses_bg"))
+    }
+  })
+
   test("returns null for /session/status", () => {
     const url = new URL("http://localhost/session/status")
     expect(getWorkspaceRouteSessionID(url)).toBeNull()
