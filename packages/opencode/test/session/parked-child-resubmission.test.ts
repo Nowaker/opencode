@@ -3646,6 +3646,45 @@ for (const outcome of ["owner interruption", "late input", "lost before dispatch
   )
 }
 
+// The pause over a linked input whose source changed names the chosen route, but it holds the input, not the route: only a
+// resubmission can lift it.
+it.instance("a prompt on another route waits under the pause of a linked input whose source changed", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const originalID = MessageID.ascending()
+    fixture.enqueue("openai", { refusal: "quota_exhausted" }, "Never asked for")
+    const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+      agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+    const handoff = yield* request(child.id, originalID, { model: target, operationID: "changed-source-holds", waiter })
+    const part = (yield* sessions.messages({ sessionID: child.id })).find(({ info }) => info.id === originalID)?.parts.find((entry) => entry.type === "text")
+    if (!part) return yield* Effect.die(new Error("fixture source text is missing"))
+    const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+    const off = yield* (yield* EventV2Bridge.Service).listen((event) => {
+      if (event.type !== SessionPause.Event.Updated.type) return Effect.void
+      const update = decode(event.data)
+      return update.sessionID === child.id && update.pause === null
+        ? sessions.updatePart({ ...part, text: "Edited before exact dispatch" }).pipe(Effect.asVoid) : Effect.void
+    })
+    expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+    const paused = yield* pollWithTimeout(pauses.get(child.id), "the changed source did not pause the child again", "10 seconds")
+    yield* off
+    expect(paused).toMatchObject({ recovery: "source-changed", error: { model: { providerID: target.providerID } } })
+    const automated = MessageID.ascending()
+    const admitted = yield* Deferred.make<void, SessionPrompt.AdmissionError>()
+    yield* prompts.prompt({ sessionID: child.id, messageID: automated, model: source, variant: source.variant, agent: "general",
+      parts: [{ type: "text", text: "An automated prompt on another route" }] }, admitted).pipe(Effect.forkChild)
+    yield* awaitWithTimeout(Deferred.await(admitted), "the automated prompt was not admitted", "10 seconds")
+    const held = yield* pollWithTimeout(pauses.get(child.id).pipe(Effect.map((pause) =>
+      pause?.held?.some(({ messageID }) => messageID === automated) ? pause : undefined)), "the pause did not hold the automated prompt", "10 seconds")
+    expect(held).toMatchObject({ at: paused.at, recovery: "source-changed" })
+    expect(postsOf(fixture)).toEqual(["openai"])
+  })),
+)
+
 for (const ending of ["provider error", "abort"] as const) {
   it.instance(`settles a handoff step that ends by ${ending} while a late caller waits`, () =>
     withFixture((fixture) => Effect.gen(function* () {
