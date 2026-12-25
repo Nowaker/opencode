@@ -202,6 +202,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   const chains = new Map<string, number>()
   const reads = new Map<Admission<Body>, Promise<AdmissionLookup>>()
   const holds = new Map<string, () => void>()
+  const sends = new Map<string, Promise<AdmissionSend>>()
   let generation = 0
   let disposed = false
 
@@ -247,7 +248,9 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (find(messageID)?.state === "sending") update(messageID, { slow: true })
     })
     watch(messageID, 0)
-    const result = await io.send(entry.body, key)
+    const sent = io.send(entry.body, key)
+    sends.set(messageID, sent)
+    const result = await sent.finally(() => sends.delete(messageID))
     // A readback while the request was open may already have proven it stored; its late answer then changes nothing.
     if (find(messageID) !== entry || entry.state !== "sending") return
     if (result.type === "ok") {
@@ -388,6 +391,26 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (found.type === "found") return update(messageID, { state: "unknown", stored: true })
       await attempt(messageID)
     },
+    /**
+     * For a TUI that is exiting: settles once every prompt still being sent is stored or answered, and after `ms` at the
+     * latest. Events and readbacks have stopped by then, so each prompt is looked up through `find` until it is there.
+     */
+    async stored(find: (entry: Admission<Body>) => Promise<AdmissionLookup>, ms: number) {
+      const late = Promise.withResolvers<void>()
+      const timer = setTimeout(late.resolve, ms)
+      let waiting = true
+      const poll = async (entry: Admission<Body>) => {
+        while (waiting && !settled(entry, await find(entry))) await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const pending = store.entries.flatMap((entry) => {
+        const sent = sends.get(entry.messageID)
+        return sent ? [Promise.race([sent, poll(entry)])] : []
+      })
+      await Promise.race([Promise.all(pending), late.promise]).finally(() => {
+        waiting = false
+        clearTimeout(timer)
+      })
+    },
     /** Stop tracking a submission and hand its draft back. */
     release(messageID: string) {
       const entry = find(messageID)
@@ -399,9 +422,12 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
   }
 }
 
+const exitWaitMs = 2_000
+
 export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = createSimpleContext({
   name: "PromptAdmission",
-  init: () => {
+  /** `onLeave` gets what an exiting TUI waits for before it shuts the engine down. */
+  init: (props: { onLeave?: (stored: Promise<void>) => void }) => {
     const sdk = useSDK()
     const event = useEvent()
     const sync = useSync()
@@ -412,6 +438,8 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       sdk.humanSubmissionFetch && paneCoverage(renderer.stdin),
     )
     onCleanup(humanSubmission.dispose)
+    // The client's own signal aborts as soon as the TUI exits, which would cancel a prompt before it is stored.
+    const sending = new AbortController()
     let mounted = true
     onCleanup(() => {
       mounted = false
@@ -423,10 +451,13 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
         // Only an unpause records who made it, so any other prompt goes out without asking tmux.
         const human =
           !!key && !!sync.session.reported(body.sessionID)?.paused && (await humanSubmission.prove(key))
-        const options =
-          human && body.messageID
-            ? { fetch: sdk.humanSubmissionFetch?.({ sessionID: body.sessionID, messageID: body.messageID }) }
-            : undefined
+        const options = {
+          signal: sending.signal,
+          fetch:
+            human && body.messageID
+              ? sdk.humanSubmissionFetch?.({ sessionID: body.sessionID, messageID: body.messageID })
+              : undefined,
+        }
         const result = await sdk.client.session.prompt(body, options).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
@@ -442,14 +473,23 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       },
       async lookup(sessionID, messageID, entry): Promise<AdmissionLookup> {
         if (!entry.delivery) return sync.session.readPrompt(entry, () => mounted && admission.entries().includes(entry))
-        const result = await sdk.client.session
-          .message({ sessionID, messageID })
-          .catch((error: unknown) => ({ thrown: error }))
-        if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
-        if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
-        if (result.response?.status === 404) return { type: "missing" }
-        return { type: "error", message: errorMessage(result.error) }
+        return byID(sessionID, messageID)
       },
+    })
+    async function byID(sessionID: string, messageID: string, signal?: AbortSignal): Promise<AdmissionLookup> {
+      const result = await sdk.client.session
+        .message({ sessionID, messageID }, signal && { signal })
+        .catch((error: unknown) => ({ thrown: error }))
+      if ("thrown" in result) return { type: "error", message: errorMessage(result.thrown) }
+      if (result.data) return { type: "found", partIDs: result.data.parts.map((part) => part.id) }
+      if (result.response?.status === 404) return { type: "missing" }
+      return { type: "error", message: errorMessage(result.error) }
+    }
+    onCleanup(() => {
+      const stored = admission
+        .stored((entry) => byID(entry.sessionID, entry.messageID, sending.signal), exitWaitMs)
+        .finally(() => sending.abort())
+      props.onLeave?.(stored)
     })
     createComputed(() => {
       const stored = admission.entries().filter((entry) =>

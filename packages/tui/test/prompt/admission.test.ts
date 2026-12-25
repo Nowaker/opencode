@@ -453,3 +453,42 @@ describe("serverAnswer", () => {
     })
   })
 })
+
+describe("a TUI that exits", () => {
+  const settledWithin = (stored: Promise<void>, ms: number) =>
+    Promise.race([stored.then(() => true), new Promise<boolean>((resolve) => setTimeout(resolve, ms, false))])
+
+  test("waits for a prompt still being sent until it is stored, though its turn goes on", async () => {
+    const { server, admission, dispose, submit } = setup()
+    server.hold()
+    const messageID = submit("hello")
+    const looked = Promise.withResolvers<void>()
+    const stored = admission.stored(async (entry) => {
+      looked.resolve()
+      return server.io.lookup(entry.sessionID, entry.messageID)
+    }, 60_000)
+    dispose()
+    await looked.promise
+    expect(await settledWithin(stored, 0)).toBe(false)
+    server.store({ messageID, textPartID: "prt_1", text: "hello" })
+    await stored
+  })
+
+  test("does not wait for a prompt the engine has answered, or longer than its limit", async () => {
+    const missing = async (): Promise<AdmissionLookup> => ({ type: "missing" })
+    const refused = setup()
+    const gate = refused.server.hold()
+    refused.submit("refused")
+    const answered = refused.admission.stored(missing, 60_000)
+    gate.resolve({ type: "rejected", message: "database is locked", answer: fault("database is locked") })
+    await answered
+    await refused.admission.stored(missing, 60_000)
+    refused.dispose()
+
+    const silent = setup()
+    silent.server.hold()
+    silent.submit("never answered")
+    await silent.admission.stored(() => new Promise(() => {}), 20)
+    silent.dispose()
+  })
+})

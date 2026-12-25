@@ -188,6 +188,7 @@ export type TuiInput = {
 export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const global = yield* Global.Service
   const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
+  let promptsStored: Promise<void> | undefined
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
       const rendererStarted = input.startupProgress?.start("Initialize terminal renderer")
@@ -376,7 +377,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                           <DialogProvider>
                                                             <FrecencyProvider>
                                                               <PromptHistoryProvider>
-                                                                <PromptAdmissionProvider>
+                                                                <PromptAdmissionProvider onLeave={(stored) => (promptsStored = stored)}>
                                                                   <PromptRefProvider>
                                                                     <EditorContextProvider>
                                                                       <LocationProvider>
@@ -421,6 +422,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }, renderer)
       })
       yield* Deferred.await(shutdown)
+      // This can resume before the destroyed renderer has disposed the tree, which is what sets the promise.
+      yield* Effect.promise(() => Promise.resolve().then(() => promptsStored))
       return { epilogue: exit.epilogue, reason: exit.reason }
     }),
   )

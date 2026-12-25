@@ -16,6 +16,8 @@ export const tmuxTui = Effect.fnUntraced(function* (input: {
   readonly llmURL: string
   readonly prompt: string
   readonly env?: Record<string, string>
+  /** More command line arguments, such as `--port`. */
+  readonly args?: readonly string[]
   readonly server?: string
 }) {
   const home = input.directory
@@ -52,7 +54,7 @@ export const tmuxTui = Effect.fnUntraced(function* (input: {
     ...input.env,
   }
   const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
-  const command = [process.execPath, "--no-env-file", "run", "src/boot.ts", home, "--model", testModelID, "--prompt", input.prompt]
+  const command = [process.execPath, "--no-env-file", "run", "src/boot.ts", home, "--model", testModelID, "--prompt", input.prompt, ...(input.args ?? [])]
   yield* Effect.promise(() => Promise.all([
     mkdir(path.join(home, "tmp")),
     Bun.write(config, "set -g default-terminal tmux-256color\nset -s set-clipboard on\nset -g status off\n"),
