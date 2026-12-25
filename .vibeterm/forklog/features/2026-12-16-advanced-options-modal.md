@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`)
+- Development branch(es): original `feat/advanced-options-modal`, on top of `feat/composer-lists-and-options` (`d32c877e15`); follow-up `advanced-control` (held for paired review)
 - First local commit: `337b619c7f`
 - Current local commit(s): `337b619c7f`
 - Upstream base when introduced: `006d837c50` (merge-base with `github/v1`)
@@ -39,7 +39,7 @@
 
 ## Non-goals
 
-- The model rows are read-only: whether "ability to change" means a per-session override or a fleet pin is with the coordinator and Damian. A row's choices come from the host (`editable` and `choices` on `TuiSessionOptionRow`), so an editable picker needs no modal change.
+- No fleet-pin editing, category/provider policy editing, or changes to the parent session's own model. The standing model defaults are per-session and apply only where the child tool would otherwise inherit its ordinary default.
 - The catalog, its resolver and vibeterm-api's `/vibeterm/session/{id}/options` live in opencode-tools (`_lib/session-options`, `68ca9e778`; route plugin source `3d35b6bc1`, `1ba363912`).
 - Vibeterm's loading screen paints its own summary (opencode-tools, `ses_d8872c791ffe`), with the same wording.
 
@@ -59,6 +59,7 @@
 |---|---|---|---|
 | `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
 | the commit that added this row | 2026-12-25 | Advanced moves from a row of its own to the right end of the agent/model line, `≡ Advanced P0 · auto-switch off ctrl+o`: dimmed name, key in the text color, changes in the warning color. It gives up its width before anything else on the line | `component/prompt/advanced-line.tsx` `AdvancedLine`; `advancedLine` in `prompt-options.ts`, which replaces `optionsSummary`; `paintPrompt` in `instant/frame.ts`; `TuiLayout.optionsSummaryRows` is gone |
+| the commit that added this row | 2026-12-25 | the Spawn model editor, Escape one screen back, `ctrl+o` from the loading screen on | `component/dialog-session-model-default.tsx`; `escapeBack` in `ui/dialog.tsx`; `readyModelDefaults` in `prompt-options.ts`; `advancedKeys` in `instant/session.ts` |
 
 ## Verification
 
@@ -79,16 +80,27 @@
 
 - 2026-12-25 `ses_d8364b730ffe2xuuSleKn2rg0g` - Damian: "move it to the same line as the model provider line, aligned right. rename to: [glyph] Advanced ctrl+o. make consistent with other places in opencode where name is dimmed, and shortcut is white."
 
+- 2026-12-25 `ses_d8364b730ffe2xuuSleKn2rg0g` - Spawn split from Subtask and joined with the prompt line (`session-spawn-model-default`). Not typechecked or tested yet when this was written.
+
 ## Follow-ups
 
 Candidate rows for **This session**, noted and not built yet (TUI-plumbing coordinator `ses_d887e9c9affebQndlW8hi6e2s4`, 2026-12-16): cybersec preservation per session (today a palette entry, `/cybersec`); delivery wake policy at the working-session cap (wake or wait for a slot; vibeterm-api already serves `/vibeterm/session/{id}/delivery-wake-policy`); the session's auto-approve; the compaction model. Each one is a catalog row in opencode-tools `_lib/session-options` and needs no modal change.
 
-The subtask and spawn model rows stay read-only until Damian answers what "ability to change" means; a per-session override is being built on opencode-tools `feat/session-model-override`, unlanded.
+### Writable spawn default and nested Escape
+
+Damian, 2026-12-21: “of note is that ctrl+o -> spawn model shows read only now. who is in charge of it, your or opencode & omo fork coordinator? whoever that is, this is now P0 - full support as per original defined scope.” He also asked that Escape return to the previous level in a nested menu instead of closing Advanced.
+
+**Spawn** is on `session-spawn-model-default`. The current owner's catalog adds structured saved and resolved profiles and guarded writes with an owner epoch and revision; the row stays read-only with an older opencode-tools or an unavailable owner. Save and Inherit return to the selected Advanced row. Escape in a picker returns to its parent, keeping the unsaved choice until the editor itself is closed.
+
+**Subtask** is split off (2026-12-25). Damian chose to pick per row, category or named agent, instead of one model for all, so the single Subtask editor and the `experimental.task.modelDefault.resolve` hook behind it are not released. They stay on `advanced-control-model-defaults-r3` (`8ee3cce551`), where the per-row version starts.
+
+**Sending the model's default by name is split off** (2026-12-25), to its own later change. A prompt without a variant gets the agent's own, so Default picked in the prompt still means the agent's effort. Two attempts are on `spawn-default-by-name-draft` (`2f0a0c1750`); both could send `default` for a prompt nobody chose it for, because the pick was kept in a set beside the prompt. The Spawn editor does not need it: Vibeterm names a saved Model's default itself when it spawns.
 
 ## Current maintenance notes
 
 - `AdvancedLine` draws in `renderAfter`, from the width of the frame being drawn. A measured width in a signal would leave the first frame, right after the instant screen, without it.
 - `≡` is in CP437, so the Linux console draws it and there is no second glyph to choose.
-- `8ee3cce551` (`advanced-control-model-defaults-r3`, not on `dev-nowaker`) shows one glyph per changed option on the same line. This text form replaces it: on that merge keep `AdvancedLine` and drop the branch's `advancedControl` label from the prompt and the instant frame.
 - Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated: `ses_d8872c791ffehsT555OVZ9EzO3` adds it, with its Focus decision, in the same regeneration commit as `prompt.default_priority` (opencode-tools `feat/tui-default-priority`). Until then the key is unknown to the catalog and nothing writes it.
-- The row keys and wire shape are opencode-tools `_lib/session-options` (`SessionOptionRow`); `TuiSessionOptionRow` mirrors it field for field.
+- The row keys and wire shape are opencode-tools `_lib/session-options`. The optional model-defaults detail is negotiated independently of legacy reads and writes, and a home directory is sent only to a source that advertises it.
+- The glyph per changed option of `advanced-control-model-defaults-r3` was dropped for the words of `AdvancedLine`. A saved spawn model is only named there, because its value would take most of the line.
+- An owner's catalog may still list a Subtask default. `readyModelDefaults` leaves it out, so its row stays the host's read-only one.

@@ -178,6 +178,13 @@ function init() {
   }
 }
 
+/**
+ * Escape for a screen one level into a multi-level dialog: it goes `back` to the screen it came from instead of
+ * closing the dialog. A select's own bindings take the key before the dialog's Close, so only the top screen,
+ * which passes none, closes on Escape.
+ */
+export const escapeBack = (back: () => void) => [{ key: "escape", desc: "Back", group: "Dialog", cmd: back }]
+
 export type DialogContext = ReturnType<typeof init>
 
 const ctx = createContext<DialogContext>()

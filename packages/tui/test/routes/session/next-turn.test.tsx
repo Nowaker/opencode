@@ -1,7 +1,9 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
+import type { TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import type { Part } from "@opencode-ai/sdk/v2"
 import { ENTER, rgb, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 import type { NextTurnProfile, NextTurnSource, NextTurnState } from "../../../src/component/prompt/next-turn"
+import type { BuiltinTuiPlugin } from "../../../src/feature-plugins/builtins"
 
 // The first test in the file also pays for starting the whole app.
 setDefaultTimeout(60_000)
@@ -69,7 +71,7 @@ function owner(initial?: NextTurnProfile) {
 async function pick(rig: Rig, title: string, text: string) {
   await rig.until(title, () => rig.frame().includes(title) && rig.filterFocused())
   await rig.press(text)
-  await rig.until(`"${text}" filtered`, () => !rig.frame().includes("Session's") && !rig.frame().includes("Model's default"))
+  await rig.until(`"${text}" filtered`, () => !rig.frame().includes("Session's") && !rig.frame().includes("Not set"))
   await rig.press(ENTER)
 }
 
@@ -135,16 +137,18 @@ test("the override is set from the modal, waits at the bottom of the transcript,
 
     await rig.click("Session's model")
     await pick(rig, "Next turn: model", "Other")
-    await rig.until("the model saved", () => fake.writes.length === 2 && rig.frame().includes("Model's default"))
+    await rig.until("the model saved", () => fake.writes.length === 2 && rig.frame().includes("Not set"))
     expect(fake.writes[1]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" } })
 
-    await rig.click("Model's default")
+    await rig.click("Not set")
     await pick(rig, "Next turn: variant", "max")
     await rig.until("the variant saved", () => fake.writes.length === 3 && rig.frame().includes("Use the session's choice"))
     expect(fake.writes[2]).toEqual({ agent: "plan", model: { providerID: "test", modelID: "other" }, variant: "max" })
 
     await rig.press(ESC)
-    await rig.until("the dialog to close", () => !rig.frame().includes("Next turn: "))
+    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the dialog to close", () => !rig.frame().includes("Advanced options"))
     // Editing started no turn and left the draft alone.
     expect(rig.draft().input).toBe("half-typed thought")
     await rig.until("the waiting item", () => rig.frame().includes("Next turn override · waiting for the next turn"))
@@ -165,6 +169,236 @@ test("the override is set from the modal, waits at the bottom of the transcript,
     expect(rig.frame()).toContain("Plan · test/other max")
     expect(rig.fg("Plan", "Plan · test/other max")).toEqual(planColor(rig))
     expect(rig.frame()).not.toContain("next turn override used")
+  })
+})
+
+// The dialog's other bindings for up and down (dialog.select.prev/next): one byte each, so a press is one key.
+const UP = "\x10"
+const DOWN = "\x0e"
+
+/** The Spawn row as a host's own catalog lists it: read-only until the session's owner answers. */
+const spawnRow: TuiSessionOptions["rows"][number] = {
+  key: "session.spawnModel", scope: "session", label: "Spawn model", value: null, resolved: "inherit", summary: "inherit",
+  source: { kind: "caller", label: "" }, changed: false, editable: false,
+}
+
+// A host row that is read-only, as Vibeterm's subtask model is: Enter shows what it is made of.
+const readOnly: BuiltinTuiPlugin = {
+  id: "test.session-options",
+  tui: async (api) => {
+    api.sessionOptions.register({
+      read: async () => ({
+        sessionID,
+        rows: [
+          {
+            key: "session.subtaskModel",
+            scope: "session",
+            label: "Subtask model",
+            value: null,
+            resolved: "test/model",
+            source: { kind: "rule", label: "from a rule" },
+            summary: "test/model · from a rule",
+            changed: false,
+            editable: false,
+            details: [{ label: "Rule", value: "subtasks.model" }],
+          },
+        ],
+      }),
+    })
+  },
+}
+
+test("Escape steps back one screen at a time and closes only from the advanced options", async () => {
+  const fake = owner({ model: { providerID: "test", modelID: "other" } })
+  await withApp({ width: 120, choices: true, nextTurn: fake.source, plugins: [readOnly] }, async (rig) => {
+    await rig.ready("second answer")
+    rig.setDraft("half-typed thought")
+    const advanced = () => rig.frame().includes("Advanced options")
+    const nextTurn = () => rig.frame().includes("Session's agent") && !rig.frame().includes("Next turn: ") && !advanced()
+    // Each screen is told apart by what only it shows; Escape must land on it, and Enter there must reopen the
+    // screen it came back from, which proves the cursor came back to that row.
+    const screens = {
+      autoReturn: () => rig.frame().includes("Auto-return") && !rig.frame().includes("Auto-switch") && rig.frame().includes("Inherit"),
+      agent: () => rig.frame().includes("Next turn: agent"),
+      model: () => rig.frame().includes("Next turn: model"),
+      variant: () => rig.frame().includes("Next turn: variant"),
+      readOnly: () => rig.frame().includes("Subtask model (read-only)") && rig.frame().includes("subtasks.model"),
+    }
+    const roundTrip = async (name: keyof typeof screens, back: string, landed: () => boolean) => {
+      await rig.press(ENTER)
+      await rig.until(name, screens[name])
+      await rig.press(ESC)
+      await rig.until(`${back} after Escape`, landed)
+      await rig.press(ENTER)
+      await rig.until(`${name} again, from the row Escape came back to`, screens[name])
+      await rig.press(ESC)
+      await rig.until(`${back} again`, landed)
+    }
+
+    await rig.press(CTRL_O)
+    await rig.until("the advanced options", () => advanced() && rig.frame().includes("Subtask model"))
+
+    await rig.press(DOWN)
+    await rig.press(DOWN)
+    await roundTrip("autoReturn", "the advanced options", advanced)
+
+    // The next-turn override: each part's choices step back to its screen, and its screen to the options.
+    await rig.press(DOWN)
+    await rig.press(ENTER)
+    await rig.until("the Next turn screen", nextTurn)
+    await rig.until("its variant row", () => rig.frame().includes("Not set"))
+    await roundTrip("agent", "the Next turn screen", nextTurn)
+    await rig.press(DOWN)
+    await roundTrip("model", "the Next turn screen", nextTurn)
+    await rig.press(DOWN)
+    await roundTrip("variant", "the Next turn screen", nextTurn)
+    await rig.press(ESC)
+    await rig.until("the advanced options from the Next turn screen", advanced)
+    await rig.press(ENTER)
+    await rig.until("the Next turn screen again, from its row", nextTurn)
+    await rig.press(ESC)
+    await rig.until("the advanced options again", advanced)
+
+    // A read-only row's view: from Next turn, Up past the first row wraps to it, the last.
+    await rig.press(UP)
+    await rig.press(UP)
+    await rig.press(UP)
+    await rig.press(UP)
+    await roundTrip("readOnly", "the advanced options", advanced)
+
+    // Only here does Escape close the modal, and it leaves the draft and the override alone.
+    await rig.press(ESC)
+    await rig.until("the modal to close", () => !advanced() && !rig.frame().includes("Subtask model"))
+    expect(rig.draft().input).toBe("half-typed thought")
+    expect(fake.writes).toEqual([])
+  })
+})
+
+test("a model default opened before the owner answered says Loading, then becomes its editor or its read-only view", async () => {
+  const catalog: TuiSessionOptions = { sessionID, rows: [spawnRow] }
+  const answer = (state: NonNullable<NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]>["state"]): TuiSessionOptions =>
+    ({ ...catalog, extensions: { modelDefaults: { version: 1, state } } })
+  let owner = Promise.withResolvers<TuiSessionOptions>()
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.late-owner",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        read: async () => catalog,
+        readModelDefaults: () => owner.promise,
+        writeModelDefault: async () => ({ kind: "conflict", error: "owner_changed" }),
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    const openRow = async () => {
+      await rig.press(CTRL_O)
+      await rig.until("the Spawn row", () => rig.frame().includes("Advanced options") && rig.frame().includes("Spawn model"))
+      await rig.click("Spawn model")
+      await rig.until("Loading", () => rig.frame().includes("Loading…") && !rig.frame().includes("read-only"))
+    }
+    await openRow()
+    owner.resolve(answer({ kind: "ready", ownerEpoch: "a", revision: "0", rows: [{
+      key: "session.spawnModel", stored: null, resolved: { profile: null, label: "test/model", source: { kind: "caller", label: "this session's model" } },
+      agents: [], models: [{ id: "test/model", label: "Model", variants: [] }],
+    }] }))
+    await rig.until("the editor", () => rig.frame().includes("Choose a model") && !rig.frame().includes("Loading…"))
+    await rig.press(ESC)
+    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the modal to close", () => !rig.frame().includes("Spawn model"))
+
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    owner.resolve(answer({ kind: "unsupported", reason: "owner-unavailable" }))
+    await rig.until("the read-only view", () => rig.frame().includes("Spawn model (read-only)"))
+
+    // A permission takes the prompt away, and the owner's answer with it: the row settles without one.
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close for the permission", () => !rig.frame().includes("Spawn model"))
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    rig.emit({
+      id: "evt_asked",
+      type: "permission.asked",
+      properties: { id: "per_1", sessionID, permission: "bash", patterns: ["ls"], metadata: { command: "ls" }, always: [] },
+    })
+    await rig.until("Loading to end", () => rig.frame().includes("Spawn model (read-only)") && !rig.frame().includes("Loading…"))
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close again", () => !rig.frame().includes("Spawn model"))
+    rig.emit({ id: "evt_answered", type: "permission.replied", properties: { sessionID, requestID: "per_1", reply: "once" } })
+    await rig.until("the prompt again", () => rig.api.prompt.snapshot().ready)
+
+    // Leaving while it loads stays where the user went.
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    await rig.press(ESC)
+    await rig.until("the advanced options again", () => rig.frame().includes("Advanced options"))
+    owner.resolve(answer({ kind: "ready", ownerEpoch: "b", revision: "0", rows: [{
+      key: "session.spawnModel", stored: null, resolved: { profile: null, label: "late answer", source: { kind: "caller", label: "" } }, agents: [], models: [],
+    }] }))
+    // The answer reached the modal, which shows a row its owner reports in that owner's words.
+    await rig.until("the late answer in the list", () => rig.frame().includes("Advanced options") && rig.frame().includes("late answer"))
+  })
+})
+
+test.each([
+  ["used", "session", "≡ Advanced session spawn model ctrl+o"],
+  ["not used", "agent-pin", "≡ Advanced session spawn model not used ctrl+o"],
+] as const)("the prompt line names a saved spawn default that is %s here, as its owner says", async (_name, kind, line) => {
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.saved-spawn",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        // The host's own catalog knows only that something is saved.
+        read: async () => ({ sessionID, rows: [spawnRow], advanced: { customized: { "session.spawnModel": kind === "session" ? "muted" : "active" } } }),
+        readModelDefaults: async () => ({
+          sessionID,
+          rows: [spawnRow],
+          advanced: { customized: {} },
+          extensions: { modelDefaults: { version: 1, state: { kind: "ready", ownerEpoch: "a", revision: "1", rows: [{
+            key: "session.spawnModel", stored: { agent: null, model: "test/model", variant: null },
+            resolved: { profile: null, label: "test/model", source: { kind, label: "" } }, agents: [], models: [],
+          }] } } },
+        }),
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the summary", () => rig.frame().includes(line))
+  })
+})
+
+test("a saved spawn model dropped from another client leaves the prompt line with the next read of the catalog", async () => {
+  let saved = true
+  const plugin: BuiltinTuiPlugin = {
+    id: "test.dropped-spawn",
+    tui: async (api) => {
+      api.sessionOptions.register({
+        read: async () => ({ sessionID, rows: [spawnRow], advanced: { customized: saved ? { "session.spawnModel": "active" } : {} } }),
+        // The owner is asked again only when the modal opens, so its last answer still names the saved model.
+        readModelDefaults: async () => ({
+          sessionID,
+          rows: [spawnRow],
+          extensions: { modelDefaults: { version: 1, state: { kind: "ready", ownerEpoch: "a", revision: "1", rows: [{
+            key: "session.spawnModel", stored: { agent: null, model: "test/model", variant: null },
+            resolved: { profile: null, label: "test/model", source: { kind: "session", label: "" } }, agents: [], models: [],
+          }] } } },
+        }),
+      })
+    },
+  }
+  await withApp({ width: 120, choices: true, plugins: [plugin] }, async (rig) => {
+    await rig.ready("second answer")
+    await rig.until("the summary", () => rig.frame().includes("≡ Advanced session spawn model ctrl+o"))
+    saved = false
+    await rig.press(CTRL_O)
+    await rig.until("the advanced options", () => rig.frame().includes("Advanced options"))
+    await rig.press(ESC)
+    await rig.until("the summary to go", () => !rig.frame().includes("Advanced options") && !rig.frame().includes("≡ Advanced"))
   })
 })
 

@@ -171,6 +171,7 @@ describe("instant session", () => {
     expect(frame.targets.map((target) => target.command)).toEqual([
       "agent.list",
       "model.list",
+      "prompt.options",
       "agent.cycle",
       "command.palette.show",
     ])
@@ -238,6 +239,20 @@ describe("instant session", () => {
     const target = frame.targets.find((item) => item.command === "prompt.options")!
     const row = frame.grid[target.y].map((cell) => cell.ch).join("")
     expect(row).toMatch(/≡ Advanced +$/)
+  })
+
+  test.each([{}, { prompt_options: ["<leader>o", "o", "ctrl+k"] }, { prompt_options: "none" }])("uses only supported configured Advanced chords ($prompt_options)", (keybinds) => {
+    const init = create().init
+    const session = InstantSession.create({ ...init, config: { ...init.config, keybinds } })
+    session.input(bytes("hello"))
+    expect(session.action).toBeUndefined()
+    session.input(bytes("\x0f"))
+    const defaultKey = !keybinds.prompt_options
+    expect(session.action).toBe(defaultKey ? "prompt.options" : undefined)
+    session.input(bytes("\x0b"))
+    expect(session.action).toBe(defaultKey || Array.isArray(keybinds.prompt_options) ? "prompt.options" : undefined)
+    expect(session.editor.text).toBe("hello")
+    expect(session.queued).toBeUndefined()
   })
 
   test("a press dragged off its cell queues nothing", () => {

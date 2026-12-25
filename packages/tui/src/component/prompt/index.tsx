@@ -17,6 +17,7 @@ import type {
   TuiComposerAdmissionVerdict,
   TuiComposerCaret,
   TuiPromptOptions,
+  TuiSessionModelDefaultWrite,
   TuiSessionOptionRow,
   TuiSessionOptions,
 } from "@opencode-ai/plugin/tui"
@@ -96,6 +97,7 @@ import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch } from "./auto-switch"
 import {
   DefaultPromptPriority,
+  SpawnModelKey,
   changedPromptOptions,
   changedSessionOptions,
   promptOptionsRequest,
@@ -127,6 +129,8 @@ import { DEFAULT_INDENT_WIDTH } from "../../util/markdown-continuation"
 import { discardLine } from "../../util/line-discard"
 
 registerOpencodeSpinner()
+
+const OPTIONS_READ_DELAY_MS = 150
 
 export type PromptProps = {
   sessionID?: string
@@ -443,43 +447,148 @@ export function Prompt(props: PromptProps) {
     setPromptOptions(readPromptOptions(next))
   }
 
-  // The session's own advanced options, from a host's options source (Vibeterm registers one). Read when the
-  // session changes, when the modal opens and after a write, never on a keypress.
+  // Both the route and the options source belong to the request. Hide the previous target's catalog
+  // even before the effect has started the next read.
   const pluginRuntime = usePluginRuntime()
-  const [sessionOptions, setSessionOptions] = createSignal<TuiSessionOptions>()
-  let optionsRead = 0
-  function readSessionOptions() {
+  const optionsTarget = createMemo(() => {
     const source = pluginRuntime.sessionOptions()
-    const read = ++optionsRead
-    if (!source) return setSessionOptions(undefined)
+    if (props.sessionID) return { source, scope: { sessionID: props.sessionID } }
     const model = local.model.current()
-    const target = props.sessionID
-      ? { sessionID: props.sessionID }
-      : {
-          agent: local.agent.current()?.name,
-          model: model ? `${model.providerID}/${model.modelID}` : undefined,
-          variant: local.model.variant.current(),
-        }
-    void source.read(target).then(
-      (options) => read === optionsRead && setSessionOptions(options),
-      () => read === optionsRead && setSessionOptions(undefined),
+    return {
+      source,
+      scope: {
+        ...(source?.supportsHomeDirectory ? { directory: location()?.directory ?? paths.cwd } : {}),
+        agent: local.agent.current()?.name,
+        model: model ? `${model.providerID}/${model.modelID}` : undefined,
+        variant: local.model.variant.current(),
+      },
+    }
+  })
+  type OptionsTarget = ReturnType<typeof optionsTarget>
+  const [optionsResult, setOptionsResult] = createSignal<{ target: OptionsTarget; catalog: TuiSessionOptions }>()
+  const sessionOptions = () => {
+    const result = optionsResult()
+    return result?.target === optionsTarget() ? result.catalog : undefined
+  }
+  let optionsEpoch = 0
+  let optionsReadSource: OptionsTarget["source"]
+  let optionsTimer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => {
+    optionsEpoch++
+    clearTimeout(optionsTimer)
+  })
+  function readSessionOptions() {
+    const target = optionsTarget()
+    const epoch = ++optionsEpoch
+    if (!target.source) return setOptionsResult(undefined)
+    const current = () => target === optionsTarget() && epoch === optionsEpoch
+    void target.source.read(target.scope).then(
+      (catalog) => {
+        if (!current()) return
+        setOptionsResult(catalog && catalog.sessionID === (target.scope.sessionID ?? null) ? { target, catalog } : undefined)
+        // Only the owner knows whether a saved model default is used, which the prompt line says. One that was not ready
+        // is asked again with the next read.
+        if (props.sessionID && catalog?.advanced?.customized[SpawnModelKey] &&
+          !(modelDefaultsResult()?.target === target && modelDefaultsResult()?.value?.state.kind === "ready") &&
+          !modelDefaultsReading()) refreshModelDefaults(target, props.sessionID)
+      },
+      () => {
+        if (current()) setOptionsResult(undefined)
+      },
     )
   }
-  createEffect(on([() => props.sessionID, () => pluginRuntime.sessionOptions()], readSessionOptions))
+  createEffect(
+    on(optionsTarget, (target) => {
+      clearTimeout(optionsTimer)
+      if (props.sessionID || target.source !== optionsReadSource) {
+        optionsReadSource = target.source
+        return readSessionOptions()
+      }
+      // The home prompt's target changes with every agent, model or variant step, and each read starts a worker.
+      optionsEpoch++
+      optionsTimer = setTimeout(readSessionOptions, OPTIONS_READ_DELAY_MS)
+    }),
+  )
   createEffect(on(() => autoSwitch.state.status?.revision, () => props.sessionID && readSessionOptions(), { defer: true }))
+  type ModelDefaults = NonNullable<TuiSessionOptions["extensions"]>["modelDefaults"]
+  const [modelDefaultsResult, setModelDefaultsResult] = createSignal<{ target: OptionsTarget; value: ModelDefaults }>()
+  // The owner has not answered yet: the modal's model rows wait for it instead of opening read-only.
+  const [modelDefaultsReading, setModelDefaultsReading] = createSignal(false)
+  let modelDefaultsEpoch = 0
+  onCleanup(() => {
+    modelDefaultsEpoch++
+    // A permission takes this prompt away while its modal stays open: the answer is dropped, so nothing waits for it.
+    setModelDefaultsReading(false)
+  })
+  // The prompt line keeps the owner's last answer while it is asked again, so it does not flicker.
+  const lastModelDefaults = createMemo<ReturnType<typeof modelDefaultsResult>>((last) => modelDefaultsResult() ?? last)
+  function refreshModelDefaults(target: OptionsTarget, sessionID: string) {
+    setModelDefaultsResult(undefined)
+    const read = target.source?.readModelDefaults
+    const epoch = ++modelDefaultsEpoch
+    setModelDefaultsReading(Boolean(read))
+    if (!read) return
+    void read({ sessionID })
+      .catch(() => undefined)
+      .then((catalog) => {
+        if (epoch !== modelDefaultsEpoch) return
+        batch(() => {
+          if (target === optionsTarget() && catalog?.sessionID === sessionID) {
+            setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
+          }
+          setModelDefaultsReading(false)
+        })
+      })
+  }
+  async function writeModelDefault(target: OptionsTarget, input: TuiSessionModelDefaultWrite): Promise<boolean> {
+    const write = target.source?.writeModelDefault
+    if (!write || target !== optionsTarget()) return false
+    const current = () => target === optionsTarget()
+    ++modelDefaultsEpoch
+    setModelDefaultsReading(false)
+    try {
+      const reply = await write(input)
+      if (!current()) return false
+      const catalog = reply.catalog
+      if (catalog?.sessionID === input.sessionID) {
+        setModelDefaultsResult({ target, value: catalog.extensions?.modelDefaults })
+      } else {
+        refreshModelDefaults(target, input.sessionID)
+      }
+      if (reply.kind === "ready") {
+        // The other catalog says whether a default is saved, and now differs too.
+        readSessionOptions()
+        return catalog?.sessionID === input.sessionID
+      }
+      toast.show({ message: reply.error === "stale_revision" ? "Model defaults changed. Open this option again to edit it." : "The session moved. Open its current owner to edit model defaults.", variant: "error", duration: 5000 })
+      return false
+    } catch (error) {
+      if (current()) {
+        refreshModelDefaults(target, input.sessionID)
+        toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
+      }
+      return false
+    }
+  }
   // The modal's session rows: the host's, completed with this engine's own auto-switch state.
   const modalOptions = createMemo(() => {
     const sessionID = props.sessionID
     if (!sessionID) return sessionOptions()
     const view = autoSwitch.view()
-    return withEngineSessionRows(sessionOptions(), {
+    const catalog = withEngineSessionRows(sessionOptions(), {
       sessionID,
       autoSwitch: view,
       autoReturn: view.autoReturn,
       preference: autoSwitch.state.status?.preference,
       returnPreference: autoSwitch.state.status?.returnPreference,
     })
+    return withModelDefaults(catalog, modelDefaultsResult())
   })
+  function withModelDefaults(catalog: TuiSessionOptions, defaults: ReturnType<typeof modelDefaultsResult>): TuiSessionOptions {
+    return defaults?.target === optionsTarget() && defaults.value
+      ? { ...catalog, extensions: { ...catalog.extensions, modelDefaults: defaults.value } }
+      : catalog
+  }
   // The session's next-turn override, as its owner reports it; an engine without one leaves all of this empty.
   createEffect(on(() => props.sessionID, (sessionID) => sessionID && sdk.nextTurn.watch(sessionID)))
   const nextTurnState = createMemo(() => (props.sessionID ? sdk.nextTurn.get(props.sessionID) : undefined))
@@ -493,10 +602,17 @@ export function Prompt(props: PromptProps) {
       ...(agent ? { agent: { name: agent, title: Locale.titlecase(agent) } } : {}),
     }
   })
+  const changedSession = () => {
+    const options = modalOptions()
+    if (!props.sessionID || !options) return []
+    // The catalog is read more often than the owner is asked: a default it no longer lists was dropped elsewhere.
+    const saved = options.advanced?.customized[SpawnModelKey]
+    return changedSessionOptions(withModelDefaults({ ...options, extensions: undefined }, saved ? lastModelDefaults() : undefined))
+  }
   const changedOptions = createMemo(() => [
     ...changedPromptOptions(promptOptions(), defaultPriority()),
     ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
-    ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
+    ...changedSession(),
   ])
   const showAdvanced = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
@@ -507,19 +623,28 @@ export function Prompt(props: PromptProps) {
       if (preference) autoSwitchAction(() => autoSwitch.set(row.key === "session.autoSwitch" ? "switch" : "auto-return", preference))
       return
     }
-    const write = pluginRuntime.sessionOptions()?.write
+    const target = optionsTarget()
+    const write = target.source?.write
     if (!write) return
+    const epoch = ++optionsEpoch
+    const current = () => target === optionsTarget() && epoch === optionsEpoch
     void write({ sessionID, key: row.key, value }).then(
-      (options) => {
-        if (options) setSessionOptions(options)
+      (catalog) => {
+        if (current() && catalog?.sessionID === sessionID) setOptionsResult({ target, catalog })
       },
-      (error) => toast.show({ message: errorMessage(error), variant: "error", duration: 5000 }),
+      (error) => {
+        if (current()) toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
+      },
     )
   }
   function openAdvancedOptions() {
+    const target = optionsTarget()
     readSessionOptions()
     const sessionID = props.sessionID
-    if (sessionID) sdk.nextTurn.refresh(sessionID)
+    if (sessionID) {
+      sdk.nextTurn.refresh(sessionID)
+      refreshModelDefaults(target, sessionID)
+    }
     dialog.replace(() => (
       <DialogAdvancedOptions
         options={promptOptions}
@@ -527,7 +652,13 @@ export function Prompt(props: PromptProps) {
         session={Boolean(props.sessionID)}
         catalog={modalOptions}
         onChoose={(choice) => choosePromptOption(choice.key, choice.value)}
-        onSession={chooseSessionOption}
+        onSession={(row, value) => {
+          if (target === optionsTarget()) chooseSessionOption(row, value)
+        }}
+        writeModelDefault={sessionID && target.source?.writeModelDefault
+          ? (input) => writeModelDefault(target, { ...input, sessionID })
+          : undefined}
+        modelDefaultsReading={modelDefaultsReading}
         nextTurn={
           sessionID
             ? {
