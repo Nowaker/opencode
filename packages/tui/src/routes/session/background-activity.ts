@@ -1,0 +1,67 @@
+import type { BackgroundItem, GlobalEvent, OpencodeClient } from "@opencode-ai/sdk/v2"
+import { createSignal, onCleanup } from "solid-js"
+
+export type BackgroundWake = NonNullable<BackgroundItem["wake"]>
+
+/**
+ * What runs in the background of the session in view, as the server lists it. The items' owners hold their state; an
+ * event only says to list again, so nothing here can drift from what will really happen.
+ */
+export function createBackgroundActivity(input: {
+  readonly client: () => OpencodeClient
+  readonly on: (handler: (event: GlobalEvent) => void) => () => void
+}) {
+  const [items, setItems] = createSignal<readonly BackgroundItem[]>([])
+  let watched: string | undefined
+  // The newest list asked for; an answer to an older one is dropped.
+  let sequence = 0
+
+  const refresh = async () => {
+    const sessionID = watched
+    if (!sessionID) return
+    const read = ++sequence
+    const result = await input
+      .client()
+      .experimental.background.list({ sessionID })
+      .catch(() => undefined)
+    if (read !== sequence) return
+    // An older engine has no such route, and may pass it to a page that answers something else.
+    if (Array.isArray(result?.data)) setItems(result.data)
+  }
+
+  onCleanup(
+    input.on((event) => {
+      switch (event.payload.type) {
+        case "session.background.changed":
+        case "shell.background.started":
+        case "shell.background.exited":
+          if (event.payload.properties.sessionID === watched) void refresh()
+          return
+        case "server.connected":
+        case "server.instance.disposed":
+          void refresh()
+      }
+    }),
+  )
+
+  return {
+    items,
+    watch: (sessionID: string | undefined) => {
+      if (sessionID === watched) return
+      watched = sessionID
+      sequence++
+      setItems([])
+      void refresh()
+    },
+    /** Asks the item's owner to switch. `late`: its result had already reached the session, or the item is gone. */
+    setWake: async (sessionID: string, id: string, wake: BackgroundWake): Promise<{ late: boolean }> => {
+      const result = await input.client().experimental.background.wake({ sessionID, itemID: id, wake })
+      if (sessionID === watched) await refresh()
+      if (result.data) return { late: result.data.late }
+      if (result.response?.status === 404) return { late: true }
+      throw new Error("Could not switch what this item's result does.")
+    },
+  }
+}
+
+export type BackgroundActivity = ReturnType<typeof createBackgroundActivity>

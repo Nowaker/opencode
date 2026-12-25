@@ -692,6 +692,7 @@ No key is shared between the prompt and conversation scrolling, so each one does
 - `agent_display` - How agent names show in the prompt's row, assistant footers and notices: full, shortened (`Sisyphus - ultraworker` as `Sisyphus`) or hidden, with or without a square in the agent's colour. See [Agent names](#agent-names).
 - `datetime_format` - How times and dates are written. See [Date and time format](#date-and-time-format).
 - `tool_output.collapse` - How much of a tool's output shows before **Click to expand**. See [Tool output](#tool-output).
+- `background_activity.show`, `background_activity.max_rows` - The lines between the chat and the prompt that list what runs in the background. See [Background activity](#background-activity).
 - `prompt.min_height`, `prompt.max_height`, `prompt.max_width` - How tall the prompt starts, how tall it grows before it scrolls, and how wide the home screen prompt is. See [Prompt size](#prompt-size).
 - `home.logo`, `home.tips`, `home.prompt_position`, `home.prompt_min_height`, `home.prompt_max_height` - Whether the home screen shows the logo and a tip, where its prompt sits, and how tall that prompt is. See [Home screen](#home-screen).
 - `prompt.paste_summary` - When a paste is replaced by a placeholder such as `[Pasted ~12 lines]`, and what the placeholder says. See [Paste summary](#paste-summary).
@@ -1168,6 +1169,33 @@ A heredoc's language comes from the command that consumes it:
 | `cat > file`, `tee file` | The file's language, by extension |
 
 A command run through `sudo`, `env`, `timeout`, `ssh`, `docker exec` or `kubectl exec` counts as the command it runs, and `cat <<EOF | psql` counts as `psql`. Otherwise a `#!` line at the top of the body decides. A heredoc whose language is still unknown, or has no parser, keeps the shell's string color.
+
+### Background activity
+
+Between the chat and the prompt, a session lists what runs for it outside its turn: background commands, and what plugins run, such as subagents and monitors. Each takes one line, with its tool, its description or command, how long it has run and when it started. With nothing running, the list takes no space. A narrow terminal drops the start time first, then the description.
+
+The toggle at the end of a line says what happens when the item has a result:
+
+- `● starts turn` - The result starts a turn, or joins the one that is running.
+- `○ queued` - The result starts no turn. The model reads it with your next message.
+
+Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. A finished item stays listed until its result has reached the session, so you can still switch it. If the result got there first, OpenCode says so and the toggle keeps showing what happened. A command has no toggle when no plugin delivers its result.
+
+Interrupting a turn with <kbd>esc</kbd> changes no toggle.
+
+```json title="tui.json"
+{
+  "background_activity": {
+    "show": true,
+    "max_rows": 4
+  }
+}
+```
+
+- `show` - Show the list (default: `true`).
+- `max_rows` - Lines shown before the rest is counted as `+N more` (default: `4`). What still runs comes before what has finished.
+
+---
 
 ### Prompt size
 

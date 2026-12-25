@@ -34,6 +34,12 @@ import type {
   ExactAbortPayload,
   ExperimentalBackgroundCancelErrors,
   ExperimentalBackgroundCancelResponses,
+  ExperimentalBackgroundChangedErrors,
+  ExperimentalBackgroundChangedResponses,
+  ExperimentalBackgroundListErrors,
+  ExperimentalBackgroundListResponses,
+  ExperimentalBackgroundWakeErrors,
+  ExperimentalBackgroundWakeResponses,
   ExperimentalCapabilitiesGetErrors,
   ExperimentalCapabilitiesGetResponses,
   ExperimentalConsoleGetErrors,
@@ -47,14 +53,8 @@ import type {
   ExperimentalProjectCopyGenerateNameResponses,
   ExperimentalResourceListErrors,
   ExperimentalResourceListResponses,
-  ExperimentalSessionBackgroundChangedErrors,
-  ExperimentalSessionBackgroundChangedResponses,
   ExperimentalSessionBackgroundErrors,
-  ExperimentalSessionBackgroundListErrors,
-  ExperimentalSessionBackgroundListResponses,
   ExperimentalSessionBackgroundResponses,
-  ExperimentalSessionBackgroundWakeErrors,
-  ExperimentalSessionBackgroundWakeResponses,
   ExperimentalSessionListErrors,
   ExperimentalSessionListResponses,
   ExperimentalWorkspaceAdapterListErrors,
@@ -862,125 +862,6 @@ export class Console extends HeyApiClient {
   }
 }
 
-export class Background extends HeyApiClient {
-  /**
-   * List background items
-   *
-   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.
-   */
-  public list<ThrowOnError extends boolean = false>(
-    parameters: {
-      sessionID: string
-      directory?: string
-      workspace?: string
-    },
-    options?: Options<never, ThrowOnError>,
-  ) {
-    const params = buildClientParams(
-      [parameters],
-      [
-        {
-          args: [
-            { in: "path", key: "sessionID" },
-            { in: "query", key: "directory" },
-            { in: "query", key: "workspace" },
-          ],
-        },
-      ],
-    )
-    return (options?.client ?? this.client).get<
-      ExperimentalSessionBackgroundListResponses,
-      ExperimentalSessionBackgroundListErrors,
-      ThrowOnError
-    >({
-      url: "/experimental/session/{sessionID}/background",
-      ...options,
-      ...params,
-    })
-  }
-
-  /**
-   * Report changed background items
-   *
-   * For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.
-   */
-  public changed<ThrowOnError extends boolean = false>(
-    parameters: {
-      sessionID: string
-      directory?: string
-      workspace?: string
-    },
-    options?: Options<never, ThrowOnError>,
-  ) {
-    const params = buildClientParams(
-      [parameters],
-      [
-        {
-          args: [
-            { in: "path", key: "sessionID" },
-            { in: "query", key: "directory" },
-            { in: "query", key: "workspace" },
-          ],
-        },
-      ],
-    )
-    return (options?.client ?? this.client).post<
-      ExperimentalSessionBackgroundChangedResponses,
-      ExperimentalSessionBackgroundChangedErrors,
-      ThrowOnError
-    >({
-      url: "/experimental/session/{sessionID}/background/changed",
-      ...options,
-      ...params,
-    })
-  }
-
-  /**
-   * Switch what a background item's result does
-   *
-   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.
-   */
-  public wake<ThrowOnError extends boolean = false>(
-    parameters: {
-      sessionID: string
-      itemID: string
-      directory?: string
-      workspace?: string
-      wake?: BackgroundWake
-    },
-    options?: Options<never, ThrowOnError>,
-  ) {
-    const params = buildClientParams(
-      [parameters],
-      [
-        {
-          args: [
-            { in: "path", key: "sessionID" },
-            { in: "path", key: "itemID" },
-            { in: "query", key: "directory" },
-            { in: "query", key: "workspace" },
-            { in: "body", key: "wake" },
-          ],
-        },
-      ],
-    )
-    return (options?.client ?? this.client).post<
-      ExperimentalSessionBackgroundWakeResponses,
-      ExperimentalSessionBackgroundWakeErrors,
-      ThrowOnError
-    >({
-      url: "/experimental/session/{sessionID}/background/{itemID}/wake",
-      ...options,
-      ...params,
-      headers: {
-        "Content-Type": "application/json",
-        ...options?.headers,
-        ...params.headers,
-      },
-    })
-  }
-}
-
 export class Session extends HeyApiClient {
   /**
    * List sessions
@@ -1063,14 +944,126 @@ export class Session extends HeyApiClient {
       ...params,
     })
   }
-
-  private _background?: Background
-  get background2(): Background {
-    return (this._background ??= new Background({ client: this.client }))
-  }
 }
 
-export class Background2 extends HeyApiClient {
+export class Background extends HeyApiClient {
+  /**
+   * List background items
+   *
+   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.
+   */
+  public list<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<
+      ExperimentalBackgroundListResponses,
+      ExperimentalBackgroundListErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Report changed background items
+   *
+   * For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.
+   */
+  public changed<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundChangedResponses,
+      ExperimentalBackgroundChangedErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/changed",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Switch what a background item's result does
+   *
+   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.
+   */
+  public wake<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      itemID: string
+      directory?: string
+      workspace?: string
+      wake?: BackgroundWake
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "itemID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "wake" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<
+      ExperimentalBackgroundWakeResponses,
+      ExperimentalBackgroundWakeErrors,
+      ThrowOnError
+    >({
+      url: "/experimental/session/{sessionID}/background/{itemID}/wake",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
   /**
    * Cancel a background job
    *
@@ -1485,9 +1478,9 @@ export class Experimental extends HeyApiClient {
     return (this._session ??= new Session({ client: this.client }))
   }
 
-  private _background?: Background2
-  get background(): Background2 {
-    return (this._background ??= new Background2({ client: this.client }))
+  private _background?: Background
+  get background(): Background {
+    return (this._background ??= new Background({ client: this.client }))
   }
 
   private _resource?: Resource

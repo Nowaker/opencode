@@ -875,6 +875,16 @@ export const AgentDisplay = Schema.Struct({
   ].join(" "),
 })
 
+export const BackgroundActivity = Schema.Struct({
+  show: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "List what runs in the session's background between the chat and the prompt: background commands, subagents and monitors, one line each. Takes no space while nothing runs (default: true)",
+  }),
+  max_rows: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
+    description: "Lines shown before the rest is counted as '+N more' (default: 4)",
+  }),
+}).annotate({ description: "What runs in the background of a session, listed above the prompt" })
+
 export const Info = Schema.Struct({
   $schema: Schema.optional(Schema.String),
   theme: Schema.optional(Schema.String),
@@ -913,6 +923,7 @@ export const Info = Schema.Struct({
   sidebar: Schema.optional(Sidebar),
   usage: Schema.optional(Usage),
   transcript: Schema.optional(Transcript),
+  background_activity: Schema.optional(BackgroundActivity),
   revert: Schema.optional(Revert),
   message_actions: Schema.optional(MessageActions),
   mouse: Schema.optional(Schema.Boolean).annotate({ description: "Enable or disable mouse capture (default: true)" }),

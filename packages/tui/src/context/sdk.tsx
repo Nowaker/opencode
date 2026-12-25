@@ -5,6 +5,7 @@ import { createSimpleContext } from "./helper"
 import { batch, onCleanup, onMount } from "solid-js"
 import type { BashBackgroundOwner } from "../routes/session/bash-background-action"
 import { createApprovedActivity, type ApprovedActivitySource } from "../routes/session/approved-action"
+import { createBackgroundActivity } from "../routes/session/background-activity"
 import { createNextTurn, engineNextTurn, type NextTurnSource } from "../component/prompt/next-turn"
 
 export type EventSource = {
@@ -145,6 +146,11 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       props.nextTurn ?? engineNextTurn({ client: () => sdk, on: (handler) => emitter.on("event", handler) }),
     )
 
+    const background = createBackgroundActivity({
+      client: () => sdk,
+      on: (handler) => emitter.on("event", handler),
+    })
+
     const retryDelay = 1000
     const maxRetryDelay = 30000
     const eventBatcher = createEventBatcher({
@@ -219,6 +225,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
     return {
       approvedAction,
       nextTurn,
+      background,
       bashBackground: props.bashBackground,
       bindSessionOwner: props.bindSessionOwner,
       get client() {
