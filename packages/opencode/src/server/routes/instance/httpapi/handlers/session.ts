@@ -1,6 +1,7 @@
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Agent } from "@/agent/agent"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
+import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Command } from "@/command"
 import { OwnerQuiescence } from "@/owner/quiescence"
@@ -17,6 +18,7 @@ import { MessageHistoryState } from "@/session/message-history-state"
 import { MessageV2 } from "@/session/message-v2"
 import { SqlErrorMessage } from "@/session/sql-error"
 import { SessionPrompt } from "@/session/prompt"
+import { ShellHandoff } from "@/tool/shell/handoff"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
@@ -102,6 +104,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const todoSvc = yield* Todo.Service
     const summary = yield* SessionSummary.Service
     const events = yield* EventV2Bridge.Service
+    const background = yield* BackgroundJob.Service
     const scope = yield* Scope.Scope
     const { deletePart, updatePart } = yield* makePartHandlers
 
@@ -716,7 +719,17 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     }) {
       const payload = yield* pauseBody(ctx.request)
       yield* requireSession(ctx.params.sessionID)
-      return yield* promptSvc.pause({ ...payload, sessionID: ctx.params.sessionID }).pipe(SessionError.mapProtectedHistory)
+      const { moveCommands, ...input } = payload ?? {}
+      const result = yield* promptSvc
+        .pause({ ...input, sessionID: ctx.params.sessionID })
+        .pipe(SessionError.mapProtectedHistory)
+      // After the pause is stored: the step that ends with them must not be followed by another one.
+      if (moveCommands)
+        yield* ShellHandoff.moveSurviving(ctx.params.sessionID).pipe(
+          Effect.provideService(BackgroundJob.Service, background),
+          Effect.timeoutOption("5 seconds"),
+        )
+      return result
     })
 
     const unpause = Effect.fn("SessionHttpApi.unpause")(function* (ctx: {

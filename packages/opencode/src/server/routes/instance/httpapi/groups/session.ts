@@ -155,7 +155,13 @@ export const PromptPayload = Schema.Struct(Struct.omit(SessionPrompt.PromptInput
 export const CommandPayload = Schema.Struct(Struct.omit(SessionPrompt.CommandInput.fields, ["sessionID"]))
 export const ShellPayload = Schema.Struct(Struct.omit(SessionPrompt.ShellInput.fields, ["sessionID"]))
 export const RevertPayload = Schema.Struct(Struct.omit(SessionRevert.RevertInput.fields, ["sessionID"]))
-export const PausePayload = Schema.Struct(Struct.omit(SessionPrompt.PauseInput.fields, ["sessionID"]))
+export const PausePayload = Schema.Struct({
+  ...Struct.omit(SessionPrompt.PauseInput.fields, ["sessionID"]),
+  moveCommands: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "For a pause before opencode restarts: also move the session's running foreground bash commands to the background, so the step ends without waiting for them. Only those that survive the restart (bash_background.keep_on_restart) move; subagents' commands never do.",
+  }),
+})
 export const UnpausePayload = Schema.Struct(Struct.omit(SessionPrompt.UnpauseInput.fields, ["sessionID"]))
 export const DiscardPayload = Schema.Struct(Struct.omit(SessionPrompt.DiscardInput.fields, ["sessionID"]))
 export const PermissionResponsePayload = Schema.Struct({

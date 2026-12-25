@@ -1046,7 +1046,9 @@ export const ShellTool = Tool.define(
       if (movedTo) {
         meta.push(
           outcome.kind === "user"
-            ? `The user moved the command to the background as ${id}. ${notice(movedTo)}`
+            ? handoff?.movedBy() === "restart"
+              ? `opencode restarts, so the command moved to the background as ${id}. It runs on through the restart: do not start it again. ${notice(movedTo)}`
+              : `The user moved the command to the background as ${id}. ${notice(movedTo)}`
             : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
         )
       }

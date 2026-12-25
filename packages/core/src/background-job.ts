@@ -82,7 +82,7 @@ export type StartInput = {
 /** A running caller's handoff, never part of the job snapshot or durable history. */
 export type ForegroundControl = {
   readonly available: () => boolean
-  readonly move: () => Effect.Effect<string | undefined>
+  readonly move: (by?: "restart") => Effect.Effect<string | undefined>
   readonly close: () => void
 }
 

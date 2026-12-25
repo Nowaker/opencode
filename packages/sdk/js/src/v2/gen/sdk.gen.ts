@@ -5155,6 +5155,7 @@ export class Session2 extends HeyApiClient {
       source?: SessionPauseSource
       reason?: string
       notice?: string
+      moveCommands?: boolean
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5169,6 +5170,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "source" },
             { in: "body", key: "reason" },
             { in: "body", key: "notice" },
+            { in: "body", key: "moveCommands" },
           ],
         },
       ],

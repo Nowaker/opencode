@@ -6,7 +6,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
-import { Effect, Layer } from "effect"
+import { Effect, Fiber, Layer } from "effect"
 import { chmodSync, existsSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { BackgroundJob } from "@/background/job"
@@ -17,6 +17,7 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceStore } from "@/project/instance-store"
 import { Session } from "@/session/session"
 import { ShellAdoption } from "@/tool/shell/adoption"
+import { ShellHandoff } from "@/tool/shell/handoff"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { Truncate } from "@/tool/truncate"
 import { Tool } from "@/tool/tool"
@@ -25,7 +26,7 @@ import { Plugin } from "../../src/plugin"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { ShellTool } from "../../src/tool/shell"
 import { provideInstance, testInstanceStoreLayer, tmpdirScoped } from "../fixture/fixture"
-import { pollWithTimeout, testEffectShared } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffectShared } from "../lib/effect"
 
 const it = testEffectShared(
   Layer.mergeAll(
@@ -84,7 +85,7 @@ const project = Effect.fnUntraced(function* (keep = true) {
   yield* Effect.addFinalizer(() => off)
   const inside = <A, E, R>(work: Effect.Effect<A, E, R>) => work.pipe(provideInstance(dir))
   const session = yield* inside(Session.Service.use((sessions) => sessions.create({})))
-  const start = Effect.fnUntraced(function* (command: string, args: { notify?: string[] } = {}, sessionID = session.id) {
+  const start = Effect.fnUntraced(function* (command: string, args: { notify?: string[]; run_in_background?: boolean } = {}, sessionID = session.id) {
     const info = yield* ShellTool
     const tool = yield* info.init()
     const result = yield* tool.execute({ command, run_in_background: true, ...args }, {
@@ -94,7 +95,7 @@ const project = Effect.fnUntraced(function* (keep = true) {
     const id = String((result.metadata as { jobId?: string }).jobId)
     const record = ShellJobRecord.open(id)
     records.push(record)
-    return { id, record, outputPath: String((result.metadata as { outputPath?: string }).outputPath) }
+    return { id, record, output: result.output, outputPath: String((result.metadata as { outputPath?: string }).outputPath) }
   })
   const wait = (type: string, id: string) =>
     pollWithTimeout(
@@ -292,6 +293,52 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       yield* p.touch("end")
       yield* p.wait("exited", id)
       expect(lines()).toEqual([[1, ["match 1"]], [2, ["match 2"]]])
+    }), 40_000)
+})
+
+describe.skipIf(process.platform === "win32")("a foreground command whose opencode is about to restart", () => {
+  it.live("moves to the background, which ends its call, and goes on in the next opencode", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const other = yield* p.inside(Session.Service.use((sessions) => sessions.create({})))
+      const foreground = (sessionID: SessionID, gate: string) =>
+        p.start(`echo before; ${until(gate)}; echo after`, { run_in_background: false }, sessionID).pipe(Effect.forkScoped({ startImmediately: true }))
+      const ready = (sessionID: SessionID) =>
+        pollWithTimeout(
+          Effect.sync(() => ShellJobRecord.list().find(({ record, info }) => info.sessionID === sessionID && record.handle()?.ready)?.record),
+          "the command did not start",
+          "15 seconds",
+        )
+      const call = yield* foreground(p.session.id, "go")
+      const untouched = yield* foreground(other.id, "end")
+      const record = yield* ready(p.session.id)
+      const otherRecord = yield* ready(other.id)
+
+      yield* p.inside(ShellHandoff.moveSurviving(p.session.id))
+      const moved = yield* awaitWithTimeout(Fiber.join(call), "the call did not end")
+      expect(moved.id).toBe(record.id)
+      expect(moved.output).toContain("opencode restarts")
+      expect(otherRecord.read()?.state).toBe("foreground")
+      yield* p.touch("end")
+      expect((yield* awaitWithTimeout(Fiber.join(untouched), "the other call did not end")).output).toContain("after")
+
+      yield* p.wait("kept", record.id)
+      yield* p.end
+      expect(alive(pidOf(record))).toBe(true)
+      yield* p.open()
+      yield* p.touch("go")
+      expect(yield* p.wait("exited", record.id)).toMatchObject({ status: "completed", output: "before\nafter\n" })
+    }), 40_000)
+
+  it.live("stays in the foreground when it would end with its opencode anyway", () =>
+    Effect.gen(function* () {
+      const p = yield* project(false)
+      const call = yield* p.start(`: > running; ${until("go")}; echo done`, { run_in_background: false }).pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* pollWithTimeout(Effect.sync(() => (existsSync(p.file("running")) ? true : undefined)), "not started")
+      yield* p.inside(ShellHandoff.moveSurviving(p.session.id))
+      yield* p.touch("go")
+      expect((yield* awaitWithTimeout(Fiber.join(call), "the call did not end")).output).toContain("done")
+      expect(p.seen).toEqual([])
     }), 40_000)
 })
 

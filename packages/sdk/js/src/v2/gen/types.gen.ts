@@ -12285,6 +12285,7 @@ export type SessionPauseData = {
      * Text of the user-only notice, used as given. opencode writes one when omitted.
      */
     notice?: string
+    moveCommands?: boolean
   }
   path: {
     sessionID: string
