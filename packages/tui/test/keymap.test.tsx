@@ -187,6 +187,11 @@ test("escape presses delivered in one read reach the single-press abort", async 
 // and without ctrl or shift, and conversation scrolling owns ctrl+alt+home/end.
 // No default stroke is bound to both, so a key means the same thing whether or
 // not the prompt has focus.
+test("every named keybind but the leaders runs a command", () => {
+  const unbound = Object.keys(TuiKeybind.Definitions).filter((name) => !name.includes(".") && !(name in TuiKeybind.CommandMap))
+  expect(unbound).toEqual(["leader", "visibility_leader"])
+})
+
 test("default input and messages keybinds share no key", () => {
   const keybinds = TuiKeybind.parse({})
   const strokes = (prefix: string) =>

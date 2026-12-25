@@ -111,7 +111,7 @@ export const CommandMap = {
   session_interrupt: "session.interrupt",
   session_abort: "session.abort",
   session_pause: "session.pause",
-  background_activity: "background.activity",
+  session_background: "session.background",
   session_compact: "session.compact",
   session_toggle_timestamps: "session.toggle.timestamps",
   session_toggle_turn_time: "session.toggle.turn_time",
