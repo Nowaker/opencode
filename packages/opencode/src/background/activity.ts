@@ -13,6 +13,7 @@ import { SessionPrompt } from "@/session/prompt"
 import { MessageID, type SessionID } from "@/session/schema"
 import { Session } from "@/session/session"
 import { ShellID } from "@/tool/shell/id"
+import { ShellJobRecord } from "@/tool/shell/job-record"
 import { BackgroundJob } from "./job"
 
 export interface Interface {
@@ -88,7 +89,8 @@ const layer = Layer.effect(
             id: job.id,
             tool: job.type,
             title: job.title ?? "",
-            startedAt: job.started_at,
+            // The job of a command followed again after a restart began with that restart.
+            startedAt: ShellJobRecord.open(job.id).read()?.startedAt ?? job.started_at,
             status: "running",
           }),
         )
@@ -146,6 +148,8 @@ const layer = Layer.effect(
       const unanswered: { wake?: BackgroundActivityEvent.Wake; late?: boolean } = {}
       const output = yield* plugin.trigger("background.wake", input, unanswered)
       if (output.wake === undefined) return
+      // For whoever follows the command after a restart. One that ended meanwhile has no use for it.
+      if (item?.tool === ShellID.ToolID && item.status === "running") ShellJobRecord.setWake(input.id, output.wake)
       yield* changed(input.sessionID)
       return { wake: output.wake, late: output.late === true }
     })

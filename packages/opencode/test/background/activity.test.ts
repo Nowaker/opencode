@@ -19,6 +19,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { Session } from "../../src/session/session"
+import { ShellJobRecord } from "../../src/tool/shell/job-record"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
@@ -234,6 +235,39 @@ describe("background activity", () => {
         { id: "bash_1", tool: "bash", title: "sleep bash_1", startedAt: shell.started_at, status: "running" },
       ])
     }),
+  )
+
+  it.instance("a command followed again after a restart keeps its start, and its switch is stored for the next one", () =>
+    withPlugin(
+      `export default { id: "owner", async server() {
+        return { "background.wake": async (input, output) => { output.wake = input.wake } }
+      } }`,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const record = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            ShellJobRecord.create({
+              id: "bash_followed",
+              sessionID,
+              messageID: "msg_1",
+              callID: "call_1",
+              command: "make",
+              directory: "/",
+              startedAt: 5_000,
+              timeoutMs: null,
+              notify: [],
+            }),
+          ),
+          (record) => Effect.sync(record.remove),
+        )
+        record.update({ state: "background" })
+        yield* startShell("bash_followed", { parent: sessionID, background: true })
+
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bash_followed", startedAt: 5_000 }])
+        yield* activity.setWake({ sessionID, id: "bash_followed", wake: "queue" })
+        expect(record.read()?.wake).toBe("queue")
+      }),
+    ),
   )
 
   it.instance("a command that ended is no longer listed", () =>
