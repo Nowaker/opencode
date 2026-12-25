@@ -61,7 +61,7 @@ import {
   PermissionNotFoundError,
   PromptAdmissionError,
   PromptNotQueuedError,
-  SendNowRefusedError,
+  sendNowRefused,
   ServiceUnavailableError,
   SessionModelMovedError,
 } from "../errors"
@@ -681,18 +681,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const messageIDs = yield* promptSvc.sendNow(ctx.params.sessionID).pipe(
         SessionError.mapExecutionHome,
         Effect.catchTag("SessionSendNowRefusedError", (error) =>
-          Effect.fail(
-            new SendNowRefusedError({
-              sessionID: error.sessionID,
-              reason: error.reason,
-              message: {
-                archived: "The session is archived; unarchive it first",
-                busy: "A turn is already running; it reads the queued messages itself",
-                empty: "Nothing is queued: every message has already been read",
-                paused: "The session is paused; unpause it first",
-              }[error.reason],
-            }),
-          ),
+          Effect.fail(sendNowRefused(error)),
         ),
         SessionError.mapProtectedHistory,
       )

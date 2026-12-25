@@ -19,12 +19,14 @@ export const Item = Schema.Struct({
   title: Schema.String,
   startedAt: NonNegativeInt,
   endedAt: optional(NonNegativeInt),
-  /** An ended item is listed only until its result has reached the session. */
+  /** An ended item is listed only until the model has read its result. */
   status: Schema.Literals(["running", "paused", "completed", "failed", "cancelled"]),
   /** Why it is in this status, such as the reason of a pause. */
   note: optional(Schema.String),
   /** Absent when nobody delivers its result, so there is nothing to choose. */
   wake: optional(Wake),
+  /** The message that carries its result, once that is stored in the session. */
+  resultMessageID: optional(Schema.String),
   /** A queued item whose failure starts a turn all the same. */
   failureStartsTurn: optional(Schema.Boolean),
 }).annotate({ identifier: "BackgroundItem" })

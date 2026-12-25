@@ -15,7 +15,15 @@ import {
   WorkspaceRoutingQuery,
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
-import { ApiNotFoundError } from "../errors"
+import {
+  AmbiguousSessionAuthorityError,
+  ApiNotFoundError,
+  ConflictError,
+  ExecutionHomeElsewhereError,
+  OwnerSealedError,
+  ProtectedMessageHistoryError,
+  SendNowRefusedError,
+} from "../errors"
 import { described } from "./metadata"
 import { QueryBoolean } from "./query"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -264,7 +272,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
             identifier: "experimental.background.list",
             summary: "List background items",
             description:
-              "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.",
+              "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.",
           }),
         ),
         HttpApiEndpoint.post("sessionBackgroundChanged", ExperimentalPaths.sessionBackgroundChanged, {
@@ -284,13 +292,22 @@ export const ExperimentalApi = HttpApi.make("experimental")
           query: WorkspaceRoutingQuery,
           payload: Schema.Struct({ wake: BackgroundActivityEvent.Wake }),
           success: described(BackgroundActivityEvent.Switched, "What the item's result does now"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError],
+          error: [
+            HttpApiError.BadRequest,
+            ApiNotFoundError,
+            SendNowRefusedError,
+            OwnerSealedError,
+            ProtectedMessageHistoryError,
+            ConflictError,
+            ExecutionHomeElsewhereError,
+            AmbiguousSessionAuthorityError,
+          ],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "experimental.background.wake",
             summary: "Switch what a background item's result does",
             description:
-              "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.",
+              "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.",
           }),
         ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {
