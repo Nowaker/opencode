@@ -53,6 +53,7 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 | `ee18567b01` | 2026-12-23 | An edited input that meets a busy refusal reconcile stops the child for a relaunch | `finalPause`, `NOT_RESENDABLE` in `parked-child-recovery.ts` |
 | `23f6d4e994` | 2026-12-24 | A linked turn that ended stays ended behind a summary that kept no tail | `linkedTurn` in `prompt.ts` |
 | `5ca04c1768` | 2026-12-24 | A child parked for an empty loaner tier can be resubmitted too | `isPark` in `packages/opencode/src/session/pause.ts` |
+| `034f0c52ea` | 2026-12-25 | A caller whose input a linked turn's compaction moved gets the answer of the run that reads it | `onMoved` in `compaction-continuation.ts`, `wasRead` in `prompt.ts` |
 
 ## Verification
 
@@ -92,3 +93,5 @@ As relayed to the engine worker by the coordinator `ses_d696b412cffeV0bHMa497ubl
 - The history the model reads keeps the newest compaction's request and summary first and everything else in time order. `linkedTurn` therefore finds the step before a request by time, and reads it from the session when no tail kept it.
 - Known limit: the tail a compaction keeps is measured on stored messages, and a resubmitted one is stored without text. When the original does not fit the tail but the resubmitted message does, the model still gets the whole text after the summary, on top of the tail's budget. Nothing is lost; a very large input makes the linked turn compact more often.
 - `packages/opencode/src/session/sender.ts` (from `dev-nowaker`) has no test file of its own.
+- Who hears which answer when a linked run ends goes by what it read. Input stored behind a boundary (a summary, or a cancelled compaction a prompt brings back) gets a new ID, and its caller only knows the old one, so the run follows the moves (`onMoved`) to the newest copy. The old ID stays claimed until the run is over, or an unqueue could take it for waiting.
+- Checked by reading: no compaction moves a resubmitted message. It is answered, or its handoff is still open, by the time one runs. Even if one did, `MachineProvenance.copy` would name the row's own earlier ID in `originalObjectId`, not the original prompt, which is what session sync relies on.
