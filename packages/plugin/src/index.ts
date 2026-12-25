@@ -503,7 +503,7 @@ export interface Hooks {
    * session's own background commands; add what this plugin runs, and set
    * `wake` on a command whose result this plugin delivers. List an ended item
    * until its result has reached the session. Call the
-   * `experimental.session.background.changed` route when the list changes.
+   * `experimental.background.changed` route when the list changes.
    */
   "background.list"?: (input: { sessionID: string }, output: { items: BackgroundItem[] }) => Promise<void>
   /**

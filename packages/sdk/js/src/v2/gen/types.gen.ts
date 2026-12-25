@@ -8915,7 +8915,7 @@ export type ExperimentalSessionListResponses = {
 
 export type ExperimentalSessionListResponse = ExperimentalSessionListResponses[keyof ExperimentalSessionListResponses]
 
-export type ExperimentalSessionBackgroundListData = {
+export type ExperimentalBackgroundListData = {
   body?: never
   path: {
     sessionID: string
@@ -8927,25 +8927,24 @@ export type ExperimentalSessionBackgroundListData = {
   url: "/experimental/session/{sessionID}/background"
 }
 
-export type ExperimentalSessionBackgroundListErrors = {
+export type ExperimentalBackgroundListErrors = {
   /**
    * Bad request
    */
   400: BadRequestError
 }
 
-export type ExperimentalSessionBackgroundListError =
-  ExperimentalSessionBackgroundListErrors[keyof ExperimentalSessionBackgroundListErrors]
+export type ExperimentalBackgroundListError = ExperimentalBackgroundListErrors[keyof ExperimentalBackgroundListErrors]
 
-export type ExperimentalSessionBackgroundListResponses = {
+export type ExperimentalBackgroundListResponses = {
   /**
    * What runs outside the session's turn
    */
   200: Array<BackgroundItem>
 }
 
-export type ExperimentalSessionBackgroundListResponse =
-  ExperimentalSessionBackgroundListResponses[keyof ExperimentalSessionBackgroundListResponses]
+export type ExperimentalBackgroundListResponse =
+  ExperimentalBackgroundListResponses[keyof ExperimentalBackgroundListResponses]
 
 export type ExperimentalSessionBackgroundData = {
   body?: never
@@ -8979,7 +8978,7 @@ export type ExperimentalSessionBackgroundResponses = {
 export type ExperimentalSessionBackgroundResponse =
   ExperimentalSessionBackgroundResponses[keyof ExperimentalSessionBackgroundResponses]
 
-export type ExperimentalSessionBackgroundChangedData = {
+export type ExperimentalBackgroundChangedData = {
   body?: never
   path: {
     sessionID: string
@@ -8991,27 +8990,27 @@ export type ExperimentalSessionBackgroundChangedData = {
   url: "/experimental/session/{sessionID}/background/changed"
 }
 
-export type ExperimentalSessionBackgroundChangedErrors = {
+export type ExperimentalBackgroundChangedErrors = {
   /**
    * Bad request
    */
   400: BadRequestError
 }
 
-export type ExperimentalSessionBackgroundChangedError =
-  ExperimentalSessionBackgroundChangedErrors[keyof ExperimentalSessionBackgroundChangedErrors]
+export type ExperimentalBackgroundChangedError =
+  ExperimentalBackgroundChangedErrors[keyof ExperimentalBackgroundChangedErrors]
 
-export type ExperimentalSessionBackgroundChangedResponses = {
+export type ExperimentalBackgroundChangedResponses = {
   /**
    * Viewers were told
    */
   200: boolean
 }
 
-export type ExperimentalSessionBackgroundChangedResponse =
-  ExperimentalSessionBackgroundChangedResponses[keyof ExperimentalSessionBackgroundChangedResponses]
+export type ExperimentalBackgroundChangedResponse =
+  ExperimentalBackgroundChangedResponses[keyof ExperimentalBackgroundChangedResponses]
 
-export type ExperimentalSessionBackgroundWakeData = {
+export type ExperimentalBackgroundWakeData = {
   body?: {
     wake: BackgroundWake
   }
@@ -9026,7 +9025,7 @@ export type ExperimentalSessionBackgroundWakeData = {
   url: "/experimental/session/{sessionID}/background/{itemID}/wake"
 }
 
-export type ExperimentalSessionBackgroundWakeErrors = {
+export type ExperimentalBackgroundWakeErrors = {
   /**
    * BadRequest | InvalidRequestError
    */
@@ -9037,18 +9036,17 @@ export type ExperimentalSessionBackgroundWakeErrors = {
   404: NotFoundError
 }
 
-export type ExperimentalSessionBackgroundWakeError =
-  ExperimentalSessionBackgroundWakeErrors[keyof ExperimentalSessionBackgroundWakeErrors]
+export type ExperimentalBackgroundWakeError = ExperimentalBackgroundWakeErrors[keyof ExperimentalBackgroundWakeErrors]
 
-export type ExperimentalSessionBackgroundWakeResponses = {
+export type ExperimentalBackgroundWakeResponses = {
   /**
    * What the item's result does now
    */
   200: BackgroundWakeSwitched
 }
 
-export type ExperimentalSessionBackgroundWakeResponse =
-  ExperimentalSessionBackgroundWakeResponses[keyof ExperimentalSessionBackgroundWakeResponses]
+export type ExperimentalBackgroundWakeResponse =
+  ExperimentalBackgroundWakeResponses[keyof ExperimentalBackgroundWakeResponses]
 
 export type ExperimentalBackgroundCancelData = {
   body?: never

@@ -261,7 +261,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
           success: described(Schema.Array(BackgroundActivityEvent.Item), "What runs outside the session's turn"),
         }).annotateMerge(
           OpenApi.annotations({
-            identifier: "experimental.session.background.list",
+            identifier: "experimental.background.list",
             summary: "List background items",
             description:
               "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.",
@@ -273,7 +273,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
           success: described(Schema.Boolean, "Viewers were told"),
         }).annotateMerge(
           OpenApi.annotations({
-            identifier: "experimental.session.background.changed",
+            identifier: "experimental.background.changed",
             summary: "Report changed background items",
             description:
               "For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.",
@@ -287,7 +287,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
           error: [HttpApiError.BadRequest, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
-            identifier: "experimental.session.background.wake",
+            identifier: "experimental.background.wake",
             summary: "Switch what a background item's result does",
             description:
               "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.",
