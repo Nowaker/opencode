@@ -4934,6 +4934,69 @@ for (const other of [false, true]) {
   )
 }
 
+for (const guarded of [false, true]) {
+  it.instance(`an unpause${guarded ? " of one exact pause" : ""} with a selection does not leave an aborted turn to the next prompt when its held prompt was unqueued`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      yield* ctx.llm.hang
+      const turn = yield* ctx.prompt.prompt(text(sessionID, "aborted work")).pipe(Effect.forkScoped)
+      yield* ctx.llm.wait(1)
+      const { pause } = yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      const held = text(sessionID, "never mind")
+      yield* ctx.prompt.prompt(held)
+      yield* ctx.prompt.unqueue({ sessionID, messageID: held.messageID })
+      yield* ctx.prompt.cancel(sessionID, { requester: "api" })
+      yield* awaitWithTimeout(Fiber.await(turn), "the aborted turn never ended", "15 seconds")
+
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      yield* ctx.prompt.unpause({
+        sessionID, selection: { agent: "build", model: ref },
+        ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }),
+      })
+      yield* idle(sessionID)
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(yield* ctx.llm.calls).toBe(2)
+    }),
+    { git: true },
+    60_000,
+  )
+}
+
+it.instance("an unpause runs the deferred calls of a turn though every held prompt was unqueued", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const gate = yield* Deferred.make<void>()
+    yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(gate))).tool("bash", { command: "printf done", description: "work" }))
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "do the work")).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+    const held = text(sessionID, "never mind")
+    yield* ctx.prompt.prompt(held)
+    yield* ctx.prompt.unqueue({ sessionID, messageID: held.messageID })
+    yield* Deferred.succeed(gate, undefined)
+    yield* awaitWithTimeout(Fiber.await(turn), "the paused turn never ended", "30 seconds")
+    yield* stoppedAtBoundary(ctx.pauses, sessionID)
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    for (const words of ["the work is done", "unexpected"]) yield* ctx.llm.text(words)
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the turn never went on", "30 seconds")
+    yield* idle(sessionID)
+    const messages = yield* ctx.sessions.messages({ sessionID })
+    expect(toolParts(messages).map((part) => part.state.status)).toEqual(["completed"])
+    expect(answerTexts(messages)).toEqual(["the work is done"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("send now answers what is left while the deletion of an unqueued prompt still waits", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)

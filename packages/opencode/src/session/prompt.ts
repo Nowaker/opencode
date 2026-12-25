@@ -2141,6 +2141,12 @@ const layer = Layer.effect(
       return fresh
     }
 
+    // What an unpause has to go on with: prompts unqueued while the pause held them are not among it.
+    const withoutWithdrawn = (sessionID: SessionID, { held, ...pause }: SessionPause.Info): SessionPause.Info => {
+      const left = held?.filter(({ messageID }) => !withdrawals.get(sessionID)?.has(MessageID.make(messageID)))
+      return { ...pause, ...(left?.length && { held: left }) }
+    }
+
     // Whether the marks of `canceled` are also those of an earlier cancel. An abort that does not end the turn stores less
     // than a person's Stop.
     const coveredBy = (sessionID: SessionID, canceled: NonNullable<SessionAbort.State["canceled"]>) => (entry: Marking) =>
@@ -2566,10 +2572,11 @@ const layer = Layer.effect(
           }
         | { readonly kind: "escape"; readonly messageID: MessageID },
     ) {
-      return yield* pauses.mutate(input, (current) =>
+      return yield* pauses.mutate(input, (stored) =>
         Effect.gen(function* () {
           yield* sessions.requireExecutionHome(input.sessionID)
-          if (!current) return undefined
+          if (!stored) return undefined
+          const current = withoutWithdrawn(input.sessionID, stored)
           const selection = input.selection
           let exact = resume?.kind === "escape" ? resume.messageID : current.error?.retryMessageID
           if (selection && resume?.kind === "selection") {
@@ -2590,7 +2597,7 @@ const layer = Layer.effect(
               }
             } else {
               const history = MessageV2.withoutSettledCompactions(
-                (yield* currentHistory(input.sessionID, current, resume.observed)).filter(
+                (yield* currentHistory(input.sessionID, stored, resume.observed)).filter(
                   (msg) => !run?.withdrawn.has(msg.info.id),
                 ),
               )
@@ -2860,7 +2867,7 @@ const layer = Layer.effect(
         } satisfies PendingResume
       })
       const retry = observed?.error?.retryMessageID
-      const turn = selection && observed && (needsResume(observed, deferred) || observed.state === "pending")
+      const turn = selection && observed && (needsResume(withoutWithdrawn(sessionID, observed), deferred) || observed.state === "pending")
         ? turnAt(projectTurnHistory(
             MessageV2.withoutSettledCompactions(history.filter((msg) => !withdrawals.get(sessionID)?.has(msg.info.id))),
             rule,
@@ -2874,17 +2881,19 @@ const layer = Layer.effect(
       ))?.info
 
       // The event sequence changes on session, message and part writes. Never re-read history under the writer lock.
-      return yield* live.guard(sessionID, pauses.mutate(input, (current) =>
+      return yield* live.guard(sessionID, pauses.mutate(input, (stored) =>
         Effect.gen(function* () {
           const session = yield* sessions.requireExecutionHome(sessionID)
           const run = runs.get(sessionID)
           const handoff = resume && run && !run.drained ? run : undefined
-          if (!current || session.time.archived !== undefined || JSON.stringify(current) !== JSON.stringify(observed) ||
+          if (!stored || session.time.archived !== undefined || JSON.stringify(stored) !== JSON.stringify(observed) ||
             sequence !== (yield* EventV2.latestSequence(db, sessionID)) ||
             (!handoff && target && (user?.role !== "user" || withdrawals.get(sessionID)?.has(target.id))))
             return yield* new SessionPause.ChangedError({ sessionID })
 
-          const exact = !handoff && !rule.turnEnd && user?.role === "user" ? user.id : retry
+          const current = withoutWithdrawn(sessionID, stored)
+          // Only a run that this release starts takes the pin off again. Left behind, it would turn the next prompt's run.
+          const exact = !handoff && needsResume(current, deferred) && !rule.turnEnd && user?.role === "user" ? user.id : retry
           if (exact) yield* DatabaseTransaction.afterCommit(Effect.sync(() => releasedInput.set(sessionID, exact)))
           if (handoff && resume) {
             // Publish the gated handoff before the clear is visible. Only a loop that continues will consume it.
