@@ -991,7 +991,7 @@ const layer = Layer.effect(
           metadata: { ...(part.state.status === "running" ? part.state.metadata : {}), interrupted: true },
           time: { start: part.state.status === "running" ? part.state.time.start : now, end: now } } })
       }
-      yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: now } })
+      yield* sessions.updateMessage({ ...info, finish: "tool-calls", time: { ...info.time, completed: Math.max(now, info.time.created) } })
     })
 
     /*
@@ -1066,8 +1066,9 @@ const layer = Layer.effect(
       sessionID: SessionID
       session: Session.Info
       msgs: SessionV1.WithParts[]
+      created: number
     }) {
-      const { task, model, lastUser, sessionID, session, msgs } = input
+      const { task, model, lastUser, sessionID, session, msgs, created } = input
       const ctx = yield* InstanceState.context
       const promptOps = yield* ops()
       const { task: taskTool } = yield* registry.named()
@@ -1085,7 +1086,7 @@ const layer = Layer.effect(
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         modelID: taskModel.id,
         providerID: taskModel.providerID,
-        time: { created: Date.now() },
+        time: { created },
       })
       let part: SessionV1.ToolPart = yield* sessions.updatePart({
         id: PartID.ascending(),
@@ -1168,7 +1169,7 @@ const layer = Layer.effect(
             Effect.gen(function* () {
               taskAbort.abort()
               assistantMessage.finish = "tool-calls"
-              assistantMessage.time.completed = Date.now()
+              assistantMessage.time.completed = Math.max(Date.now(), created)
               yield* sessions.updateMessage(assistantMessage)
               if (part.state.status === "running") {
                 yield* sessions.updatePart({
@@ -1201,7 +1202,7 @@ const layer = Layer.effect(
       )
 
       assistantMessage.finish = "tool-calls"
-      assistantMessage.time.completed = Date.now()
+      assistantMessage.time.completed = Math.max(Date.now(), created)
       yield* sessions.updateMessage(assistantMessage)
 
       if (result && part.state.status === "running") {
@@ -1241,7 +1242,7 @@ const layer = Layer.effect(
         id: MessageID.ascending(),
         sessionID,
         role: "user",
-        time: { created: Date.now() },
+        time: { created: MessageV2.timeAfter(created) },
         agent: lastUser.agent,
         model: lastUser.model,
       }
@@ -2099,10 +2100,10 @@ const layer = Layer.effect(
       resume?: PendingResume
       drained?: boolean
       pauseRead?: boolean
+      /** The time of the newest row the run has read or stored. With the clock set back it is ahead of the clock. */
+      newest: number
     }
     const runs = new Map<SessionID, Run>()
-    // What still waited when a linked turn's run ended and went again for it.
-    const leftBehind = new Map<SessionID, string>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -2143,13 +2144,13 @@ const layer = Layer.effect(
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
+        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID), newest: 0 }
         runs.set(sessionID, run)
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
-            yield* storeCanceled(sessionID, canceled)
+            yield* storeCanceled(sessionID, { ...canceled, at: Math.max(canceled.at, run.newest) })
             if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {
@@ -2178,14 +2179,6 @@ const layer = Layer.effect(
           })),
         )
       })
-
-    // Moves a finished step to `created`, with the duration it had. An update through the event keeps the row's place, so the
-    // column is written here.
-    const storeAsNewest = (step: SessionV1.Assistant, created: number) => live.guard(step.sessionID, DatabaseTransaction.batch(db,
-      db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, step.id)).run().pipe(
-        Effect.andThen(sessions.updateMessage({ ...step, time: { created,
-          ...(step.time.completed !== undefined && { completed: created + step.time.completed - step.time.created }) } })),
-      ))).pipe(Effect.orDie)
 
     // Settles a handoff whose step ran, with no deadline: a lost settle would leave the receipt claimed.
     const settleHandoff = (sessionID: SessionID, receipt: ParkedChildResubmission.Receipt, run: Run) =>
@@ -3834,9 +3827,10 @@ const layer = Layer.effect(
       readonly agent: string
       readonly model: SessionV1.User["model"]
       readonly error: NonNullable<SessionV1.Assistant["error"]>
+      readonly created?: number
     }) {
       const ctx = yield* InstanceState.context
-      const now = Date.now()
+      const now = input.created ?? Date.now()
       return yield* sessions.createMessage({
         id: MessageID.ascending(),
         parentID: input.parentID,
@@ -4005,6 +3999,10 @@ const layer = Layer.effect(
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
+          // Every step is stored behind all of the history. With the clock set back a finished one would sort before older
+          // rows, the turn would never look over, and its prompt would be sent and paid for again and again.
+          run.newest = storedHistory.reduce((newest, { info }) => Math.max(newest, info.time.created), 0)
+          const nextTime = () => (run.newest = MessageV2.timeAfter(run.newest))
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
           // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
@@ -4065,7 +4063,7 @@ const layer = Layer.effect(
             const error = new NamedError.Unknown({ message: paused.reason ?? "Relaunch the subagent." }).toObject()
             const { agent, model } = lost.selection
             yield* events.publish(Session.Event.Error, { sessionID, error })
-            const info = yield* errorReply({ sessionID, parentID: lost.messageID, agent, model, error })
+            const info = yield* errorReply({ sessionID, parentID: lost.messageID, agent, model, error, created: nextTime() })
             handoffResult = { info, parts: [] }
             break
           }
@@ -4142,17 +4140,6 @@ const layer = Layer.effect(
           const sent = journal.some((receipt) => receipt.messageID === lastUser.id && receipt.state === "settled" &&
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !!reply.finish && !reply.error && !!replied && hasOutstandingTurn(replied)
-          // A linked input is never sent again once a step of it ended the turn. The step's parent says so, not its time: with
-          // the clock set back since, that step sorts before older rows. Stored as the newest step, it ends the turn like any
-          // other. A run that sent nothing itself then goes on with what came in since.
-          const ending = lastUser.resubmittedFrom ? history.findLast((msg) => msg.info.role === "assistant" &&
-            msg.info.parentID === lastUser.id && (!!msg.info.error || !hasOutstandingTurn(msg)))?.info : undefined
-          if (ending?.role === "assistant" && lastAssistant &&
-            (ending.id !== lastAssistant.id || !MessageV2.isAfter(ending, lastUser))) {
-            yield* storeAsNewest(ending, Math.max(lastAssistant.time.created, lastUser.time.created) + 1)
-            if (step === 0) carriesLinked = false
-            continue
-          }
           // A /compact stored behind a linked step that ran: the step was delivered, so its receipt settles, and the
           // request runs as the turn's own compaction does, linked to the input where it runs.
           if (handoff && handoff.messageID !== lastUser.id && tasks.length > 0 && sentStep(handoff, history)) {
@@ -4379,7 +4366,8 @@ const layer = Layer.effect(
           const providerID = ProviderV2.ID.make(effectiveRoute.providerID)
           const modelID = ModelV2.ID.make(effectiveRoute.modelID)
           const endWithError = (parentID: MessageID, error: NonNullable<SessionV1.Assistant["error"]>) =>
-            errorReply({ sessionID, parentID, agent: effectiveRoute.agent, model: { providerID, modelID, variant: effectiveRoute.variant ?? undefined }, error })
+            errorReply({ sessionID, parentID, agent: effectiveRoute.agent, model: { providerID, modelID, variant: effectiveRoute.variant ?? undefined }, error,
+              created: nextTime() })
           const resolved = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
           if (Exit.isFailure(resolved)) {
             const err = Cause.squash(resolved.cause)
@@ -4395,7 +4383,7 @@ const layer = Layer.effect(
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
+            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs, created: nextTime() })
             continue
           }
 
@@ -4731,7 +4719,7 @@ const layer = Layer.effect(
               tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
               modelID: model.id,
               providerID: model.providerID,
-              time: { created: Date.now() },
+              time: { created: nextTime() },
               sessionID,
             }
             yield* sessions.createMessage(msg)
@@ -4744,7 +4732,7 @@ const layer = Layer.effect(
                 aborted: true,
                 abort: yield* SessionAbort.metadata,
               })
-              msg.time.completed = Date.now()
+              msg.time.completed = Math.max(Date.now(), msg.time.created)
               yield* sessions.updateMessage(msg)
             })
 
@@ -5374,7 +5362,7 @@ const layer = Layer.effect(
           const last = result.info.role === "assistant" && !result.info.error && result.info.ended !== "cancel" ? result.info : undefined
           const history = !pending && last ? (yield* MessageV2.filterCompactedEffect(sessionID).pipe(
             Effect.provideService(Database.Service, database))).filter(({ info }) => !run.withdrawn.has(info.id)) : []
-          const prompted = history.filter((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
+          const prompted = history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
             !isLoopTask(msg) && !MessageV2.answered(history, msg.info.id))
           // Commands and /compacts stored during the last step run now, as they do behind an ordinary turn's last step. After a
           // rejected tool they wait for a run of their own there too, and a compaction the turn asked for waits for the next.
@@ -5382,13 +5370,8 @@ const layer = Layer.effect(
           // Only now: until the run is over, the old ID of a moved input counts as read, so that nobody unqueues it.
           for (const id of [...run.seen].filter((id) => !wasRead(id))) run.seen.delete(id)
           for (const { messageID } of tasks) run.seen.delete(messageID)
-          // A run that took up nothing of what waited would end the same way again, so it starts no other one.
-          const left = [...prompted.map(({ info }) => info.id), ...tasks.map(({ messageID }) => messageID)].join()
-          const again = left !== "" && left !== leftBehind.get(sessionID)
-          if (again) leftBehind.set(sessionID, left)
-          else leftBehind.delete(sessionID)
-          input?.finishBeforeRerun(again)
-        } else leftBehind.delete(sessionID)
+          input?.finishBeforeRerun(prompted || tasks.length > 0)
+        }
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
           const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
             Effect.provideService(Database.Service, database),

@@ -1535,6 +1535,11 @@ function ranSubtask({ info, parts }: WithParts, msgs: readonly WithParts[], find
     msg.info.role === "assistant" && msg.info.parentID === info.parentID && isAfter(info, msg.info))
 }
 
+/** The time for a row stored behind one from `newest`: this machine's clock, or just after that row once the clock was set back. */
+export function timeAfter(newest = 0) {
+  return Math.max(Date.now(), newest + 1)
+}
+
 // The user messages after the newest assistant message: prompts and notes no step has read yet. Notices are left
 // out, since the model never sees them.
 export function unread(msgs: WithParts[]) {
