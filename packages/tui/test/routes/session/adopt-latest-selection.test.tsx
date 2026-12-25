@@ -307,6 +307,42 @@ test("a Default the server refused to run is still picked", async () => {
   })
 })
 
+test("a delivery that repeats the choice before it chooses nothing, and one that names another is followed", async () => {
+  await withApp(pinned, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other")
+    arrive(rig, "msg_0010", 200, "build", "other", "default")
+    await rig.until("the Default picked elsewhere", () => rig.frame().includes(line("Build", "default")))
+    const deliver = async (id: string, at: number, variant?: string) => {
+      arrive(rig, id, at, "build", "other", variant, false)
+      arrivePart(rig, id, false, "a finish notice", { metadata: { vibetermInboxReceipt: { version: 1, partIds: [] } } })
+      await rig.until("the delivery to sync", () => rig.api.state.part(id).length === 1)
+    }
+    await deliver("msg_0011", 201)
+    await deliver("msg_0012", 202)
+    expect(await picked(rig, 1)).toEqual(bumped("default"))
+    await deliver("msg_0013", 203, "max")
+    await rig.until("the variant the delivery named", () => rig.frame().includes(line("Build", "max")))
+  })
+})
+
+test("an unsent pick on home stays however often home is left and opened again", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    rig.api.route.navigate("home")
+    await shows(rig, null)
+    const other = { providerID: "test", modelID: "other" }
+    expect(rig.api.prompt.setProfile?.({ sessionID: null, agent: "plan", model: other, variant: "max" })?.status).toBe("applied")
+    for (const visit of [1, 2, 3]) {
+      await comeBack(rig)
+      expect(rig.api.prompt.profile?.(), `the session, visit ${visit}`).toMatchObject({ agent: "build", variant: null })
+      rig.api.route.navigate("home")
+      await shows(rig, null)
+      expect(rig.api.prompt.profile?.(), `home, visit ${visit}`).toMatchObject({ agent: "plan", model: other, variant: "max" })
+    }
+  })
+})
+
 test("history that loads after the row tells that Default was picked, and still does not undo a bump", async () => {
   const loaded = Promise.withResolvers<void>()
   const row = { agent: "build", model: { id: "other", providerID: "test", variant: "default" } }

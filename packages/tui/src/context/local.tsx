@@ -70,6 +70,8 @@ type ScreenPick = { agent?: string; on: Record<string, ModelPick | undefined> }
 type Adopted = {
   /** Whether a choice of the session was followed at all. */
   known?: boolean
+  /** Whether its history was read since; a message after that is new. */
+  loaded?: boolean
   row?: string
   message?: string
   /** When that message was created. */
@@ -82,9 +84,17 @@ type Adopted = {
   missed?: SessionPick
   /** The last prompt sent, and what it let go of: the server can still refuse it and give the draft back. */
   sent?: { draftID: string; as: string; pick?: string; missed?: SessionPick }
+  /** The pick a screen started with, or was last sent on, where no choice of a session was followed: home, an empty fork. */
+  opened?: string
+  /** Whether the screen was left with a pick made by hand that no prompt was sent on. */
+  unsent?: boolean
+  /** Deleted while on screen; its pick goes once the screen is left. */
+  deleted?: boolean
 }
 
 const HOME = "home"
+// Sessions whose pick is kept although nothing in it is unsent; reopened later, a session follows its own history again.
+const MAX_IDLE_PICKS = 100
 const plain = (model: ModelRef): ModelRef => ({ providerID: model.providerID, modelID: model.modelID })
 const sameModel = (a: ModelRef, b: ModelRef) => a.providerID === b.providerID && a.modelID === b.modelID
 const pickKey = (agent: string | undefined, model: ModelRef | undefined, variant: string | undefined) =>
@@ -712,21 +722,30 @@ export const {
       return pickKey(name, set.model, set.variant)
     }
 
-    // Home's pick when it was opened, or when a prompt was last sent on it. Unchanged since, it is not kept: home then
-    // goes on with what the last screen was on.
     const written = () => JSON.stringify(unwrap(screen()))
-    let home = written()
+    /** Whether the screen's pick was made there by hand and not sent yet. */
+    const unsent = (item: Adopted) => (item.known ? chosen() !== item.pick : written() !== item.opened)
+    adopted(HOME).opened = written()
+
+    function forget(id: string) {
+      followed.delete(id)
+      setPicks("of", id, undefined)
+    }
 
     /**
      * Makes a session's pick, or home's, the one on screen. A screen without one goes on with the agent and model of the
-     * one before, but not with a Default picked there.
+     * one before, but not with a Default picked there. Home keeps only an unsent pick; without one it goes on with what
+     * the last session was on.
      */
     function enter(sessionID: string | undefined) {
       const next = sessionID ?? HOME
-      if (next === picks.screen) return
+      const last = picks.screen
+      if (next === last) return
+      const left = adopted(last)
+      left.unsent = unsent(left)
+      const fresh = !picks.of[next]
       batch(() => {
-        const last = picks.screen
-        if (!picks.of[next]) {
+        if (fresh) {
           const name = agent.current()?.name
           const own = name === undefined ? undefined : screen().on[name]
           setPicks("of", next, {
@@ -737,14 +756,29 @@ export const {
                 : {},
           })
         }
-        const untouched = last === HOME && written() === home
+        // An agent picked by hand shows the model last picked for it anywhere. Left unsent, it keeps the one it showed.
+        const shown = left.unsent && model.ready ? capture() : undefined
+        if (shown && !screen().on[shown.agent])
+          setPicks("of", last, "on", shown.agent, { model: shown.model, variant: shown.variant ?? null })
         setPicks("screen", next)
-        if (untouched) setPicks("of", HOME, undefined)
+        if (left.deleted || (last === HOME && !left.unsent)) forget(last)
       })
-      if (next === HOME) home = written()
+      const item = adopted(next)
+      if (fresh) item.opened = written()
+      // The one opened last stands last, so the ones not opened for longest are dropped first.
+      followed.delete(next)
+      followed.set(next, item)
+      const idle = [...followed].filter(([id, other]) => id !== next && id !== HOME && !other.unsent)
+      for (const [id] of idle.slice(0, Math.max(0, idle.length - MAX_IDLE_PICKS))) forget(id)
     }
 
-    /** A copy of the pick, taken when a prompt is sent: nothing picked later, here or elsewhere, changes it. */
+    event.on("session.deleted", (evt) => {
+      const id = evt.properties.info.id
+      if (id !== picks.screen) return forget(id)
+      adopted(id).deleted = true
+    })
+
+    /** A copy of the pick, taken when a prompt is sent or its screen is left: nothing picked later changes it. */
     function capture() {
       const name = agent.current()?.name
       const current = model.current()
@@ -759,8 +793,9 @@ export const {
         agent: sent.agent,
         on: { [sent.agent]: { model: plain(sent.model), variant: sent.variant ?? null } },
       })
-      followed.set(sessionID, { known: true, pick: as, sent: { draftID, as } })
-      home = sent.screen
+      followed.set(sessionID, { known: true, loaded: true, pick: as, sent: { draftID, as } })
+      // Sent, home's pick is not kept for the next visit, unless it was changed since.
+      adopted(HOME).opened = sent.screen
     }
 
     /** A prompt that was not sent after all: a pick made by hand holds again, unless a change was followed since. */
@@ -768,7 +803,12 @@ export const {
       for (const item of followed.values()) {
         const sent = item.sent
         if (!sent || sent.draftID !== draftID || sent.as !== item.pick) continue
-        Object.assign(item, { pick: sent.pick, missed: item.missed ?? sent.missed, sent: undefined })
+        Object.assign(item, {
+          pick: sent.pick,
+          missed: item.missed ?? sent.missed,
+          sent: undefined,
+          unsent: sent.pick !== sent.as,
+        })
       }
     }
 

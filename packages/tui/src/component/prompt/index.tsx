@@ -111,7 +111,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
-import { isDerivedInput, isShellInput } from "@opencode-ai/core/v1/derived-input"
+import { isDerivedInput, isMachineInput, isShellInput, sameStamp } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
@@ -886,24 +886,38 @@ export function Prompt(props: PromptProps) {
     const variant = model.variant === "default" ? undefined : model.variant || undefined
     return { agent, model: { providerID: model.providerID, modelID: model.id, variant } }
   })
-  // A prompt that named its agent, model or variant for its own turn only (promptOptions) is not the session's choice.
+  // The newest message that chose what the session runs on, by the engine's rules (`choseProfile` and `wroteRow` in
+  // session/prompt.ts). A machine's message carries a copy of what its sender saw, so it chose something only where that
+  // differs from the message before it.
   const lastSelectionMessage = createMemo(() => {
-    if (!props.sessionID) return undefined
-    const messages = sync.data.message[props.sessionID]
-    return messages?.findLast((m): m is UserMessage => {
-      if (m.role !== "user") return false
-      const once = m.promptOptions
-      if (once && (once.agent !== undefined || once.model !== undefined || once.variant !== undefined)) return false
-      // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
-      const parts = sync.data.part[m.id] ?? []
-      if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
-      // An OMO notice repeats what the session ran on some time ago. The server keeps it off a row it knows, too.
-      if (sessionPick() && isDerivedInput(parts)) return false
-      // A `!command` runs on no model, and its message names no variant.
-      if (isShellInput(parts)) return false
-      return parts.some((part) => part.type !== "text" || !part.ignored)
-    })
+    const messages = props.sessionID ? sync.data.message[props.sessionID] : undefined
+    if (!messages) return
+    // Behind the gap of messages that are not loaded, the one before is unknown.
+    const gap = sync.data.hidden[props.sessionID!]
+    const first = gap?.count ? gap.head : 0
+    let newest: UserMessage | undefined
+    let copy: UserMessage | undefined
+    for (let index = messages.length - 1; index >= first; index--) {
+      const message = messages[index]
+      if (message.role !== "user" || !namesChoice(message)) continue
+      if (copy && !sameStamp(copy, message)) return copy
+      if (!isMachineInput(sync.data.part[message.id] ?? [])) return message
+      newest ??= message
+      copy = message
+    }
+    // Nobody chose in what is loaded, so the row decides; a session without one goes on as its newest message.
+    return sessionPick() ? undefined : newest
   })
+  function namesChoice(message: UserMessage) {
+    // A prompt that named its agent, model or variant for its own turn only (promptOptions) is not the session's choice.
+    if (hasProfile(message.promptOptions)) return false
+    // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
+    const parts = sync.data.part[message.id] ?? []
+    if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+    // An OMO notice repeats what the session ran on some time ago, and a `!command` runs on no model.
+    if (isDerivedInput(parts) || isShellInput(parts)) return false
+    return parts.some((part) => part.type !== "text" || !part.ignored)
+  }
   const messagePick = createMemo(() => {
     const msg = lastSelectionMessage()
     if (!msg) return
@@ -930,17 +944,22 @@ export function Prompt(props: PromptProps) {
     const changed = switched || keys.row !== adopted.row || keys.message !== adopted.message
     // Back on the choice from before a pick made by hand, the change that pick kept out is due.
     const due = !changed && chosen === adopted.pick ? adopted.missed : undefined
-    if (!changed && !due) return
+    const loaded = adopted.loaded || sync.data.hidden[sessionID] !== undefined
+    if (!changed && !due) {
+      adopted.loaded = loaded
+      return
+    }
     if (!switched && dialog.stack.length > 0) return
     const moved = switched || keys.row !== adopted.row
     // Applying a revert leaves an older message as the newest; that is not a choice made now.
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
-    // one's choice is a copy, as compaction makes of a queued prompt. The first message known is only history that loads after
+    // one's choice is a copy, as compaction makes of a queued prompt. History that loads after the row is older than
     // the row: a model bump since then is on the row alone. But it can tell what the row cannot, that Default was picked
     // for the agent and model the row names, and it stands in for an agent or a model of the row that is gone.
     const atDefault = row && row.model.variant === undefined ? { ...row, model: { ...row.model, variant: "default" } } : undefined
-    const late = !moved && adopted.message === undefined
+    // Until the history was read once, the messages known are old ones or part of it, not choices made now.
+    const late = !moved && !adopted.loaded
     const usable = row !== undefined && untrack(() => listed(row.agent) && local.model.valid(row.model))
     const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
       (late && usable && (atDefault === undefined || choice !== identity(atDefault))))
@@ -951,6 +970,7 @@ export function Prompt(props: PromptProps) {
     const next = due ?? (own && (switched || late) ? untrack(() => opened(own, message)) : moved ? (own ?? message) : message)
     Object.assign(adopted, {
       known: true,
+      loaded,
       ...keys,
       at: message?.at ?? adopted.at,
       choice: repeats ? (adopted.choice ?? choice) : (choice ?? adopted.choice),
