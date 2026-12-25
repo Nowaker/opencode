@@ -87,6 +87,8 @@ export function Autocomplete(props: {
   fileStyleId: number
   agentStyleId: number
   promptPartTypeId: () => number
+  /** Takes over an Enter on a name no command of the TUI has, while the server's commands are not known. */
+  holdCommand: () => boolean
 }) {
   const editor = useEditorContext()
   const sdk = useSDK()
@@ -104,6 +106,8 @@ export function Autocomplete(props: {
   const [store, setStore] = createStore({
     index: 0,
     selected: 0,
+    // Whether the person moved to the selected item, as opposed to it being the best match.
+    moved: false,
     visible: false as AutocompleteRef["visible"],
     input: "keyboard" as "keyboard" | "mouse",
   })
@@ -530,7 +534,7 @@ export function Autocomplete(props: {
 
   createEffect(() => {
     filter()
-    setStore("selected", 0)
+    setStore({ selected: 0, moved: false })
   })
 
   function move(direction: -1 | 1) {
@@ -543,7 +547,7 @@ export function Autocomplete(props: {
   }
 
   function moveTo(next: number) {
-    setStore("selected", next)
+    setStore({ selected: next, moved: true })
     if (!scroll) return
     const viewportHeight = Math.min(height(), options().length)
     const scrollBottom = scroll.scrollTop + viewportHeight
@@ -554,11 +558,21 @@ export function Autocomplete(props: {
     }
   }
 
-  function select() {
-    const selected = options()[store.selected]
+  function select(selected = options()[store.selected]) {
     if (!selected) return
     hide()
     selected.onSelect?.()
+  }
+
+  // Enter on a name typed in full means that command. The best match can be another one: the list follows the text a
+  // moment later, and holds only the TUI's own commands until the server's arrive.
+  function enter() {
+    const name = props.input().getTextRange(0, props.input().cursorOffset)
+    if (store.visible !== "/" || store.moved || name.length < 2) return select()
+    const named = commands().find((item) => [name, `${name}:mcp`].includes(item.display.trimEnd()))
+    if (named) return select(named)
+    if (props.holdCommand()) return
+    select(commands().find((item) => item.aliases?.includes(name)))
   }
 
   function expandDirectory() {
@@ -617,7 +631,7 @@ export function Autocomplete(props: {
         title: "Select autocomplete item",
         category: "Autocomplete",
         run() {
-          select()
+          enter()
         },
       },
       {
