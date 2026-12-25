@@ -1,5 +1,6 @@
 export * as EventManifest from "./event-manifest"
 
+import { BackgroundActivityEvent } from "./background-activity"
 import { Catalog } from "./catalog"
 import { CybersecPreservationEvent } from "./cybersec-preservation-event"
 import { Durable } from "./durable-event-manifest"
@@ -84,6 +85,7 @@ export const Definitions = Event.inventory(
   ...WorktreeEvent.Definitions,
   ...ServerEvent.Definitions,
   ...ShellBackgroundEvent.Definitions,
+  ...BackgroundActivityEvent.Definitions,
   CybersecPreservationEvent.Updated,
 )
 export const Latest = Event.latest(Definitions)

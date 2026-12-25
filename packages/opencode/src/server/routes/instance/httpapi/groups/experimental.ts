@@ -1,5 +1,6 @@
 import { AccountID, OrgID } from "@/account/schema"
 import { MCP } from "@/mcp"
+import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
@@ -15,6 +16,7 @@ import {
   WorkspaceRoutingQuery,
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
+import { ApiNotFoundError } from "../errors"
 import { described } from "./metadata"
 import { QueryBoolean } from "./query"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -133,6 +135,8 @@ export const ExperimentalPaths = {
   sessionBackground: "/experimental/session/:sessionID/background",
   sessionRunning: "/experimental/session/:sessionID/background/running",
   sessionStopLeft: "/experimental/session/:sessionID/background/stop",
+  sessionBackgroundChanged: "/experimental/session/:sessionID/background/changed",
+  sessionBackgroundWake: "/experimental/session/:sessionID/background/:itemID/wake",
   backgroundCancel: "/experimental/background/:jobID/cancel",
   resource: "/experimental/resource",
 } as const
@@ -306,6 +310,44 @@ export const ExperimentalApi = HttpApi.make("experimental")
             summary: "Stop what a stopped turn left running",
             description:
               "Stop the calls that moved to the background by themselves during the turn a person then stopped (`leftByStop`). Work somebody put in the background on purpose goes on, and once another turn has begun nothing is stopped. With `calls`, stop exactly those instead, whoever put them in the background; a subagent stops together with those it launched.",
+          }),
+        ),
+        HttpApiEndpoint.get("sessionBackgroundList", ExperimentalPaths.sessionBackground, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Array(BackgroundActivityEvent.Item), "What runs outside the session's turn"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.background.list",
+            summary: "List background items",
+            description:
+              "List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionBackgroundChanged", ExperimentalPaths.sessionBackgroundChanged, {
+          params: { sessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(Schema.Boolean, "Viewers were told"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.background.changed",
+            summary: "Report changed background items",
+            description:
+              "For the plugin that runs background items: publish session.background.changed, so viewers list the session's items again.",
+          }),
+        ),
+        HttpApiEndpoint.post("sessionBackgroundWake", ExperimentalPaths.sessionBackgroundWake, {
+          params: { sessionID: SessionID, itemID: Schema.String },
+          query: WorkspaceRoutingQuery,
+          payload: Schema.Struct({ wake: BackgroundActivityEvent.Wake }),
+          success: described(BackgroundActivityEvent.Switched, "What the item's result does now"),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.session.background.wake",
+            summary: "Switch what a background item's result does",
+            description:
+              "Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.",
           }),
         ),
         HttpApiEndpoint.post("backgroundCancel", ExperimentalPaths.backgroundCancel, {
