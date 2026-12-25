@@ -598,6 +598,41 @@ const scenarios: Scenario[] = [
       check(body === false, "background route should be a no-op without running subagents")
     }),
   http.protected
+    .get("/experimental/session/{sessionID}/background", "experimental.session.background.list")
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      array(body)
+      check(body.length === 0, "a session with nothing in the background should list nothing")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/changed", "experimental.session.background.changed")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/changed", { sessionID: ctx.state.id }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      check(body === true, "a change should be passed on")
+    }),
+  http.protected
+    .post("/experimental/session/{sessionID}/background/{itemID}/wake", "experimental.session.background.wake")
+    .mutating()
+    .seeded((ctx) => ctx.session({ title: "Background items owner" }))
+    .at((ctx) => ({
+      path: route("/experimental/session/{sessionID}/background/{itemID}/wake", {
+        sessionID: ctx.state.id,
+        itemID: "bash_missing",
+      }),
+      headers: ctx.headers(),
+      body: { wake: "queue" },
+    }))
+    .status(404),
+  http.protected
     .post("/experimental/background/{jobID}/cancel", "experimental.background.cancel")
     .mutating()
     .at((ctx) => ({
