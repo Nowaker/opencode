@@ -2119,8 +2119,8 @@ const layer = Layer.effect(
       readonly abort: SessionAbort.State | undefined
     }
     const runs = new Map<SessionID, Run>()
-    // The last run of each session that began, also once it has ended.
-    const latestRun = new Map<SessionID, Run>()
+    // What the last run of each session that began has read, also once it has ended.
+    const latestRun = new Map<SessionID, Pick<Run, "seen" | "withdrawn">>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -2180,7 +2180,7 @@ const layer = Layer.effect(
           seen: new Set(), withdrawn: withdrawn(sessionID), closed: Deferred.makeUnsafe<void>(), abort,
         }
         runs.set(sessionID, run)
-        latestRun.set(sessionID, run)
+        latestRun.set(sessionID, { seen: run.seen, withdrawn: run.withdrawn })
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled

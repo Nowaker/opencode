@@ -6796,6 +6796,16 @@ it.instance(
       yield* llm.error(400, { error: { message: "invalid request" } })
       yield* llm.text("sent again")
 
+      let joined = () => false
+      const make = Runner.make
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+          const runner = make(scope, options)
+          joined = () => runner.state._tag === "ShellThenRun" && runner.state.run.again.length > 0
+          return runner
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
       const marker = path.join(directory, "release")
       const sh = yield* prompt
         .shell({ sessionID, agent: "build", command: `while [ ! -f '${marker}' ]; do sleep 0.05; done` })
@@ -6803,14 +6813,7 @@ it.instance(
       yield* waitForBusy(sessionID)
       const sent = yield* Effect.forEach(["first", "second"], (words) =>
         prompt.prompt(typedInput(sessionID, words)).pipe(Effect.forkChild))
-      yield* pollWithTimeout(
-        sessions.messages({ sessionID }).pipe(Effect.map((messages) => {
-          const stored = JSON.stringify(messages)
-          return (stored.includes('"first"') && stored.includes('"second"')) || undefined
-        })),
-        "the prompts were never stored",
-        "10 seconds",
-      )
+      yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "no prompt joined the run of the other", "10 seconds")
       expect(yield* llm.calls).toBe(0)
       yield* writeText(marker, "")
       yield* Fiber.join(sh)
