@@ -232,6 +232,8 @@ type Input = {
   readonly asked?: Asked
   readonly claim?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
   readonly onContinuation?: (part: SessionV1.TextPart) => void
+  /** Told once the boundary is stored: the new ID of each input it stored again behind itself. */
+  readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
   readonly onCommit?: () => void
   /** The continuation of a linked turn: it stays on that turn's route, and no prompt waiting behind it takes it over. */
   readonly linked?: boolean
@@ -322,6 +324,8 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
         copies.set(msg.info.id, movedID)
         yield* session.removeMessage({ sessionID, messageID: msg.info.id })
       }
+      const moved = input.onMoved
+      if (moved && copies.size) yield* DatabaseTransaction.afterCommit(Effect.sync(() => moved(copies)))
       if (carry && !next) continuation = yield* writeContinuation(input, profile, asked, waiting)
       if (continuation) {
         const tail = requeue.findLast((msg) => isExplicitInput(msg) && !sameProfile(msg.info, profile))

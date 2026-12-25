@@ -3935,7 +3935,8 @@ const layer = Layer.effect(
         let handoffSent = false
         let handoffResult: SessionV1.WithParts | undefined
         // Whether this run works on a linked turn: it then ends with that turn's own answer and goes again for the input
-        // that waited behind it, `behind` naming what its compactions stored again under new IDs.
+        // that waited behind it: what its compactions marked as read but hid from it (`behind`), and every input stored again
+        // under a new ID (`moved`) whose newest copy it did not read.
         let carriesLinked = false
         // Whether this run got to work: a recovery pause that turns final under it ends it with an answer for its caller.
         let started = false
@@ -3948,6 +3949,12 @@ const layer = Layer.effect(
           childHandoff = undefined
         })
         const behind = new Set<MessageID>()
+        const moved = new Map<string, MessageID>()
+        const onMoved = (moves: ReadonlyMap<string, MessageID>) => { for (const [from, to] of moves) moved.set(from, to) }
+        const wasRead = (id: MessageID): boolean => {
+          const copy = moved.get(id)
+          return copy ? wasRead(copy) : run.withdrawn.has(id) || (run.seen.has(id) && !behind.has(id))
+        }
         const session = yield* sessions.requireExecutionHome(sessionID)
         const previousIdle = AutoSwitch.begin(sessionID)
         let declinedReturn = false
@@ -4065,7 +4072,7 @@ const layer = Layer.effect(
               compareMessageTime(step.info, canceled.info) > 0 && hasOutstandingTurn(step) ? step.info : undefined
             const settled = yield* settleContinuation({
               sessionID, source: owed.owner, origin: MessageV2.storedPromptOrigin(owed.owner),
-              claim: claimQueued(run), onContinuation: (part) => { run.continuation = part },
+              claim: claimQueued(run), onContinuation: (part) => { run.continuation = part }, onMoved,
               rule, linked: linked !== undefined, boundary: { kind: "canceled", owed, running: running && profileOf(running) },
             }).pipe(
               Effect.provideService(Database.Service, database),
@@ -4463,6 +4470,7 @@ const layer = Layer.effect(
               profileDeferred,
               claimQueued: claimQueued(run),
               onContinuation: (part) => { run.continuation = part },
+              onMoved,
               part: linkedTask,
               sessionID,
               deferQueued: inflight || takesUp !== undefined,
@@ -5345,7 +5353,8 @@ const layer = Layer.effect(
             (yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database), Effect.map((history) =>
               history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
                 !isLoopTask(msg) && !run.withdrawn.has(msg.info.id) && !MessageV2.answered(history, msg.info.id)))))
-          for (const id of behind) run.seen.delete(id)
+          // Only now: until the run is over, the old ID of a moved input counts as read, so that nobody unqueues it.
+          for (const id of [...run.seen].filter((id) => !wasRead(id))) run.seen.delete(id)
           input?.finishBeforeRerun(waits)
         }
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
