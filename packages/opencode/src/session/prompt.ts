@@ -896,7 +896,7 @@ const layer = Layer.effect(
     const exactAbort: Interface["exactAbort"] = (sessionID, target, fence) =>
       state.exactAbort(sessionID, target, fence, () => releasedInput.delete(sessionID))
 
-    const cancelAndMark = Effect.fnUntraced(function* (
+    const cancelAndMark = (
       sessionID: SessionID,
       options: SessionAbort.CancelOptions | undefined,
       { entry, pause, starts }: {
@@ -904,26 +904,28 @@ const layer = Layer.effect(
         readonly pause: SessionPause.Info | undefined
         readonly starts: number
       },
-    ) {
-      // Without a pause or a start, only a run stores marks. Once it has stopped, nobody waits for the subagents to end too.
-      yield* state.cancel(sessionID, options, pause || starts ? undefined : marksDone((open) => open === entry && !outranksRun(open)))
-      yield* dropTakingUp(sessionID, pause)
-      if (entry.run && outranksRun(entry)) {
-        // The cleanup of a tool may never end. Marks stored before it does could hit a step the run still writes.
-        const closed = yield* Deferred.await(entry.run.closed).pipe(Effect.timeoutOption(MARKS_WAIT_MS))
-        if (Option.isNone(closed))
-          return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
-      }
-      // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
-      // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
-      if (entry.tried) return
-      // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
-      yield* storeCanceled(sessionID, entry).pipe(
-        Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
-        Effect.catchCause(() => Effect.void),
-      )
-    })
+    ) => {
+      const mark = Effect.gen(function* () {
+        yield* dropTakingUp(sessionID, pause)
+        if (entry.run && outranksRun(entry)) {
+          // The cleanup of a tool may never end. Marks stored before it does could hit a step the run still writes.
+          const closed = yield* Deferred.await(entry.run.closed).pipe(Effect.timeoutOption(MARKS_WAIT_MS))
+          if (Option.isNone(closed))
+            return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
+        }
+        // A run stores what the cancel ended as it stops. Before one began, nobody else does.
+        else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
+        // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
+        if (entry.tried) return
+        // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
+        yield* storeCanceled(sessionID, entry).pipe(
+          Effect.provideService(DatabaseTransaction.Deadline, SessionRunState.runDeadline(() => true)),
+          Effect.catchCause(() => Effect.void),
+        )
+      })
+      // As soon as the session's own run has stopped: neither the marks nor the next prompt wait for its subagents to end.
+      return state.cancel(sessionID, options, mark.pipe(Effect.ensuring(marksDone((open) => open === entry))))
+    }
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
       const ctx = yield* InstanceState.context

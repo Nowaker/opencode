@@ -4393,7 +4393,7 @@ it.instance("a prompt after a Stop with nothing to mark does not wait for a back
   60_000,
 )
 
-it.instance("an abort that does not end the turn leaves a person's Stop to store its marks", () =>
+it.instance("a Stop stores its marks before the background subagents have ended", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)
     const { sessionID } = ctx
@@ -4422,6 +4422,48 @@ it.instance("an abort that does not end the turn leaves a person's Stop to store
     const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
     yield* Effect.gen(function* () {
       yield* awaitWithTimeout(Deferred.await(ending), "Stop never reached the background subagent", "15 seconds")
+      yield* Deferred.succeed(go, undefined)
+      yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const answer = yield* awaitWithTimeout(
+        ctx.prompt.prompt(text(sessionID, "do this instead")), "the next prompt waited for the subagent", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
+      expect(yield* ctx.llm.calls).toBe(calls + 1)
+      expect(stop.pollUnsafe()).toBeUndefined()
+    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(end, undefined)])))
+    yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
+it.instance("an abort that does not end the turn leaves a person's Stop to store its marks", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const [reading, read, releasing, go] = yield* Effect.all([
+      Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>(),
+    ])
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(read)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(reading), "Stop never began to store its marks", "15 seconds")
       yield* awaitWithTimeout(ctx.prompt.cancel(sessionID, { requester: "api" }), "the abort never returned", "15 seconds")
       yield* Deferred.succeed(go, undefined)
       yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
@@ -4436,11 +4478,11 @@ it.instance("an abort that does not end the turn leaves a person's Stop to store
         "10 seconds",
       )
       expect(yield* ctx.llm.calls).toBe(calls)
-      yield* Deferred.succeed(end, undefined)
+      yield* Deferred.succeed(read, undefined)
       yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
       yield* awaitWithTimeout(Fiber.join(next), "the next prompt never returned", "15 seconds")
       expect((yield* cancelMarks(ctx, sessionID)).ended).toEqual(["cancel", undefined])
-    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(end, undefined)])))
+    }).pipe(Effect.ensuring(Effect.all([Deferred.succeed(go, undefined), Deferred.succeed(read, undefined)])))
   }),
   { git: true },
   60_000,
