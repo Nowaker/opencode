@@ -2223,9 +2223,8 @@ const layer = Layer.effect(
         ))
         if (step?.info.role === "assistant" && !step.info.error && hasOutstandingTurn(step)) {
           yield* sessions.updateMessage({ ...step.info, ended: "cancel" })
-          // One a subagent inherited stays: only a stopped subagent is run for its held prompts by its parent's unpause.
           const pause = yield* pauses.get(sessionID)
-          if (pause?.stoppedAt !== undefined && !pause.root)
+          if (pause?.stoppedAt !== undefined)
             yield* pauses.write(sessionID, SessionPause.withoutTurn(pause, step.info.parentID))
         }
         for (const { info } of deferred)
@@ -2785,8 +2784,8 @@ const layer = Layer.effect(
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
-        // Another process runs it, or nothing does. The session itself is the caller's to run.
-        else if (sessionID !== input.sessionID) yield* dropTakingUp(sessionID, pause)
+        // The session itself is the caller's to run.
+        else if (sessionID !== input.sessionID) yield* answerHeld(sessionID, pause, hasPauseExpectation(input))
       }
       if (root) {
         const at = Date.now()
@@ -2832,6 +2831,28 @@ const layer = Layer.effect(
       if (inherited) return true
       return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
     })
+
+    /*
+     * A subagent whose turn the pause had not stopped has only the prompts held since to answer. The parent did not ask for
+     * those, so it is told nothing. One stored as pending without a run here still has its turn in another engine.
+     */
+    const answerHeld = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, executionRecorded: boolean) {
+      const run = runs.get(sessionID)
+      const held = heldPrompts(pause)
+      if (!held.length || (!run && pause.state === "pending")) return yield* dropTakingUp(sessionID, pause)
+      yield* drive(
+        sessionID, undefined, !run || run.drained ? () => true : () => unreadBy(run, held), executionRecorded, undefined, held,
+      ).pipe(
+        Effect.ignore,
+        Effect.ensuring(dropTakingUp(sessionID, pause)),
+        (work) => OwnerQuiescence.fork(work, scope, false, true),
+        OwnerQuiescence.subject(sessionID),
+      )
+    })
+
+    const heldPrompts = (pause: SessionPause.Info) => pause.held?.map(({ messageID }) => MessageID.make(messageID)) ?? []
+    const unreadBy = (run: Run | undefined, held: readonly MessageID[]) =>
+      held.some((id) => !run?.seen.has(id) && !run?.withdrawn.has(id))
 
     const resumeOrphan = Effect.fnUntraced(function* (sessionID: SessionID, executionRecorded: boolean) {
       const child = yield* sessions.requireExecutionHome(sessionID)
@@ -3017,12 +3038,11 @@ const layer = Layer.effect(
       // a held prompt it has not read by then.
       const run = runs.get(input.sessionID)
       const over = current.stoppedAt !== undefined || !run || run.drained === true
-      const held = current.held?.map(({ messageID }) => MessageID.make(messageID)) ?? []
-      const unreadHeld = () => held.some((id) => !run?.seen.has(id) && !run?.withdrawn.has(id))
+      const held = heldPrompts(current)
       const drives = needsResume(current, deferred) && !orphans.includes(input.sessionID) && (over || held.length > 0)
       // With other work left as well, the run has to go on though every held prompt was unqueued.
       const asked = needsResume({ ...current, held: undefined }, deferred) ? [] : held
-      return { ...result, orphans, deferred, drives, asked, unread: over ? () => true : unreadHeld }
+      return { ...result, orphans, deferred, drives, asked, unread: over ? () => true : () => unreadBy(run, held) }
     })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {

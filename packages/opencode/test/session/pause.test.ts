@@ -1906,6 +1906,57 @@ it.instance("a background subagent a person stopped does not report to its paren
   60_000,
 )
 
+for (const [label, stopped, guarded] of [
+  ["never ran", false, false], ["never ran, by an unpause that names its pause,", false, true], ["a person stopped", true, false],
+] as const)
+  it.instance(`a prompt held for a subagent that ${label} is answered once when its parent is unpaused, which hears nothing of it`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
+      const root = ctx.chat.id
+      const child = stopped
+        ? yield* waitingSubagent(ctx, "background")
+        : (yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })).id
+      if (stopped)
+        yield* awaitWithTimeout(ctx.prompt.cancel(root, { requester: "tui", endsTurn: true }), "the parent never stopped", "15 seconds")
+      else yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      const held = text(child, "do this instead")
+      yield* ctx.prompt.prompt(held)
+      const pause = (yield* ctx.pauses.get(root))!
+      expect((yield* ctx.pauses.get(child))?.held).toHaveLength(1)
+      const calls = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      yield* ctx.prompt.unpause({ sessionID: root, ...(guarded && { expectedPauseAt: pause.at, expectedPauseSource: pause.source }) })
+      yield* awaitWithTimeout(ctx.llm.wait(calls + 1), "the held prompt never reached the model", "15 seconds")
+      yield* ownerSettled(baseline)
+      const answer = assistants(yield* ctx.sessions.messages({ sessionID: child })).at(-1)
+      expect(answer?.info).toMatchObject({ role: "assistant", parentID: held.messageID })
+      expect(yield* ctx.llm.calls).toBe(calls + 1)
+      expect(resultParts(yield* ctx.sessions.messages({ sessionID: root }))).toEqual([])
+      expect(yield* ctx.pauses.get(child)).toBeUndefined()
+    }),
+    { git: true },
+    60_000,
+  )
+
+it.instance("a note waiting for a subagent a person stopped starts no turn when its parent is unpaused", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const baseline = OwnerQuiescence.status().active
+    const child = yield* waitingSubagent(ctx, "background")
+    yield* awaitWithTimeout(ctx.prompt.cancel(ctx.chat.id, { requester: "tui", endsTurn: true }), "the parent never stopped", "15 seconds")
+    yield* ctx.prompt.prompt(text(child, "just a note", { noReply: true }))
+    const calls = yield* ctx.llm.calls
+    yield* ctx.llm.text("unexpected")
+    yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+    yield* ownerSettled(baseline)
+    expect(yield* ctx.llm.calls).toBe(calls)
+    expect(yield* ctx.pauses.get(child)).toBeUndefined()
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a Stop still waiting for a slow subagent does not count for one a later turn started", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
