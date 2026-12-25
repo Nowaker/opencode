@@ -1772,7 +1772,7 @@ it.instance(
 )
 
 for (const origin of ["human", "machine", undefined] as const) {
-  it.instance(`automatic API unpause records ${origin ?? "unknown"} prompt origin in the ignored notice`, () =>
+  it.instance(`automatic API unpause records a hook's ${origin ?? "unknown"} prompt origin only if it is machine`, () =>
     Effect.gen(function* () {
       const { directory } = yield* TestInstance
       const messageID = MessageID.ascending()
@@ -1806,7 +1806,7 @@ for (const origin of ["human", "machine", undefined] as const) {
       const [notice] = notices
       expect(notice?.ignored).toBe(true)
       expect(notice?.text).toEndWith("Unpaused by the API (prompt).")
-      expect(notice?.metadata?.pause.source).toStrictEqual({ kind: "api", client: "prompt", ...(origin && { origin }) })
+      expect(notice?.metadata?.pause.source).toStrictEqual({ kind: "api", client: "prompt", ...(origin === "machine" && { origin }) })
     }),
   )
 }

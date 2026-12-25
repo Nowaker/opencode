@@ -48,6 +48,7 @@ import { pasteLabel, pasteSummary } from "../../prompt/paste"
 import { copyPromptParts, createPromptUndo, PromptUndoDepthDefault, type PromptUndoState } from "../../prompt/undo"
 import { usePromptStash } from "../../prompt/stash"
 import { serverAnswer, usePromptAdmission, type FailedRun, type Refusal, type ServerAnswer } from "../../prompt/admission"
+import { withoutFences, type SubmitKey } from "../../prompt/human-submission"
 import { mergeFailedPrompt, type FailedPromptPlace } from "../../prompt/merge"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { DialogStash } from "../dialog-stash"
@@ -938,6 +939,7 @@ export function Prompt(props: PromptProps) {
     })
   }
 
+  createEffect(on(() => !!paused(), (active) => void admission.watchSubmitKeys(active)))
   const approvedRunning = createMemo(
     () => !!props.sessionID && sdk.approvedAction?.get(props.sessionID)?.phase === "running",
   )
@@ -2324,7 +2326,8 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
-  async function submit(options: PromptSubmission = {}) {
+  // `key` is the key press this call handles. It stays out of the options, which a dialog's retry submits again.
+  async function submit(options: PromptSubmission = {}, key?: SubmitKey) {
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
     // a second call slips past the empty-input check before the first call
@@ -2335,7 +2338,7 @@ export function Prompt(props: PromptProps) {
     submitting = true
     const timeMs = Date.now()
     try {
-      return await submitInner(options, timeMs)
+      return await submitInner(options, timeMs, key)
     } finally {
       submitting = false
     }
@@ -2354,7 +2357,7 @@ export function Prompt(props: PromptProps) {
     )
   }
 
-  async function submitInner(options: PromptSubmission, timeMs: number) {
+  async function submitInner(options: PromptSubmission, timeMs: number, key?: SubmitKey) {
     const { expected, unarchive = false, initialSessionTitle, retry, startupGuard, decided } = options
     if (startupGuard && !startupGuard()) return false
     workspace.clearNotice()
@@ -2617,7 +2620,7 @@ export function Prompt(props: PromptProps) {
         },
         claim: admissionRequest,
         typed: options.typed,
-      })
+      }, key)
       if (editorParts.length > 0) editor.markSelectionSent()
     }
     // Sent on, a pick made by hand is the session's choice, and what comes after can move it again. A `!command` and a
@@ -3293,7 +3296,7 @@ export function Prompt(props: PromptProps) {
 
   function submitTyped() {
     if (enterHeld()) return true
-    return queueStartupEnter() || submit({ typed: true })
+    return queueStartupEnter() || submit({ typed: true }, admission.submitKey())
   }
 
   // As on the instant screen, Escape takes back an Enter that is still waiting.
@@ -3677,6 +3680,7 @@ export function Prompt(props: PromptProps) {
             onSubmit={() => {
               if (disabled()) return
               if (queueStartupEnter()) return
+              const key = admission.submitKey()
               // IME: double-defer so the last composed character (e.g. Korean
               // hangul) is flushed to plainText before we read it for submission.
               // The Enter is for the draft it was pressed on: one before it may have run a command that put another here.
@@ -3687,7 +3691,7 @@ export function Prompt(props: PromptProps) {
                 // Undo can fill an empty box during that wait.
                 if (enterHeld()) return
                 if (typing.draftID !== draftID) return
-                await submit({ typed: true })
+                await submit({ typed: true }, key)
               })
             }}
             onPaste={async (event: PasteEvent) => {
@@ -3698,7 +3702,7 @@ export function Prompt(props: PromptProps) {
 
               // Normalize line endings at the boundary
               // Windows ConPTY/Terminal often sends CR-only newlines in bracketed paste
-              const normalizedText = normalizeLineEndings(decodePasteBytes(event.bytes))
+              const normalizedText = normalizeLineEndings(decodePasteBytes(withoutFences(event.bytes)))
               const pastedContent = normalizedText.trim()
               // A terminal paste right after the leader key goes in as typed, the way the raw paste key
               // does with the clipboard: over ssh or tmux, the terminal's paste is the one that holds the

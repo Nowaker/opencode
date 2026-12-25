@@ -358,7 +358,7 @@ export interface Hooks {
       /** Owner attempt correlation from prompt_async; not proof of authorship. */
       vibetermInboxPromptAttempt?: string
     },
-    output: { message: UserMessage; parts: Part[]; vibetermPausePromptOrigin?: "human" | "machine" },
+    output: { message: UserMessage; parts: Part[]; vibetermPausePromptOrigin?: "machine" },
   ) => Promise<void>
   /**
    * Modify parameters sent to LLM

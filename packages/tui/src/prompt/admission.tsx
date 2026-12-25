@@ -2,6 +2,8 @@ import { createStore, produce, unwrap } from "solid-js/store"
 import { createComputed, createSignal, onCleanup, untrack } from "solid-js"
 import { createSimpleContext } from "../context/helper"
 import { useSDK } from "../context/sdk"
+import { useRenderer } from "@opentui/solid"
+import { createHumanSubmission, paneCoverage, type SubmitKey } from "./human-submission"
 import { useEvent } from "../context/event"
 import { isPromptText, useSync } from "../context/sync"
 import { errorMessage } from "../util/error"
@@ -184,7 +186,8 @@ export type AdmissionLookup =
 
 export type AdmissionIO<Body> = {
   hold?(sessionID: string): () => void
-  send(body: Body): Promise<AdmissionSend>
+  /** `key` comes with a submission's first send only; a later send of the same prompt was not that key. */
+  send(body: Body, key?: SubmitKey): Promise<AdmissionSend>
   lookup(sessionID: string, messageID: string, entry: Admission<Body>): Promise<AdmissionLookup>
   pollMs?: number
   pollLimit?: number
@@ -236,7 +239,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
     return pending
   }
 
-  async function attempt(messageID: string) {
+  async function attempt(messageID: string, key?: SubmitKey) {
     const entry = find(messageID)
     if (!entry) return
     update(messageID, { state: "sending", slow: false, error: undefined })
@@ -244,7 +247,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (find(messageID)?.state === "sending") update(messageID, { slow: true })
     })
     watch(messageID, 0)
-    const result = await io.send(entry.body)
+    const result = await io.send(entry.body, key)
     // A readback while the request was open may already have proven it stored; its late answer then changes nothing.
     if (find(messageID) !== entry || entry.state !== "sending") return
     if (result.type === "ok") {
@@ -329,7 +332,10 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
       if (!sessionID) return store.entries
       return store.entries.filter((entry) => entry.sessionID === sessionID)
     },
-    submit(entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">) {
+    submit(
+      entry: Pick<Admission<Body>, "messageID" | "sessionID" | "textPartID" | "prompt" | "body" | "delivery" | "claim" | "typed">,
+      key?: SubmitKey,
+    ) {
       if (disposed || find(entry.messageID)) return
       const release = io.hold?.(entry.sessionID)
       if (release) holds.set(entry.messageID, release)
@@ -338,7 +344,7 @@ export function createPromptAdmission<Body>(io: AdmissionIO<Body>) {
           draft.entries.push({ ...entry, time: { created: Date.now() }, state: "sending", slow: false })
         }),
       )
-      void attempt(entry.messageID)
+      void attempt(entry.messageID, key)
     },
     /** The server published the message's text part: it is stored. */
     acknowledge(messageID: string, partID: string) {
@@ -400,6 +406,12 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
     const event = useEvent()
     const sync = useSync()
     type Body = Parameters<typeof sdk.client.session.prompt>[0]
+    const renderer = useRenderer()
+    const humanSubmission = createHumanSubmission(
+      renderer,
+      sdk.humanSubmissionFetch && paneCoverage(renderer.stdin),
+    )
+    onCleanup(humanSubmission.dispose)
     let mounted = true
     onCleanup(() => {
       mounted = false
@@ -407,8 +419,15 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
 
     const admission = createPromptAdmission<Body>({
       hold: (sessionID) => sync.session.hold(sessionID),
-      async send(body) {
-        const result = await sdk.client.session.prompt(body).catch((error: unknown) => ({ thrown: error }))
+      async send(body, key) {
+        // Only an unpause records who made it, so any other prompt goes out without asking tmux.
+        const human =
+          !!key && !!sync.session.reported(body.sessionID)?.paused && (await humanSubmission.prove(key))
+        const options =
+          human && body.messageID
+            ? { fetch: sdk.humanSubmissionFetch?.({ sessionID: body.sessionID, messageID: body.messageID }) }
+            : undefined
+        const result = await sdk.client.session.prompt(body, options).catch((error: unknown) => ({ thrown: error }))
         if ("thrown" in result) return { type: "ambiguous", message: errorMessage(result.thrown) }
         if (!result.error) return { type: "ok" }
         const message = errorMessage(result.error)
@@ -456,6 +475,6 @@ export const { use: usePromptAdmission, provider: PromptAdmissionProvider } = cr
       if (entry) admission.acknowledge(entry.messageID, properties.partID)
     }))
     onCleanup(event.on("session.deleted", ({ properties }) => admission.retireSession(properties.info.id)))
-    return admission
+    return { ...admission, submitKey: humanSubmission.key, watchSubmitKeys: humanSubmission.watch }
   },
 })

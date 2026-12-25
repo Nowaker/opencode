@@ -1989,11 +1989,15 @@ const layer = Layer.effect(
         ),
       )
       const submission = yield* HumanSubmission
-      const reported = "vibetermPausePromptOrigin" in hookOutput ? hookOutput.vibetermPausePromptOrigin : undefined
+      // A hook can report only a machine; a person's own submission is proven beside the request, never by a plugin.
+      const hookOrigin =
+        "vibetermPausePromptOrigin" in hookOutput && hookOutput.vibetermPausePromptOrigin === "machine"
+          ? "machine"
+          : undefined
       const origin: SessionPauseEvent.NoticeSource["origin"] =
         submission && submission.sessionID === input.sessionID && submission.messageID === input.messageID
           ? "human"
-          : reported === "human" || reported === "machine" ? reported : undefined
+          : hookOrigin
 
       // A chat.message hook can replace the requested profile (for example, a typed Vibeterm delivery).
       info.agent = yield* effectivePrimaryAgent(info)
