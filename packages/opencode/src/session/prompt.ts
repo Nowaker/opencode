@@ -927,8 +927,10 @@ const layer = Layer.effect(
           if (Option.isNone(closed))
             return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
         }
-        // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-        else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
+        // A run stores what the cancel ended as it stops. Before one began, nobody else does, nor for a turn that rests in a
+        // pause: what it left would go on with the unpause.
+        else if (entry.run && !entry.run.drained) return
+        else if (!pause && !starts && !(entry.endsTurn && (yield* pauses.get(sessionID)))) return
         // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
         if (entry.tried) return
         // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.

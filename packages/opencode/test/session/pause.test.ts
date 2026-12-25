@@ -1587,10 +1587,10 @@ it.instance(
   240_000,
 )
 
-// The pause comes while the response streams, so the tool call is deferred. Then the turn is stopped, still in that step
-// or when the step is over and the loop has not reported the pause yet.
-for (const [where, by] of [["in", "person"], ["after", "person"], ["in", "program"], ["after", "program"]] as const)
-  it.instance(`${by === "person" ? "a person's Stop settles" : "a program's abort keeps"} the deferred calls of the step it comes ${where}`, () =>
+// The pause comes while the response streams, so the tool call is deferred. Then the turn is stopped: still in that step,
+// when the step is over and the loop has not reported the pause yet, or once the session rests and nothing runs.
+for (const [where, by] of (["in", "after", "at rest after"] as const).flatMap((where) => [[where, "person"], [where, "program"]] as const))
+  it.instance(`${by === "person" ? "a person's Stop settles" : "a program's abort keeps"} the deferred calls when it comes ${where} their step`, () =>
     Effect.gen(function* () {
       const ctx = yield* setup()
       const sessionID = ctx.chat.id
@@ -1612,6 +1612,11 @@ for (const [where, by] of [["in", "person"], ["after", "person"], ["in", "progra
       yield* Effect.gen(function* () {
         yield* pollWithTimeout(calls.pipe(Effect.map((parts) => parts.some(SessionPause.isDeferred) || undefined)), "the call was never deferred", "15 seconds")
         if (where === "after") yield* awaitWithTimeout(Deferred.await(hold.reached), "the step never ended", "15 seconds")
+        if (where === "at rest after") {
+          yield* awaitWithTimeout(Fiber.await(turn), "the paused turn never ended", "15 seconds")
+          yield* stoppedAtBoundary(ctx.pauses, sessionID)
+          yield* idle(sessionID)
+        }
         const stop = yield* ctx.prompt.cancel(sessionID, by === "person" ? { requester: "tui", endsTurn: true } : { requester: "api" }).pipe(Effect.forkScoped)
         yield* release
         yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
