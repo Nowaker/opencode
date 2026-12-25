@@ -2133,8 +2133,8 @@ const layer = Layer.effect(
     const latestRun = new Map<SessionID, Pick<Run, "seen" | "withdrawn">>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row. And a client that lost the
-    // answer to its send repeats it, also after the prompt was taken back. So the set is never pruned (it holds only
-    // IDs a person unqueued).
+    // answer to its send repeats it, also after the prompt was taken back. So an ID leaves the set, which holds only
+    // what a person unqueued, only when its deletion failed.
     const withdrawals = new Map<SessionID, Set<MessageID>>()
     const withdrawn = (sessionID: SessionID) => {
       const known = withdrawals.get(sessionID)
@@ -2270,7 +2270,14 @@ const layer = Layer.effect(
         if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
         if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
         run.withdrawn.add(input.messageID)
-        yield* sessions.removeMessage(input)
+        // One that is still stored was not taken back: left in the set, it would look queued and never be read.
+        yield* sessions.removeMessage(input).pipe(
+          Effect.onError(() => MessageV2.get(input).pipe(
+            Effect.provideService(Database.Service, database),
+            Effect.tap(() => Effect.sync(() => run.withdrawn.delete(input.messageID))),
+            Effect.exit,
+          )),
+        )
         return message
       }
       return yield* new NotQueuedError({ ...input, reason: "started" })

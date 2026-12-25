@@ -4956,6 +4956,27 @@ for (const meanwhile of [false, true]) {
   )
 }
 
+it.instance("a prompt whose deletion failed is still queued, and is answered", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const kept = yield* ctx.send("do this instead")
+    const failing = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(ctx.sessions, "removeMessage").mockImplementationOnce(() => Effect.die(new Error("database or disk is full")))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const exit = yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: kept.messageID }).pipe(Effect.exit)
+    expect(Exit.isFailure(exit)).toBe(true)
+    expect(failing).toHaveBeenCalledTimes(1)
+    yield* ctx.release
+    const answer = yield* kept.returned
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: kept.messageID })
+    expect(answerTexts([answer])).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
 for (const guarded of [false, true]) {
   it.instance(`an unpause${guarded ? " of one exact pause" : ""} with a selection does not leave an aborted turn to the next prompt when its held prompt was unqueued`, () =>
     Effect.gen(function* () {
