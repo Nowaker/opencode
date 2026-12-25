@@ -950,7 +950,7 @@ export class Background extends HeyApiClient {
   /**
    * List background items
    *
-   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until its result has reached the session.
+   * List what runs for a session outside its turn: its own background commands and whatever plugins run, such as subagents and monitors. An ended item is listed until the model has read its result.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters: {
@@ -1022,7 +1022,7 @@ export class Background extends HeyApiClient {
   /**
    * Switch what a background item's result does
    *
-   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already reached the session. Fails with 404 when nobody delivers a result for the item.
+   * Choose whether an item's result starts a turn or is read with the next message. Answers with what will really happen; late is true when the result had already started a turn or been read. Switching a result that is already stored to start a turn starts it now. Fails with 404 when nobody delivers a result for the item, and with 409 when a stored result cannot start a turn because the session is paused or archived.
    */
   public wake<ThrowOnError extends boolean = false>(
     parameters: {

@@ -2573,6 +2573,7 @@ export type BackgroundItem = {
   status: "running" | "paused" | "completed" | "failed" | "cancelled"
   note?: string
   wake?: BackgroundWake
+  resultMessageID?: string
   failureStartsTurn?: boolean
 }
 
@@ -2586,6 +2587,41 @@ export type NotFoundError = {
   data: {
     message: string
   }
+}
+
+export type SendNowRefusedError = {
+  _tag: "SendNowRefusedError"
+  sessionID: string
+  reason: "busy" | "empty" | "paused" | "archived"
+  message: string
+}
+
+export type OwnerSealed = {
+  _tag: "OwnerSealed"
+  generation: number
+}
+
+export type ProtectedMessageHistoryError = {
+  name: "ProtectedMessageHistoryError"
+  data: {
+    code: "protected-message-history"
+    message: string
+  }
+}
+
+export type ExecutionHomeElsewhereError = {
+  code: "execution-home-elsewhere"
+  sessionId: string
+  machineId: string
+  machine: string | null
+  hostname: string | null
+  message: string
+}
+
+export type AmbiguousSessionAuthorityError = {
+  code: "ambiguous-session-authority"
+  sessionId: string
+  message: string
 }
 
 export type McpResource = {
@@ -3096,34 +3132,6 @@ export type ServiceUnavailableError = {
   service?: string
 }
 
-export type ExecutionHomeElsewhereError = {
-  code: "execution-home-elsewhere"
-  sessionId: string
-  machineId: string
-  machine: string | null
-  hostname: string | null
-  message: string
-}
-
-export type AmbiguousSessionAuthorityError = {
-  code: "ambiguous-session-authority"
-  sessionId: string
-  message: string
-}
-
-export type OwnerSealed = {
-  _tag: "OwnerSealed"
-  generation: number
-}
-
-export type ProtectedMessageHistoryError = {
-  name: "ProtectedMessageHistoryError"
-  data: {
-    code: "protected-message-history"
-    message: string
-  }
-}
-
 export type SessionTransferPendingError = {
   _tag: "SessionTransferPendingError"
   sessionID: string
@@ -3251,13 +3259,6 @@ export type PromptNotQueuedError = {
   sessionID: string
   messageID: string
   reason: "idle" | "started"
-  message: string
-}
-
-export type SendNowRefusedError = {
-  _tag: "SendNowRefusedError"
-  sessionID: string
-  reason: "busy" | "empty" | "paused" | "archived"
   message: string
 }
 
@@ -9034,6 +9035,16 @@ export type ExperimentalBackgroundWakeErrors = {
    * NotFoundError
    */
   404: NotFoundError
+  /**
+   * SendNowRefusedError | OwnerSealed | ProtectedMessageHistoryError | ConflictError | ExecutionHomeElsewhereError | AmbiguousSessionAuthorityError
+   */
+  409:
+    | SendNowRefusedError
+    | OwnerSealed
+    | ProtectedMessageHistoryError
+    | ConflictError
+    | ExecutionHomeElsewhereError
+    | AmbiguousSessionAuthorityError
 }
 
 export type ExperimentalBackgroundWakeError = ExperimentalBackgroundWakeErrors[keyof ExperimentalBackgroundWakeErrors]

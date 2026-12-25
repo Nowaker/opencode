@@ -148,6 +148,53 @@ test("a switch for an item that is gone says its result has arrived", async () =
   )
 })
 
+test("a finished, queued result says what it waits for, and goes once the model has read it", async () => {
+  const { state, fetch } = owner([
+    item({ id: "a", status: "completed", endedAt: Date.now(), wake: "queue", resultMessageID: "msg_200" }),
+  ])
+  await withPrompt(
+    async (rig) => {
+      await shows(rig, "queued, read with your next message")
+      const lists = () => rig.paths.filter((path) => path === listPath).length
+      const step = (id: string): Parameters<PromptRig["emit"]>[0] => ({
+        directory,
+        payload: {
+          id: `evt_${id}`,
+          type: "message.updated",
+          properties: { sessionID, info: { ...transcript[1].info, id } as Message },
+        },
+      })
+      const before = lists()
+      rig.emit(step("msg_199"))
+      await rig.settle()
+      expect(lists()).toBe(before)
+
+      state.items = []
+      rig.emit(step("msg_201"))
+      await gone(rig, "command a")
+      expect(lists()).toBe(before + 1)
+    },
+    { fetch },
+  )
+})
+
+test("a refusal to start the turn is shown in the server's words", async () => {
+  const { state, fetch } = owner([
+    item({ id: "a", status: "completed", endedAt: Date.now(), wake: "queue", resultMessageID: "msg_200" }),
+  ])
+  const message = "The session is paused; unpause it first"
+  state.answer = () => json({ _tag: "SendNowRefusedError", sessionID, reason: "paused", message }, { status: 409 })
+  await withPrompt(
+    async (rig) => {
+      await shows(rig, "command a")
+      await clickOn(rig, "○ queued")
+      await shows(rig, message)
+      expect(rig.frame()).toContain("○ queued, read with your next message")
+    },
+    { fetch },
+  )
+})
+
 test("rows past the limit are counted, and the list switches them from the keyboard", async () => {
   const { state, fetch } = owner(
     ["a", "b", "c", "d"].map((id, index) => item({ id, startedAt: Date.now() - 60_000 + index })),

@@ -18,7 +18,8 @@ import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import type { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
 import { InstanceHttpApi } from "../api"
-import { notFound } from "../errors"
+import { notFound, sendNowRefused } from "../errors"
+import * as SessionError from "./session-errors"
 import {
   BackgroundCancelQuery,
   ConsoleSwitchPayload,
@@ -199,11 +200,13 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       params: { sessionID: SessionID; itemID: string }
       payload: { wake: BackgroundActivityEvent.Wake }
     }) {
-      const switched = yield* activity.setWake({
-        sessionID: ctx.params.sessionID,
-        id: ctx.params.itemID,
-        wake: ctx.payload.wake,
-      })
+      const switched = yield* activity
+        .setWake({ sessionID: ctx.params.sessionID, id: ctx.params.itemID, wake: ctx.payload.wake })
+        .pipe(
+          SessionError.mapExecutionHome,
+          Effect.catchTag("SessionSendNowRefusedError", (error) => Effect.fail(sendNowRefused(error))),
+          SessionError.mapProtectedHistory,
+        )
       if (!switched) return yield* notFound(`Nobody delivers a result for background item ${ctx.params.itemID}`)
       return switched
     })

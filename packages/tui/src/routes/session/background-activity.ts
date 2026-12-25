@@ -37,6 +37,13 @@ export function createBackgroundActivity(input: {
         case "shell.background.exited":
           if (event.payload.properties.sessionID === watched) void refresh()
           return
+        case "message.updated": {
+          const { sessionID, info } = event.payload.properties
+          if (sessionID !== watched || info.role !== "assistant") return
+          // A step that began after a result was stored has read it.
+          if (items().some((item) => item.resultMessageID !== undefined && item.resultMessageID < info.id)) void refresh()
+          return
+        }
         case "server.connected":
         case "server.instance.disposed":
           void refresh()
@@ -59,9 +66,14 @@ export function createBackgroundActivity(input: {
       if (sessionID === watched) await refresh()
       if (result.data) return { late: result.data.late }
       if (result.response?.status === 404) return { late: true }
-      throw new Error("Could not switch what this item's result does.")
+      throw new Error(refusal(result.error) ?? "Could not switch what this item's result does.")
     },
   }
+}
+
+function refusal(error: unknown) {
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string")
+    return error.message
 }
 
 export type BackgroundActivity = ReturnType<typeof createBackgroundActivity>

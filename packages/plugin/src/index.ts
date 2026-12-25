@@ -315,6 +315,8 @@ export type BackgroundItem = {
   note?: string
   /** Whether its result starts a turn or is read with the next message. Absent when nobody delivers it. */
   wake?: "turn" | "queue"
+  /** The message that carries its result, once that is stored in the session. */
+  resultMessageID?: string
   /** A queued item whose failure starts a turn all the same. */
   failureStartsTurn?: boolean
 }
@@ -501,8 +503,9 @@ export interface Hooks {
   /**
    * List what runs for a session outside its turn. `items` starts with the
    * session's own background commands; add what this plugin runs, and set
-   * `wake` on a command whose result this plugin delivers. List an ended item
-   * until its result has reached the session. Call the
+   * `wake` on a command whose result this plugin delivers. Keep listing an
+   * ended item, with `resultMessageID` once its result is stored: opencode
+   * leaves it out when the model has read that message. Call the
    * `experimental.background.changed` route when the list changes.
    */
   "background.list"?: (input: { sessionID: string }, output: { items: BackgroundItem[] }) => Promise<void>
@@ -510,7 +513,8 @@ export interface Hooks {
    * The person switched what an item's result does. The plugin that delivers
    * it changes that and sets `wake` to what will really happen, with
    * `late: true` when the result had already reached the session. Leave
-   * `output` alone for an item of someone else.
+   * `output` alone for an item of someone else. Not called for a stored
+   * result: opencode starts the turn that reads it.
    */
   "background.wake"?: (
     input: { sessionID: string; id: string; wake: "turn" | "queue" },

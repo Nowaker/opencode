@@ -2,9 +2,11 @@ import { describe, expect } from "bun:test"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { Npm } from "@opencode-ai/core/npm"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { BackgroundActivityEvent } from "@opencode-ai/schema/background-activity"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
 import path from "path"
 import { pathToFileURL } from "url"
 import { Account } from "../../src/account/account"
@@ -13,17 +15,40 @@ import { BackgroundActivity } from "../../src/background/activity"
 import { BackgroundJob } from "../../src/background/job"
 import { RuntimeFlags } from "../../src/effect/runtime-flags"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
-import { SessionID } from "../../src/session/schema"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { SessionPrompt } from "../../src/session/prompt"
+import { MessageID, SessionID } from "../../src/session/schema"
+import { Session } from "../../src/session/session"
 import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
+// What sending now answers; the turn itself is SessionPrompt's own business.
+const sent: SessionID[] = []
+let refusal: "busy" | "empty" | "paused" | undefined
+const sendNow = Layer.mock(SessionPrompt.Service)({
+  sendNow: (sessionID) =>
+    Effect.suspend(() => {
+      sent.push(sessionID)
+      if (refusal) return Effect.fail(new SessionPrompt.SendNowRefusedError({ sessionID, reason: refusal }))
+      return Effect.succeed([])
+    }),
+})
+
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([BackgroundActivity.node, BackgroundJob.node, CrossSpawnSpawner.node, EventV2Bridge.node]),
+    LayerNode.group([
+      BackgroundActivity.node,
+      BackgroundJob.node,
+      CrossSpawnSpawner.node,
+      EventV2Bridge.node,
+      Session.node,
+      SessionProjector.node,
+    ]),
     [
+      [SessionPrompt.node, sendNow],
       [Auth.node, AuthTest.empty],
       [Account.node, AccountTest.empty],
       [Npm.node, NpmTest.noop],
@@ -73,7 +98,117 @@ const owner = `export default { id: "owner", async server() {
   }
 } }`
 
+const model = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("model") }
+
+// A session holding one result, stored without a turn, as `item` names it; `read` adds the step that read it.
+const stored = Effect.fnUntraced(function* (wake: "turn" | "queue") {
+  const sessions = yield* Session.Service
+  const session = yield* sessions.create({ title: "stored result" })
+  const result = yield* sessions.updateMessage({
+    id: MessageID.ascending(),
+    sessionID: session.id,
+    role: "user",
+    agent: "build",
+    model,
+    time: { created: Date.now() },
+  })
+  const test = yield* TestInstance
+  yield* Effect.promise(() =>
+    Bun.write(
+      path.join(test.directory, "item.json"),
+      JSON.stringify({
+        id: "bg_1",
+        tool: "task",
+        title: "Explore",
+        startedAt: 5,
+        endedAt: 9,
+        status: "completed",
+        wake,
+        resultMessageID: result.id,
+      }),
+    ),
+  )
+  return {
+    sessionID: session.id,
+    read: sessions.updateMessage({
+      id: MessageID.ascending(),
+      sessionID: session.id,
+      parentID: result.id,
+      role: "assistant",
+      agent: "build",
+      mode: "build",
+      ...model,
+      path: { cwd: test.directory, root: test.directory },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: Date.now() },
+    }),
+  }
+})
+
+const storing = `import { readFile } from "node:fs/promises"
+export default { id: "storing", async server({ directory }) { return {
+  "background.list": async (_, output) => { output.items.push(JSON.parse(await readFile(directory + "/item.json", "utf8"))) },
+  "background.wake": async () => { throw new Error("a stored result is not its owner's to switch") },
+} } }`
+
 describe("background activity", () => {
+  it.instance("an ended item stays until the model has read its result", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const { sessionID, read } = yield* stored("queue")
+
+        expect(yield* activity.list(sessionID)).toMatchObject([{ id: "bg_1", wake: "queue" }])
+        yield* read
+        expect(yield* activity.list(sessionID)).toEqual([])
+      }),
+    ),
+  )
+
+  it.instance("switching a stored result to start a turn sends it now; a running turn reads it anyway", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const { sessionID } = yield* stored("queue")
+        for (const reason of [undefined, "busy"] as const) {
+          sent.length = 0
+          refusal = reason
+          expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" })).toEqual({ wake: "turn", late: false })
+          expect(sent).toEqual([sessionID])
+        }
+      }),
+    ),
+  )
+
+  it.instance("a paused session refuses to start the turn", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const { sessionID } = yield* stored("queue")
+        refusal = "paused"
+        const error = yield* activity.setWake({ sessionID, id: "bg_1", wake: "turn" }).pipe(Effect.flip)
+        expect(error).toMatchObject({ _tag: "SessionSendNowRefusedError", reason: "paused" })
+      }),
+    ),
+  )
+
+  it.instance("a result already stored to start a turn can no longer be queued", () =>
+    withPlugin(
+      storing,
+      Effect.gen(function* () {
+        const activity = yield* BackgroundActivity.Service
+        const { sessionID } = yield* stored("turn")
+        sent.length = 0
+        expect(yield* activity.setWake({ sessionID, id: "bg_1", wake: "queue" })).toEqual({ wake: "turn", late: true })
+        expect(sent).toEqual([])
+      }),
+    ),
+  )
+
   it.instance("lists the session's own background commands, without a toggle when nobody delivers their result", () =>
     Effect.gen(function* () {
       const activity = yield* BackgroundActivity.Service

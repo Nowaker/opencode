@@ -1179,7 +1179,7 @@ The toggle at the end of a line says what happens when the item has a result:
 - `● starts turn` - The result starts a turn, or joins the one that is running.
 - `○ queued` - The result starts no turn. The model reads it with your next message.
 
-Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. A finished item stays listed until its result has reached the session, so you can still switch it. If the result got there first, OpenCode says so and the toggle keeps showing what happened. A command has no toggle when no plugin delivers its result.
+Click the toggle to switch that item, or press <kbd>ctrl+x</kbd> <kbd>j</kbd> (`background_activity`, `/background`) for the whole list, where <kbd>enter</kbd> switches the selected item. A finished item stays listed until the model has read its result, and until then you can still switch it: a queued result set to `● starts turn` starts the turn at once. If the result has already started a turn or been read, OpenCode says so and the toggle keeps showing what happened. A command has no toggle when no plugin delivers its result.
 
 Interrupting a turn with <kbd>esc</kbd> changes no toggle.
 
