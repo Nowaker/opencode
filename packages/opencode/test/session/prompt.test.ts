@@ -9187,6 +9187,58 @@ it.instance(
   30_000,
 )
 
+const note = (sessionID: SessionID, text = "note words") =>
+  SessionPrompt.Service.use((prompt) =>
+    prompt.prompt({ ...queuedPrompt(sessionID, MessageID.ascending(), text), noReply: true }))
+
+it.instance(
+  "a note sent without a reply during a turn's last step adds no answer, and the next turn reads it",
+  () =>
+    Effect.gen(function* () {
+      const run = yield* sendDuringStep({
+        first: reply().text("done").stop(),
+        then: [reply().text("answer").stop()],
+        send: (sessionID) => note(sessionID).pipe(Effect.as([])),
+      })
+      expect(run.inputs).toHaveLength(1)
+
+      yield* (yield* SessionPrompt.Service).prompt(queuedPrompt(run.sessionID, MessageID.ascending(), "question words"))
+      const inputs = yield* run.llm.inputs
+      expect(inputs).toHaveLength(2)
+      expect(lastMessages(JSON.stringify(inputs[1]), 3)).toEqual([
+        { role: "assistant", content: "done" },
+        { role: "user", content: "note words" },
+        { role: "user", content: "question words" },
+      ])
+    }),
+  { git: true },
+  30_000,
+)
+
+for (const order of ["before", "after"] as const)
+  it.instance(
+    `a note stored ${order} a prompt during a turn's last step is answered with it`,
+    () =>
+      Effect.gen(function* () {
+        const run = yield* sendDuringStep({
+          first: reply().text("done").stop(),
+          then: [reply().text("answer").stop()],
+          send: (sessionID) =>
+            Effect.gen(function* () {
+              if (order === "before") yield* note(sessionID)
+              const sent = yield* queuePrompt(sessionID, "question words")
+              if (order === "after") yield* note(sessionID)
+              return [sent]
+            }),
+        })
+        expect(run.inputs).toHaveLength(2)
+        expect(run.inputs[1]).toContain("note words")
+        expect(run.inputs[1]).toContain("question words")
+      }),
+    { git: true },
+    30_000,
+  )
+
 it.instance("a note sent without a reply to an idle session starts no turn, and the next turn reads it", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)
