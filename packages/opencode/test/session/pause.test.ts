@@ -4780,6 +4780,118 @@ for (const stop of ["a Stop that still waits for its snapshots", "an exact abort
   )
 }
 
+// A turn ended by an exact abort in the middle of its step, whose run still waits for its snapshots until `release`. The
+// prompts `send` brings in that time wait for a run of their own.
+const abortedWhileSaving = Effect.gen(function* () {
+  const machineId = "pause-exact-abort-owner"
+  const previous = process.env.VIBETERM_MACHINE_ID
+  yield* Effect.addFinalizer(() => Effect.sync(() => {
+    if (previous === undefined) delete process.env.VIBETERM_MACHINE_ID
+    else process.env.VIBETERM_MACHINE_ID = previous
+  }))
+  process.env.VIBETERM_MACHINE_ID = machineId
+  let waiting = () => 0
+  const make = Runner.make
+  yield* Effect.acquireRelease(
+    Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+      const runner = make(scope, options)
+      // The first one's own check is asked by nobody: its run is the one that waits.
+      waiting = () => (runner.state._tag === "Running" && runner.state.run.next ? 1 + runner.state.run.next.again.length : 0)
+      return runner
+    })),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  )
+  const ctx = yield* setup()
+  const sessionID = ctx.chat.id
+  const runs = yield* SessionRunState.Service
+  yield* ctx.llm.hang
+  const aborted = yield* ctx.prompt.prompt(text(sessionID, "aborted work")).pipe(Effect.forkScoped)
+  yield* ctx.llm.wait(1)
+  const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+  const release = Effect.suspend(() => {
+    settleHold.current = undefined
+    return Deferred.succeed(hold.release, undefined)
+  })
+  settleHold.current = hold
+  const target = yield* runs.exactTarget(sessionID)
+  if (!target) throw new Error("the running turn has no exact target")
+  const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
+  expect(yield* ctx.prompt.exactAbort(sessionID, target, fence)).toEqual({ kind: "accepted" })
+  yield* awaitWithTimeout(Deferred.await(hold.reached), "the aborted run never waited for its snapshots", "15 seconds")
+  const send = Effect.fnUntraced(function* (value: string) {
+    const input = text(sessionID, value)
+    const before = waiting()
+    const fiber = yield* ctx.prompt.prompt(input).pipe(Effect.forkScoped)
+    yield* pollWithTimeout(Effect.sync(() => waiting() > before || undefined), `"${value}" never waited for a run`, "15 seconds")
+    return { fiber, messageID: input.messageID, returned: awaitWithTimeout(Fiber.join(fiber), `"${value}" never returned`, "15 seconds") }
+  })
+  return { ...ctx, sessionID, aborted, release, send }
+})
+const whileAbortedSaves = <A, E, R>(use: (ctx: Effect.Success<typeof abortedWhileSaving>) => Effect.Effect<A, E, R>) =>
+  Effect.flatMap(abortedWhileSaving, (ctx) => use(ctx).pipe(Effect.ensuring(ctx.release)))
+
+for (const other of [false, true]) {
+  it.instance(`a prompt unqueued while an aborted run still ends ${other ? "leaves another one its own answer" : "does not start the aborted turn again"}`, () =>
+    whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      const taken = yield* ctx.send("never mind")
+      const kept = other ? yield* ctx.send("do this instead") : undefined
+      yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: taken.messageID })
+      yield* ctx.release
+      yield* taken.returned
+      if (kept) {
+        const answer = yield* kept.returned
+        expect(answer.info).toMatchObject({ role: "assistant", parentID: kept.messageID })
+        expect(answerTexts([answer])).toEqual(["the next answer"])
+      }
+      yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
+      yield* idle(ctx.sessionID)
+      expect(yield* ctx.llm.calls).toBe(other ? 2 : 1)
+    })),
+    { git: true },
+    60_000,
+  )
+}
+
+it.instance("two prompts sent while an aborted run still ends are answered together", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const sent = [yield* ctx.send("do this instead"), yield* ctx.send("and this")]
+    expect(yield* ctx.llm.calls).toBe(1)
+    yield* ctx.release
+    for (const { returned } of sent) expect(answerTexts([yield* returned])).toEqual(["the next answer"])
+    yield* idle(ctx.sessionID)
+    expect(yield* ctx.llm.calls).toBe(2)
+    const input = JSON.stringify((yield* ctx.llm.inputs).at(-1))
+    for (const words of ["do this instead", "and this"]) expect(input).toContain(words)
+  })),
+  { git: true },
+  60_000,
+)
+
+it.instance("a pause holds a prompt that waits for an aborted run, and unpause answers it", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const paused = yield* ctx.send("do this instead")
+    yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+    yield* ctx.release
+    yield* paused.returned
+    yield* idle(ctx.sessionID)
+    expect((yield* ctx.pauses.get(ctx.sessionID))?.state).toBe("paused")
+    expect(yield* ctx.llm.calls).toBe(1)
+
+    yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the unpause never went on with the prompt", "15 seconds")
+    yield* idle(ctx.sessionID)
+    const answers = assistants(yield* ctx.sessions.messages({ sessionID: ctx.sessionID }))
+      .filter(({ info }) => info.role === "assistant" && info.parentID === paused.messageID)
+    expect(answerTexts(answers)).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
 it.instance("a prompt that is still releasing a pause shows as busy, and Stop ends it without a model call", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

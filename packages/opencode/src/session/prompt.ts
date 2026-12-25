@@ -4783,6 +4783,9 @@ const layer = Layer.effect(
      *
      * A Stop can mark `start` before its run exists. That run then ends before it records or reads anything, and takes
      * the mark off: a prompt sent after the Stop may have joined it, and the same work runs again to answer that one.
+     *
+     * A run that waited for an aborted one to end can lose its prompt meanwhile (unqueued). It ends the same way: going on,
+     * it would find the aborted turn as the newest one and start it again.
      */
     const drive = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -4793,6 +4796,7 @@ const layer = Layer.effect(
     ) {
       if (start?.stopped) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
+      let asked = messageID
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
@@ -4803,8 +4807,12 @@ const layer = Layer.effect(
         unanswered && (() => !start?.stopped && unanswered()),
         executionRecorded,
         () => {
-          if (!start?.stopped) return false
-          start.stopped = false
+          if (start?.stopped) {
+            start.stopped = false
+            return true
+          }
+          if (!asked || !withdrawn(sessionID).has(asked)) return false
+          asked = undefined
           return true
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
