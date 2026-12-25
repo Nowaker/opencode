@@ -529,7 +529,7 @@ export const Assistant = Schema.Struct({
   ended: optional(
     Schema.Literals(["cancel", "reject"]).annotate({
       description:
-        "A person ended the turn at this step, which has no error to say so: 'reject' by rejecting a permission or dismissing a question, 'cancel' by interrupting it before the next step. Absent when that is not known. Never sent to the model.",
+        "A person ended the turn at this step: 'reject' by rejecting a permission or dismissing a question, 'cancel' by stopping it, during the step (which then has an error too) or before the next one. Absent when that is not known. Never sent to the model.",
     }),
   ),
   meridianRequestIDs: optional(

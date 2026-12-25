@@ -1641,6 +1641,7 @@ const layer = Layer.effect(
                 const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
                 if (!ctx.assistantMessage.error && !dropped) {
                   yield* halt(new DOMException("Aborted", "AbortError"), replacement)
+                  if (ctx.assistantMessage.error) ctx.assistantMessage.ended ??= yield* SessionAbort.endedBy
                 }
               }),
             ),

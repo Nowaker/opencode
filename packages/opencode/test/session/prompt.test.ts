@@ -2202,7 +2202,8 @@ const leftRows = Effect.fn("test.leftRows")(function* (sessionID: SessionID) {
 for (const [how, ended] of [
   ["an ESC between two steps", { ended: "cancel" }],
   ["a rejected tool", { ended: "reject" }],
-  ["an ESC during a step", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step", { finish: undefined, ended: "cancel", error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
+  ["an ESC during a step of an older engine", { finish: undefined, error: new SessionV1.AbortedError({ message: "Aborted", cause: "cancel" }).toObject() }],
 ] as const) {
   it.instance(`a turn ended by ${how} does not come back when a waiting command runs before a /compact`, () =>
     Effect.gen(function* () {
@@ -2881,6 +2882,34 @@ for (const requester of [undefined, "tui", "api"] as const) {
   )
 }
 
+for (const [name, options, ended] of [
+  ["a person's Stop in the TUI", { requester: "tui", endsTurn: true }, "cancel"],
+  ["a person's Stop in Portal", { requester: "api", endsTurn: true }, "cancel"],
+  ["an abort that does not say a person asked", { requester: "api" }, undefined],
+] as const) {
+  it.instance(`${name} in the middle of a step ${ended ? "marks that step" : "leaves the step unmarked"}, and the next prompt is answered alone`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned" })
+      yield* llm.hang
+      const turn = yield* prompt.prompt(typedInput(sessionID, "canceled work")).pipe(Effect.forkChild)
+      yield* llm.wait(1)
+      yield* prompt.cancel(sessionID, options)
+      yield* Fiber.await(turn)
+      for (const words of ["the answer", "unexpected"]) yield* llm.text(words)
+      const answer = yield* prompt.prompt(typedInput(sessionID, "do this instead"))
+      const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+      expect(steps.map((step) => [step.error?.name, step.ended])).toEqual([["MessageAbortedError", ended], [undefined, undefined]])
+      expect(steps[0]?.error?.data).toEqual({ message: "Aborted", cause: "cancel", requester: options.requester })
+      expect(answer.info.id).toBe(steps[1]!.id)
+      expect(yield* llm.calls).toBe(2)
+    }),
+    30_000,
+  )
+}
+
 raceNoLLMServer.instance(
   "finalizes assistant when cancelled before processor creation completes",
   () =>
@@ -2908,7 +2937,7 @@ raceNoLLMServer.instance(
       const first = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.forkChild)
       yield* Effect.promise(() => firstCreate.promise)
 
-      yield* prompt.cancel(chat.id, { requester: "tui-revert" })
+      yield* prompt.cancel(chat.id, { requester: "tui-revert", endsTurn: true })
       const firstExit = yield* Fiber.await(first)
       expect(Exit.isSuccess(firstExit)).toBe(true)
 
@@ -2923,6 +2952,7 @@ raceNoLLMServer.instance(
           name: "MessageAbortedError",
           data: { message: "Aborted", cause: "cancel", requester: "tui-revert" },
         })
+        expect(firstInterrupted.info.ended).toBe("cancel")
       }
 
       yield* prompt.prompt({

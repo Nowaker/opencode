@@ -4501,6 +4501,33 @@ it.instance("an abort that does not end the turn leaves a person's Stop to store
   60_000,
 )
 
+it.instance("a Stop right after a step failed by itself leaves that step its own error and no mark", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+    const release = Effect.suspend(() => {
+      settleHold.current = undefined
+      return Deferred.succeed(hold.release, undefined)
+    })
+    settleHold.current = hold
+    yield* ctx.llm.error(400, { error: { type: "invalid_request_error", message: "invalid request" } })
+    const turn = yield* ctx.prompt.prompt(text(sessionID, "work that fails")).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(hold.reached), "the failed run never waited for its snapshots", "15 seconds")
+      const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+      yield* release
+      yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
+    }).pipe(Effect.ensuring(release))
+    yield* awaitWithTimeout(Fiber.await(turn), "the failed prompt never returned", "15 seconds")
+    const [step] = assistants(yield* ctx.sessions.messages({ sessionID }))
+    expect(step?.info).toMatchObject({ role: "assistant", error: { name: "APIError" } })
+    expect(step?.info).not.toHaveProperty("ended")
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a Stop before a prompt's run stores its marks, though the run canceled before still saves its snapshots", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()

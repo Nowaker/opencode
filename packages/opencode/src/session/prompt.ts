@@ -2169,8 +2169,8 @@ const layer = Layer.effect(
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
       const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
-      // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the step of
-      // a command that was stopped.
+      // A step that was cut off got its mark with its error. One that ended before the cancel came has nothing, nor does the
+      // step of a command that was stopped.
       const last = newestStep(history).assistant
       const cut = canceled.endsTurn && last && !last.error &&
         history.some((msg) => msg.info.id === last.id && hasOutstandingTurn(msg)) ? last : undefined
@@ -3938,8 +3938,8 @@ const layer = Layer.effect(
             // A summary a killed engine left unfinished is newer than the continuation, but has read nothing of it.
             const last = latestWork(history).assistant
             // A person ends the turn at its newest step. That can be a command's, or the turn's own with a command run since,
-            // which says nothing about it. A cancel during a step leaves an error in place of the mark, and does not say who
-            // asked: only behind a command does it count, whose waiting result then takes the place of a continuation.
+            // which says nothing about it. A cancel during a step that does not say a person asked leaves only an error:
+            // that counts only behind a command, whose waiting result then takes the place of a continuation.
             const newest = newestStep(history).assistant
             const stopped = !!newest?.ended || !!last?.ended || (!!last && last.id !== newest?.id && MessageV2.isCanceled(last))
             const behind = pendingContinuation(history, last)
@@ -4221,11 +4221,14 @@ const layer = Layer.effect(
 
             const finalizeInterruptedAssistant = Effect.gen(function* () {
               if (msg.time.completed) return
-              msg.error ??= MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
-                providerID: msg.providerID,
-                aborted: true,
-                abort: yield* SessionAbort.metadata,
-              })
+              if (!msg.error) {
+                msg.error = MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+                  providerID: msg.providerID,
+                  aborted: true,
+                  abort: yield* SessionAbort.metadata,
+                })
+                msg.ended ??= yield* SessionAbort.endedBy
+              }
               msg.time.completed = Date.now()
               yield* sessions.updateMessage(msg)
             })

@@ -37,4 +37,10 @@ export const metadata = Effect.gen(function* () {
   return current.metadata ?? ({ cause: "dispose" } satisfies Metadata)
 })
 
+/**
+ * What a step cut off now says besides its error: that a person ended the turn there. Only the cancel that stopped this
+ * run counts, so a Stop that comes after something else had stopped it leaves the step as it is.
+ */
+export const endedBy = Effect.map(Current, (state) => (state?.canceled?.endsTurn ? ("cancel" as const) : undefined))
+
 export * as SessionAbort from "./abort"
