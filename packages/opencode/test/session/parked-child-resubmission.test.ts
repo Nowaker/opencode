@@ -21,6 +21,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MeridianRouting } from "@/provider/meridian-routing"
 import { SessionCompaction } from "@/session/compaction"
+import { SessionAbort } from "@/session/abort"
 import { ParkedChildRecovery } from "@/session/parked-child-recovery"
 import { ParkedChildResubmission } from "@/session/parked-child-resubmission"
 import { SessionPause } from "@/session/pause"
@@ -4325,6 +4326,60 @@ it.instance("an ESC during a summary ends the turn although the clock was set ba
       info.role === "assistant" && !info.summary ? [[info.finish, info.ended]] : [])).toEqual([["tool-calls", "cancel"]])
   }), autoCompact),
 )
+
+// A compaction the turn asked for before the Stop belongs to the stopped turn, although it is dated ahead of the Stop's own time.
+it.instance("a Stop between a step and the compaction it needs marks that request although the clock was set back", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const clock = yield* settableClock
+    const chat = yield* sessions.create({ title: "Chat" })
+    const first = yield* Latch.make()
+    yield* Effect.addFinalizer(() => first.open)
+    fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000, wait: Effect.runPromise(first.await) },
+      "Summary before the next question", "Answer to the next question", ...extraReplies)
+    const requests = sessions.messages({ sessionID: chat.id }).pipe(Effect.orDie,
+      Effect.map((messages) => messages.filter(({ parts }) => parts.some((part) => part.type === "compaction"))))
+    // The run reads its config right after it has read the stored request, and before it starts on it.
+    const due = yield* Deferred.make<void>()
+    const hold = requests.pipe(Effect.flatMap((stored) => stored.length > 0
+      ? Deferred.succeed(due, undefined).pipe(Effect.andThen(Effect.never)) : Effect.void))
+    const turn = yield* prompts.prompt({ sessionID: chat.id, model: target, variant: target.variant, agent: "general",
+      parts: [{ type: "text", text: "A long piece of work" }] }).pipe(Effect.provideService(OnConfig, hold), Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the first step never started", "10 seconds")
+    yield* clock.setBack(HOUR)
+    yield* first.open
+    yield* awaitWithTimeout(Deferred.await(due), "the turn never asked for a compaction", "10 seconds")
+    yield* prompts.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
+    const [stopped] = yield* requests
+    if (!stopped) return yield* Effect.die(new Error("the compaction request is missing"))
+    expect(stopped.parts.some((part) => part.type === "text" && part.metadata?.compaction_canceled !== undefined)).toBe(true)
+    yield* clock.setBack(0)
+    const answer = yield* awaitWithTimeout(prompts.prompt({ sessionID: chat.id, model: target, variant: target.variant, agent: "general",
+      parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "10 seconds")
+    expect(textsOf(answer)).toEqual(["Answer to the next question"])
+    expect(yield* repliesTo(chat.id, stopped.info.id)).toEqual([])
+  }), autoCompact),
+)
+
+// No test can place a row between the Stop and the end of the run it stops, so this pins the choice itself: what the run reads
+// after the Stop does not count as the stopped turn's, or a /compact sent right after it would be marked as cancelled.
+test("a Stop covers what its run had seen by then, and nothing that came in since", () => {
+  const state: SessionAbort.State = { newest: 1_000 }
+  SessionAbort.markCanceled(state, { requester: "tui", endsTurn: true })
+  const { canceled } = state
+  if (!canceled) throw new Error("the Stop left no mark")
+  const later = canceled.at + 60_000
+  state.newest = later
+  expect(SessionAbort.canceledUntil(canceled, [{ created: 1_000 }, { created: later }])).toBe(canceled.at)
+  // With the clock set back the run's own rows are ahead of the Stop's time, and count up to the newest one it had seen.
+  expect(SessionAbort.canceledUntil({ ...canceled, newest: later }, [{ created: later }, { created: later + 1 }])).toBe(later)
+  // A run that had read nothing yet: the clock alone, unless the stored rows are ahead of it.
+  const { newest: _unread, ...unread } = canceled
+  expect(SessionAbort.canceledUntil(unread, [{ created: canceled.at - 1 }])).toBe(canceled.at)
+  expect(SessionAbort.canceledUntil(unread, [{ created: later }])).toBe(later)
+})
 
 // A person's prompt stored while a linked step runs waits for that turn to end, so the refused request did not hold it: a
 // resubmission is refused while it waits, and it stays stored for its own turn. A prompt the park holds is refused too.
