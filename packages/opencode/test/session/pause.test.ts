@@ -4363,6 +4363,36 @@ fileBacked.instance("a Stop while another process keeps a run from being recorde
   60_000,
 )
 
+it.instance("a prompt after a Stop with nothing to mark does not wait for a background subagent to end", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const sessionID = ctx.chat.id
+    const background = yield* BackgroundJob.Service
+    const [running, ending, end] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>(), Deferred.make<void>()])
+    yield* background.start({
+      type: "task",
+      metadata: { parentSessionId: sessionID, background: true },
+      run: Deferred.succeed(running, undefined).pipe(
+        Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)))),
+      ),
+    })
+    yield* awaitWithTimeout(Deferred.await(running), "the background subagent never began", "15 seconds")
+    const stop = yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "Stop never reached the background subagent", "15 seconds")
+      yield* ctx.llm.text("the next answer")
+      const answer = yield* awaitWithTimeout(
+        ctx.prompt.prompt(text(sessionID, "do this instead")), "the next prompt waited for the subagent", "15 seconds")
+      expect(answerTexts([answer])).toEqual(["the next answer"])
+      expect(stop.pollUnsafe()).toBeUndefined()
+    }).pipe(Effect.ensuring(Deferred.succeed(end, undefined)))
+    yield* awaitWithTimeout(Fiber.join(stop), "Stop never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("an abort that does not end the turn leaves a person's Stop to store its marks", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)

@@ -26,7 +26,12 @@ type ExactAbortResult =
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void, Session.BusyError>
-  readonly cancel: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void>
+  /** `stopped` runs once the session's own run has stopped; its background jobs may still be ending. */
+  readonly cancel: (
+    sessionID: SessionID,
+    options?: SessionAbort.CancelOptions,
+    stopped?: Effect.Effect<void>,
+  ) => Effect.Effect<void>
   readonly exactTarget: (sessionID: SessionID) => Effect.Effect<Runner.ExactTarget | null>
   readonly exactAbort: (
     sessionID: SessionID,
@@ -134,16 +139,17 @@ const layer = Layer.effect(
     })
 
     const cancel = Effect.fn("SessionRunState.cancel")(
-      function* (sessionID: SessionID, options?: SessionAbort.CancelOptions) {
+      function* (sessionID: SessionID, options?: SessionAbort.CancelOptions, stopped: Effect.Effect<void> = Effect.void) {
         const data = yield* InstanceState.get(state)
         const existing = data.runners.get(sessionID)
         yield* Effect.all(
           [
-            existing
+            (existing
               ? existing.runner.cancelWith(() => {
                   SessionAbort.markCanceled(existing.abort, options)
                 })
-              : Effect.void,
+              : Effect.void
+            ).pipe(Effect.andThen(stopped)),
             cancelBackgroundJobs(background, sessionID),
           ],
           { concurrency: "unbounded", discard: true },

@@ -899,7 +899,8 @@ const layer = Layer.effect(
         readonly starts: number
       },
     ) {
-      yield* state.cancel(sessionID, options)
+      // Without a pause or a start, only a run stores marks. Once it has stopped, nobody waits for the subagents to end too.
+      yield* state.cancel(sessionID, options, pause || starts ? undefined : marksDone((open) => open === entry))
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
