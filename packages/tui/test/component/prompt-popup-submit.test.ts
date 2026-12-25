@@ -17,23 +17,29 @@ async function reaches(rig: Rig, done: () => boolean | Promise<boolean>) {
 }
 const shows = (rig: Rig, text: string) => reaches(rig, async () => (await rig.show()).includes(text))
 
-// A prompt closed with text in it hands that text to the next one mounted, which is the next test's.
-async function empty(rig: Rig) {
-  rig.input.pressKey("u", { ctrl: true })
-  rig.input.pressKey("k", { ctrl: true })
-  await rig.advance(0)
+/** Runs the TUI and leaves its prompt empty: closed with text in it, it hands that text to the next test's. */
+function running(...[options, body]: Parameters<typeof whileRunning>) {
+  return whileRunning(options, async (rig) => {
+    try {
+      await body(rig)
+    } finally {
+      rig.input.pressKey("u", { ctrl: true })
+      rig.input.pressKey("k", { ctrl: true })
+      await rig.advance(0)
+    }
+  })
 }
 
-/** Vibeterm's handover: writes the text whole, which opens the popup, then asks for it to be sent. */
-async function handOver(rig: Rig, text: string) {
+/** Vibeterm's handover: writes the text whole, which opens the popup unless `popup` is false, then asks for it to be sent. */
+async function handOver(rig: Rig, text: string, popup = true) {
   const empty = rig.api.prompt.snapshot()
   expect(rig.api.prompt.replace({ ...empty, correlationId: "write", text }).status).toBe("accepted")
-  await reaches(rig, () => rig.api.prompt.snapshot().reason === "syncing")
+  await reaches(rig, () => rig.api.prompt.snapshot().reason === (popup ? "syncing" : "ready"))
   expect(rig.api.prompt.submit({ ...rig.api.prompt.snapshot(), correlationId: "submit" }).status).toBe("submitted")
 }
 
 test("text ending in an @ word is sent as it is, with nothing picked from the popup", async () => {
-  await whileRunning({}, async (rig) => {
+  await running({}, async (rig) => {
     await handOver(rig, "see @foo")
     expect(typed((await rig.post()).sent)?.text).toBe("see @foo")
     expect(rig.prompts).toHaveLength(1)
@@ -42,7 +48,7 @@ test("text ending in an @ word is sent as it is, with nothing picked from the po
 })
 
 test("a command of the TUI runs instead of going to the model", async () => {
-  await whileRunning({}, async (rig) => {
+  await running({}, async (rig) => {
     await handOver(rig, "/models")
     await shows(rig, "Select model")
     expect(rig.api.prompt.read().input).toBe("")
@@ -53,7 +59,7 @@ test("a command of the TUI runs instead of going to the model", async () => {
 test("a command of the server runs instead of going to the model", async () => {
   const ran: string[] = []
   const commands = () => Response.json([{ name: "init", template: "", hints: [] }])
-  await whileRunning({ commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+  await running({ commands, onCommand: (body) => ran.push(body) }, async (rig) => {
     await handOver(rig, "/init")
     await reaches(rig, () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
@@ -65,7 +71,7 @@ test("a command is asked about again when the server failed to list its commands
   const ran: string[] = []
   const answers = [Response.json({ message: "no commands" }, { status: 500 })]
   const commands = () => answers.shift() ?? Response.json([{ name: "init", template: "", hints: [] }])
-  await whileRunning({ commands, onCommand: (body) => ran.push(body) }, async (rig) => {
+  await running({ commands, onCommand: (body) => ran.push(body) }, async (rig) => {
     await handOver(rig, "/init")
     await reaches(rig, () => ran.length > 0)
     expect(ran.map((body) => JSON.parse(body).command)).toEqual(["init"])
@@ -75,8 +81,8 @@ test("a command is asked about again when the server failed to list its commands
 
 test.each([true, false])("slash text waits for a slow command list and reads as busy meanwhile, the list arriving in time: %p", async (arrives) => {
   const list = Promise.withResolvers<Response>()
-  await whileRunning({ commands: () => list.promise }, async (rig) => {
-    await handOver(rig, "/tmp/foo is full")
+  await running({ commands: () => list.promise }, async (rig) => {
+    await handOver(rig, "/tmp/foo is full", false)
     await shows(rig, TuiLayout.StartupNotice.queued)
     await rig.advance(14_000)
     // Vibeterm waits for as long as this says busy, and takes the end of it with the text still there as not sent.
@@ -94,17 +100,15 @@ test.each([true, false])("slash text waits for a slow command list and reads as 
     list.resolve(Response.json([]))
     await rig.advance(0)
     expect(rig.prompts).toHaveLength(0)
-    await empty(rig)
   })
 })
 
 test("a command nothing has stays in the prompt with a message", async () => {
-  await whileRunning({}, async (rig) => {
+  await running({}, async (rig) => {
     await handOver(rig, "/unknown")
     await shows(rig, TuiLayout.StartupNotice.unknown)
     expect(rig.api.prompt.read().input).toBe("/unknown")
     expect(rig.prompts).toHaveLength(0)
-    await empty(rig)
   })
 })
 
@@ -118,7 +122,7 @@ test.each([
 ])("Enter in the popup waits for the server's commands; /models is $why", async ({ text, arrive, dialog, input, notice }) => {
   const ran: string[] = []
   const list = Promise.withResolvers<Response>()
-  await whileRunning({ commands: () => list.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
+  await running({ commands: () => list.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
     await rig.input.typeText(text)
     await shows(rig, "/models")
     rig.input.pressEnter()
@@ -135,12 +139,11 @@ test.each([
     if (!dialog) expect(await rig.show()).not.toContain("Select model")
     expect(ran).toHaveLength(0)
     expect(rig.prompts).toHaveLength(0)
-    if (!dialog) await empty(rig)
   })
 })
 
 test("a name typed in the popup is not sent to the model when the server's commands never come", async () => {
-  await whileRunning({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
+  await running({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
     await rig.input.typeText("/mode")
     await shows(rig, "/models")
     rig.input.pressEnter()
@@ -151,12 +154,11 @@ test("a name typed in the popup is not sent to the model when the server's comma
     await shows(rig, TuiLayout.StartupNotice.queued)
     expect(rig.api.prompt.read().input).toBe("/mode")
     expect(rig.prompts).toHaveLength(0)
-    await empty(rig)
   })
 })
 
 test("a command of the TUI typed in full runs without waiting for the server's", async () => {
-  await whileRunning({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
+  await running({ commands: () => new Promise<Response>(() => {}) }, async (rig) => {
     await rig.input.typeText("/models")
     await reaches(rig, () => rig.api.prompt.read().input === "/models")
     rig.input.pressEnter()
@@ -166,20 +168,20 @@ test("a command of the TUI typed in full runs without waiting for the server's",
 })
 
 test("Enter right behind a name typed in full takes that command, not what the popup still shows", async () => {
-  await whileRunning({ commands: mode }, async (rig) => {
-    // The list with the server's command in it is there first.
+  // `/aaa` is the first in the popup, which shows only ten: once it is there, so is `/mode`.
+  const commands = () => Response.json(["aaa", "mode"].map((name) => ({ name, template: "", hints: [] })))
+  await running({ commands }, async (rig) => {
     await rig.input.typeText("/")
-    await reaches(rig, async () => /\/mode\s/.test(await rig.show()))
+    await shows(rig, "/aaa")
     await rig.input.typeText("mode")
     rig.input.pressEnter()
     await reaches(rig, () => rig.api.prompt.read().input === "/mode ")
     expect(await rig.show()).not.toContain("Select model")
-    await empty(rig)
   })
 })
 
 test("an entry moved to by hand is taken, also when the typed name is a command", async () => {
-  await whileRunning({ commands: mode }, async (rig) => {
+  await running({ commands: mode }, async (rig) => {
     await rig.input.typeText("/mode")
     await shows(rig, "/models")
     await reaches(rig, async () => /\/mode\s/.test(await rig.show()))
@@ -193,7 +195,7 @@ test("an Enter pressed before any agent or model was shown asks to check them, a
   const claims = [{ screen: true, text: "first start", caret: 11, placeholder: 0, queued: {}, revision: 1, homeBottomRows: 3 }]
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
   try {
-    await whileRunning({ home: true }, async (rig) => {
+    await running({ home: true }, async (rig) => {
       await shows(rig, TuiLayout.StartupNotice.unseen)
       expect(rig.prompts).toHaveLength(0)
       rig.input.pressEnter()
