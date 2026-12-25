@@ -108,14 +108,18 @@ test("a command nothing has stays in the prompt with a message", async () => {
   })
 })
 
-// `/mode` is a command of the server here; the TUI's own closest match is `/models`, which opens a dialog.
 const mode = () => Response.json([{ name: "mode", template: "", hints: [] }])
 
-test("Enter in the popup waits for the server's commands instead of running the closest one so far", async () => {
+// The server's commands arrive after Enter was pressed in the popup, whose best match is then a command of the TUI.
+test.each([
+  { why: "still the best match", text: "/mod", arrive: ["init"], dialog: true, input: "" },
+  { why: "only a loose match, with the name typed in full there now", text: "/mode", arrive: ["mode"], dialog: false, input: "/mode " },
+  { why: "no longer the best match", text: "/mod", arrive: ["modx"], dialog: false, input: "/mod", notice: TuiLayout.StartupNotice.unknown },
+])("Enter in the popup waits for the server's commands; /models is $why", async ({ text, arrive, dialog, input, notice }) => {
   const ran: string[] = []
   const list = Promise.withResolvers<Response>()
   await whileRunning({ commands: () => list.promise, onCommand: (body) => ran.push(body) }, async (rig) => {
-    await rig.input.typeText("/mode")
+    await rig.input.typeText(text)
     await shows(rig, "/models")
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.queued)
@@ -123,12 +127,15 @@ test("Enter in the popup waits for the server's commands instead of running the 
     rig.input.pressEnter()
     await rig.advance(1_000)
     expect(await rig.show()).not.toContain("Select model")
-    expect(rig.api.prompt.read().input).toBe("/mode")
-    list.resolve(mode())
-    await reaches(rig, () => ran.length > 0)
-    expect(ran.map((body) => JSON.parse(body).command)).toEqual(["mode"])
-    expect(await rig.show()).not.toContain("Select model")
+    expect(rig.api.prompt.read().input).toBe(text)
+    list.resolve(Response.json(arrive.map((name) => ({ name, template: "", hints: [] }))))
+    if (dialog) await shows(rig, "Select model")
+    if (notice) await shows(rig, notice)
+    await reaches(rig, () => rig.api.prompt.read().input === input)
+    if (!dialog) expect(await rig.show()).not.toContain("Select model")
+    expect(ran).toHaveLength(0)
     expect(rig.prompts).toHaveLength(0)
+    if (!dialog) await empty(rig)
   })
 })
 

@@ -1321,7 +1321,7 @@ export function Prompt(props: PromptProps) {
           // A command runs as if picked in the popup, once the server's commands are known, and a name nothing has is
           // not sent to the model: the same as for an Enter pressed while OpenCode loaded.
           if (store.mode === "normal" && expected.input.startsWith("/")) {
-            checkedCommand = edits()
+            checkedCommand = { edits: edits() }
             return queueMountedEnter(startupSelection())
           }
           void submit({ expected, skipDuplicateGuard: true })
@@ -2661,8 +2661,9 @@ export function Prompt(props: PromptProps) {
   // The Enter the text of this prompt was taken over with.
   let startupTaken: InstantSession.Queued | undefined
   // The edit count of slash text whose Enter waits for the server's commands. Until it is edited, a further Enter does
-  // the same, so that none sends it to the model unchecked.
-  let checkedCommand: number | undefined
+  // the same, so that none sends it to the model unchecked. For an Enter pressed in the popup, also the name typed there
+  // and its best match at that moment.
+  let checkedCommand: { edits: number; popup?: { name: string; first: string | undefined } } | undefined
   // The session the text was typed for, the edit count it was taken over at, and whether this prompt has loaded.
   let startupFrom: StashedStartup["from"]
   let startupEdits: number | undefined
@@ -2873,7 +2874,7 @@ export function Prompt(props: PromptProps) {
     // OpenCode loads, so that none skips the agent and model check. Slash text never opened the popup, so there it holds
     // after loading too: submitting it from here would send a command of the TUI to the model.
     const slash = input.plainText.startsWith("/")
-    if (store.mode === "normal" && ((slash && checkedCommand === edits()) || (!request && startupTaken && edits() === 0 &&
+    if (store.mode === "normal" && ((slash && checkedCommand?.edits === edits()) || (!request && startupTaken && edits() === 0 &&
       (slash || !startupReady() || startupNotice()?.type === "queued" || startupSubmission() !== undefined)))) {
       if (startupSubmission() === undefined && startupNotice()?.type !== "queued")
         queueMountedEnter(startupSelection() ?? startupTaken?.selection)
@@ -2888,7 +2889,7 @@ export function Prompt(props: PromptProps) {
 
   // Enter in the popup on a name only the server can know, before it has listed its commands: the closest command of the
   // TUI would run instead. The popup closes and the Enter waits, like one pressed while OpenCode loaded.
-  function holdCommand() {
+  function holdCommand(name: string, first: string | undefined) {
     if (store.mode !== "normal" || sync.data.command.length || sync.data.command_status === "ready") return false
     void whilePending(async () => {
       // The last keys reach the prompt a moment after they are typed, and would count as an edit.
@@ -2896,7 +2897,7 @@ export function Prompt(props: PromptProps) {
       await Bun.sleep(0)
       if (!input || input.isDestroyed || disabled() || !auto()?.visible || !input.plainText.startsWith("/")) return
       auto()?.close()
-      checkedCommand = edits()
+      checkedCommand = { edits: edits(), popup: { name, first } }
       queueStartupEnter()
     })
     return true
@@ -3086,6 +3087,12 @@ export function Prompt(props: PromptProps) {
         await Bun.sleep(0)
         await Bun.sleep(0)
         if (!startupGuard()) return
+        // The popup carries out an Enter pressed in it: it runs a command of the TUI and fills in the name of a server's.
+        const popup = checkedCommand?.edits === revision ? checkedCommand.popup : undefined
+        if (popup) {
+          if (!auto()?.take(popup.name, popup.first)) setStartupNotice({ type: "unknown" })
+          return
+        }
         // Enter on a lone `/name` belongs to the popup, which never opened for this one. A command of the TUI runs as if
         // picked there. Submitting runs a command of the server at once, where the popup would only fill in its name.
         const command = startupCommand()
