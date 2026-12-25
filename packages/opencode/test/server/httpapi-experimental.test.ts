@@ -3,6 +3,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Deferred, Effect, Fiber, Layer } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { eq } from "drizzle-orm"
+import path from "path"
+import { pathToFileURL } from "url"
 import { GlobalBus, type GlobalEvent } from "@/bus/global"
 import { ExperimentalPaths } from "../../src/server/routes/instance/httpapi/groups/experimental"
 import { Session } from "@/session/session"
@@ -136,7 +138,49 @@ afterEach(async () => {
   await resetDatabase()
 })
 
+const backgroundPath = (path: string, sessionID: string, itemID = "") =>
+  path.replace(":sessionID", sessionID).replace(":itemID", itemID)
+
 describe("experimental HttpApi", () => {
+  it.instance("lists a plugin's background item and switches what its result does", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      const session = yield* createSession({ title: "background" })
+      const list = request(backgroundPath(ExperimentalPaths.sessionBackground, session.id), directory).pipe(
+        Effect.flatMap((response) => json<unknown[]>(response)),
+      )
+      const wake = (itemID: string, value: string) =>
+        request(backgroundPath(ExperimentalPaths.sessionBackgroundWake, session.id, itemID), directory, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ wake: value }),
+        })
+
+      expect(yield* list).toMatchObject([{ id: "bg_1", wake: "turn" }])
+      const switched = yield* wake("bg_1", "queue")
+      expect(switched.status).toBe(200)
+      expect(yield* json(switched)).toEqual({ wake: "queue", late: false })
+      expect(yield* list).toMatchObject([{ id: "bg_1", wake: "queue" }])
+      expect((yield* wake("bg_missing", "queue")).status).toBe(404)
+      expect((yield* wake("bg_1", "sometimes")).status).toBe(400)
+    }),
+    {
+      init: (directory) =>
+        Effect.promise(async () => {
+          const file = path.join(directory, "plugin.ts")
+          await Bun.write(
+            file,
+            `const item = { id: "bg_1", tool: "task", title: "Explore", startedAt: 5, status: "running", wake: "turn" }
+            export default { id: "owner", async server() { return {
+              "background.list": async (_, output) => { output.items.push({ ...item }) },
+              "background.wake": async (input, output) => { if (input.id === item.id) output.wake = item.wake = input.wake },
+            } } }`,
+          )
+          await Bun.write(path.join(directory, "opencode.json"), JSON.stringify({ plugin: [pathToFileURL(file).href] }))
+        }),
+    },
+  )
+
   it.instance(
     "serves read-only experimental endpoints through the default server app",
     () =>
