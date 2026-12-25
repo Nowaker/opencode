@@ -511,7 +511,7 @@ test("a prompt from another client leaves a pick made by hand alone until that h
   })
 })
 
-function planExit(rig: Rig) {
+function planExit(rig: Rig, compacted?: number) {
   rig.emit({
     id: "evt_plan_exit",
     type: "message.part.updated",
@@ -519,7 +519,7 @@ function planExit(rig: Rig) {
       sessionID,
       part: {
         id: "prt_plan_exit", sessionID, messageID: "msg_0004", type: "tool", callID: "call_plan_exit", tool: "plan_exit",
-        state: { status: "completed", input: {}, output: "", title: "", metadata: {}, time: { start: created, end: created } },
+        state: { status: "completed", input: {}, output: "", title: "", metadata: {}, time: { start: created, end: created, compacted } },
       },
       time: created,
     },
@@ -688,6 +688,16 @@ test.each([
     sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
     bump(rig, "other", "max")
     await synced(rig, "other")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
+  })
+})
+
+test("a plan_exit that pruning publishes again does not change the agent", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "model", "default", "plan")
+    await rig.until("the agent under the prompt", () => rig.frame().includes("Plan · Model"))
+    await planExit(rig, created)
     expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
