@@ -1,5 +1,5 @@
 diff --git a/chunk-bun-t2myhmwd.js b/chunk-bun-t2myhmwd.js
-index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956f562aa67 100644
+index 701d70dea2174e98ab56f4d614e678e868561479..8c49090fbd86b5193630294cf24b46fcf19c6fa2 100644
 --- a/chunk-bun-t2myhmwd.js
 +++ b/chunk-bun-t2myhmwd.js
 @@ -6007,7 +6007,14 @@ class Selection {
@@ -122,7 +122,30 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
-@@ -10812,6 +10877,8 @@ class TextBuffer {
+@@ -10697,11 +10762,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
+@@ -10812,6 +10886,8 @@ class TextBuffer {
    }
    setText(text) {
      this.guard();
@@ -131,7 +154,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
      this._textBytes = this.lib.encoder.encode(text);
      if (this._memId === undefined) {
        this._memId = this.lib.textBufferRegisterMemBuffer(this.bufferPtr, this._textBytes, false);
-@@ -10847,8 +10914,20 @@ class TextBuffer {
+@@ -10846,11 +10922,23 @@ class TextBuffer {
+   }
    setStyledText(text) {
      this.guard();
 +    this.baseChunks = text.chunks;
@@ -152,6 +176,8 @@ index 701d70dea2174e98ab56f4d614e678e868561479..e32e737fcbec0b12b2433302046ef956
 +    this.decorated = !!chunks;
 +  }
    setDefaultFg(fg2) {
+     this.guard();
+     this.lib.textBufferSetDefaultFg(this.bufferPtr, fg2);
 diff --git a/chunk-bun-tkm837n2.js b/chunk-bun-tkm837n2.js
 index e5e5874f758a2e8c622ca8e9301f20c60c245546..d0bd2a46283bf16c0ad2838b14f471b53fab7b19 100644
 --- a/chunk-bun-tkm837n2.js
@@ -958,7 +984,7 @@ index 4a2cb78c73179cc55c06dad549345a3145680120..96662a171e47e2ec3250e761335e54be
      let current = renderable;
      while (current) {
 diff --git a/chunk-node-q0cwyvm9.js b/chunk-node-q0cwyvm9.js
-index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821eab31542f1 100644
+index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..11fd887d80e2a71d12b15c2b018a07a61275dfd7 100644
 --- a/chunk-node-q0cwyvm9.js
 +++ b/chunk-node-q0cwyvm9.js
 @@ -6038,7 +6038,14 @@ class Selection {
@@ -1081,6 +1107,29 @@ index be7df0e11bc6eac9ac8aacacdf2a4686670f09e1..53fa7d616531c14e444f823a8ca821ea
    findVirtualExtmarkContaining(offset) {
      for (const extmark of this.extmarks.values()) {
        if (extmark.virtual && offset >= extmark.start && offset < extmark.end) {
+@@ -10676,11 +10741,20 @@ class OptimizedBuffer {
+   }
+   drawTextBuffer(textBufferView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawTextBufferView(this.bufferPtr, textBufferView.ptr, x, y));
+   }
+   drawEditorView(editorView, x, y) {
+     this.guard();
+-    this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y);
++    this.clipLeftEdge(x, () => this.lib.bufferDrawEditorView(this.bufferPtr, editorView.ptr, x, y));
++  }
++  // The native draw writes a glyph in column -1 to an unchecked index and never returns, unless a scissor rejects it
++  // first. Fixed natively in anomalyco/opentui#1361.
++  clipLeftEdge(x, draw) {
++    if (x >= 0)
++      return draw();
++    this.pushScissorRect(0, 0, this.width, this.height);
++    draw();
++    this.popScissorRect();
+   }
+   drawSuperSampleBuffer(x, y, pixelDataPtr, pixelDataLength, format, alignedBytesPerRow) {
+     this.guard();
 diff --git a/index.bun.js b/index.bun.js
 --- a/index.bun.js
 +++ b/index.bun.js
