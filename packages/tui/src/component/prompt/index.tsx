@@ -2319,10 +2319,13 @@ export function Prompt(props: PromptProps) {
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
-    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again.
-    adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
-    adopted.pick = chosen
-    adopted.missed = undefined
+    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again. A `!command` and a
+    // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
+    if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
+      adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
+      adopted.pick = chosen
+      adopted.missed = undefined
+    }
     setUnsent(undefined)
     history.append(
       {

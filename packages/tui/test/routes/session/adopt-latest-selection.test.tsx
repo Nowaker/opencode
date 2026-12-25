@@ -1,5 +1,6 @@
 import { expect, setDefaultTimeout, test } from "bun:test"
 import { json } from "../../fixture/tui-sdk"
+import type { NextTurnSource } from "../../../src/component/prompt/next-turn"
 import { ENTER, forkID, forkPath, session, sessionID, withApp, type Rig } from "../../fixture/apply-revert"
 
 // The first test in the file also pays for starting the whole app.
@@ -659,5 +660,34 @@ test("a background notice from OMO does not move the pick off the session's row"
     arrivePart(rig, "msg_0020", false, "Background task done\n<!-- OMO_INTERNAL_INITIATOR -->")
     await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
     expect(await picked(rig, 1)).toEqual(bumped("max"))
+  })
+})
+
+const heldOverride: NextTurnSource = {
+  read: async () => ({ sessionID, ownerEpoch: "epoch", revision: "1", pending: { agent: "build" } }),
+  write: async () => {
+    throw new Error("not written here")
+  },
+  subscribe: () => () => {},
+  applied: () => undefined,
+}
+
+test.each([
+  { what: "a !command", mode: "shell" as const, nextTurn: undefined, path: `/session/${sessionID}/shell` },
+  { what: "a prompt that runs on a next-turn override", mode: "normal" as const, nextTurn: heldOverride, path: promptPath },
+])("$what does not release a pick made by hand", async ({ mode, nextTurn, path }) => {
+  await withApp({ width: 100, turns: true, choices: true, nextTurn }, async (rig) => {
+    await rig.ready("second answer")
+    if (nextTurn) await rig.until("the override to load", () => rig.api.prompt.profile?.().nextTurn !== undefined)
+    await byHand.agent(rig)
+    const sent = rig.gate(path)
+    const { generation, sha256, partsSha256 } = rig.api.prompt.snapshot()
+    expect(rig.api.prompt.replace({ generation, sha256, partsSha256, correlationId: "draft", text: "ls", mode }).status).toBe("accepted")
+    await rig.press(ENTER)
+    await rig.until("it to reach the server", () => rig.posts(path) === 1)
+    sent.resolve(json({ info: { id: "msg_0099" }, parts: [] }))
+    bump(rig, "other", "max")
+    await synced(rig, "other")
+    expect(await picked(rig, 1)).toEqual({ ...initial, agent: "plan" })
   })
 })
