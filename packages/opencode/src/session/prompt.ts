@@ -829,13 +829,15 @@ const layer = Layer.effect(
       }
     })
 
-    // A person's Stops under way. The subagents each one ends are stopped by that person too.
+    // A person's Stops under way. The subagents each one ends are stopped by that person too, but not those of a later turn,
+    // which can begin while a Stop still waits for a slow subagent.
     const stops = new Set<{ readonly sessionID: SessionID }>()
 
     const ops = Effect.fn("SessionPrompt.ops")(function* (parentID: SessionID) {
+      const earlier = new Set(stops)
       return {
         cancel: (sessionID: SessionID) =>
-          Effect.suspend(() => cancel(sessionID, { endsTurn: [...stops].some((stop) => stop.sessionID === parentID) })),
+          Effect.suspend(() => cancel(sessionID, { endsTurn: [...stops].some((stop) => stop.sessionID === parentID && !earlier.has(stop)) })),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         prompt: (input: PromptInput) => prompt(input),
       } satisfies TaskPromptOps
@@ -2219,8 +2221,13 @@ const layer = Layer.effect(
           Effect.provideService(Database.Service, database),
           Effect.option,
         ))
-        if (step?.info.role === "assistant" && !step.info.error && hasOutstandingTurn(step))
+        if (step?.info.role === "assistant" && !step.info.error && hasOutstandingTurn(step)) {
           yield* sessions.updateMessage({ ...step.info, ended: "cancel" })
+          // One a subagent inherited stays: only a stopped subagent is run for its held prompts by its parent's unpause.
+          const pause = yield* pauses.get(sessionID)
+          if (pause?.stoppedAt !== undefined && !pause.root)
+            yield* pauses.write(sessionID, SessionPause.withoutTurn(pause, step.info.parentID))
+        }
         for (const { info } of deferred)
           for (const part of yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database)))
             if (isDeferredToolPart(part)) yield* sessions.updatePart(discardedPart(part, SessionPause.STOPPED_CALL, Date.now()))
@@ -2833,6 +2840,8 @@ const layer = Layer.effect(
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
       ))) return
+      // A person stopped it and nothing came in since, so the parent has no result to go on with.
+      if (Exit.isSuccess(exit) && exit.value.info.role === "assistant" && exit.value.info.ended === "cancel") return
       const outcome = Exit.isSuccess(exit)
         ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
         : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
