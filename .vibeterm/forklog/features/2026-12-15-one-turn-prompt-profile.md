@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `one-turn-profile` (stacked on `feat/composer-lists-and-options`, which holds `per-turn-options`)
 - First local commit: `bab9d83403`
-- Current local commit(s): `bab9d83403`, `33f188efd9`, `7c92c56bb8`
+- Current local commit(s): `bab9d83403`, `33f188efd9`, `7c92c56bb8`, `83e7141747`
 - Upstream base when introduced: TBD
 - Last checked against upstream: TBD
 
@@ -37,6 +37,7 @@ Damian, relayed by coordinator `ses_d887e9c9affebQndlW8hi6e2s4`:
 | `bab9d83403` | 2026-12-15 | `promptOptions.agent/model/variant` run the turn; selection readers skip one-turn messages | `SessionV1.PromptOptions`, `MessageV2.isOneTurn`, `SessionPrompt.createUserMessage`, `currentModel`, `applyResumeSelection`, TUI `lastSelectionMessage`, ACP `restoreFromMessages` |
 | `33f188efd9` | 2026-12-25 | An unpause that moves a one-turn prompt OMO gave a child saves the choice for the session | `applyResumeSelection` |
 | `7c92c56bb8` | 2026-12-25 | OMO's continuation of a background task (`omoInternal` in its part's metadata) is machine input, not derived input | `isMachineInput` in `prompt-profile.ts` |
+| `83e7141747` | 2026-12-25 | The same continuation is nobody's words, so it no longer puts off an optional compaction; a summary still keeps it whole | `senderOf` in `sender.ts` |
 
 ## Verification
 
@@ -50,10 +51,11 @@ Damian, relayed by coordinator `ses_d887e9c9affebQndlW8hi6e2s4`:
 - 2026-12-15 `ses_d8872c791ffehsT555OVZ9EzO3` - initial build.
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; the plugin `TuiPromptOptions` type narrowed to what the composer keeps (`26ea86eb47`).
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - a one-turn turn on another route neither takes nor ends the standing auto-switch alternate (`668590b0fe`); a one-turn input never counts as the input that wrote the session row (`e3cec4d1ec`); a pending next-turn override is stored as the input's one-turn `promptOptions`.
-- 2026-12-25 [`ses_d5c9230c6ffex3nvkIMjBWedmH`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d5c9230c6ffex3nvkIMjBWedmH) - `33f188efd9` and `7c92c56bb8`, written for OMO's subagents on loaner tiers; their tests have not run yet.
+- 2026-12-25 [`ses_d5c9230c6ffex3nvkIMjBWedmH`](https://portal.vibeterm.mini.ts.nowaker.net/session/ses_d5c9230c6ffex3nvkIMjBWedmH) - `33f188efd9`, `7c92c56bb8` and `83e7141747`, written for OMO's subagents on loaner tiers; their tests have not run yet.
 
 ## Current maintenance notes
 
 - The log line `applying one-turn prompt profile` in `createUserMessage` is a contract: Vibeterm's `_lib/opencode-binary/one-turn-profile.ts` scans the binary for it to advertise `prompts.options` version 2. Keep the text when moving it.
 - Regenerate the SDK with `bun run build` in `packages/sdk/js` after a schema change.
-- OMO (branch `subagents-follow-tier`) continues a child with one-turn `promptOptions`. It needs both 2026-12-25 commits live first: it reads the stored model as somebody's choice, and it marks a background continuation only in the part's metadata.
+- OMO (branch `subagents-follow-tier`) continues a child with one-turn `promptOptions`. It needs the 2026-12-25 commits live first: it reads the stored model as somebody's choice, and it marks a background continuation only in the part's metadata.
+- Open, P3: a manual compaction that interrupts a background continuation goes on with the profile of the newest input that is no machine's (`continueAs` in `compaction.ts`), which can be older than the interrupted turn's one-turn route. Found in review; not changed.
