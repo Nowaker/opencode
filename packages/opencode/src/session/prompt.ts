@@ -2177,6 +2177,14 @@ const layer = Layer.effect(
         )
       })
 
+    // Moves a finished step to `created`, with the duration it had. An update through the event keeps the row's place, so the
+    // column is written here.
+    const storeAsNewest = (step: SessionV1.Assistant, created: number) => live.guard(step.sessionID, DatabaseTransaction.batch(db,
+      db.update(MessageTable).set({ time_created: created }).where(eq(MessageTable.id, step.id)).run().pipe(
+        Effect.andThen(sessions.updateMessage({ ...step, time: { created,
+          ...(step.time.completed !== undefined && { completed: created + step.time.completed - step.time.created }) } })),
+      ))).pipe(Effect.orDie)
+
     // Settles a handoff whose step ran, with no deadline: a lost settle would leave the receipt claimed.
     const settleHandoff = (sessionID: SessionID, receipt: ParkedChildResubmission.Receipt, run: Run) =>
       ParkedChildResubmission.settle({ sessions, sessionID, receipt, current: () => runs.get(sessionID) === run })
@@ -4133,13 +4141,15 @@ const layer = Layer.effect(
             receipt.recovery === undefined) && reply?.role === "assistant"
           const delivered = sent && !!reply.finish && !reply.error && !!replied && hasOutstandingTurn(replied)
           // A linked input is never sent again once a step of it ended the turn. The step's parent says so, not its time: with
-          // the clock set back since, that step sorts before older rows.
-          const ending = lastUser.resubmittedFrom && !turn.finished ? history.findLast((msg) => msg.info.role === "assistant" &&
-            msg.info.parentID === lastUser.id && !!msg.info.finish && !msg.info.error && !hasOutstandingTurn(msg)) : undefined
-          if (ending) {
-            if (handoff) yield* settleHandoff(sessionID, handoff, run)
-            handoffResult = ending
-            break
+          // the clock set back since, that step sorts before older rows. Stored as the newest step, it ends the turn like any
+          // other. A run that sent nothing itself then goes on with what came in since.
+          const ending = lastUser.resubmittedFrom ? history.findLast((msg) => msg.info.role === "assistant" &&
+            msg.info.parentID === lastUser.id && (!!msg.info.error || !hasOutstandingTurn(msg)))?.info : undefined
+          if (ending?.role === "assistant" && lastAssistant &&
+            (ending.id !== lastAssistant.id || !MessageV2.isAfter(ending, lastUser))) {
+            yield* storeAsNewest(ending, Math.max(lastAssistant.time.created, lastUser.time.created) + 1)
+            if (step === 0) carriesLinked = false
+            continue
           }
           // A /compact stored behind a linked step that ran: the step was delivered, so its receipt settles, and the
           // request runs as the turn's own compaction does, linked to the input where it runs.
