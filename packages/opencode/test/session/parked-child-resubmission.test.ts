@@ -4109,97 +4109,182 @@ it.instance("a resubmission behind a history dated ahead of this machine's clock
   })),
 )
 
-// The clock can also be set back after the admission. The step that ends the linked turn then sorts before older rows, but its
-// parent says what it answered: the input is not sent again, and the caller gets that step.
-for (const step of ["its first step", "a later step", "a later step, its receipt settled before,"] as const) {
-  it.instance(`a linked turn that ends with ${step} after the clock was set back is over: one answer, nothing sent again`, () =>
-    withFixture((fixture) => Effect.gen(function* () {
-      const sessions = yield* Session.Service
-      const prompts = yield* SessionPrompt.Service
-      const pauses = yield* SessionPause.Service
-      const parent = yield* sessions.create({ title: "Parent" })
-      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
-      const first = yield* Latch.make()
-      const last = yield* Latch.make()
-      yield* Effect.addFinalizer(() => Effect.all([first.open, last.open]))
-      fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" })
-      // An input sent again gets an error after one more answer, so that a turn that never looks over still ends.
-      fixture.enqueue("anthropic", ...(step === "its first step" ? [] : [{ tool: glob, wait: Effect.runPromise(first.await) }]),
-        { text: "Linked answer", wait: Effect.runPromise(last.await) }, "Linked answer again", ...Array.from({ length: 4 }, () => ({ claudeFailure: "invalid-request" as const })))
-      yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
-        parts: [{ type: "text", text: "An earlier request" }] })
-      const originalID = MessageID.ascending()
-      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
-        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
-      const handoff = yield* request(child.id, originalID, { model: target, operationID: `clock-set-back-${step}`, waiter })
-      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
-      if (step === "a later step, its receipt settled before,") {
-        yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= 3 ? true : undefined), "the linked step never started", "10 seconds")
-        yield* settleAfterFirstStep(fixture, child.id, handoff.messageID, first)
-      } else yield* first.open
-      const sent = ["openai", "openai", "anthropic", ...(step === "its first step" ? [] : ["anthropic"])]
-      yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= sent.length ? true : undefined), "the last linked step never started", "10 seconds")
-      yield* shiftHistory(child.id, HOUR)
-      yield* last.open
-      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "20 seconds")
-      expect(postsOf(fixture)).toEqual(sent)
-      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID, finish: "stop" })
-      expect(result.parts).toContainEqual(expect.objectContaining({ type: "text", text: "Linked answer" }))
-      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
-      expect(receipt?.state).toBe("settled")
-      expect(receipt?.recovery).toBeUndefined()
-      expect(yield* pauses.get(child.id)).toBeUndefined()
-    })),
-  )
-}
+// This machine's clock, which a test can set back: what the engine stores from then on is dated by it.
+const settableClock = Effect.gen(function* () {
+  const now = Date.now
+  let back = 0
+  const clock = spyOn(Date, "now").mockImplementation(() => now() - back)
+  yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()))
+  return { setBack: (by: number) => Effect.sync(() => { back = by }) }
+})
+const storedTimes = Effect.fnUntraced(function* (sessionID: Session.Info["id"]) {
+  const { db } = yield* Database.Service
+  const rows = yield* db.select({ id: MessageTable.id, at: MessageTable.time_created }).from(MessageTable).where(eq(MessageTable.session_id, sessionID)).all()
+  return new Map(rows.map(({ id, at }) => [id, at]))
+})
+// Nothing stored before the clock was set back has another time now, and everything stored since comes after all of it.
+const expectAppended = Effect.fnUntraced(function* (sessionID: Session.Info["id"], before: ReadonlyMap<MessageID, number>) {
+  const sessions = yield* Session.Service
+  const after = yield* storedTimes(sessionID)
+  expect([...before].map(([id]) => after.get(id))).toEqual([...before.values()])
+  const newest = Math.max(...before.values())
+  const since = [...after].filter(([id]) => !before.has(id))
+  expect(since.length).toBeGreaterThan(0)
+  expect(since.filter(([, at]) => at <= newest)).toEqual([])
+  for (const { info } of yield* sessions.messages({ sessionID }))
+    if (info.role === "assistant") expect(info.time.completed ?? 0).toBeGreaterThanOrEqual(info.time.created)
+})
+const extraReplies = ["Answer again", ...Array.from({ length: 4 }, () => ({ claudeFailure: "invalid-request" as const }))]
 
-// Later the clock is right again, and a person writes. The linked turn is over, however its last step was dated: nothing of it is
-// sent again, the prompt gets its own answer, and the model reads the linked answer behind the input it answered.
-for (const [ending, asked, before] of [["an answer", "the session's model", "an earlier exchange"], ["an answer", "the linked turn's model", "an earlier exchange"],
-  ["an error", "the session's model", "an earlier exchange"], ["an answer", "the session's model", "nothing"]] as const) {
-  it.instance(`a prompt after a linked turn that ended with ${ending} while the clock was set back is answered once, on ${asked}, with ${before} before`, () =>
+// The clock can also be set back after the admission. A step stored since is dated behind the history all the same, so the turn
+// ends once: nothing is sent again. When the clock is right again the next prompt gets its own answer, and the model reads the
+// linked answer behind the input it answered.
+for (const [ending, asked] of [
+  ["its first step", "the session's model"],
+  ["its first step, with nothing before it", "the session's model"],
+  ["a later step", "the linked turn's model"],
+  ["a later step after its receipt settled", "the session's model"],
+  ["a later step that fails", "the session's model"],
+] as const) {
+  it.instance(`a linked turn whose clock is set back ends once with ${ending}, and the next prompt is answered on ${asked}`, () =>
     withFixture((fixture) => Effect.gen(function* () {
       const sessions = yield* Session.Service
       const prompts = yield* SessionPrompt.Service
       const pauses = yield* SessionPause.Service
+      const clock = yield* settableClock
       const parent = yield* sessions.create({ title: "Parent" })
       const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
-      const last = yield* Latch.make()
-      yield* Effect.addFinalizer(() => last.open.pipe(Effect.andThen(prompts.cancel(child.id))))
+      yield* Effect.addFinalizer(() => prompts.cancel(child.id))
+      const first = yield* Latch.make()
+      yield* Effect.addFinalizer(() => first.open)
+      const earlier = ending === "its first step, with nothing before it" ? [] : ["An earlier request", "An earlier answer"]
+      const later = ending.startsWith("a later step")
+      const fails = ending === "a later step that fails"
       const own = asked === "the session's model"
-      const earlier = before === "an earlier exchange" ? ["An earlier request", "An earlier answer"] : []
-      fixture.enqueue("openai", ...earlier.slice(1), { refusal: "quota_exhausted" }, ...(own ? ["Answer to the next question"] : []))
-      fixture.enqueue("anthropic", ...(ending === "an error" ? [{ tool: glob }] : []),
-        { ...(ending === "an error" ? { claudeFailure: "invalid-request" as const } : { text: "Linked answer" }), wait: Effect.runPromise(last.await) },
-        ...(own ? [] : ["Answer to the next question"]))
+      fixture.enqueue("openai", ...earlier.slice(1), { refusal: "quota_exhausted" }, "Answer to the next question")
+      fixture.enqueue("anthropic", ...(later ? [{ tool: glob, wait: Effect.runPromise(first.await) }] : []),
+        fails ? { claudeFailure: "invalid-request" } : "Linked answer", ...(own ? extraReplies : ["Answer to the next question", ...extraReplies]))
       if (earlier.length > 0) yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "An earlier request" }] })
       const originalID = MessageID.ascending()
       const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
         agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
-      const handoff = yield* request(child.id, originalID, { model: target, operationID: `clock-right-again-${ending}-${asked}-${before}`, waiter })
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `clock-set-back-${ending}`, waiter })
+      let before: ReadonlyMap<MessageID, number> = new Map()
+      const setBack = Effect.gen(function* () {
+        before = yield* storedTimes(child.id)
+        yield* clock.setBack(HOUR)
+      })
+      // The pause is lifted once the linked input is stored, before its run goes on.
+      const database = yield* Database.Service
+      const decode = Schema.decodeUnknownSync(SessionPause.Event.Updated.data)
+      const off = yield* (yield* EventV2Bridge.Service).listen((event) => {
+        if (later || before.size > 0 || event.type !== SessionPause.Event.Updated.type) return Effect.void
+        const update = decode(event.data)
+        return update.sessionID === child.id && update.pause === null 
+          ? setBack.pipe(Effect.provideService(Database.Service, database), Effect.orDie) : Effect.void
+      })
       expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
-      const sent = [...earlier.slice(1).map(() => "openai"), "openai", "anthropic", ...(ending === "an error" ? ["anthropic"] : [])]
-      yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= sent.length ? true : undefined), "the last linked step never started", "10 seconds")
-      yield* shiftHistory(child.id, HOUR)
-      yield* last.open
-      const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
-      expect(linked.info).toMatchObject({ role: "assistant", parentID: handoff.messageID })
+      const sent = [...earlier.slice(1).map(() => "openai"), "openai", "anthropic"]
+      if (later) {
+        yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= sent.length ? true : undefined), "the linked step never started", "10 seconds")
+        yield* setBack
+        if (ending === "a later step after its receipt settled") yield* settleAfterFirstStep(fixture, child.id, handoff.messageID, first)
+        else yield* first.open
+        sent.push("anthropic")
+      }
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
+      yield* off
+      expect(postsOf(fixture)).toEqual(sent)
+      expect(before.has(handoff.messageID)).toBe(true)
+      expect(result.info).toMatchObject({ role: "assistant", parentID: handoff.messageID, providerID: target.providerID,
+        ...(fails ? { error: expect.anything() } : { finish: "stop" }) })
+      expect(textsOf(result)).toEqual(fails ? [] : ["Linked answer"])
+      const receipt = yield* linkedReceipt(child.id, handoff.messageID)
+      expect(receipt?.state).toBe("settled")
+      expect(receipt?.recovery).toBeUndefined()
       yield* untilAtRest(child.id, "5 seconds")
-      yield* shiftHistory(child.id, -HOUR)
-      const next = asked === "the session's model" ? source : target
+      yield* expectAppended(child.id, before)
+
+      yield* clock.setBack(0)
+      const next = own ? source : target
       const answer = yield* awaitWithTimeout(prompts.prompt({ sessionID: child.id, model: next, variant: next.variant, agent: "general",
         parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "5 seconds")
+      expect(textsOf(answer)).toEqual(["Answer to the next question"])
       yield* untilAtRest(child.id, "5 seconds")
       expect(postsOf(fixture)).toEqual([...sent, own ? "openai" : "anthropic"])
-      expect(textsOf(answer)).toEqual(["Answer to the next question"])
       expect(reads(fixture.captured.findLast(({ method }) => method === "POST"),
         ["An earlier request", "An earlier answer", "Exact child request", "Linked answer", "Next question"]))
-        .toEqual([...earlier, "Exact child request", ...(ending === "an answer" ? ["Linked answer"] : []), "Next question"])
+        .toEqual([...earlier, "Exact child request", ...(fails ? [] : ["Linked answer"]), "Next question"])
       expect(yield* pauses.get(child.id)).toBeUndefined()
     })),
   )
 }
+
+// What a compaction stores is dated behind the history too, or the summary would never be asked for, and an ordinary turn's steps
+// are: without that its prompt is sent again after every answer until the clock has caught up.
+for (const turn of ["a linked turn that compacts", "an ordinary turn", "an ordinary turn that compacts"] as const) {
+  it.instance(`${turn} ends after one answer although the clock is set back between two of its steps`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const clock = yield* settableClock
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      yield* Effect.addFinalizer(() => prompts.cancel(child.id))
+      const linked = turn === "a linked turn that compacts"
+      const compacts = turn !== "an ordinary turn"
+      const first = yield* Latch.make()
+      yield* Effect.addFinalizer(() => first.open)
+      if (linked) fixture.enqueue("openai", { refusal: "quota_exhausted" })
+      fixture.enqueue("anthropic", { tool: glob, ...(compacts && { inputTokens: 99_000 }), wait: Effect.runPromise(first.await) },
+        ...(compacts ? ["Summary of the turn"] : []), "The answer", ...extraReplies)
+      const originalID = MessageID.ascending()
+      const route = linked ? source : target
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: route, variant: route.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      if (linked) {
+        const handoff = yield* request(child.id, originalID, { model: target, operationID: "clock-set-back-before-a-summary", waiter })
+        expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      }
+      yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the first step never started", "10 seconds")
+      const before = yield* storedTimes(child.id)
+      yield* clock.setBack(HOUR)
+      yield* first.open
+      const result = yield* awaitWithTimeout(Fiber.join(waiter), "the turn never ended", "10 seconds")
+      expect(postsOf(fixture)).toEqual([...(linked ? ["openai"] : []), "anthropic", ...(compacts ? ["anthropic summary"] : []), "anthropic"])
+      expect(textsOf(result)).toEqual(["The answer"])
+      yield* untilAtRest(child.id, "5 seconds")
+      yield* expectAppended(child.id, before)
+    }), autoCompact),
+  )
+}
+
+// A person's ESC during a summary marks the step before it, so that the next prompt does not bring the stopped work back. With
+// the clock set back that step is ahead of the clock, and still belongs to the run that was stopped.
+it.instance("an ESC during a summary ends the turn although the clock was set back before", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const clock = yield* settableClock
+    const chat = yield* sessions.create({ title: "Chat" })
+    const first = yield* Latch.make()
+    const summary = yield* Latch.make()
+    yield* Effect.addFinalizer(() => Effect.all([first.open, summary.open]))
+    fixture.enqueue("anthropic", { tool: glob, inputTokens: 99_000, wait: Effect.runPromise(first.await) },
+      { text: "Never stored", wait: Effect.runPromise(summary.await) }, ...extraReplies)
+    const turn = yield* prompts.prompt({ sessionID: chat.id, model: target, variant: target.variant, agent: "general",
+      parts: [{ type: "text", text: "A long piece of work" }] }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(({ wire }) => wire === "anthropic")), "the first step never started", "10 seconds")
+    yield* clock.setBack(HOUR)
+    yield* first.open
+    yield* pollWithTimeout(Effect.sync(() => fixture.captured.find(isSummary)), "the turn never compacted", "10 seconds")
+    yield* prompts.cancel(chat.id, { requester: "tui", endsTurn: true })
+    yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never returned", "10 seconds")
+    expect((yield* sessions.messages({ sessionID: chat.id })).flatMap(({ info }) =>
+      info.role === "assistant" && !info.summary ? [[info.finish, info.ended]] : [])).toEqual([["tool-calls", "cancel"]])
+  }), autoCompact),
+)
 
 // A person's prompt stored while a linked step runs waits for that turn to end, so the refused request did not hold it: a
 // resubmission is refused while it waits, and it stays stored for its own turn. A prompt the park holds is refused too.
