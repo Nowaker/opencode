@@ -1830,8 +1830,9 @@ const sendCommand = (sessionID: Session.Info["id"], messageID: MessageID) => Eff
 const untilStored = (sessionID: Session.Info["id"], messageID: MessageID) => Effect.flatMap(Session.Service, (sessions) => pollWithTimeout(
   sessions.messages({ sessionID }).pipe(Effect.map((messages) =>
     messages.some(({ info, parts }) => info.id === messageID && parts.length > 0) ? true : undefined)), "the command was never stored", "10 seconds"))
-const untilAtRest = (sessionID: Session.Info["id"]) => Effect.flatMap(SessionStatus.Service, (status) => pollWithTimeout(
-  status.get(sessionID).pipe(Effect.map(({ type }) => type === "idle" ? true : undefined)), "the child never came to rest", "20 seconds"))
+const untilAtRest = (sessionID: Session.Info["id"], limit: "5 seconds" | "20 seconds" = "20 seconds") =>
+  Effect.flatMap(SessionStatus.Service, (status) => pollWithTimeout(
+    status.get(sessionID).pipe(Effect.map(({ type }) => type === "idle" ? true : undefined)), "the child never came to rest", limit))
 for (const kind of ["a /compact", "a subtask command"] as const) {
   it.instance(`${kind} stored while a linked turn's last step runs, runs once after the caller got the linked answer`, () =>
     withFixture((fixture) => Effect.gen(function* () {
@@ -4124,7 +4125,7 @@ for (const step of ["its first step", "a later step", "a later step, its receipt
       fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" })
       // An input sent again gets an error after one more answer, so that a turn that never looks over still ends.
       fixture.enqueue("anthropic", ...(step === "its first step" ? [] : [{ tool: glob, wait: Effect.runPromise(first.await) }]),
-        { text: "Linked answer", wait: Effect.runPromise(last.await) }, "Linked answer again", { claudeFailure: "invalid-request" })
+        { text: "Linked answer", wait: Effect.runPromise(last.await) }, "Linked answer again", ...Array.from({ length: 4 }, () => ({ claudeFailure: "invalid-request" as const })))
       yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
         parts: [{ type: "text", text: "An earlier request" }] })
       const originalID = MessageID.ascending()
@@ -4147,6 +4148,52 @@ for (const step of ["its first step", "a later step", "a later step, its receipt
       const receipt = yield* linkedReceipt(child.id, handoff.messageID)
       expect(receipt?.state).toBe("settled")
       expect(receipt?.recovery).toBeUndefined()
+      expect(yield* pauses.get(child.id)).toBeUndefined()
+    })),
+  )
+}
+
+// Later the clock is right again, and a person writes. The linked turn is over, however its last step was dated: nothing of it is
+// sent again, the prompt gets its own answer, and the model reads the linked answer behind the input it answered.
+for (const [ending, asked] of [["an answer", "the session's model"], ["an answer", "the linked turn's model"], ["an error", "the session's model"]] as const) {
+  it.instance(`a prompt after a linked turn that ended with ${ending} while the clock was set back is answered once, on ${asked}`, () =>
+    withFixture((fixture) => Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const prompts = yield* SessionPrompt.Service
+      const pauses = yield* SessionPause.Service
+      const parent = yield* sessions.create({ title: "Parent" })
+      const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+      const last = yield* Latch.make()
+      yield* Effect.addFinalizer(() => last.open.pipe(Effect.andThen(prompts.cancel(child.id))))
+      const own = asked === "the session's model"
+      fixture.enqueue("openai", "An earlier answer", { refusal: "quota_exhausted" }, ...(own ? ["Answer to the next question"] : []))
+      fixture.enqueue("anthropic", ...(ending === "an error" ? [{ tool: glob }] : []),
+        { ...(ending === "an error" ? { claudeFailure: "invalid-request" as const } : { text: "Linked answer" }), wait: Effect.runPromise(last.await) },
+        ...(own ? [] : ["Answer to the next question"]))
+      yield* prompts.prompt({ sessionID: child.id, model: source, variant: source.variant, agent: "general",
+        parts: [{ type: "text", text: "An earlier request" }] })
+      const originalID = MessageID.ascending()
+      const waiter = yield* prompts.prompt({ sessionID: child.id, messageID: originalID, model: source, variant: source.variant,
+        agent: "general", parts: [{ type: "text", text: "Exact child request" }] }).pipe(Effect.forkChild)
+      const handoff = yield* request(child.id, originalID, { model: target, operationID: `clock-right-again-${ending}-${asked}`, waiter })
+      expect(yield* prompts.resubmitParkedChild(handoff)).toMatchObject({ kind: "accepted", messageID: handoff.messageID })
+      const sent = ["openai", "openai", "anthropic", ...(ending === "an error" ? ["anthropic"] : [])]
+      yield* pollWithTimeout(Effect.sync(() => postsOf(fixture).length >= sent.length ? true : undefined), "the last linked step never started", "10 seconds")
+      yield* shiftHistory(child.id, HOUR)
+      yield* last.open
+      const linked = yield* awaitWithTimeout(Fiber.join(waiter), "the linked turn never answered its waiter", "10 seconds")
+      expect(linked.info).toMatchObject({ role: "assistant", parentID: handoff.messageID })
+      yield* untilAtRest(child.id, "5 seconds")
+      yield* shiftHistory(child.id, -HOUR)
+      const next = asked === "the session's model" ? source : target
+      const answer = yield* awaitWithTimeout(prompts.prompt({ sessionID: child.id, model: next, variant: next.variant, agent: "general",
+        parts: [{ type: "text", text: "Next question" }] }), "the next prompt was never answered", "5 seconds")
+      yield* untilAtRest(child.id, "5 seconds")
+      expect(postsOf(fixture)).toEqual([...sent, own ? "openai" : "anthropic"])
+      expect(textsOf(answer)).toEqual(["Answer to the next question"])
+      expect(reads(fixture.captured.findLast(({ method }) => method === "POST"),
+        ["An earlier request", "An earlier answer", "Exact child request", "Linked answer", "Next question"]))
+        .toEqual(["An earlier request", "An earlier answer", "Exact child request", ...(ending === "an answer" ? ["Linked answer"] : []), "Next question"])
       expect(yield* pauses.get(child.id)).toBeUndefined()
     })),
   )
