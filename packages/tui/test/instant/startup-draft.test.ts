@@ -196,3 +196,16 @@ test("an offer is taken after the file watcher failed", async () => {
     expect(await taken).toMatchObject({ phase: "offer" })
   })
 }, 10_000)
+
+test("an offer whose first read fails is read again", async () => {
+  await unwatched(() => {}, async ({ request, taken }) => {
+    const read = spyOn(fs, "openSync").mockImplementationOnce(() => { throw new Error("EIO: i/o error, open") })
+    try {
+      request(offer)
+      expect(await taken).toMatchObject({ phase: "offer" })
+      expect(read.mock.calls.length).toBeGreaterThan(1)
+    } finally {
+      read.mockRestore()
+    }
+  })
+}, 10_000)
