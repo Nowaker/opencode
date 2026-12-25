@@ -4846,11 +4846,13 @@ const abortedWhileSaving = Effect.gen(function* () {
   }))
   process.env.VIBETERM_MACHINE_ID = machineId
   let waiting = () => 0
+  let busy = () => true
   const make = Runner.make
   yield* Effect.acquireRelease(
     Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
       const runner = make(scope, options)
       // The first one's own check is asked by nobody: its run is the one that waits.
+      busy = () => runner.busy
       waiting = () => (runner.state._tag === "Running" && runner.state.run.next ? 1 + runner.state.run.next.again.length : 0)
       return runner
     })),
@@ -4880,7 +4882,9 @@ const abortedWhileSaving = Effect.gen(function* () {
     yield* pollWithTimeout(Effect.sync(() => waiting() > before || undefined), `"${value}" never waited for a run`, "15 seconds")
     return { fiber, messageID: input.messageID, returned: awaitWithTimeout(Fiber.join(fiber), `"${value}" never returned`, "15 seconds") }
   })
-  return { ...ctx, sessionID, aborted, release, send }
+  // The status can say idle while a run that nobody waits for is about to begin.
+  const settled = pollWithTimeout(Effect.sync(() => !busy() || undefined), "the session never stopped running", "15 seconds")
+  return { ...ctx, sessionID, aborted, release, send, settled, waiting: () => waiting() }
 })
 const whileAbortedSaves = <A, E, R>(use: (ctx: Effect.Success<typeof abortedWhileSaving>) => Effect.Effect<A, E, R>) =>
   Effect.flatMap(abortedWhileSaving, (ctx) => use(ctx).pipe(Effect.ensuring(ctx.release)))
@@ -4902,6 +4906,28 @@ for (const other of [false, true]) {
       yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
       yield* idle(ctx.sessionID)
       expect(yield* ctx.llm.calls).toBe(other ? 2 : 1)
+    })),
+    { git: true },
+    60_000,
+  )
+}
+
+for (const other of [false, true]) {
+  it.instance(`an unpause for held prompts ${other ? "answers the one that is left when another was unqueued" : "that were all unqueued does not start an aborted turn again"}`, () =>
+    whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      yield* ctx.prompt.pause({ sessionID: ctx.sessionID, source: { kind: "tui" } })
+      const held = [text(ctx.sessionID, "never mind"), ...(other ? [text(ctx.sessionID, "do this instead")] : [])]
+      for (const input of held) yield* ctx.prompt.prompt(input)
+      expect((yield* ctx.pauses.get(ctx.sessionID))?.held).toHaveLength(held.length)
+      yield* ctx.prompt.unpause({ sessionID: ctx.sessionID })
+      yield* pollWithTimeout(Effect.sync(() => ctx.waiting() > 0 || undefined), "the unpause never waited for a run", "15 seconds")
+      yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: held[0].messageID })
+      yield* ctx.release
+      yield* awaitWithTimeout(Fiber.await(ctx.aborted), "the aborted prompt never returned", "15 seconds")
+      yield* ctx.settled
+      expect(yield* ctx.llm.calls).toBe(other ? 2 : 1)
+      if (other) expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).not.toContain("never mind")
     })),
     { git: true },
     60_000,

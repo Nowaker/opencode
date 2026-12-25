@@ -2907,11 +2907,11 @@ const layer = Layer.effect(
       }
       const start = { sessionID: input.sessionID, stopped: false, idles: false }
       starting.add(start)
-      const { drives, orphans, unread, ...result } = yield* prepareResume(input, guarded, current).pipe(
+      const { drives, orphans, unread, asked, ...result } = yield* prepareResume(input, guarded, current).pipe(
         Effect.onError(() => dropTakingUp(input.sessionID, current).pipe(Effect.andThen(leaveStart(start)))),
       )
       if (drives)
-        yield* drive(input.sessionID, undefined, unread, guarded !== undefined, start).pipe(
+        yield* drive(input.sessionID, undefined, unread, guarded !== undefined, start, asked).pipe(
           Effect.ignore,
           Effect.ensuring(dropTakingUp(input.sessionID, current)),
           Effect.ensuring(leaveStart(start)),
@@ -2943,10 +2943,12 @@ const layer = Layer.effect(
       // a held prompt it has not read by then.
       const run = runs.get(input.sessionID)
       const over = current.stoppedAt !== undefined || !run || run.drained === true
-      const unreadHeld = () => !!current.held?.some(({ messageID }) =>
-        !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
-      const drives = needsResume(current, deferred) && !orphans.includes(input.sessionID) && (over || !!current.held?.length)
-      return { ...result, orphans, deferred, drives, unread: over ? () => true : unreadHeld }
+      const held = current.held?.map(({ messageID }) => MessageID.make(messageID)) ?? []
+      const unreadHeld = () => held.some((id) => !run?.seen.has(id) && !run?.withdrawn.has(id))
+      const drives = needsResume(current, deferred) && !orphans.includes(input.sessionID) && (over || held.length > 0)
+      // With other work left as well, the run has to go on though every held prompt was unqueued.
+      const asked = needsResume({ ...current, held: undefined }, deferred) ? [] : held
+      return { ...result, orphans, deferred, drives, asked, unread: over ? () => true : unreadHeld }
     })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
@@ -4796,8 +4798,9 @@ const layer = Layer.effect(
      * A Stop can mark `start` before its run exists. That run then ends before it records or reads anything, and takes
      * the mark off: a prompt sent after the Stop may have joined it, and the same work runs again to answer that one.
      *
-     * A run that waited for an aborted one to end can lose its prompt meanwhile (unqueued). It ends the same way: going on,
-     * it would find the aborted turn as the newest one and start it again.
+     * A run that waited for an aborted one to end can lose its prompts meanwhile (unqueued). It ends the same way: going on,
+     * it would find the aborted turn as the newest one and start it again. `asked` names those prompts for a caller that
+     * runs for several.
      */
     const drive = Effect.fnUntraced(function* (
       sessionID: SessionID,
@@ -4805,10 +4808,11 @@ const layer = Layer.effect(
       again?: () => boolean,
       executionRecorded = false,
       start?: { stopped: boolean },
+      asked: readonly MessageID[] = messageID ? [messageID] : [],
     ) {
       if (start?.stopped) return yield* lastAssistant(sessionID)
       const unanswered = again ?? (messageID ? unread(sessionID, messageID) : undefined)
-      let asked = messageID
+      let checked = false
       return yield* state.ensureRunning(
         sessionID,
         lastAssistant(sessionID),
@@ -4823,8 +4827,8 @@ const layer = Layer.effect(
             start.stopped = false
             return true
           }
-          if (!asked || !withdrawn(sessionID).has(asked)) return false
-          asked = undefined
+          if (checked || !asked.length || !asked.every((id) => withdrawn(sessionID).has(id))) return false
+          checked = true
           return true
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
