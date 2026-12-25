@@ -8262,6 +8262,54 @@ for (const [name, mode] of [
   30_000,
 )
 
+it.instance("a person's Stop right after a program's abort still marks the turn as ended, before the next one runs", () =>
+  Effect.gen(function* () {
+    const { llm, prompt, sessions, sessionID, release, turn } = yield* heldBetweenSteps()
+    const background = yield* BackgroundJob.Service
+    const listed = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(background, "list")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    // The run reads its history for the marks of the abort, then the Stop reads it for its own.
+    const reads = yield* Effect.forEach(["abort", "Stop"], (by) =>
+      Effect.all({ by: Effect.succeed(by), reached: Deferred.make<void>(), go: Deferred.make<void>() }))
+    const original = MessageV2.filterCompactedEffect
+    const held = ({ reached, go }: (typeof reads)[number]) => (id: SessionID) =>
+      Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(original(id)))
+    const reached = (read: (typeof reads)[number]) =>
+      awaitWithTimeout(Deferred.await(read.reached), `the marks of the ${read.by} were never stored`, "10 seconds")
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect")
+        .mockImplementationOnce(held(reads[0])).mockImplementationOnce(held(reads[1]))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* Effect.gen(function* () {
+      const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+      yield* reached(reads[0])
+      yield* Deferred.succeed(release, undefined)
+      // A cancel looks for the jobs of its session once it has taken note of the run.
+      const before = listed.mock.calls.length
+      const stop = yield* prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.forkChild)
+      yield* pollWithTimeout(Effect.sync(() => listed.mock.calls.length > before || undefined), "the Stop never began")
+      yield* Deferred.succeed(reads[0].go, undefined)
+      yield* reached(reads[1])
+
+      yield* llm.text("the answer")
+      const next = yield* prompt.prompt(typedInput(sessionID, "do this instead")).pipe(Effect.forkChild)
+      yield* pollWithTimeout(
+        Effect.sync(() => Busy.stage(sessionID)?.path.some((node) => node.name === "cancel.wait") || undefined),
+        "the next run never waited for the marks",
+        "10 seconds",
+      )
+      yield* Deferred.succeed(reads[1].go, undefined)
+      yield* Effect.all([Fiber.join(abort), Fiber.join(stop), Fiber.await(turn), Fiber.join(next)])
+    }).pipe(Effect.ensuring(Effect.forEach(reads, ({ go }) => Deferred.succeed(go, undefined))))
+    const steps = (yield* sessions.messages({ sessionID })).flatMap(({ info }) => (info.role === "assistant" ? [info] : []))
+    expect(steps.map((step) => [step.finish, step.ended])).toEqual([["tool-calls", "cancel"], ["stop", undefined]])
+  }),
+  30_000,
+)
+
 it.instance("a turn that ended by itself is not marked by a cancel that comes too late", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

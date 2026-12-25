@@ -845,6 +845,11 @@ const layer = Layer.effect(
         return Effect.forEach(ended, (entry) => Deferred.succeed(entry.done, undefined), { discard: true })
       })
 
+    // A person's Stop of a run that something else had stopped first, as a program's abort does. The run stores the marks
+    // that one asked for, so the Stop stores its own once the run writes no steps any more.
+    const outranksRun = ({ endsTurn, run, tried }: Marking) =>
+      endsTurn && !tried && !!run && !run.drained && !!run.abort?.metadata && !run.abort.canceled?.endsTurn
+
     // Asked by a run once it is recorded, before its first read. Its prompt is stored by then, and Stop can end the wait.
     const marksStored = Effect.fnUntraced(function* (sessionID: SessionID) {
       const open = [...marking].filter((entry) => entry.sessionID === sessionID)
@@ -900,10 +905,11 @@ const layer = Layer.effect(
       },
     ) {
       // Without a pause or a start, only a run stores marks. Once it has stopped, nobody waits for the subagents to end too.
-      yield* state.cancel(sessionID, options, pause || starts ? undefined : marksDone((open) => open === entry))
+      yield* state.cancel(sessionID, options, pause || starts ? undefined : marksDone((open) => open === entry && !outranksRun(open)))
       yield* dropTakingUp(sessionID, pause)
+      if (entry.run && outranksRun(entry)) yield* Deferred.await(entry.run.closed)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
-      if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
+      else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
       // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
       if (entry.tried) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2107,8 +2113,10 @@ const layer = Layer.effect(
       resume?: PendingResume
       drained?: boolean
       pauseRead?: boolean
-      /** Its work is over and any marks of a cancel are stored; only its snapshots are left. */
+      /** Its work is over and any marks of a cancel are stored; only its snapshots are left. `closed` tells when. */
       closing?: boolean
+      readonly closed: Deferred.Deferred<void>
+      readonly abort: SessionAbort.State | undefined
     }
     const runs = new Map<SessionID, Run>()
     // The last run of each session that began, also once it has ended.
@@ -2167,8 +2175,10 @@ const layer = Layer.effect(
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
-      Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
+      Effect.flatMap(SessionAbort.Current, (abort) => {
+        const run: Run = {
+          seen: new Set(), withdrawn: withdrawn(sessionID), closed: Deferred.makeUnsafe<void>(), abort,
+        }
         runs.set(sessionID, run)
         latestRun.set(sessionID, run)
         return work(run).pipe(
@@ -2186,7 +2196,8 @@ const layer = Layer.effect(
           })),
           Effect.ensuring(Effect.suspend(() => {
             run.closing = true
-            return marksDone((entry) => entry.run === run)
+            return marksDone((entry) => entry.run === run && !outranksRun(entry)).pipe(
+              Effect.andThen(Deferred.succeed(run.closed, undefined)))
           })),
           // The session stays busy until its background snapshots are recorded, including after an abort or a failure, so
           // revert and the next turn never see a finished step without its snapshot hashes. That can take seconds, and
