@@ -2708,7 +2708,8 @@ const layer = Layer.effect(
       lifted: SessionPause.Info | undefined,
       guarded: boolean,
     ) {
-      const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
+      // `start`: a Stop that comes before the run for its held prompts exists marks it, also while others are released.
+      const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info; readonly start?: Starting }[] = []
       const newest = lifted ? undefined : (yield* pauses.inherited(sessionID))[0]
       const own = lifted ?? (newest && (yield* pauses.get(newest)))
       if (!own) return { released, skipped: 0 }
@@ -2737,7 +2738,10 @@ const layer = Layer.effect(
         ).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
         return yield* (guarded ? live.guard(id, release) : release).pipe(
           Effect.map((pause) => {
-            if (pause) released.push({ sessionID: id, pause })
+            if (!pause) return true
+            const start = pause.held?.length ? { sessionID: id, stopped: false, idles: false } : undefined
+            if (start) starting.add(start)
+            released.push({ sessionID: id, pause, ...(start && { start }) })
             return true
           }),
           Effect.catchCause((cause) =>
@@ -2768,6 +2772,7 @@ const layer = Layer.effect(
           ...outer,
           until: (from, now) => Math.min(progress + RELEASE_STALL_MS, started + RELEASE_LIMIT_MS, outer.until(from, now)),
         }),
+        Effect.onError(() => Effect.forEach(released, ({ start }) => (start ? leaveStart(start) : Effect.void), { discard: true })),
       )
       if (skipped.length)
         yield* Effect.logWarning("subagents left paused", { "session.id": sessionID, skipped: skipped.join(", ") })
@@ -2777,15 +2782,19 @@ const layer = Layer.effect(
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
       const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
-      const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
+      const cleared: typeof released = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
       const orphans: SessionID[] = []
-      for (const { sessionID, pause } of cleared) {
+      for (const { sessionID, pause, start } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
         const signal = waiting.get(sessionID)
         if (signal) yield* Deferred.succeed(signal, undefined)
         else if (yield* orphaned(sessionID, pause, sessionID !== input.sessionID)) orphans.push(sessionID)
         // The session itself is the caller's to run.
-        else if (sessionID !== input.sessionID) yield* answerHeld(sessionID, pause, hasPauseExpectation(input))
+        else if (sessionID !== input.sessionID) {
+          yield* answerHeld(sessionID, pause, start, hasPauseExpectation(input))
+          continue
+        }
+        if (start) yield* leaveStart(start)
       }
       if (root) {
         const at = Date.now()
@@ -2834,17 +2843,27 @@ const layer = Layer.effect(
 
     /*
      * A subagent whose turn the pause had not stopped has only the prompts held since to answer. The parent did not ask for
-     * those, so it is told nothing. One stored as pending without a run here still has its turn in another engine.
+     * those, so it is told nothing. Its turn may be in another engine, which then reads them itself: one that waits there for
+     * this unpause, or, with the pause stored as pending and no run here, one that still goes on.
      */
-    const answerHeld = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, executionRecorded: boolean) {
+    const answerHeld = Effect.fnUntraced(function* (
+      sessionID: SessionID,
+      pause: SessionPause.Info,
+      start: Starting | undefined,
+      executionRecorded: boolean,
+    ) {
       const run = runs.get(sessionID)
       const held = heldPrompts(pause)
-      if (!held.length || (!run && pause.state === "pending")) return yield* dropTakingUp(sessionID, pause)
+      if (!start || waiterElsewhere(pause.waiter) || (!run && pause.state === "pending")) {
+        if (start) yield* leaveStart(start)
+        return yield* dropTakingUp(sessionID, pause)
+      }
       yield* drive(
-        sessionID, undefined, !run || run.drained ? () => true : () => unreadBy(run, held), executionRecorded, undefined, held,
+        sessionID, undefined, !run || run.drained ? () => true : () => unreadBy(run, held), executionRecorded, start, held,
       ).pipe(
         Effect.ignore,
         Effect.ensuring(dropTakingUp(sessionID, pause)),
+        Effect.ensuring(leaveStart(start)),
         (work) => OwnerQuiescence.fork(work, scope, false, true),
         OwnerQuiescence.subject(sessionID),
       )

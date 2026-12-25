@@ -1939,6 +1939,38 @@ for (const [label, stopped, guarded] of [
     60_000,
   )
 
+it.instance("a Stop of a subagent whose held prompt is about to run, while others are still released, ends that one only", () =>
+  Effect.gen(function* () {
+    const [released, go] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    const order: SessionID[] = []
+    let releasing = false
+    const ctx = yield* pausedTree((id, real) => Effect.suspend(() => {
+      if (!releasing) return real
+      if (order.push(id) !== 2) return real
+      return Deferred.succeed(released, undefined).pipe(Effect.andThen(Deferred.await(go)), Effect.andThen(real))
+    }))
+    const baseline = OwnerQuiescence.status().active
+    const prompts = new Map(ctx.children.map((id) => [id, text(id, `held for ${id}`)]))
+    for (const input of prompts.values()) yield* ctx.prompt.prompt(input)
+    for (const _ of ctx.children) yield* ctx.llm.text("the answer")
+    releasing = true
+    const unpause = yield* ctx.prompt.unpause({ sessionID: ctx.chat.id }).pipe(Effect.forkScoped)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(released), "the second subagent was never released", "15 seconds")
+      yield* ctx.prompt.cancel(order[0]!, { requester: "tui", endsTurn: true })
+    }).pipe(Effect.ensuring(Deferred.succeed(go, undefined)))
+    yield* awaitWithTimeout(Fiber.join(unpause), "the unpause never returned", "15 seconds")
+    yield* awaitWithTimeout(ctx.llm.wait(2), "the other subagents never answered", "15 seconds")
+    yield* ownerSettled(baseline)
+    for (const [id, input] of prompts)
+      expect(assistants(yield* ctx.sessions.messages({ sessionID: id })).map(({ info }) => info.role === "assistant" && info.parentID))
+        .toEqual(id === order[0] ? [] : [input.messageID])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a note waiting for a subagent a person stopped starts no turn when its parent is unpaused", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
@@ -3641,25 +3673,29 @@ for (const claim of ["is handed over", "cannot be written"] as const) {
   )
 }
 
-it.instance("a subagent another living engine waits for is left to that engine", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const baseline = OwnerQuiescence.status().active
-    const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
-    yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
-    yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
-    const inherited = yield* ctx.pauses.get(child.id)
-    const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
-    yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
-    const calls = yield* ctx.llm.calls
-    yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
-    yield* ownerSettled(baseline)
-    expect(yield* ctx.llm.calls).toBe(calls)
-    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
-  }),
-  { git: true },
-  60_000,
-)
+for (const held of [false, true])
+  it.instance(`a subagent another living engine waits for is left to that engine${held ? ", with the prompt held for it" : ""}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const baseline = OwnerQuiescence.status().active
+      const child = yield* ctx.sessions.create({ parentID: ctx.chat.id, title: "Child", permission: allowAll })
+      yield* ctx.prompt.prompt(text(child.id, "CHILDPROMPT", { noReply: true }))
+      yield* ctx.prompt.pause({ sessionID: ctx.chat.id, source: { kind: "tui" } })
+      if (held) yield* ctx.prompt.prompt(text(child.id, "do this instead"))
+      const inherited = yield* ctx.pauses.get(child.id)
+      expect(inherited?.held?.length ?? 0).toBe(held ? 1 : 0)
+      const waiter = { owner: "another-engine", pid: process.ppid, host: os.hostname() }
+      yield* ctx.pauses.write(child.id, { ...inherited!, state: "paused", stoppedAt: Date.now(), waiter })
+      const calls = yield* ctx.llm.calls
+      yield* ctx.llm.text("unexpected")
+      yield* ctx.prompt.unpause({ sessionID: ctx.chat.id })
+      yield* ownerSettled(baseline)
+      expect(yield* ctx.llm.calls).toBe(calls)
+      expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    }),
+    { git: true },
+    60_000,
+  )
 
 it.effect("a tool part of the parent describes the background child it launched", () =>
   Effect.sync(() => {
