@@ -5128,6 +5128,41 @@ it.instance("an unpause goes on with a turn cut between two steps though every h
   60_000,
 )
 
+it.instance("a parent's unpause releases no held prompt of a subagent that was unqueued", () =>
+  Effect.gen(function* () {
+    const ctx = yield* setup()
+    const root = ctx.chat.id
+    const child = yield* ctx.sessions.create({ parentID: root, title: "Child", permission: allowAll })
+    yield* ctx.llm.hang
+    const turn = yield* ctx.prompt.prompt(text(child.id, "aborted work")).pipe(Effect.forkScoped)
+    yield* ctx.llm.wait(1)
+    yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+    expect((yield* ctx.pauses.get(child.id))?.root).toBe(root)
+    const held = text(child.id, "never mind")
+    yield* ctx.prompt.prompt(held)
+    yield* ctx.prompt.unqueue({ sessionID: child.id, messageID: held.messageID })
+    yield* ctx.prompt.cancel(child.id, { requester: "api" })
+    yield* awaitWithTimeout(Fiber.await(turn), "the aborted turn never ended", "15 seconds")
+
+    const released: string[] = []
+    const off = yield* (yield* EventV2Bridge.Service).listen((event) => Effect.sync(() => {
+      if (event.type !== SessionPause.Event.Released.type) return
+      released.push(...(event.data as { held: SessionPause.Held[] }).held.map(({ messageID }) => messageID))
+    }))
+    yield* Effect.addFinalizer(() => off)
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    yield* ctx.prompt.unpause({ sessionID: root })
+    expect(yield* ctx.pauses.get(child.id)).toBeUndefined()
+    const next = text(child.id, "do this instead")
+    const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+    expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+    expect(released).toEqual([])
+    expect(yield* ctx.llm.calls).toBe(2)
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("send now answers what is left while the deletion of an unqueued prompt still waits", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)

@@ -2673,9 +2673,10 @@ const layer = Layer.effect(
       if (!own) return { released, skipped: 0 }
       // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
-        const release = pauses.mutate({ sessionID: id }, (current) =>
+        const release = pauses.mutate({ sessionID: id }, (stored) =>
           Effect.gen(function* () {
-            if (current?.root !== sessionID) return undefined
+            if (stored?.root !== sessionID) return undefined
+            const current = withoutWithdrawn(id, stored)
             if (!SessionPause.samePause(current, own) && !(own.replaced && SessionPause.samePause(current, own.replaced)))
               return undefined
             if (!(yield* canInheritPauseChange(id, guarded))) return undefined
