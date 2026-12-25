@@ -26,8 +26,8 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 ## Goals
 
-- A row never takes more than one line, and nothing running takes no space. On a narrow screen the start time goes first, then the description, never the glyph, the running time or the toggle.
-- The toggle shows what will really happen: the owner of the item answers a switch, and a switch that came too late says so.
+- A row never takes more than one line, and nothing running takes no space. On a narrow screen the start time goes first, then the description, never the glyph, the running time or the mark of the toggle; its label goes last.
+- The toggle shows what will really happen. The choice is fixed when the result is handed over: from then on the toggle is dim, a switch is answered as too late, and every resend keeps the choice of the first offer. The one exception is a queued result that is stored in the session, which can still be made to start a turn.
 - Running rows come before finished ones, the oldest first in each group. A finished, queued row stays until the model has read its result.
 - A background command that is followed again after a restart keeps its start time and what was chosen for its result.
 - The timer repaints only this section, at most once a second. The glyph moves at the chat's speed while a turn runs, and with the timer in an idle session.
@@ -42,7 +42,9 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - OpenCode keeps no state for an item. Its owner does, so a plugin can list and switch what it runs without the TUI knowing the plugin.
 - An item without `wake` has no toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
 - A background command that may outlive its opencode also has the choice in its `job.json` (`ShellJobRecord.setWake`), so whoever follows it next announces it. Any other command has no record, and Vibeterm's plugin alone keeps the choice. The start time comes from the record too: the job of a command followed again began with the restart.
-- Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item after a later step, and starts the turn itself when a person switches a stored result.
+- Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item once `MessageV2.answered` says that a step has read it, the rule of the queued prompts, and starts the turn itself when a person switches a stored, queued result.
+- `wakeFixed` marks a choice that no longer changes. A command's is fixed when it ends (or is told to stop), a subagent's when its notice enters OMO's queue, a monitor's with each batch when that is first offered.
+- A command's record is switched before its owner is asked, so the record and the exit notice cannot disagree.
 - The checked-in knob catalog of opencode-tools comes from a newer line of the fork and is refreshed once this ships.
 
 ## Changes
@@ -51,9 +53,11 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 |---|---|---|---|
 | `f13ac4cc78` | 2026-12-24 | Plugin hooks, routes, event and SDK | `background.list`, `background.wake` in `packages/plugin/src/index.ts`; `BackgroundActivity` in `packages/opencode/src/background/activity.ts`; `/experimental/session/:sessionID/background`; `session.background.changed` |
 | `92dc515422` | 2026-12-24 | Rows, section, dialog, setting, docs | `packages/tui/src/routes/session/background-{rows,activity,section}`; `background_activity` in `packages/tui/src/config/index.tsx`; keybind `background_activity` |
-| `a6ebf02c66` | 2026-12-24 | An ended item stays until its result is read | `isRead` in `BackgroundActivity` |
+| `a6ebf02c66` | 2026-12-24 | An ended item stays until its result is read | `list` in `BackgroundActivity` |
 | `003445004f` | 2026-12-24 | Test of the glyph's two speeds | `background-section.test.tsx` |
 | `a61cca0f53` | 2026-12-24 | The type of the `background.wake` answer | `setWake` in `BackgroundActivity` |
+| `331fe3f87c` | 2026-12-25 | The choice is fixed at the handover | `wakeFixed`; `sendNow(sessionID, messageID)` in `session/prompt.ts` |
+| `3637220072` | 2026-12-25 | Dim toggle, mark-only layout, one list at a time | `background-{rows,activity,section}` |
 
 - Regenerated: `packages/sdk/js/src/v2/gen`, `packages/sdk/openapi.json`.
 - The owners are OMO (subagents, monitors) and Vibeterm's spawn plugin (background commands), each on its branch `running-section-wake`.
@@ -65,7 +69,8 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - With the three `bash-survives-restart` branches underneath, in the same scratch tab: a command queued before a TERM or a KILL of its tab stays queued, keeps its start time and starts no turn; one switched after the restart does what was chosen last; one that ended with no tab open is listed when the session opens. 19 of 19 checks pass, and 7 of 7 with survival off. The 12 checks with a command, a subagent and a monitor pass on the same base. That a cancelled command stays listed while something of it runs is covered by `activity.test.ts` only.
 - The typecheck of all 30 packages passed on `225398eb89`, before the rebase onto `bash-survives-restart`.
 - CPU of the whole OpenCode process on m1pro, in % of one core over 40 s, `225398eb89` against `e351c93275`. Idle with three commands, two rounds: 1.50 / 1.25 before the section, 1.27 / 0.97 hidden, 1.67 / 1.20 shown; the idle glyph at chat speed would take 3.60 / 3.49. During a turn with three commands, rounds 1, 3 and 4: 4.77 / 4.92 / 6.02 before, 4.92 / 4.87 / 6.52 hidden, 5.87 / 5.88 / 5.59 shown. That is about one point more in two rounds and less in the third, on a machine that was never quiet; round 2 is left out because the load passed 50.
-- Not run when this was written: the typecheck after that rebase, a real tab.
+- The scratch-tab checks above were run before the choice became fixed at the handover, and the generated SDK types and `openapi.json` got `wakeFixed` by hand.
+- Not run when this was written: those checks again, the SDK generator, the typecheck after the rebase, a real tab.
 
 ## Timeline
 
@@ -76,4 +81,4 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - Commands outlive a restart only with `tools.keepOnRestart` on in Vibeterm's settings (off by default) and all three `bash-survives-restart` branches (OpenCode, opencode-tools, OMO). Without that the command ends with its tab and is reported lost.
 - A cancelled command stays listed until its record says that nothing of it runs.
 - With survival off, a queued command that ends with its tab is reported lost by OMO, and that notice starts a turn.
-- After a tab restart, a subagent that a person queued starts a turn again when it fails, and its row says so. A stricter record field would be unreadable to older OMO versions.
+- OMO keeps a person's choice for a subagent in the run record's own field `resultWake`. An OMO from before that field cannot read such a record, so going back to it loses that run's notice after a restart. Records nobody switched are unchanged.
