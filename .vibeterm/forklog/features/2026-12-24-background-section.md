@@ -1,0 +1,71 @@
+# What runs in the background is listed above the prompt
+
+## Identity
+
+- Status: active
+- Integration branch: `dev-nowaker`
+- Development branch(es): `running-section` (on `e351c93275`)
+- First local commit: `f13ac4cc78`
+- Current local commit(s): `f13ac4cc78`, `92dc515422`, `a6ebf02c66`, `003445004f`, `a61cca0f53`
+- Upstream base when introduced: `f5019b302d`
+- Last checked against upstream: not checked
+
+## Original request
+
+Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
+
+> above prompt section and below the chat log, we should have an optional status progress section that shows various things that are currently running in background, outside of the turn.
+>
+> in there, we would show up that bash bg run. has the same in-progress animated glyph, shows tool name, and some basic information. only one line, ever. shows the timer (how long it ran, and timestamp it started). and it has toggles on the right for whether it will start a turn, or be a no wake queue.
+
+## Release note
+
+- Background commands, subagents and monitors of the session in view are listed between the chat and the prompt, one line each, with their running time and start time.
+- Click **starts turn** or **queued** on the right to choose whether the result starts a turn or waits for your next message. `<leader>j` or `/background` opens the whole list for the keyboard.
+- `background_activity` in `tui.json` turns the section off (`show`) or sets how many rows it has (`max_rows`, 4 by default).
+
+## Goals
+
+- A row never takes more than one line, and nothing running takes no space. On a narrow screen the start time goes first, then the description, never the glyph, the running time or the toggle.
+- The toggle shows what will really happen: the owner of the item answers a switch, and a switch that came too late says so.
+- Running rows come before finished ones, the oldest first in each group. A finished, queued row stays until the model has read its result.
+- The timer repaints only this section, at most once a second. The glyph moves at the chat's speed while a turn runs, and with the timer in an idle session.
+
+## Non-goals
+
+- ESC changes no toggle.
+- A subagent's own background items show when you look at the subagent.
+
+## Rationale and constraints
+
+- OpenCode keeps no state for an item. Its owner does, so a plugin can list and switch what it runs without the TUI knowing the plugin.
+- An item without `wake` has no toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
+- Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item after a later step, and starts the turn itself when a person switches a stored result.
+- The checked-in knob catalog of opencode-tools comes from a newer line of the fork and is refreshed once this ships.
+
+## Changes
+
+| Commit | Workday | Change | Stable seam |
+|---|---|---|---|
+| `f13ac4cc78` | 2026-12-24 | Plugin hooks, routes, event and SDK | `background.list`, `background.wake` in `packages/plugin/src/index.ts`; `BackgroundActivity` in `packages/opencode/src/background/activity.ts`; `/experimental/session/:sessionID/background`; `session.background.changed` |
+| `92dc515422` | 2026-12-24 | Rows, section, dialog, setting, docs | `packages/tui/src/routes/session/background-{rows,activity,section}`; `background_activity` in `packages/tui/src/config/index.tsx`; keybind `background_activity` |
+| `a6ebf02c66` | 2026-12-24 | An ended item stays until its result is read | `isRead` in `BackgroundActivity` |
+| `003445004f` | 2026-12-24 | Test of the glyph's two speeds | `background-section.test.tsx` |
+| `a61cca0f53` | 2026-12-24 | The type of the `background.wake` answer | `setWake` in `BackgroundActivity` |
+
+- Regenerated: `packages/sdk/js/src/v2/gen`, `packages/sdk/openapi.json`.
+- The owners are OMO (subagents, monitors) and Vibeterm's spawn plugin (background commands), each on its branch `running-section-wake`.
+
+## Verification
+
+- `test/background/activity.test.ts` in `packages/opencode`, `test/routes/session/background-rows.test.ts` and `background-section.test.tsx` in `packages/tui` pass.
+- The TUI from source in a scratch tab with a fake provider: a command, a subagent and a monitor at once, each switched both ways, finished while idle, while working and after ESC. 12 of 12 checks pass together with `queued-note-waits`; without it, a queued result that lands in a turn's last step is answered once more.
+- Not run when this was written: the typecheck of all packages, the CPU measurement, a real tab.
+
+## Timeline
+
+- 2026-12-24 `ses_d55739a80ffewHRDJjj1csKK4G` - written.
+
+## Current maintenance notes
+
+- After a tab restart, a subagent that a person queued starts a turn again when it fails, and its row says so. A stricter record field would be unreadable to older OMO versions.
