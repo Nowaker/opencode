@@ -198,20 +198,16 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       // held it, since a turn's request leaves out only input stored after its newest prompt, and the linked step reads it
       // again. A refused step under a loop task could leave an older prompt out, since a compaction or subtask request stays
       // in whatever the cutoff, but such a park carries no evidence: resolveResubmittedText fails for any part that is not
-      // text, so it is never resubmitted. The loop's own waiting work (a compaction request, a subtask command, a continuation) always competes. A linked
-      // retry is dated after its whole history, so input stored since can sort before it: its admission time decides, and
-      // without one every earlier input with no reply competes, as before.
+      // text, so it is never resubmitted. The loop's own waiting work (a compaction request, a subtask command, a continuation) always competes.
       const ended = MessageV2.endedInputs(history)
       const replied = new Set(history.flatMap(({ info }) => info.role === "assistant" ? [info.parentID] : []))
-      const linkedRetry = retry.resubmittedFrom ? journal.find(({ messageID }) => messageID === retry.id) : undefined
       const earlier = history.filter((entry) => entry.info.role === "user" && entry.info.id !== retry.id &&
           entry.info.id !== sourceID && entry.info.resubmittedFrom !== sourceID && !MessageV2.isNotice(entry))
       const competes = ({ info, parts }: SessionV1.WithParts) => {
         if (ended.has(info.id)) return false
         if (replied.has(info.id) || MessageV2.isAfter(info, retry)) return true
-        if (parts.some((part) => part.type === "compaction" || part.type === "subtask" ||
-            (part.type === "text" && !!part.metadata?.compaction_continue))) return true
-        return !!retry.resubmittedFrom && (linkedRetry?.admittedAt === undefined || info.time.created >= linkedRetry.admittedAt)
+        return parts.some((part) => part.type === "compaction" || part.type === "subtask" ||
+          (part.type === "text" && !!part.metadata?.compaction_continue))
       }
       if (earlier.some(competes)) return refused("competing-input")
       // A turn that finished read every input stored before the prompt it answered, and a summary what came before its
