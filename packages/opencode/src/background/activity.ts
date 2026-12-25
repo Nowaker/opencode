@@ -115,7 +115,8 @@ const layer = Layer.effect(
         yield* changed(input.sessionID)
         return { wake: "turn", late }
       }
-      const output = yield* plugin.trigger("background.wake", input, {})
+      const unanswered: { wake?: BackgroundActivityEvent.Wake; late?: boolean } = {}
+      const output = yield* plugin.trigger("background.wake", input, unanswered)
       if (output.wake === undefined) return
       yield* changed(input.sessionID)
       return { wake: output.wake, late: output.late === true }
