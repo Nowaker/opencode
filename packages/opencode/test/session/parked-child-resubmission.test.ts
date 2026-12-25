@@ -3030,7 +3030,8 @@ for (const waiter of ["an engine that is gone", "the child's own waiting run"] a
       // The caller waiting on the child hears: the Stop's answer, not the linked turn's and not a hang.
       if (caller) {
         const heard = yield* awaitWithTimeout(Fiber.await(caller), "the child's waiting caller never heard", "10 seconds")
-        expect(Exit.isSuccess(heard) && heard.value.info.role === "assistant").toBe(true)
+        const info = Exit.isSuccess(heard) ? heard.value.info : undefined
+        expect({ role: info?.role, error: info?.role === "assistant" ? info.error?.name : undefined }).toEqual({ role: "assistant", error: "MessageAbortedError" })
         expect(Exit.isSuccess(heard) && heard.value.parts.some((part) => part.type === "text" && part.text === "Linked answer")).toBe(false)
       }
 
