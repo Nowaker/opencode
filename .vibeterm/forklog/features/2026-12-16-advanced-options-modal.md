@@ -58,6 +58,7 @@
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
 | `337b619c7f` | 2026-12-16 | modal, summary line, `prompt.options_summary`, `api.sessionOptions`, engine session rows, scoped runtime field, instant frame and layout | `component/dialog-prompt-options.tsx` `DialogAdvancedOptions`; `component/prompt/prompt-options.ts` `advancedRows`, `optionsSummary`, `withEngineSessionRows`; `TuiSessionOptionsSource` in `packages/plugin/src/tui.ts`; `TuiLayout.optionsSummaryRows`; `opencode/src/plugin/tui/runtime.ts` scoped API |
+| the commit that added this row | 2026-12-25 | Advanced moves from a row of its own to the right end of the agent/model line, `≡ Advanced P0 · auto-switch off ctrl+o`: dimmed name, key in the text color, changes in the warning color. It gives up its width before anything else on the line | `component/prompt/advanced-line.tsx` `AdvancedLine`; `advancedLine` in `prompt-options.ts`, which replaces `optionsSummary`; `paintPrompt` in `instant/frame.ts`; `TuiLayout.optionsSummaryRows` is gone |
 
 ## Verification
 
@@ -76,6 +77,8 @@
 - 2026-12-19 [`ses_d704963e6ffeyPsW2cERRgHmTq`](../sessions/2026-12-19-next-turn-landing.md) - landed on `dev-nowaker` inside `next-turn-admission`; dropped the false "Vibeterm sets 'always'" for `prompt.options_summary` (`26ea86eb47`).
 - 2026-12-19 [`ses_d71ec0aeeffey7ILFyfdD3I4Q5`](../sessions/2026-12-19-next-turn-override.md) - Next turn row under **This session** (`27ddabfae0` by `ses_d7330b9d8ffeRL5ZlHL0O4iIuk`, wired to the engine by `078e45c8ea`).
 
+- 2026-12-25 `ses_d8364b730ffe2xuuSleKn2rg0g` - Damian: "move it to the same line as the model provider line, aligned right. rename to: [glyph] Advanced ctrl+o. make consistent with other places in opencode where name is dimmed, and shortcut is white."
+
 ## Follow-ups
 
 Candidate rows for **This session**, noted and not built yet (TUI-plumbing coordinator `ses_d887e9c9affebQndlW8hi6e2s4`, 2026-12-16): cybersec preservation per session (today a palette entry, `/cybersec`); delivery wake policy at the working-session cap (wake or wait for a slot; vibeterm-api already serves `/vibeterm/session/{id}/delivery-wake-policy`); the session's auto-approve; the compaction model. Each one is a catalog row in opencode-tools `_lib/session-options` and needs no modal change.
@@ -84,5 +87,8 @@ The subtask and spawn model rows stay read-only until Damian answers what "abili
 
 ## Current maintenance notes
 
+- `AdvancedLine` draws in `renderAfter`, from the width of the frame being drawn. A measured width in a signal would leave the first frame, right after the instant screen, without it.
+- `≡` is in CP437, so the Linux console draws it and there is no second glyph to choose.
+- `8ee3cce551` (`advanced-control-model-defaults-r3`, not on `dev-nowaker`) shows one glyph per changed option on the same line. This text form replaces it: on that merge keep `AdvancedLine` and drop the branch's `advancedControl` label from the prompt and the instant frame.
 - Vibeterm enforces `prompt.options_summary: "always"` once this lands on `dev-nowaker` and the knob catalog is regenerated: `ses_d8872c791ffehsT555OVZ9EzO3` adds it, with its Focus decision, in the same regeneration commit as `prompt.default_priority` (opencode-tools `feat/tui-default-priority`). Until then the key is unknown to the catalog and nothing writes it.
 - The row keys and wire shape are opencode-tools `_lib/session-options` (`SessionOptionRow`); `TuiSessionOptionRow` mirrors it field for field.

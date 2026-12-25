@@ -59,20 +59,49 @@ export function readPromptOptions(value: TuiPromptOptions | undefined): TuiPromp
 
 export type OptionsSummaryMode = "always" | "changed" | "never"
 
-/** Whether the prompt shows its one-line summary of the advanced options (tui.json `prompt.options_summary`). */
+/** Whether the prompt's agent/model line ends with Advanced (tui.json `prompt.options_summary`). */
 export function showsOptionsSummary(mode: OptionsSummaryMode | undefined, changed: readonly string[]) {
   if (mode === "always") return true
   if (mode === "never") return false
   return changed.length > 0
 }
 
-/** The summary line's parts: `▸ Advanced options (ctrl+o)`, or `▸ Advanced: P0 · auto-switch off (ctrl+o)`. */
-export function optionsSummary(changed: readonly string[], key: string | undefined) {
-  return {
-    lead: changed.length > 0 ? "▸ Advanced: " : "▸ Advanced options",
-    changed: changed.join(" · "),
-    hint: key ? ` (${key})` : "",
-  }
+// In CP437 as well as every monospace font, so the Linux console draws it too and it needs no fallback.
+const AdvancedGlyph = "≡"
+
+export type AdvancedPart = { text: string; tone: "name" | "changed" | "key" }
+
+/**
+ * Advanced as the prompt's agent/model line ends with it, one space between parts: `≡ Advanced ctrl+o`, or
+ * `≡ Advanced P0 · auto-switch off ctrl+o`. In a tight line the changes shorten first, then the word goes, then the
+ * key; without room for the glyph, nothing is left.
+ */
+export function advancedLine(
+  changed: readonly string[],
+  key: string | undefined,
+  room: number,
+  width: (text: string) => number,
+): AdvancedPart[] {
+  const name = (text: string): AdvancedPart => ({ text, tone: "name" })
+  const list = (count: number): AdvancedPart[] =>
+    changed.length === 0
+      ? []
+      : [{ text: [...changed.slice(0, count), ...(count < changed.length ? ["…"] : [])].join(" · "), tone: "changed" }]
+  const hint: AdvancedPart[] = key ? [{ text: key, tone: "key" }] : []
+  const forms = [
+    ...Array.from({ length: changed.length + 1 }, (_, cut) => [
+      name(`${AdvancedGlyph} Advanced`),
+      ...list(changed.length - cut),
+      ...hint,
+    ]),
+    [name(AdvancedGlyph), ...list(0), ...hint],
+    [name(AdvancedGlyph), ...list(0)],
+  ]
+  return forms.find((parts) => advancedWidth(parts, width) <= room) ?? []
+}
+
+export function advancedWidth(parts: readonly AdvancedPart[], width: (text: string) => number) {
+  return width(parts.map((part) => part.text).join(" "))
 }
 
 /** The session's own changed options, as the summary names them after the prompt's: `session priority low`. */

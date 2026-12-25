@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import type { TuiSessionOptions } from "@opencode-ai/plugin/tui"
 import {
+  advancedLine,
   advancedRows,
   changedPromptOptions,
   changedSessionOptions,
-  optionsSummary,
   showsOptionsSummary,
   promptOptionsRequest,
   readPromptOptions,
@@ -53,13 +53,45 @@ describe("prompt options", () => {
     })
   })
 
-  test("the summary line shows by its setting and names only what changed", () => {
+  const shown = (changed: string[], key: string | undefined, room: number) =>
+    advancedLine(changed, key, room, Bun.stringWidth)
+  const text = (changed: string[], key: string | undefined, room: number) =>
+    shown(changed, key, room).map((part) => part.text).join(" ")
+
+  test("the prompt line dims the name like a footer hint, shows its key, and highlights what changed", () => {
+    expect(shown([], "ctrl+o", 40)).toEqual([
+      { text: "≡ Advanced", tone: "name" },
+      { text: "ctrl+o", tone: "key" },
+    ])
+    expect(shown(["P0", "auto-switch off"], "ctrl+o", 40)).toEqual([
+      { text: "≡ Advanced", tone: "name" },
+      { text: "P0 · auto-switch off", tone: "changed" },
+      { text: "ctrl+o", tone: "key" },
+    ])
+    expect(text(["P0"], undefined, 40)).toBe("≡ Advanced P0")
+  })
+
+  test("a tight prompt line shortens the changes first, then drops the word, then the key", () => {
+    const changed = ["P0", "auto-switch off", "auto-return on"]
+    const steps = Array.from({ length: 60 }, (_, room) => text(changed, "ctrl+o", 59 - room))
+    expect(steps.filter((step, index) => step !== steps[index - 1])).toEqual([
+      "≡ Advanced P0 · auto-switch off · auto-return on ctrl+o",
+      "≡ Advanced P0 · auto-switch off · … ctrl+o",
+      "≡ Advanced P0 · … ctrl+o",
+      "≡ Advanced … ctrl+o",
+      "≡ … ctrl+o",
+      "≡ …",
+      "",
+    ])
+    steps.forEach((step, index) => expect(Bun.stringWidth(step)).toBeLessThanOrEqual(59 - index))
+    expect([17, 16, 7].map((room) => text([], "ctrl+o", room))).toEqual(["≡ Advanced ctrl+o", "≡ ctrl+o", "≡"])
+  })
+
+  test("prompt.options_summary decides whether the prompt line shows it", () => {
     expect(showsOptionsSummary(undefined, [])).toBe(false)
     expect(showsOptionsSummary("changed", ["P0"])).toBe(true)
     expect(showsOptionsSummary("always", [])).toBe(true)
     expect(showsOptionsSummary("never", ["P0"])).toBe(false)
-    expect(optionsSummary([], "ctrl+o")).toEqual({ lead: "▸ Advanced options", changed: "", hint: " (ctrl+o)" })
-    expect(optionsSummary(["P0", "auto-switch off"], undefined)).toEqual({ lead: "▸ Advanced: ", changed: "P0 · auto-switch off", hint: "" })
   })
 
   const catalog: TuiSessionOptions = {

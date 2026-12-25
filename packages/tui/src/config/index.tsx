@@ -771,8 +771,8 @@ export const Prompt = Schema.Struct({
   }),
   options_summary: Schema.optional(Schema.Literals(["always", "changed", "never"])).annotate({
     description: [
-      "When the prompt shows its one-line summary of the advanced options under the agent and model, which a click",
-      "or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
+      "When the prompt's agent and model line ends with Advanced and the options changed from their defaults, which",
+      "a click or prompt_options (ctrl+o) opens: 'changed' (default) only while an option differs from its default,",
       "'always' also when none does, 'never' not at all; prompt_options opens the options either way.",
     ].join(" "),
   }),

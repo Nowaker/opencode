@@ -193,18 +193,19 @@ describe("instant session", () => {
     expect(session.action).toBe("session.rename")
   })
 
-  test("prompt.options_summary always paints the advanced options summary, and a click on it opens the options", () => {
+  test("prompt.options_summary always paints Advanced at the end of the agent/model line, and a click on it opens the options", () => {
     const init = create().init
     const always = InstantSession.create({ ...init, config: { ...init.config, optionsSummary: "always" } })
     const frame = always.compute(120, 40)
     const target = frame.targets.find((item) => item.command === "prompt.options")!
     const row = frame.grid[target.y].map((cell) => cell.ch).join("")
-    expect(row).toContain("▸ Advanced options (ctrl+o)")
+    expect(row).toMatch(/ P {2,}≡ Advanced ctrl\+o +$/)
+    expect(target.y).toBe(frame.targets.find((item) => item.command === "model.list")!.y)
     always.input(bytes(`\x1b[<0;${target.x + 1};${target.y + 1}M\x1b[<0;${target.x + 1};${target.y + 1}m`))
     expect(always.action).toBe("prompt.options")
   })
 
-  test("an unbound prompt_options key leaves the summary without a key hint", () => {
+  test("an unbound prompt_options key leaves Advanced without a key hint", () => {
     const init = create().init
     const unbound = InstantSession.create({
       ...init,
@@ -213,8 +214,7 @@ describe("instant session", () => {
     const frame = unbound.compute(120, 40)
     const target = frame.targets.find((item) => item.command === "prompt.options")!
     const row = frame.grid[target.y].map((cell) => cell.ch).join("")
-    expect(row).toContain("▸ Advanced options")
-    expect(row).not.toContain("(")
+    expect(row).toMatch(/≡ Advanced +$/)
   })
 
   test("a press dragged off its cell queues nothing", () => {

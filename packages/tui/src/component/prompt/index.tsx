@@ -89,6 +89,7 @@ import type { SessionArchive } from "@opencode-ai/schema/session-archive"
 import { useArgs } from "../../context/args"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes, useLeaderActive, useOpencodeKeymap } from "../../keymap"
 import { useTuiConfig } from "../../config"
+import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
@@ -97,7 +98,6 @@ import {
   DefaultPromptPriority,
   changedPromptOptions,
   changedSessionOptions,
-  optionsSummary,
   promptOptionsRequest,
   readPromptOptions,
   showsOptionsSummary,
@@ -393,6 +393,7 @@ export function Prompt(props: PromptProps) {
   })
   const currentProviderLabel = createMemo(() => local.model.parsed().provider)
   const hasRightContent = createMemo(() => Boolean(props.right))
+  const [rightWidth, setRightWidth] = createSignal(0)
 
   function promptModelWarning() {
     toast.show({
@@ -497,8 +498,7 @@ export function Prompt(props: PromptProps) {
     ...changedNextTurn(nextTurnState(), (agent) => local.agent.label(agent, "notices") ?? "agent changed"),
     ...(props.sessionID ? changedSessionOptions(modalOptions()) : []),
   ])
-  const summary = createMemo(() => optionsSummary(changedOptions(), promptOptionsKey()))
-  const showSummary = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
+  const showAdvanced = createMemo(() => showsOptionsSummary(tuiConfig.prompt?.options_summary, changedOptions()))
   function chooseSessionOption(row: TuiSessionOptionRow, value: string) {
     const sessionID = props.sessionID
     if (!sessionID) return
@@ -3170,7 +3170,7 @@ export function Prompt(props: PromptProps) {
   })
   // Rows the prompt takes around its text area, measured once it is laid out: the status row can
   // wrap. Sizes change one renderable at a time during a layout pass, so it reads them after it.
-  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1, TuiLayout.optionsSummaryRows(showSummary())))
+  const [chrome, setChrome] = createSignal(TuiLayout.promptChromeRows(1))
   const measureChrome = () =>
     queueMicrotask(() => {
       if (!anchor || !input || anchor.isDestroyed || input.isDestroyed || props.visible === false) return
@@ -3349,9 +3349,8 @@ export function Prompt(props: PromptProps) {
             flexShrink={0}
             paddingTop={TuiLayout.Prompt.metaPaddingTop}
             gap={TuiLayout.Prompt.metaGap}
-            justifyContent="space-between"
           >
-            <box flexDirection="row" gap={1}>
+            <box flexDirection="row" gap={1} flexGrow={1}>
               <Show when={local.agent.current()} fallback={<box height={1} />}>
                 {(agent) => (
                   <>
@@ -3407,20 +3406,29 @@ export function Prompt(props: PromptProps) {
               <text fg={theme.warning}>archived</text>
             </Show>
             <Show when={hasRightContent()}>
-              <box flexDirection="row" gap={1} alignItems="center">
+              <box
+                flexDirection="row"
+                gap={1}
+                alignItems="center"
+                // A plugin slot that draws nothing takes no gap either.
+                marginLeft={rightWidth() ? 0 : -TuiLayout.Prompt.metaGap}
+                onSizeChange={function () {
+                  // `width` reads 1 for an empty box; the layout knows it is 0.
+                  setRightWidth(this.getLayoutNode().getComputedLayout().width)
+                }}
+              >
                 {props.right}
               </box>
             </Show>
+            <Show when={store.mode === "normal" && showAdvanced()}>
+              <AdvancedLine
+                changed={changedOptions()}
+                shortcut={promptOptionsKey()}
+                fade={(color) => fadeColor(color, modelMetaAlpha())}
+                onOpen={openAdvancedOptions}
+              />
+            </Show>
           </box>
-          <Show when={store.mode === "normal" && showSummary()}>
-            <box flexDirection="row" flexShrink={0} overflow="hidden">
-              <text wrapMode="none" {...onClick(openAdvancedOptions)}>
-                <span style={{ fg: fadeColor(theme.text, modelMetaAlpha()) }}>{summary().lead}</span>
-                <span style={{ fg: fadeColor(theme.warning, modelMetaAlpha()) }}>{summary().changed}</span>
-                <span style={{ fg: fadeColor(theme.textMuted, modelMetaAlpha()) }}>{summary().hint}</span>
-              </text>
-            </box>
-          </Show>
           <Show when={props.sessionID && store.mode === "normal" ? autoSwitch.view().active : undefined}>
             {(active) => (
               <box flexDirection="column" flexShrink={0}>

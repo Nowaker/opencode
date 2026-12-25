@@ -26,7 +26,7 @@ export type Settings = {
   homePromptPosition?: TuiLayout.PromptPosition
   sidebarSessionId?: boolean
   keybinds: Record<string, unknown>
-  // prompt.options_summary: whether the prompt shows its advanced options summary; unset is "changed".
+  // prompt.options_summary: whether the agent/model line ends with Advanced; unset is "changed".
   optionsSummary?: "always" | "changed" | "never"
   lineDiscard?: LineDiscard
   mouse: boolean
