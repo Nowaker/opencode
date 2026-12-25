@@ -109,6 +109,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
+import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
@@ -764,6 +765,8 @@ export function Prompt(props: PromptProps) {
       // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
       const parts = sync.data.part[m.id] ?? []
       if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+      // An OMO notice repeats what the session ran on some time ago. The server keeps it off a row it knows, too.
+      if (sessionPick() && isDerivedInput(parts)) return false
       return parts.some((part) => part.type !== "text" || !part.ignored)
     })
   })

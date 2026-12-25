@@ -1,3 +1,4 @@
+import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Global } from "@opencode-ai/core/global"
@@ -42,7 +43,6 @@ import {
 } from "./compaction-continuation"
 import {
   compareMessageTime,
-  isDerivedInput,
   isMachineInput,
   queueRule,
   sameProfile,

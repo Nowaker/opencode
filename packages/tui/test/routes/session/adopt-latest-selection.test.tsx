@@ -38,13 +38,13 @@ function arrive(
   if (withPart) arrivePart(rig, id)
 }
 
-function arrivePart(rig: Rig, messageID: string, ignored = false) {
+function arrivePart(rig: Rig, messageID: string, ignored = false, text = "Incoming text") {
   rig.emit({
     id: `evt_part_${messageID}`,
     type: "message.part.updated",
     properties: {
       sessionID,
-      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text: "Incoming text", ignored },
+      part: { id: `prt_${messageID}`, sessionID, messageID, type: "text", text, ignored },
       time: created,
     },
   })
@@ -647,5 +647,17 @@ test("history that loads after the session's row does not take back a model bump
     // A change after that is followed as before.
     bump(rig, "model")
     await rig.until("the prompt to follow the next bump", () => model() === "model")
+  })
+})
+
+test("a background notice from OMO does not move the pick off the session's row", async () => {
+  await withApp({ width: 100, turns: true, choices: true }, async (rig) => {
+    await rig.ready("second answer")
+    bump(rig, "other", "max")
+    await rig.until("the footer to show the bumped model", () => rig.frame().includes("Build · Other"))
+    arrive(rig, "msg_0020", 300, "plan", "model", undefined, false)
+    arrivePart(rig, "msg_0020", false, "Background task done\n<!-- OMO_INTERNAL_INITIATOR -->")
+    await rig.until("the notice to sync", () => rig.api.state.part("msg_0020").length === 1)
+    expect(await picked(rig, 1)).toEqual(bumped("max"))
   })
 })
