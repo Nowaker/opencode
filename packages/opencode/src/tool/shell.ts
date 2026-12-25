@@ -449,20 +449,23 @@ export const ShellTool = Tool.define(
       let timeoutPromotion: Deferred.Deferred<void> | undefined
       const observed = input.observation && ShellBackgroundOutput.observe(input.observation)
       const instanceDirectory = yield* InstanceState.directory
-      // A command that cannot be recorded still runs; it only ends with this process, as it does without a record.
+      // Only a command that may outlive this process has one. Without it, or when it cannot be written, the command ends
+      // with this process.
       const record = yield* Effect.try({
         try: () =>
-          ShellJobRecord.create({
-            id,
-            sessionID: ctx.sessionID,
-            messageID: ctx.messageID,
-            callID: ctx.callID ?? "",
-            command: input.command,
-            directory: instanceDirectory,
-            startedAt,
-            timeoutMs: input.backgroundTimeoutMs === false ? null : input.backgroundTimeoutMs,
-            notify: input.notify,
-          }),
+          input.keepOnRestart
+            ? ShellJobRecord.create({
+                id,
+                sessionID: ctx.sessionID,
+                messageID: ctx.messageID,
+                callID: ctx.callID ?? "",
+                command: input.command,
+                directory: instanceDirectory,
+                startedAt,
+                timeoutMs: input.backgroundTimeoutMs === false ? null : input.backgroundTimeoutMs,
+                notify: input.notify,
+              })
+            : undefined,
         catch: (error) => error,
       }).pipe(
         Effect.catch((error) =>
@@ -603,61 +606,68 @@ export const ShellTool = Tool.define(
         yield* Effect.sleep(`${left} millis`)
       })
 
-      const publishExited = (exit: Exit.Exit<string, unknown>) =>
-        Effect.gen(function* () {
-          if (handoff?.accepted()) yield* handoff.decision
-          const interrupted = exited.code === null && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
-          // Asked before the registry, which is already gone when this process ends.
-          if (record?.survives() && record.result() === undefined && !capped) {
-            // Only this process ends, or the shell that followed the command was ended by somebody else. The command
-            // runs on, and the next process to open its session follows it.
-            record.update({ owner: null })
-            if (!interrupted) ShellJobRecord.released(id)
-            return
-          }
-          if (record) yield* Effect.promise(() => ShellJobRecord.finishStop(record))
-          // Something of it still runs, so it has not ended.
-          if (record?.pendingStop()) return ShellJobRecord.stopLater(record)
-          const job = yield* background.get(id)
-          const result = record?.result()
-          if (job?.metadata?.background !== true) {
-            // Its shell died before it could end the command, during its start for one. The record goes once it ended.
-            if (record?.handle() && !result) return ShellJobRecord.stopLater(record)
-            record?.remove()
-            return
-          }
-          yield* Deferred.await(announced)
-          const info = record?.read()
-          const end =
-            info && result
-              ? ShellJobRecord.ending(info, result)
-              : {
-                  status: capped
-                    ? ("timeout" as const)
-                    : exited.code !== null
-                      ? exited.code === 0
-                        ? ("completed" as const)
-                        : ("failed" as const)
-                      : interrupted
-                        ? ("cancelled" as const)
-                        : ("failed" as const),
-                  ...(exited.code === null ? {} : { exitCode: exited.code }),
-                }
-          const ended = {
+      /** The end of a command that may outlive this process, or only the end of this process. */
+      const releaseKept = Effect.fnUntraced(function* (kept: ShellJobRecord.Record, interrupted: boolean) {
+        // Asked before the registry, which is already gone when this process ends.
+        if (kept.survives() && kept.result() === undefined && !capped) {
+          // The command runs on, and the next process to open its session follows it.
+          kept.update({ owner: null })
+          if (!interrupted) ShellJobRecord.released(id)
+          return
+        }
+        yield* Effect.promise(() => ShellJobRecord.finishStop(kept))
+        const result = kept.result()
+        const info = kept.read()
+        const job = yield* background.get(id)
+        // Something of it still runs, or its shell died before it could end it. The record goes once it ended.
+        if (!result || !info) return ShellJobRecord.stopLater(kept)
+        if (job?.metadata?.background !== true) return kept.remove()
+        yield* Deferred.await(announced)
+        const end = ShellJobRecord.ending(info, result)
+        kept.update({
+          state: "ended",
+          ended: {
             ...end,
             ...(end.status === "cancelled" && job.cancelReportedBy === "background_cancel"
               ? { reportedBy: "background_cancel" as const }
               : {}),
             durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
             endedAt: exited.at ?? Date.now(),
-          }
+          },
+        })
+        yield* ShellJobEnd.announce(events, kept, observed?.finish())
+      })
+
+      const publishExited = (exit: Exit.Exit<string, unknown>) =>
+        Effect.gen(function* () {
+          if (handoff?.accepted()) yield* handoff.decision
+          const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+          if (record?.handle()) return yield* releaseKept(record, exited.code === null && interrupted)
+          record?.remove()
+          const job = yield* background.get(id)
+          if (job?.metadata?.background !== true) return
+          yield* Deferred.await(announced)
+          const status = capped
+            ? "timeout"
+            : exited.code !== null
+              ? exited.code === 0
+                ? "completed"
+                : "failed"
+              : interrupted
+                ? "cancelled"
+                : "failed"
           const finalLines = observed?.finish()
-          if (record?.update({ state: "ended", ended })) return yield* ShellJobEnd.announce(events, record, finalLines)
           yield* events.publish(ShellBackgroundEvent.Exited, {
             sessionID: ctx.sessionID,
             id,
             command: input.command,
-            ...ended,
+            status,
+            ...(status === "cancelled" && job.cancelReportedBy === "background_cancel"
+              ? { reportedBy: "background_cancel" as const }
+              : {}),
+            ...(exited.code === null ? {} : { exitCode: exited.code }),
+            durationMs: Math.max(0, (exited.at ?? Date.now()) - (exited.spawnedAt ?? startedAt)),
+            endedAt: exited.at ?? Date.now(),
             outputPath: file,
             output: ShellJobEnd.noticeTail(bufferedOutput()),
             ...(finalLines ? { finalLines } : {}),
@@ -683,7 +693,7 @@ export const ShellTool = Tool.define(
           const handle = yield* spawner.spawn(
             cmd(input.shell, input.command, input.cwd, {
               ...input.env,
-              ...(record && input.keepOnRestart ? { [ShellJobRecord.DIR_ENV]: record.dir } : {}),
+              ...(record ? { [ShellJobRecord.DIR_ENV]: record.dir } : {}),
             }),
           ).pipe(
             Effect.provideService(
@@ -735,7 +745,7 @@ export const ShellTool = Tool.define(
                 Effect.forkScoped,
               )
             }
-            if (record && input.keepOnRestart) {
+            if (record) {
               yield* Deferred.await(announced).pipe(
                 // The shell needs a moment to open the command's pane, or leaves no handle at all.
                 Effect.andThen(

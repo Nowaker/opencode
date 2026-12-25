@@ -5,7 +5,6 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import path from "path"
 import { BackgroundJob } from "@/background/job"
-import { ShellID } from "@/tool/shell/id"
 import { ShellJobRecord } from "@/tool/shell/job-record"
 import { Decimal } from "decimal.js"
 import type { ProviderMetadata, Usage } from "@opencode-ai/llm"
@@ -1135,7 +1134,13 @@ const layer: Layer.Layer<
     const setArchived = Effect.fn("Session.setArchived")(function* (input: { sessionID: SessionID; time?: number }) {
       yield* patch(input.sessionID, { time: { archived: input.time } }).pipe(Effect.orDie)
       if (input.time === undefined) return
-      // Its background commands would otherwise run on for a session nobody opens.
+      yield* stopKeptCommands(input.sessionID)
+    })
+
+    /** Background commands that may outlive their opencode would run on for an archived session, which nobody opens. */
+    const stopKeptCommands = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const kept = new Set(ShellJobRecord.list().map(({ info }) => info.id))
+      if (kept.size === 0) return
       const ids = new Set<SessionID>()
       const visit = (id: SessionID): Effect.Effect<void> =>
         Effect.gen(function* () {
@@ -1143,21 +1148,16 @@ const layer: Layer.Layer<
           ids.add(id)
           yield* Effect.forEach(yield* childRows(id), (row) => visit(row.id), { discard: true })
         })
-      yield* visit(input.sessionID)
+      yield* visit(sessionID)
       const hasInstance = yield* InstanceState.directory.pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
       const jobs = hasInstance ? yield* background.list() : []
       yield* Effect.forEach(
-        jobs.filter(
-          (job) =>
-            job.type === ShellID.ToolID &&
-            job.status === "running" &&
-            job.metadata?.background === true &&
-            ids.has(SessionID.make(String(job.metadata.parentSessionId))),
-        ),
+        jobs.filter((job) => kept.has(job.id) && job.status === "running" && job.metadata?.background === true &&
+          ids.has(SessionID.make(String(job.metadata.parentSessionId)))),
         (job) => background.cancel(job.id),
         { concurrency: "unbounded", discard: true },
       )
-      yield* Effect.sync(() => ShellJobRecord.stopRemaining(ids))
+      ShellJobRecord.stopRemaining(ids)
     })
 
     const storeMetadata = (sessionID: SessionID, metadata: NonNullable<Info["metadata"]>) =>

@@ -7,7 +7,8 @@ import path from "node:path"
 
 const [mode, value, , skip] = process.argv.slice(2)
 const dir = mode === "-c" ? process.env.OPENCODE_SHELL_JOB_DIR : value
-if (!dir) process.exit((await Bun.spawn(["/bin/sh", "-c", value!], { stdio: ["ignore", "inherit", "inherit"] }).exited) ?? 1)
+// `: no-handle` stands for a shell that takes no part in this command.
+if (!dir || (mode === "-c" && value!.startsWith(": no-handle"))) process.exit((await Bun.spawn(["/bin/sh", "-c", value!], { stdio: ["ignore", "inherit", "inherit"] }).exited) ?? 1)
 
 const at = (name: string) => path.join(dir, name)
 const put = (name: string, content: unknown) => {
@@ -29,7 +30,7 @@ if (mode === "-c") {
   closeSync(out)
   child.unref()
   writeFileSync(at("pid"), String(child.pid))
-  put("handle.json", { version: 1, ready: true, attach: [import.meta.path, "--attach", dir], stop: [import.meta.path, "--stop", dir] })
+  put("handle.json", { version: 2, ready: true, attach: [import.meta.path, "--attach", dir], stop: [import.meta.path, "--stop", dir] })
 }
 
 /** The command's exit code, once its line is whole. */
@@ -52,7 +53,7 @@ while (true) {
     sent = bytes.length
   }
   if (done !== undefined) {
-    put("result.json", { version: 1, kind: "exit", exitCode: done, endedAt: Date.now() })
+    put("result.json", { version: 2, kind: "exit", exitCode: done, endedAt: Date.now() })
     process.exit(done)
   }
   const pid = Number(readFileSync(at("pid"), "utf8"))
@@ -65,7 +66,7 @@ while (true) {
   } catch {
     if (code() !== undefined) continue
     const stopped = existsSync(at("stop"))
-    put("result.json", { version: 1, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
+    put("result.json", { version: 2, ...(stopped ? { kind: "exit", signal: 9, stopped } : { kind: "lost" }), endedAt: Date.now() })
     process.exit(stopped ? 137 : 130)
   }
   await Bun.sleep(20)

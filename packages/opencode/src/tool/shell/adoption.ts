@@ -8,6 +8,7 @@ import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { appendFileSync, closeSync, fstatSync, ftruncateSync, openSync, readSync } from "node:fs"
 import { BackgroundJob } from "@/background/job"
+import { Config } from "@/config/config"
 import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceState } from "@/effect/instance-state"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -20,8 +21,11 @@ import { ShellID } from "./id"
 import { ShellJobEnd } from "./job-end"
 import { ShellJobRecord } from "./job-record"
 
-/** How often a command that another live process follows is looked at again: it may let go, or die. */
-const RECHECK_MS = 5_000
+/**
+ * How often a command that another live process follows is looked at again: it may let go, or die. As often, a tab looks
+ * whether another process has started one for its session.
+ */
+const LOOK_MS = 10_000
 /** How often a follower that ended without a result is started again at once, and how long that takes after it. */
 const MAX_FOLLOWS = 5
 const FOLLOW_AGAIN_MS = 60_000
@@ -47,6 +51,7 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const sessions = yield* Session.Service
     const background = yield* BackgroundJob.Service
+    const config = yield* Config.Service
     const events = yield* EventV2Bridge.Service
     const spawner = yield* ChildProcessSpawner
     const follows = new Map<string, number>()
@@ -82,8 +87,7 @@ const layer = Layer.effect(
     const follow = Effect.fnUntraced(function* (record: ShellJobRecord.Record, info: ShellJobRecord.Info) {
       if (info.state === "ended") return record.told() ? record.remove() : yield* ShellJobEnd.announce(events, record)
       const handle = record.handle()
-      // Without a handle the command ended with its opencode, and the plugin that listed it reports that.
-      if (!handle) return record.remove()
+      if (!handle) return
       const sessionID = SessionID.make(info.sessionID)
       const observation = info.notify.length
         ? yield* ShellBackgroundOutput.prepare({ command: info.command, run_in_background: true, notify: [...info.notify] }).pipe(Effect.orDie)
@@ -260,6 +264,10 @@ const layer = Layer.effect(
     const open = Effect.fn("ShellAdoption.open")(function* (sessionID: SessionID) {
       const data = yield* InstanceState.get(state)
       if (data.open.has(sessionID)) return
+      const cfg = yield* config.get()
+      const keeps = cfg.bash_background?.keep_on_restart === true
+      // Switched off, only what was started before that is still followed.
+      if (!keeps && ShellJobRecord.list().length === 0) return
       data.open.add(sessionID)
       yield* Effect.gen(function* () {
         let released = Deferred.makeUnsafe<void>()
@@ -268,13 +276,18 @@ const layer = Layer.effect(
           (off) => Effect.sync(off),
         )
         while (true) {
+          const seen = ShellJobRecord.changedAt()
           const others = yield* sweep(sessionID).pipe(
             Effect.catchCause((cause) =>
               Effect.logError("background commands could not be followed again", { sessionID, cause }).pipe(Effect.as(true)),
             ),
           )
           const again = Deferred.await(released).pipe(Effect.andThen(Effect.sleep("1 second")))
-          yield* others ? Effect.raceFirst(again, Effect.sleep(RECHECK_MS)) : again
+          const changed = Effect.sleep(LOOK_MS).pipe(
+            Effect.repeat({ until: () => others || ShellJobRecord.changedAt() !== seen }),
+            Effect.asVoid,
+          )
+          yield* others || keeps ? Effect.raceFirst(again, changed) : again
           released = Deferred.makeUnsafe<void>()
         }
       }).pipe(Effect.scoped, Effect.forkIn(data.scope))
@@ -324,5 +337,5 @@ function settledLength(file: string) {
 export const node = LayerNode.make({
   service: Service,
   layer,
-  deps: [Session.node, BackgroundJob.node, EventV2Bridge.node, CrossSpawnSpawner.node],
+  deps: [Session.node, BackgroundJob.node, Config.node, EventV2Bridge.node, CrossSpawnSpawner.node],
 })

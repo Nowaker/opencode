@@ -94,8 +94,7 @@ export const announce = Effect.fnUntraced(function* (
 
 function forgetLater(record: ShellJobRecord.Record) {
   setTimeout(() => {
-    // Without a handle the command had no life beyond this process, and neither has the news of its end.
-    if (record.told() || !record.handle()) return record.remove()
+    if (record.told()) return record.remove()
     forgetLater(record)
   }, RETAIN_MS).unref()
 }

@@ -7,7 +7,7 @@ import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { eq } from "drizzle-orm"
 import { Effect, Layer } from "effect"
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs"
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from "node:fs"
 import path from "node:path"
 import { BackgroundJob } from "@/background/job"
 import { Config } from "@/config/config"
@@ -100,7 +100,7 @@ const project = Effect.fnUntraced(function* (keep = true) {
     pollWithTimeout(
       Effect.sync(() => seen.find((event) => event.type === type && event.data.id === id)?.data),
       `no ${type} event for ${id}`,
-      "15 seconds",
+      "25 seconds",
     )
   return {
     dir, session, seen, wait,
@@ -195,6 +195,31 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
       expect(p.seen.filter((event) => event.type === "exited")).toHaveLength(1)
     }), 40_000)
 
+  it.live("is taken over by a tab that was open on the session before the command started", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { ProcessIdentity } = yield* Effect.promise(() => import("@opencode-ai/core/util/process-identity"))
+      const { id, record } = yield* p.start(until("go"))
+      yield* p.wait("kept", id)
+      yield* p.end
+      // Out of sight, as before it started; then as another live opencode, for which the runner of this test stands in, starts it.
+      const elsewhere = path.join(p.dir, "not-started")
+      renameSync(record.dir, elsewhere)
+      p.seen.length = 0
+      yield* p.open()
+      yield* Effect.sleep("500 millis")
+      renameSync(elsewhere, record.dir)
+      record.update({ owner: { pid: process.ppid, start: ProcessIdentity.of(process.ppid)! } })
+      yield* Effect.sleep("11 seconds")
+      expect(p.seen).toEqual([])
+
+      record.update({ owner: DEAD })
+      yield* p.wait("started", id)
+      yield* p.touch("go")
+      yield* p.wait("exited", id)
+      expect(p.seen.map((event) => event.type)).toEqual(["started", "kept", "exited"])
+    }), 60_000)
+
   it.live("belongs to the opencode of its subagent's parent session too", () =>
     Effect.gen(function* () {
       const p = yield* project()
@@ -278,7 +303,7 @@ describe.skipIf(process.platform === "win32")("a background command and the end 
         expect(yield* p.wait("exited", id)).toEqual(first)
       }
 
-      yield* Effect.promise(() => Bun.write(path.join(record.dir, "notice.json"), JSON.stringify({ version: 1, outcome: "accepted", at: 1 })))
+      yield* Effect.promise(() => Bun.write(path.join(record.dir, "notice.json"), JSON.stringify({ version: 2, outcome: "accepted", at: 1 })))
       yield* p.end
       record.update({ owner: DEAD })
       p.seen.length = 0
@@ -470,14 +495,36 @@ describe.skipIf(process.platform === "win32")("stopping a background command tha
         for (const pid of pids) yield* gone(pid)
       }), 40_000)
 
+  it.live("happens to no other command of the archived session, as before any could outlive its opencode", () =>
+    Effect.gen(function* () {
+      const p = yield* project()
+      const { id: keptID, record } = yield* p.start(forever)
+      yield* p.wait("kept", keptID)
+      // The shell took no part in this one, as with the setting switched off after the tab started.
+      const { id, record: ordinary } = yield* p.start(`: no-handle; echo $$ > pid; ${forever}`)
+      const pid = yield* pollWithTimeout(
+        Effect.sync(() => (existsSync(p.file("pid")) && Number(readFileSync(p.file("pid"), "utf8"))) || undefined),
+        "not started",
+      )
+      yield* p.inside(Session.Service.use((sessions) => sessions.setArchived({ sessionID: p.session.id, time: Date.now() })))
+      yield* gone(pidOf(record))
+      yield* p.wait("exited", keptID)
+      expect(p.seen.some((event) => event.type === "exited" && event.data.id === id)).toBe(false)
+      process.kill(pid, 0)
+      yield* p.inside(BackgroundJob.Service.use((jobs) => jobs.cancel(id)))
+      expect(yield* p.wait("exited", id)).toMatchObject({ status: "cancelled" })
+      expect(existsSync(ordinary.dir)).toBe(false)
+    }), 40_000)
+
   it.live("happens with its opencode when keeping is switched off, or the shell cannot follow it", () =>
     Effect.gen(function* () {
       const p = yield* project(false)
       const { id, record } = yield* p.start(`echo $$ > pid; ${forever}`)
       yield* pollWithTimeout(Effect.sync(() => (existsSync(p.file("pid")) && readFileSync(p.file("pid"), "utf8") ? true : undefined)), "not started")
       const pid = Number(readFileSync(p.file("pid"), "utf8"))
-      expect(ShellJobRecord.setWake(id, "queue")).toBe(true)
-      expect(record.kept()).toBe(false)
+      // It has no record at all, so nothing of what follows from one can happen to it.
+      expect(ShellJobRecord.setWake(id, "queue")).toBe(false)
+      expect(existsSync(record.dir)).toBe(false)
       yield* p.end
       yield* pollWithTimeout(
         Effect.sync(() => {

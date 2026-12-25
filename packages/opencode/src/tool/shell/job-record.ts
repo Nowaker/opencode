@@ -7,12 +7,14 @@ import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event
 import { Option, Schema } from "effect"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
 /*
- * What is kept on disk about a bash command so it can outlive the opencode that started it, one directory per command:
+ * What is kept on disk about a bash command that may outlive the opencode that started it, one directory per command.
+ * Whether it may is decided once, at its start: `bash_background.keep_on_restart` is set, and the shell answers with a
+ * handle. Any other command has no record here, and nothing in this directory knows of it.
  *
  *   job.json     written here only: whose command it is, who follows it now, and whether it stays or has to stop.
  *   handle.json  written by the configured shell before the command starts: how to follow or stop it later. Without it
@@ -23,6 +25,11 @@ import path from "node:path"
  * The database is copied to other machines and a command is not, so none of this is in the session.
  * A process changes only the records it owns, each change one synchronous read and atomic replace.
  */
+
+/**
+ * The version of these files. A shell that speaks another one takes no part, and the command ends with its opencode.
+ */
+const PROTOCOL = 2
 
 /** Names the directory to the configured shell. */
 export const DIR_ENV = "OPENCODE_SHELL_JOB_DIR"
@@ -36,7 +43,7 @@ const Ended = Schema.Struct({
 })
 
 const Info = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(PROTOCOL),
   id: Schema.String,
   sessionID: Schema.String,
   messageID: Schema.String,
@@ -63,7 +70,7 @@ const Info = Schema.Struct({
 export type Info = typeof Info.Type
 
 const Handle = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(PROTOCOL),
   /** False while the shell starts the command: it may run already, and can be followed and stopped either way. */
   ready: Schema.Boolean,
   attach: Schema.NonEmptyArray(Schema.String),
@@ -71,7 +78,7 @@ const Handle = Schema.Struct({
 })
 
 const Result = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literal(PROTOCOL),
   kind: Schema.Literals(["exit", "lost"]),
   exitCode: Schema.optional(Schema.Int),
   signal: Schema.optional(Schema.Int),
@@ -82,7 +89,7 @@ const Result = Schema.Struct({
 })
 export type Result = typeof Result.Type
 
-const Notice = Schema.Struct({ version: Schema.Literal(1), outcome: Schema.Literals(["accepted", "undeliverable"]) })
+const Notice = Schema.Struct({ version: Schema.Literal(PROTOCOL), outcome: Schema.Literals(["accepted", "undeliverable"]) })
 
 const decodeInfo = Schema.decodeUnknownOption(Schema.fromJsonString(Info))
 const decodeHandle = Schema.decodeUnknownOption(Schema.fromJsonString(Handle))
@@ -164,7 +171,7 @@ export function create(
   chmodSync(root(), 0o700)
   record.write({
     ...info,
-    version: 1,
+    version: PROTOCOL,
     state: "foreground",
     outputPath: "",
     lines: { sequence: 0, bytes: 0 },
@@ -174,12 +181,16 @@ export function create(
   return record
 }
 
+/** Differs once a record came or went: a cheap look for whoever waits for one another process makes. */
+export const changedAt = () => statSync(root(), { throwIfNoEntry: false })?.mtimeMs
+
+/** The commands that may outlive their opencode. */
 export function list() {
   try {
     return readdirSync(root()).flatMap((id) => {
       const record = open(id)
       const info = record.read()
-      return info ? [{ record, info }] : []
+      return info && record.handle() ? [{ record, info }] : []
     })
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return []
@@ -263,8 +274,8 @@ export function stopRemaining(sessionIDs: ReadonlySet<string>) {
 }
 
 /**
- * Chooses what the result of a background command does to its session. False when it ended already or another process
- * follows it: only the follower may change a record.
+ * Chooses what the result of a background command that may outlive its opencode does to its session. False for any other
+ * command, when it ended already, or when another process follows it: only the follower may change a record.
  */
 export function setWake(id: string, wake: ShellBackgroundEvent.Wake) {
   const record = open(id)

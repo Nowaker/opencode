@@ -2,29 +2,57 @@ export * as ProcessIdentity from "./process-identity"
 
 import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
+import { lazy } from "./lazy"
 
 /**
- * What tells a process from a later one with the same pid: when it started, on Linux with the boot it belongs to.
- * Undefined when no such process runs, or on a platform that cannot say.
+ * What tells a process from every other one that ever had its pid: the boot it belongs to and its exact start. Undefined
+ * when no such process runs, or where that cannot be said. Vibeterm compares the same words (`readBootSessionId` and
+ * `processIdentity` in its `_lib`).
  */
 export function of(pid: number): string | undefined {
+  const start = startOf(pid)
+  const boot = start === undefined ? undefined : bootID()
+  return boot && `${boot}:${start}`
+}
+
+const bootID = lazy(() => {
+  if (process.platform === "linux") return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+  const uuid = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8" }).trim()
+  return uuid ? `kern.bootsessionuuid:${uuid}` : undefined
+})
+
+function startOf(pid: number) {
+  if (process.platform === "darwin") return darwinStart(pid)
+  if (process.platform !== "linux") return
   try {
-    if (process.platform === "linux") {
-      const started = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.split(" ")[19]
-      return started && `${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${started}`
-    }
-    if (process.platform === "darwin")
-      // In UTC and one language: the same process must read the same after the machine changed its time zone.
-      return (
-        execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-          encoding: "utf8",
-          env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim() || undefined
-      )
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.split(" ")[19]
   } catch (error) {
-    // /proc has no such directory, or ps found no such process.
-    if (error instanceof Error && ("code" in error || "status" in error)) return
+    if (error instanceof Error && "code" in error) return
     throw error
   }
+}
+
+// `ps` knows a start only to the second, in which a pid can come round again.
+const PROC_PIDTBSDINFO = 3
+const BSDINFO_SIZE = 136
+const START_SECONDS = 120
+const START_MICROSECONDS = 128
+
+const procPidinfo = lazy(() => {
+  // By name, so that a build for a runtime without it does not look for the module.
+  const ffi = process.getBuiltinModule?.("bun:ffi") as typeof import("bun:ffi") | undefined
+  return ffi?.dlopen("/usr/lib/libproc.dylib", {
+    proc_pidinfo: {
+      args: [ffi.FFIType.i32, ffi.FFIType.i32, ffi.FFIType.u64, ffi.FFIType.ptr, ffi.FFIType.i32],
+      returns: ffi.FFIType.i32,
+    },
+  }).symbols.proc_pidinfo
+})
+
+function darwinStart(pid: number) {
+  const info = new Uint8Array(BSDINFO_SIZE)
+  if (procPidinfo()?.(pid, PROC_PIDTBSDINFO, 0n, info, info.byteLength) !== info.byteLength) return
+  const view = new DataView(info.buffer)
+  const microseconds = view.getBigUint64(START_MICROSECONDS, true).toString().padStart(6, "0")
+  return `${view.getBigUint64(START_SECONDS, true)}.${microseconds}`
 }
