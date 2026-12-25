@@ -63,7 +63,9 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - `test/background/activity.test.ts` in `packages/opencode`, `test/routes/session/background-rows.test.ts` and `background-section.test.tsx` in `packages/tui` pass.
 - The TUI from source in a scratch tab with a fake provider: a command, a subagent and a monitor at once, each switched both ways, finished while idle, while working and after ESC. 12 of 12 checks pass together with `queued-note-waits`; without it, a queued result that lands in a turn's last step is answered once more.
 - With the three `bash-survives-restart` branches underneath, in the same scratch tab: a command queued before a TERM or a KILL of its tab stays queued, keeps its start time and starts no turn; one switched after the restart does what was chosen last; one that ended with no tab open is listed when the session opens. 19 of 19 checks pass, and 5 of 5 with `keep_on_restart` off.
-- Not run when this was written: the typecheck of all packages, the CPU measurement, a real tab.
+- The typecheck of all 30 packages passed on `225398eb89`, before the rebase onto `bash-survives-restart`.
+- CPU of the whole OpenCode process on m1pro, in % of one core over 40 s, `225398eb89` against `e351c93275`. Idle with three commands, two rounds: 1.50 / 1.25 before the section, 1.27 / 0.97 hidden, 1.67 / 1.20 shown; the idle glyph at chat speed would take 3.60 / 3.49. During a turn with three commands, rounds 1, 3 and 4: 4.77 / 4.92 / 6.02 before, 4.92 / 4.87 / 6.52 hidden, 5.87 / 5.88 / 5.59 shown. That is about one point more in two rounds and less in the third, on a machine that was never quiet; round 2 is left out because the load passed 50.
+- Not run when this was written: the typecheck after that rebase, a real tab.
 
 ## Timeline
 
