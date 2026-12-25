@@ -44,6 +44,7 @@ import { SessionPause } from "../../src/session/pause"
 import { SessionAbort } from "../../src/session/abort"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
+import { ShellAdoption } from "../../src/tool/shell/adoption"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { Skill } from "../../src/skill"
@@ -337,7 +338,7 @@ const heldRun = LayerNode.make({
       })
     }),
   ).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
-  deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node],
+  deps: [BackgroundJob.node, ShellAdoption.node, SessionStatus.node, Session.node, Database.node],
 })
 
 const root = LayerNode.group([
