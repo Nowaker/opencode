@@ -429,7 +429,7 @@ export function Session(props: {
   const [columnHeight, setColumnHeight] = createSignal<number>()
   const showBackground = () => tuiConfig.background_activity?.show ?? true
   createEffect(() => {
-    if (showBackground()) sdk.background.watch(route.sessionID)
+    if (showBackground()) onCleanup(sdk.background.watch(route.sessionID))
   })
   const promptSpace = createMemo(() => {
     const height = columnHeight()

@@ -178,6 +178,33 @@ test("a finished, queued result says what it waits for, and goes once the model 
   )
 })
 
+test("changes that come while a list is read share the one after it", async () => {
+  const { state, fetch } = owner([])
+  const gate = Promise.withResolvers<void>()
+  let lists = 0
+  await withPrompt(
+    async (rig) => {
+      await wait(() => lists === 1)
+      for (let burst = 0; burst < 5; burst++) rig.emit(changed)
+      await rig.settle()
+      expect(lists).toBe(1)
+      state.items = [item({ id: "a" })]
+      gate.resolve()
+      await shows(rig, "command a")
+      await rig.settle()
+      expect(lists).toBe(2)
+    },
+    {
+      fetch: async (url, request) => {
+        if (url.pathname !== listPath) return fetch(url, request)
+        const items = state.items
+        if (++lists === 1) await gate.promise
+        return json(items)
+      },
+    },
+  )
+})
+
 test("a refusal to start the turn is shown in the server's words", async () => {
   const { state, fetch } = owner([
     item({ id: "a", status: "completed", endedAt: Date.now(), wake: "queue", resultMessageID: "msg_200" }),

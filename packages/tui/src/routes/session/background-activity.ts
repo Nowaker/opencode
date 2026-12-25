@@ -13,20 +13,32 @@ export function createBackgroundActivity(input: {
 }) {
   const [items, setItems] = createSignal<readonly BackgroundItem[]>([])
   let watched: string | undefined
-  // The newest list asked for; an answer to an older one is dropped.
-  let sequence = 0
+  let reading: Promise<void> | undefined
+  // Something changed since the list being read was asked for.
+  let stale = false
 
-  const refresh = async () => {
+  const read = async () => {
     const sessionID = watched
     if (!sessionID) return
-    const read = ++sequence
     const result = await input
       .client()
       .experimental.background.list({ sessionID })
       .catch(() => undefined)
-    if (read !== sequence) return
     // An older engine has no such route, and may pass it to a page that answers something else.
-    if (Array.isArray(result?.data)) setItems(result.data)
+    if (sessionID === watched && Array.isArray(result?.data)) setItems(result.data)
+  }
+
+  /** One list at a time: changes that come meanwhile share the one after it. Settles once the newest is in. */
+  const refresh = () => {
+    stale = true
+    reading ??= (async () => {
+      while (stale) {
+        stale = false
+        await read()
+      }
+      reading = undefined
+    })()
+    return reading
   }
 
   onCleanup(
@@ -40,7 +52,7 @@ export function createBackgroundActivity(input: {
         case "message.updated": {
           const { sessionID, info } = event.payload.properties
           if (sessionID !== watched || info.role !== "assistant") return
-          // A step that began after a result was stored has read it.
+          // A step that began after a result was stored may have read it, which only the server can tell.
           if (items().some((item) => item.resultMessageID !== undefined && item.resultMessageID < info.id)) void refresh()
           return
         }
@@ -53,14 +65,20 @@ export function createBackgroundActivity(input: {
 
   return {
     items,
-    watch: (sessionID: string | undefined) => {
-      if (sessionID === watched) return
-      watched = sessionID
-      sequence++
-      setItems([])
-      void refresh()
+    /** Follows a session until the returned function is called or another one is followed. */
+    watch: (sessionID: string) => {
+      if (sessionID !== watched) {
+        watched = sessionID
+        setItems([])
+        void refresh()
+      }
+      return () => {
+        if (watched !== sessionID) return
+        watched = undefined
+        setItems([])
+      }
     },
-    /** Asks the item's owner to switch. `late`: its result had already reached the session, or the item is gone. */
+    /** Asks the item's owner to switch. `late`: its result was already handed over, or the item is gone. */
     setWake: async (sessionID: string, id: string, wake: BackgroundWake): Promise<{ late: boolean }> => {
       const result = await input.client().experimental.background.wake({ sessionID, itemID: id, wake })
       if (sessionID === watched) await refresh()

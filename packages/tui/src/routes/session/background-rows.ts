@@ -13,12 +13,17 @@ export type BackgroundRow = {
   readonly elapsed: string
   readonly since: string
   /** What the item's result does. Absent when nobody delivers it. */
-  readonly toggle?: { readonly mark: "●" | "○"; readonly label: string }
+  readonly toggle?: {
+    readonly mark: "●" | "○"
+    /** Empty where only the mark has room. */
+    readonly label: string
+    /** The result was handed over with this choice, so a switch comes too late. */
+    readonly fixed: boolean
+  }
 }
 
 /** Cells between the columns from the running time on; the ones before it are one apart. */
 export const COLUMN_GAP = 2
-const MARK_WIDTH = 2
 /** A shorter title gives its cells to the other columns; a longer one keeps at least these before they give way. */
 const TITLE_KEEPS = 20
 const TITLE_MIN = 4
@@ -41,6 +46,7 @@ const labels = {
   full: wakeLabel,
   plain: (item: BackgroundItem) => (item.wake === "turn" ? "starts turn" : "queued"),
   short: (item: BackgroundItem) => (item.wake === "turn" ? "turn" : "queue"),
+  none: () => "",
 }
 
 // What a row gives up as it gets narrower, in order. The glyph, the running time and the toggle always stay.
@@ -50,7 +56,10 @@ const steps = [
   { since: false, tool: true, label: labels.plain },
   { since: false, tool: true, label: labels.short },
   { since: false, tool: false, label: labels.short },
+  { since: false, tool: false, label: labels.none },
 ] as const
+
+export const toggleText = (mark: string, label: string) => (label ? `${mark} ${label}` : mark)
 
 export function backgroundRows(input: {
   readonly items: readonly BackgroundItem[]
@@ -75,20 +84,20 @@ export function backgroundRows(input: {
   const title = widest((row) => row.title)
 
   const layouts = steps.map((step) => {
-    const toggle = widest((row) => (row.item.wake ? step.label(row.item) : ""))
+    const toggle = widest((row) => (row.item.wake ? toggleText("●", step.label(row.item)) : ""))
     const fixed =
       1 +
       (step.tool ? 1 + tool : 0) +
       (step.tool ? COLUMN_GAP : 1) +
       elapsed +
       (step.since ? COLUMN_GAP + since : 0) +
-      (toggle ? COLUMN_GAP + MARK_WIDTH + toggle : 0)
+      (toggle ? COLUMN_GAP + toggle : 0)
     // The title also needs the cell before it.
     return { ...step, spare: input.width - fixed, room: step.tool ? input.width - fixed - 1 : 0 }
   })
   const layout =
     layouts.find((step) => step.room >= Math.min(title, TITLE_KEEPS)) ??
-    layouts.find((step) => !step.since && step.label === labels.short && step.spare >= 0) ??
+    layouts.find((step) => !step.since && (step.label === labels.short || step.label === labels.none) && step.spare >= 0) ??
     layouts[layouts.length - 1]
   const room = layout.room >= TITLE_MIN ? layout.room : 0
 
@@ -101,7 +110,13 @@ export function backgroundRows(input: {
       elapsed: " ".repeat(elapsed - stringWidth(row.elapsed)) + row.elapsed,
       since: layout.since ? pad(row.since, since) : "",
       ...(row.item.wake
-        ? { toggle: { mark: row.item.wake === "turn" ? ("●" as const) : ("○" as const), label: layout.label(row.item) } }
+        ? {
+            toggle: {
+              mark: row.item.wake === "turn" ? ("●" as const) : ("○" as const),
+              label: layout.label(row.item),
+              fixed: row.item.wakeFixed === true,
+            },
+          }
         : {}),
     })),
     more: Math.max(0, input.items.length - input.maxRows),
