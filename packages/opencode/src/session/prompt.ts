@@ -829,9 +829,13 @@ const layer = Layer.effect(
       }
     })
 
-    const ops = Effect.fn("SessionPrompt.ops")(function* () {
+    // A person's Stops under way. The subagents each one ends are stopped by that person too.
+    const stops = new Set<{ readonly sessionID: SessionID }>()
+
+    const ops = Effect.fn("SessionPrompt.ops")(function* (parentID: SessionID) {
       return {
-        cancel: (sessionID: SessionID) => cancel(sessionID),
+        cancel: (sessionID: SessionID) =>
+          Effect.suspend(() => cancel(sessionID, { endsTurn: [...stops].some((stop) => stop.sessionID === parentID) })),
         resolvePromptParts: (template: string) => resolvePromptParts(template),
         prompt: (input: PromptInput) => prompt(input),
       } satisfies TaskPromptOps
@@ -908,8 +912,10 @@ const layer = Layer.effect(
       // to begin.
       const entry: Marking = { sessionID, ...canceled, run, done, resting, tried: false }
       if (!current?.closing || current.abort?.metadata || pause || starts.length || (resting && paused)) marking.add(entry)
+      if (canceled.endsTurn) stops.add(entry)
       yield* cancelAndMark(sessionID, options, { entry, pause, starts: starts.length }).pipe(
         Effect.ensuring(marksDone((open) => open === entry)),
+        Effect.ensuring(Effect.sync(() => stops.delete(entry))),
       )
     }, Effect.uninterruptible)
 
@@ -1135,7 +1141,7 @@ const layer = Layer.effect(
     }) {
       const { task, model, lastUser, sessionID, session, msgs } = input
       const ctx = yield* InstanceState.context
-      const promptOps = yield* ops()
+      const promptOps = yield* ops(sessionID)
       const { task: taskTool } = yield* registry.named()
       const taskModel = task.model ? yield* getModel(task.model.providerID, task.model.modelID, sessionID) : model
       const assistantMessage: SessionV1.Assistant = yield* sessions.createMessage({
@@ -3339,7 +3345,7 @@ const layer = Layer.effect(
         },
         bypassAgentCheck: false,
         messages: input.msgs,
-        promptOps: yield* ops(),
+        promptOps: yield* ops(input.sessionID),
       }).pipe(
         Effect.provideService(Plugin.Service, plugin),
         Effect.provideService(Permission.Service, permission),
@@ -4280,7 +4286,7 @@ const layer = Layer.effect(
             const outcome = yield* Effect.gen(function* () {
               const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
               const bypassAgentCheck = lastUserMsg?.parts.some((p) => p.type === "agent") ?? false
-              const promptOps = yield* ops()
+              const promptOps = yield* ops(sessionID)
 
               const tools = yield* SessionTools.resolve({
                 agent,

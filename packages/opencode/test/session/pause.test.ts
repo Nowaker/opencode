@@ -1791,6 +1791,54 @@ it.instance("a deferred call that was settled while an earlier one ran is not st
   60_000,
 )
 
+// The subagent waits at its step boundary with a deferred call when its parent is stopped.
+for (const [launch, by] of (["foreground", "background"] as const).flatMap((launch) => [[launch, "person"], [launch, "program"]] as const))
+  it.instance(`${by === "person" ? "a person's Stop settles" : "a program's abort keeps"} the deferred calls of a ${launch} subagent`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const root = ctx.chat.id
+      const marker = path.join(ctx.directory, "marker")
+      const [parent, below] = [firstUser("delegate"), firstUser("CHILDPROMPT")]
+      const gate = yield* Deferred.make<void>()
+      yield* ctx.llm.toolMatch(parent, "task", {
+        description: "child work", prompt: "CHILDPROMPT", subagent_type: "general", ...(launch === "background" && { background: true }),
+      })
+      yield* ctx.llm.pushMatch(below, reply().wait(Effect.runPromise(Deferred.await(gate))).tool("bash", { command: `echo ran >> '${marker}'`, description: "work" }))
+      if (launch === "background") yield* ctx.llm.textMatch(parent, "parent waiting")
+      const turn = yield* ctx.prompt.prompt(text(root, "delegate")).pipe(Effect.forkScoped)
+      if (launch === "background") yield* awaitWithTimeout(Fiber.await(turn), "the parent's turn never ended", "15 seconds")
+      yield* awaitWithTimeout(ctx.llm.wait(launch === "background" ? 3 : 2), "the subagent never reached the model", "15 seconds")
+      const child = (yield* ctx.sessions.children(root))[0]!.id
+      yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      yield* Deferred.succeed(gate, undefined)
+      yield* pollWithTimeout(
+        ctx.pauses.get(child).pipe(Effect.map((pause) => (pause?.waiter ? true : undefined))), "the subagent never waited for the unpause", "15 seconds")
+      const calls = ctx.sessions.messages({ sessionID: child }).pipe(Effect.map(toolParts))
+      expect((yield* calls).map(SessionPause.isDeferred)).toEqual([true])
+
+      yield* awaitWithTimeout(
+        ctx.prompt.cancel(root, by === "person" ? { requester: "tui", endsTurn: true } : { requester: "api" }), "the parent never stopped", "15 seconds")
+      yield* awaitWithTimeout(Fiber.await(turn), "the parent's turn never ended", "15 seconds")
+      yield* idle(child)
+      if (by === "program") return expect((yield* calls).map(SessionPause.isDeferred)).toEqual([true])
+      expect((yield* calls).map((part) => part.state.status === "error" && part.state.error)).toEqual([SessionPause.STOPPED_CALL])
+      expect((yield* cancelMarks(ctx, child)).ended).toEqual(["cancel"])
+
+      // Nor does the parent's unpause go on with it.
+      const before = yield* ctx.llm.calls
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.textMatch(below, words)
+      yield* ctx.prompt.unpause({ sessionID: root, source: { kind: "tui" } })
+      expect(yield* ctx.pauses.get(child)).toBeUndefined()
+      const next = text(child, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the subagent's next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(yield* ctx.llm.calls).toBe(before + 1)
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance("a Stop of a shell command in a paused session ends only the command", () =>
   Effect.gen(function* () {
     const ctx = yield* pausedWithThreeCalls()
