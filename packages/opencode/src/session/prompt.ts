@@ -2101,6 +2101,8 @@ const layer = Layer.effect(
       pauseRead?: boolean
     }
     const runs = new Map<SessionID, Run>()
+    // What still waited when a linked turn's run ended and went again for it.
+    const leftBehind = new Map<SessionID, string>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
     // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
     // for that reason (it holds only IDs a person unqueued).
@@ -5372,7 +5374,7 @@ const layer = Layer.effect(
           const last = result.info.role === "assistant" && !result.info.error && result.info.ended !== "cancel" ? result.info : undefined
           const history = !pending && last ? (yield* MessageV2.filterCompactedEffect(sessionID).pipe(
             Effect.provideService(Database.Service, database))).filter(({ info }) => !run.withdrawn.has(info.id)) : []
-          const prompted = history.some((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
+          const prompted = history.filter((msg) => msg.info.role === "user" && msg.info.noReply !== true && !MessageV2.isNotice(msg) &&
             !isLoopTask(msg) && !MessageV2.answered(history, msg.info.id))
           // Commands and /compacts stored during the last step run now, as they do behind an ordinary turn's last step. After a
           // rejected tool they wait for a run of their own there too, and a compaction the turn asked for waits for the next.
@@ -5380,8 +5382,13 @@ const layer = Layer.effect(
           // Only now: until the run is over, the old ID of a moved input counts as read, so that nobody unqueues it.
           for (const id of [...run.seen].filter((id) => !wasRead(id))) run.seen.delete(id)
           for (const { messageID } of tasks) run.seen.delete(messageID)
-          input?.finishBeforeRerun(prompted || tasks.length > 0)
-        }
+          // A run that took up nothing of what waited would end the same way again, so it starts no other one.
+          const left = [...prompted.map(({ info }) => info.id), ...tasks.map(({ messageID }) => messageID)].join()
+          const again = left !== "" && left !== leftBehind.get(sessionID)
+          if (again) leftBehind.set(sessionID, left)
+          else leftBehind.delete(sessionID)
+          input?.finishBeforeRerun(again)
+        } else leftBehind.delete(sessionID)
         if (!pending && result.info.role === "assistant" && result.info.finish === "stop" && !result.info.error) {
           const parent = yield* MessageV2.get({ sessionID, messageID: result.info.parentID }).pipe(
             Effect.provideService(Database.Service, database),
