@@ -172,6 +172,7 @@ text vanished from the composer and was retyped.
 
 ## Current maintenance notes
 
+- OMO's `runtime_fallback` has no effect on this fork after a failed request: it sends the retry under the original message ID, which already has a reply, so nothing runs. The rule stays, and OMO's configuration reference names the limit (2026-12-25, `ses_d66e99fd0ffe66DO4aM1bhMGhJ`).
 - `POST /session/:id/prompt_async` returns 204 after admission, not after the
   assistant turn. Confirmed absence on admission failure returns 400
   `{name: "PromptAdmissionError", data: {message, possiblyAccepted: false}}`.
