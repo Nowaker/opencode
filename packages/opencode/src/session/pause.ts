@@ -103,6 +103,9 @@ function withoutRoute({ model: _model, ...refusal }: Refusal): Refusal {
   return refusal
 }
 
+/** What the model reads of a deferred call after a person stopped the turn. */
+export const STOPPED_CALL = "not run: the turn was stopped before this call started"
+
 /** A tool part the model asked for while its session was paused; it was never started. */
 export function isDeferred(part: { type: string; state?: { status: string; metadata?: Record<string, any> } }) {
   return part.type === "tool" && part.state?.status === "pending" && !!part.state.metadata?.deferred

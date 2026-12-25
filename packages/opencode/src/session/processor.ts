@@ -737,7 +737,8 @@ const layer = Layer.effect(
 
       /*
        * A call the paused session did not start keeps its full input as pending work. Settling it here keeps the
-       * abort cleanup from marking it interrupted, so it survives an abort or a restart until unpause or discard.
+       * abort cleanup from marking it interrupted, so it survives an abort or a restart until unpause or discard. A person's
+       * Stop settles it with its other marks.
        * The AI SDK merges tool results from their own stream, so an instant deferral can arrive before its call's
        * `tool-call` event; that event then finishes the deferral with the full input.
        */

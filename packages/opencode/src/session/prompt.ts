@@ -651,6 +651,20 @@ function isDeferredToolPart(part: SessionV1.Part): part is DeferredToolPart {
   return part.type === "tool" && SessionPause.isDeferred(part)
 }
 
+// The deferred call settled as one that never ran and never will.
+function discardedPart(part: DeferredToolPart, error: string, at: number): SessionV1.ToolPart {
+  return {
+    ...part,
+    state: {
+      status: "error",
+      input: part.state.input,
+      error,
+      metadata: { ...part.state.metadata, discarded: true },
+      time: { start: at, end: at },
+    },
+  }
+}
+
 function sourceOf(source: SessionPause.Source | undefined): SessionPause.Source {
   const value = source ?? { kind: "api" as const }
   // The TUI asks for its own session, so the machine it runs on is this one.
@@ -2178,7 +2192,10 @@ const layer = Layer.effect(
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
       const resume = leftUnfinished(history)
       const due = pendingCompactions(history, canceled.at)
-      if (!cut && !due.length) return
+      // Calls a pause deferred belong to the turn a person ended, wherever in its step the Stop came. Any other abort leaves
+      // them to the unpause.
+      const deferred = canceled.endsTurn ? history.filter((msg) => msg.parts.some(isDeferredToolPart)) : []
+      if (!cut && !due.length && !deferred.length) return
       yield* live.guard(sessionID, DatabaseTransaction.boundedBatch(db, Effect.gen(function* () {
         // Moved to another machine while this waited for the writer: the marks would only change the copy left here.
         if (Option.isNone(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) return
@@ -2189,6 +2206,9 @@ const layer = Layer.effect(
         ))
         if (step?.info.role === "assistant" && !step.info.error && hasOutstandingTurn(step))
           yield* sessions.updateMessage({ ...step.info, ended: "cancel" })
+        for (const { info } of deferred)
+          for (const part of yield* MessageV2.parts(info.id).pipe(Effect.provideService(Database.Service, database)))
+            if (isDeferredToolPart(part)) yield* sessions.updatePart(discardedPart(part, SessionPause.STOPPED_CALL, Date.now()))
         for (const { info } of due) yield* sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume }))
       }))).pipe(Effect.catchTag("SqlError", Effect.die))
     }, (work, sessionID, canceled) => work.pipe(
@@ -2989,18 +3009,7 @@ const layer = Layer.effect(
               msg.parts.filter(isDeferredToolPart),
             )
             const at = Date.now()
-            for (const part of parts) {
-              yield* sessions.updatePart({
-                ...part,
-                state: {
-                  status: "error",
-                  input: part.state.input,
-                  error: "not run: discarded by /discard",
-                  metadata: { ...part.state.metadata, discarded: true },
-                  time: { start: at, end: at },
-                },
-              } satisfies SessionV1.ToolPart)
-            }
+            for (const part of parts) yield* sessions.updatePart(discardedPart(part, "not run: discarded by /discard", at))
             return { count: parts.length, at }
           }),
         ),

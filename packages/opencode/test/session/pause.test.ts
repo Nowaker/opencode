@@ -1587,6 +1587,53 @@ it.instance(
   240_000,
 )
 
+// The pause comes while the response streams, so the tool call is deferred. Then the turn is stopped, still in that step
+// or when the step is over and the loop has not reported the pause yet.
+for (const [where, by] of [["in", "person"], ["after", "person"], ["in", "program"], ["after", "program"]] as const)
+  it.instance(`${by === "person" ? "a person's Stop settles" : "a program's abort keeps"} the deferred calls of the step it comes ${where}`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const sessionID = ctx.chat.id
+      const marker = path.join(ctx.directory, "marker")
+      const gate = yield* Deferred.make<void>()
+      const hold = { reached: yield* Deferred.make<void>(), release: yield* Deferred.make<void>(), unpaused: true as const }
+      const step = reply().wait(Effect.runPromise(Deferred.await(gate))).tool("bash", { command: `echo ran >> '${marker}'`, description: "work" })
+      yield* ctx.llm.push(where === "in" ? step.hang() : step)
+      const turn = yield* ctx.prompt.prompt(text(sessionID, "stopped work")).pipe(Effect.forkScoped)
+      yield* ctx.llm.wait(1)
+      yield* ctx.prompt.pause({ sessionID, source: { kind: "tui" } })
+      if (where === "after") settleHold.current = hold
+      const release = Effect.suspend(() => {
+        settleHold.current = undefined
+        return Deferred.succeed(hold.release, undefined)
+      })
+      const calls = ctx.sessions.messages({ sessionID }).pipe(Effect.map(toolParts))
+      yield* Deferred.succeed(gate, undefined)
+      yield* Effect.gen(function* () {
+        yield* pollWithTimeout(calls.pipe(Effect.map((parts) => parts.some(SessionPause.isDeferred) || undefined)), "the call was never deferred", "15 seconds")
+        if (where === "after") yield* awaitWithTimeout(Deferred.await(hold.reached), "the step never ended", "15 seconds")
+        const stop = yield* ctx.prompt.cancel(sessionID, by === "person" ? { requester: "tui", endsTurn: true } : { requester: "api" }).pipe(Effect.forkScoped)
+        yield* release
+        yield* awaitWithTimeout(Fiber.join(stop), "the Stop never returned", "15 seconds")
+      }).pipe(Effect.ensuring(release))
+      yield* awaitWithTimeout(Fiber.await(turn), "the stopped turn never ended", "15 seconds")
+      if (by === "program") return expect((yield* calls).map(SessionPause.isDeferred)).toEqual([true])
+      expect((yield* calls).map((part) => part.state.status === "error" && part.state.error)).toEqual([SessionPause.STOPPED_CALL])
+
+      for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+      expect(yield* ctx.prompt.unpause({ sessionID, selection: { agent: "build", model: ref } })).toMatchObject({ changed: true, deferred: 0 })
+      yield* idle(sessionID)
+      const next = text(sessionID, "do this instead")
+      const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+      expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
+      expect(yield* ctx.llm.calls).toBe(2)
+      expect(JSON.stringify((yield* ctx.llm.inputs).at(-1))).toContain(SessionPause.STOPPED_CALL)
+      expect(yield* Effect.promise(() => Bun.file(marker).exists())).toBe(false)
+    }),
+    { git: true },
+    60_000,
+  )
+
 it.instance(
   "the pause and its deferred calls survive reloading the instance, and unpause still runs them",
   () =>
