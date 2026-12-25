@@ -2992,7 +2992,18 @@ it.instance(
       yield* Effect.addFinalizer(() => Deferred.succeed(tail, undefined))
       yield* ctx.llm.push(reply().wait(Effect.runPromise(Deferred.await(tail))).tool("read", { filePath: note }))
       const childInput = text(active.id, "active child work")
-      const childTurn = yield* ctx.prompt.prompt(childInput).pipe(Effect.forkChild)
+      // A paused subagent also looks every 2 seconds whether its pause is gone. Never here: the unpause has to wake it.
+      const clock = yield* Clock.Clock
+      const childTurn = yield* ctx.prompt.prompt(childInput).pipe(
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          sleep: (duration) => (Duration.toMillis(duration) === 2_000 ? Effect.never : clock.sleep(duration)),
+        }),
+        Effect.forkChild,
+      )
       yield* awaitWithTimeout(ctx.llm.wait(3), "the grandchild did not reach its provider")
 
       yield* ctx.llm.push(httpError(429, refusalBody))
