@@ -312,6 +312,17 @@ test("a model default opened before the owner answered says Loading, then become
     await openRow()
     owner.resolve(answer({ kind: "unsupported", reason: "owner-unavailable" }))
     await rig.until("the read-only view", () => rig.frame().includes("Spawn model (read-only)"))
+    expect(rig.frame()).not.toContain("Restart this tab")
+
+    // An owner's answer this tab is too old to read safely: the view says what makes the row editable.
+    await rig.press(ESC)
+    await rig.press(ESC)
+    await rig.until("the modal to close for the older tab", () => !rig.frame().includes("Spawn model"))
+    owner = Promise.withResolvers<TuiSessionOptions>()
+    await openRow()
+    owner.resolve(answer({ kind: "unsupported", reason: "older-engine" }))
+    await rig.until("the restart hint", () =>
+      rig.frame().includes("Spawn model (read-only)") && rig.frame().includes("Restart this tab to edit"))
 
     // A permission takes the prompt away, and the owner's answer with it: the row settles without one.
     await rig.press(ESC)

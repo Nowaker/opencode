@@ -133,6 +133,12 @@ export function DialogAdvancedOptions(props: Props) {
         ]}
         bindings={escapeBack(back)}
         onSelect={back}
+        footer={
+          // This tab started before an update of the host's options, so only a restart makes the row editable.
+          row.row.key === SpawnModelKey && state?.kind === "unsupported" && state.reason === "older-engine" ? (
+            <text fg={theme.warning}>Restart this tab to edit</text>
+          ) : undefined
+        }
       />
     ))
     dialog.setSize("large")
