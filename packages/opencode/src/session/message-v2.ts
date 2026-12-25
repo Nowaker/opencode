@@ -46,7 +46,7 @@ import type { Provider } from "@/provider/provider"
 import { Effect, Option, Schema } from "effect"
 import { SqlErrorMessage } from "./sql-error"
 import type { SessionAbort } from "./abort"
-import { createPartCache, type Admission } from "./message-part-cache"
+import { createPartCache, type Admission, type Reading } from "./message-part-cache"
 
 /** Error shape thrown by Bun's fetch() when gzip/br decompression fails mid-stream */
 interface FetchDecompressionError extends Error {
@@ -138,7 +138,7 @@ export function forgetMessageParts(messageID: MessageID) {
 }
 
 export function forgetSessionParts(sessionIDs: ReadonlySet<SessionID>) {
-  partCache.forgetWhere((part) => sessionIDs.has(part.sessionID))
+  partCache.forgetSessions(sessionIDs)
 }
 
 export function forgetInfo(id: MessageID) {
@@ -451,6 +451,14 @@ function describeRead(cost: ReadCost) {
   return `${cost.rows} rows ${mb(cost.bytes)} (${cost.read} read ${mb(cost.readBytes)}) · ${cost.parts} parts ${mb(cost.partBytes)} (${cost.partsRead} read ${mb(cost.partReadBytes)}${cost.partsRefused ? `, ${cost.partsRefused} not cached` : ""})`
 }
 
+/** Hands on each row of a query with the read it belongs to, so that one invalidated meanwhile stays out of the cache. */
+const readParts = <Row, E, R>(query: Effect.Effect<Row[], E, R>, each: (row: Row, reading: Reading) => void) =>
+  Effect.acquireUseRelease(
+    Effect.sync(partCache.begin),
+    (reading) => query.pipe(Effect.orDie, Effect.map((rows) => rows.forEach((row) => each(row, reading)))),
+    (reading) => Effect.sync(() => partCache.end(reading)),
+  )
+
 // Rows without `data` are answered from the info cache, or read with one statement; one removed in between is left out.
 function hydrate(
   db: Database.Interface["db"],
@@ -506,17 +514,16 @@ function hydrate(
       const partMissing = partKeys.filter((row) => !partHits.has(row.id)).map((row) => row.id)
       const partFetched: Part[] = []
       for (let i = 0; i < partMissing.length; i += PART_FETCH) {
-        const fetchedParts = yield* db
-          .select(partColumns)
-          .from(PartTable)
-          .where(inArray(PartTable.id, partMissing.slice(i, i + PART_FETCH)))
-          .all()
-          .pipe(Effect.orDie)
-        if (cost) for (const row of fetchedParts) (cost.partsRead++, (cost.partReadBytes += row.dataBytes))
-        for (const row of fetchedParts) {
-          partFetched.push(partCache.read(row, admission))
-          if (cost && !partCache.has(row.id)) cost.partsRefused++
-        }
+        yield* readParts(
+          db.select(partColumns).from(PartTable).where(inArray(PartTable.id, partMissing.slice(i, i + PART_FETCH))).all(),
+          (row, reading) => {
+            partFetched.push(partCache.read(row, admission, reading))
+            if (!cost) return
+            cost.partsRead++
+            cost.partReadBytes += row.dataBytes
+            if (!partCache.has(row.id)) cost.partsRefused++
+          },
+        )
       }
       const partByID = new Map(partFetched.map((part) => [part.id, part]))
       if (cost) {
@@ -1110,14 +1117,12 @@ const scanNewest = Effect.fnUntraced(function* (sessionID: SessionID, stop?: (ms
 export function parts(messageID: MessageID) {
   return Effect.gen(function* () {
     const { db } = yield* Database.Service
-    const rows = yield* db
-      .select(partColumns)
-      .from(PartTable)
-      .where(eq(PartTable.message_id, messageID))
-      .orderBy(PartTable.id)
-      .all()
-      .pipe(Effect.orDie)
-    return rows.map((row) => partCache.read(row))
+    const result: Part[] = []
+    yield* readParts(
+      db.select(partColumns).from(PartTable).where(eq(PartTable.message_id, messageID)).orderBy(PartTable.id).all(),
+      (row, reading) => result.push(partCache.read(row, "evict", reading)),
+    )
+    return result
   })
 }
 
