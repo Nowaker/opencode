@@ -2269,6 +2269,8 @@ const layer = Layer.effect(
         if (runs.get(input.sessionID) !== run) continue
         if (run.seen.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "started" })
         if (MessageV2.answered(history, input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
+        // Another call is deleting it. A second deletion could commit after the first one failed and took the mark off again.
+        if (run.withdrawn.has(input.messageID)) return yield* new NotQueuedError({ ...input, reason: "idle" })
         run.withdrawn.add(input.messageID)
         // One that is still stored was not taken back: left in the set, it would look queued and never be read.
         yield* sessions.removeMessage(input).pipe(

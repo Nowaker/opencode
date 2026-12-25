@@ -4983,6 +4983,35 @@ for (const meanwhile of [false, true]) {
   )
 }
 
+it.instance("a prompt is refused a second unqueue while the first one still deletes it, also when that one then fails", () =>
+  whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+    for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
+    const kept = yield* ctx.send("do this instead")
+    const [deleting, fail] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    const removals = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(ctx.sessions, "removeMessage").mockImplementationOnce(() =>
+        Deferred.succeed(deleting, undefined).pipe(
+          Effect.andThen(Deferred.await(fail)), Effect.andThen(Effect.die(new Error("database is locked")))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const target = { sessionID: ctx.sessionID, messageID: kept.messageID }
+    yield* Effect.gen(function* () {
+      const first = yield* ctx.prompt.unqueue(target).pipe(Effect.exit, Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(deleting), "the first unqueue never began to delete", "15 seconds")
+      const second = yield* ctx.prompt.unqueue(target).pipe(Effect.flip)
+      expect(second).toBeInstanceOf(SessionPrompt.NotQueuedError)
+      expect(removals).toHaveBeenCalledTimes(1)
+      yield* Deferred.succeed(fail, undefined)
+      expect(Exit.isFailure(yield* awaitWithTimeout(Fiber.join(first), "the first unqueue never returned", "15 seconds"))).toBe(true)
+    }).pipe(Effect.ensuring(Deferred.succeed(fail, undefined)))
+    yield* ctx.release
+    expect(answerTexts([yield* kept.returned])).toEqual(["the next answer"])
+    expect(yield* ctx.llm.calls).toBe(2)
+  })),
+  { git: true },
+  60_000,
+)
+
 it.instance("a prompt whose deletion failed is still queued, and is answered", () =>
   whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
     for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
