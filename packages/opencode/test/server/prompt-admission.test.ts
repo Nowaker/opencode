@@ -198,8 +198,8 @@ test("async noReply acknowledgement stores the user and all parts", async () => 
   ])
 }, 60_000)
 
-for (const kind of ["manual pause", "route park"] as const) {
-  test(`guarded waking answer refuses a ${kind} without admitting or unpausing`, async () => {
+for (const [kind, route] of [["manual pause", "/prompt_async"], ["route park", "/prompt_async"], ["manual pause", "/message"]] as const) {
+  test(`guarded waking answer refuses a ${kind} without admitting or unpausing, and ${route} says why`, async () => {
     const messageID = MessageID.ascending()
     await using server = await fixture(messageID)
     expect((await server.request("/prompt_async", { parts: [{ type: "text", text: "seed profile" }], noReply: true })).status)
@@ -219,7 +219,7 @@ for (const kind of ["manual pause", "route park"] as const) {
       JSON.stringify(pause), server.sessionID,
     ])
 
-    const response = await server.request("/prompt_async", {
+    const response = await server.request(route, {
       messageID, parts: [{ type: "text", text: "waking answer" }],
     })
 

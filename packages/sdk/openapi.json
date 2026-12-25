@@ -8145,13 +8145,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9015,13 +9018,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -9674,13 +9680,16 @@
             }
           },
           "400": {
-            "description": "BadRequest | InvalidRequestError",
+            "description": "BadRequest | PromptAdmissionError | InvalidRequestError",
             "content": {
               "application/json": {
                 "schema": {
                   "anyOf": [
                     {
                       "$ref": "#/components/schemas/effect_HttpApiError_BadRequest"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PromptAdmissionError"
                     },
                     {
                       "$ref": "#/components/schemas/InvalidRequestError"
@@ -28286,6 +28295,31 @@
         "required": ["version", "ownerGeneration", "admissionID", "messageID", "fence"],
         "additionalProperties": false
       },
+      "PromptAdmissionError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": ["PromptAdmissionError"]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "possiblyAccepted": {
+                "type": "boolean",
+                "enum": [false]
+              }
+            },
+            "required": ["message", "possiblyAccepted"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["name", "data"],
+        "additionalProperties": false
+      },
       "SessionArchiveActor": {
         "type": "object",
         "properties": {
@@ -28508,31 +28542,6 @@
           }
         },
         "required": ["type", "prompt", "description", "agent"],
-        "additionalProperties": false
-      },
-      "PromptAdmissionError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["PromptAdmissionError"]
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "possiblyAccepted": {
-                "type": "boolean",
-                "enum": [false]
-              }
-            },
-            "required": ["message", "possiblyAccepted"],
-            "additionalProperties": false
-          }
-        },
-        "required": ["name", "data"],
         "additionalProperties": false
       },
       "PromptNotQueuedError": {
