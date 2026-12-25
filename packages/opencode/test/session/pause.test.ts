@@ -4706,7 +4706,7 @@ it.instance("a Stop while an unpause releases a park that dropped its step keeps
   60_000,
 )
 
-for (const stop of ["a Stop that still waits for its snapshots", "an exact abort"] as const) {
+for (const stop of ["a Stop that still waits for its snapshots", "an exact abort", "an exact abort that still waits for its snapshots"] as const) {
   it.instance(`the next prompt is answered alone when ${stop} ended an unpaused run before its first model call`, () =>
     Effect.gen(function* () {
       const machineId = "pause-exact-abort-owner"
@@ -4716,6 +4716,16 @@ for (const stop of ["a Stop that still waits for its snapshots", "an exact abort
         else process.env.VIBETERM_MACHINE_ID = previous
       }))
       process.env.VIBETERM_MACHINE_ID = machineId
+      let joined = () => false
+      const make = Runner.make
+      yield* Effect.acquireRelease(
+        Effect.sync(() => spyOn(Runner, "make").mockImplementation((scope, options) => {
+          const runner = make(scope, options)
+          joined = () => runner.state._tag === "Running" && (runner.state.run.again.length > 0 || !!runner.state.run.next)
+          return runner
+        })),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      )
       const ctx = yield* refusedAfterTool(() => Effect.void)
       const { sessionID } = ctx
       const runs = yield* SessionRunState.Service
@@ -4724,7 +4734,7 @@ for (const stop of ["a Stop that still waits for its snapshots", "an exact abort
       yield* ctx.prompt.unpause({ sessionID }).pipe(
         Effect.provideService(BeforeGet, Effect.gen(function* () {
           const target = yield* runs.exactTarget(sessionID)
-          if (!target) return
+          if (!target || (yield* Deferred.isDone(selected))) return
           yield* Deferred.succeed(selected, target)
           yield* Effect.never
         })),
@@ -4734,21 +4744,27 @@ for (const stop of ["a Stop that still waits for its snapshots", "an exact abort
 
       const calls = yield* ctx.llm.calls
       for (const words of ["the next answer", "unexpected"]) yield* ctx.llm.text(words)
-      const exact = stop === "an exact abort"
-      if (!exact) settleHold.current = hold
+      const exact = stop !== "a Stop that still waits for its snapshots"
+      const held = stop !== "an exact abort"
+      if (held) settleHold.current = hold
       const fence = { machineId, authority: { kind: "execution", epoch: 0 }, deadlineMs: Number.MAX_SAFE_INTEGER } as const
       const stopping = yield* (exact
         ? ctx.prompt.exactAbort(sessionID, target, fence)
         : ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
       ).pipe(Effect.forkScoped)
       yield* Effect.gen(function* () {
-        if (exact) {
-          expect(yield* Fiber.join(stopping)).toEqual({ kind: "accepted" })
-          yield* idle(sessionID)
-        }
-        if (!exact) yield* awaitWithTimeout(Deferred.await(hold.reached), "the stopped run never waited for its snapshots", "15 seconds")
+        if (exact) expect(yield* Fiber.join(stopping)).toEqual({ kind: "accepted" })
+        if (!held) yield* idle(sessionID)
+        if (held) yield* awaitWithTimeout(Deferred.await(hold.reached), "the stopped run never waited for its snapshots", "15 seconds")
         const next = text(sessionID, "do this instead")
-        const answer = yield* awaitWithTimeout(ctx.prompt.prompt(next), "the next prompt never returned", "15 seconds")
+        const answering = yield* ctx.prompt.prompt(next).pipe(Effect.forkScoped)
+        // An exact abort keeps the session busy until its run has ended.
+        if (exact && held) {
+          yield* pollWithTimeout(Effect.sync(() => joined() || undefined), "the next prompt never joined the aborted run", "15 seconds")
+          expect(yield* ctx.llm.calls).toBe(calls)
+          yield* Deferred.succeed(hold.release, undefined)
+        }
+        const answer = yield* awaitWithTimeout(Fiber.join(answering), "the next prompt never returned", "15 seconds")
         expect(answer.info).toMatchObject({ role: "assistant", parentID: next.messageID })
         expect(answerTexts([answer])).toEqual(["the next answer"])
         expect(yield* ctx.llm.calls).toBe(calls + 1)

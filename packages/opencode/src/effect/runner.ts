@@ -45,7 +45,7 @@ type Selection =
 // A fiber may serve several successive inputs. Selection and exact claim update this per-fiber cell synchronously;
 // the claim must not wait on the runner lock (which can span effects) while holding SQLite's writer reservation.
 function makeInputSelection() {
-  const cell: { value: Selection } = { value: { kind: "selecting" } }
+  const cell: { value: Selection; aborted?: true } = { value: { kind: "selecting" } }
   const advance = (reset = false): Effect.Effect<void> =>
     Effect.suspend(() => {
       const current = cell.value
@@ -84,6 +84,9 @@ interface RunHandle<A, E> {
   readonly fiber: Fiber.Fiber<A, E>
   // Checks from callers that joined this run. Any that holds when the run succeeds runs the work again.
   readonly again: ReadonlyArray<() => boolean>
+  // The run of callers that came after this one was claimed (`claimExact`), which reads nothing any more. It starts as
+  // soon as this one has ended.
+  readonly next?: PendingHandle<A, E>
 }
 
 interface ShellHandle<A, E> {
@@ -166,6 +169,11 @@ export const make = <A, E = never>(
         ref,
         Effect.fnUntraced(function* (st) {
           const current = st._tag === "Running" && st.run.id === id
+          if (current && st.run.next) {
+            const { work, done: waiting, again } = st.run.next
+            const run = yield* startRun(work, waiting)
+            return [complete(done, exit), { _tag: "Running", run: { ...run, again } } as State<A, E>] as const
+          }
           if (current && Exit.isSuccess(exit) && st.run.again.some((check) => check())) {
             const run = yield* startRun(work, done)
             return [Effect.void, { _tag: "Running", run } as State<A, E>] as const
@@ -218,12 +226,20 @@ export const make = <A, E = never>(
       yield* Fiber.interrupt(shell.fiber)
     })
 
+  const pending = (work: Effect.Effect<A, E>) =>
+    Effect.map(Deferred.make<A, E | Cancelled>(), (done): PendingHandle<A, E> => ({ id: next(), done, work, again: [] }))
+
   const ensureRunning = (work: Effect.Effect<A, E>, again?: () => boolean) =>
     SynchronizedRef.modifyEffect(
       ref,
       Effect.fnUntraced(function* (st) {
         switch (st._tag) {
           case "Running":
+            if (st.run.selection.aborted) {
+              const waiting = st.run.next
+              const run = waiting ? { ...waiting, again: again ? [...waiting.again, again] : waiting.again } : yield* pending(work)
+              return [awaitDone(run.done), { _tag: "Running", run: { ...st.run, next: run } }] as const
+            }
             if (!again) return [awaitDone(st.run.done), st] as const
             return [
               awaitDone(st.run.done),
@@ -233,12 +249,7 @@ export const make = <A, E = never>(
             if (!again) return [awaitDone(st.run.done), st] as const
             return [awaitDone(st.run.done), { ...st, run: { ...st.run, again: [...st.run.again, again] } }] as const
           case "Shell": {
-            const run = {
-              id: next(),
-              done: yield* Deferred.make<A, E | Cancelled>(),
-              work,
-              again: [],
-            } satisfies PendingHandle<A, E>
+            const run = yield* pending(work)
             return [awaitDone(run.done), { _tag: "ShellThenRun", shell: st.shell, run }] as const
           }
           case "Idle": {
@@ -307,6 +318,7 @@ export const make = <A, E = never>(
     if (!checkDeadline()) return { kind: "expired" }
     beforeInterrupt?.()
     run.selection.value = reservation
+    run.selection.aborted = true
     return {
       kind: "claimed",
       value: () => {
@@ -331,6 +343,7 @@ export const make = <A, E = never>(
             Effect.gen(function* () {
               yield* Fiber.interrupt(st.run.fiber)
               yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
+              if (st.run.next) yield* Deferred.fail(st.run.next.done, new Cancelled())
               yield* idleIfCurrent()
             }),
             { _tag: "Idle" } as const,
