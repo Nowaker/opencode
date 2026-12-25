@@ -49,6 +49,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 | `cf6e8e698a` | 2026-12-17 | `SlowStatement.observe(observer, minimumMs)` | `packages/core/src/database/slow-statement.ts` |
 | `a5b7f34568` | 2026-12-19 | Part cache evicts the part read longest ago; parts of an older page (`before`/`after` anchor, or a full scan past its first page) fill free room only and never evict, so a history larger than 32 MB walked in a loop keeps hitting its first 32 MB instead of missing every row. Staleness rules unchanged | `createPartCache` `touch` and `Admission` in `session/message-part-cache.ts`; `hydrate(..., admission)` in `MessageV2.page` and `scanNewest`; `test/session/message-v2-part-cache.test.ts` |
 | `3cf06f1f4a` | 2026-12-22 | An older page evicts parts nobody has read for five minutes, so a cache full of idle sessions' parts no longer refuses every other session's older pages; a hit also needs the stored size to match; removed parts are forgotten after the removal commits | `evictIdle`, `hit`, `forgetWhere` and the `now` parameter in `createPartCache`; `forgetMessageParts`/`forgetSessionParts` in `message-v2.ts`; `removeSessions`, `removeMessage`, `removePart` in `session.ts` |
+| `9216332ed5` | 2026-12-24 | A part invalidated while a read is in progress is not cached from that read | `Reading`, `begin`/`end`, `forgetSessions` (was `forgetWhere`) in `createPartCache`; `readParts` in `message-v2.ts` |
 
 ## Verification
 
@@ -61,6 +62,7 @@ Damian, relayed verbatim by coordinator [`ses_d797831efffeXjbIxgnRvQ39Nn`](https
 - 2026-12-17 [`ses_d783573cbffeOwpaBMyBIiu08i`](../sessions/2026-12-17-history-read-cost.md) - initial build; installed on the mini only.
 - 2026-12-19 [`ses_d70367787ffegwd9A0uYbb0tdu`](../sessions/2026-12-19-cache-research.md) - scan-resistant part cache (`a5b7f34568`, review branch `part-cache-review`): on m4max one process re-read 19.7 GB of part JSON from a 33 MB history walked in a loop. Gates on mini: the two new scan tests fail on the old cache, the replay test passes on both; part-cache, hydration, history-read-bound and message-v2 tests 74 pass; `packages/opencode` and `packages/tui` typechecks clean.
 - 2026-12-22 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](../sessions/2026-12-19-cache-research.md#review-fix-2026-12-22) - review fix `3cf06f1f4a` on `part-cache-idle`: idle eviction for older pages, size check on hits, removed parts forgotten. Not landed.
+- 2026-12-24 [`ses_d5e1871a6ffeFMW9nm2j0ecrSn`](../sessions/2026-12-19-cache-research.md#follow-ups-to-the-review-fix-2026-12-24) - follow-ups `98bc9325be`, `0749d3c8ea`, `11c3c4b66c` (accepted) and `9216332ed5` (not reviewed). Not landed.
 
 ## Current maintenance notes
 
