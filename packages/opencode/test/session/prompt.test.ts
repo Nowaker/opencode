@@ -8343,6 +8343,52 @@ for (const [name, change] of [
   30_000,
 )
 
+it.instance("a person's Stop returns within a minute though a run aborted before never ends", () =>
+  Effect.gen(function* () {
+    const { prompt, sessionID, lastStep, release, turn } = yield* heldBetweenSteps()
+    const [ending, end] = yield* Effect.all([Deferred.make<void>(), Deferred.make<void>()])
+    // Stands for a cleanup that never ends: the aborted run stays in the read for its own marks.
+    const original = MessageV2.filterCompactedEffect
+    yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(MessageV2, "filterCompactedEffect").mockImplementationOnce((id) =>
+        Deferred.succeed(ending, undefined).pipe(Effect.andThen(Deferred.await(end)), Effect.andThen(original(id))))),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const marked = yield* Effect.acquireRelease(
+      Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    const abort = yield* prompt.cancel(sessionID, { requester: "api" }).pipe(Effect.forkChild)
+    yield* pollWithTimeout(Effect.sync(() => marked.mock.calls.length > 0 || undefined), "the abort never came")
+    yield* Deferred.succeed(release, undefined)
+    yield* Effect.gen(function* () {
+      yield* awaitWithTimeout(Deferred.await(ending), "the abort never reached the run", "10 seconds")
+      const clock = yield* Clock.Clock
+      const waits: number[] = []
+      yield* awaitWithTimeout(
+        prompt.cancel(sessionID, { requester: "tui", endsTurn: true }).pipe(Effect.provideService(Clock.Clock, {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          // The minute passes at once.
+          sleep: (duration) => Effect.suspend(() => {
+            waits.push(Duration.toMillis(duration))
+            return Duration.toMillis(duration) === 60_000 ? Effect.void : clock.sleep(duration)
+          }),
+        })),
+        "the Stop waited for the run that never ends",
+        "10 seconds",
+      )
+      expect(waits).toContain(60_000)
+      expect(abort.pollUnsafe()).toBeUndefined()
+      expect((yield* lastStep).ended).toBeUndefined()
+    }).pipe(Effect.ensuring(Deferred.succeed(end, undefined)))
+    yield* Effect.all([Fiber.join(abort), Fiber.await(turn)])
+  }),
+  30_000,
+)
+
 it.instance("a turn that ended by itself is not marked by a cancel that comes too late", () =>
   Effect.gen(function* () {
     const { llm } = yield* useServerConfig(providerCfg)

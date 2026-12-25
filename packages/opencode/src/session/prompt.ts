@@ -908,7 +908,12 @@ const layer = Layer.effect(
       // Without a pause or a start, only a run stores marks. Once it has stopped, nobody waits for the subagents to end too.
       yield* state.cancel(sessionID, options, pause || starts ? undefined : marksDone((open) => open === entry && !outranksRun(open)))
       yield* dropTakingUp(sessionID, pause)
-      if (entry.run && outranksRun(entry)) yield* Deferred.await(entry.run.closed)
+      if (entry.run && outranksRun(entry)) {
+        // The cleanup of a tool may never end. Marks stored before it does could hit a step the run still writes.
+        const closed = yield* Deferred.await(entry.run.closed).pipe(Effect.timeoutOption(MARKS_WAIT_MS))
+        if (Option.isNone(closed))
+          return yield* Effect.logWarning("canceled work not marked: its run does not end", { "session.id": sessionID })
+      }
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       else if ((entry.run && !entry.run.drained) || (!pause && !starts)) return
       // One that was still waiting to be recorded has tried. With a stuck writer, a second try is another minute.
