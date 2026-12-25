@@ -76,24 +76,29 @@ const layer = Layer.effect(
       )
 
     const list = Effect.fn("BackgroundActivity.list")(function* (sessionID: SessionID) {
-      const commands = (yield* jobs.list())
-        .filter(
+      const commands = (yield* Effect.forEach(
+        (yield* jobs.list()).filter(
           (job) =>
             job.type === ShellID.ToolID &&
-            job.status === "running" &&
+            (job.status === "running" || job.status === "cancelled") &&
             job.metadata?.background === true &&
             job.metadata.parentSessionId === sessionID,
-        )
-        .map(
-          (job): BackgroundActivityEvent.Item => ({
+        ),
+        Effect.fnUntraced(function* (job) {
+          const record = yield* ShellJobRecord.find(job.id)
+          // A command that may outlive its opencode can run on for a while after its job was cancelled.
+          if (job.status === "cancelled" && record?.state !== "stopping") return []
+          const item: BackgroundActivityEvent.Item = {
             id: job.id,
             tool: job.type,
             title: job.title ?? "",
             // The job of a command followed again after a restart began with that restart.
-            startedAt: ShellJobRecord.open(job.id).read()?.startedAt ?? job.started_at,
+            startedAt: record?.startedAt ?? job.started_at,
             status: "running",
-          }),
-        )
+          }
+          return [item]
+        }),
+      )).flat()
       const output = yield* plugin.trigger("background.list", { sessionID }, { items: commands })
       const items = output.items.filter(isItem)
       if (items.length < output.items.length)
@@ -149,7 +154,13 @@ const layer = Layer.effect(
       const output = yield* plugin.trigger("background.wake", input, unanswered)
       if (output.wake === undefined) return
       // For whoever follows the command after a restart. One that ended meanwhile has no use for it.
-      if (item?.tool === ShellID.ToolID && item.status === "running") ShellJobRecord.setWake(input.id, output.wake)
+      const wake = output.wake
+      if (item?.tool === ShellID.ToolID && item.status === "running")
+        yield* Effect.try({ try: () => ShellJobRecord.setWake(input.id, wake), catch: (error) => error }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("what a command's result does could not be stored for a restart", { id: input.id, error }),
+          ),
+        )
       yield* changed(input.sessionID)
       return { wake: output.wake, late: output.late === true }
     })
