@@ -4,7 +4,7 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `running-section` (on `e351c93275`)
+- Development branch(es): `running-section` (on `queued-note-waits` and `bash-survives-restart`)
 - First local commit: `f13ac4cc78`
 - Current local commit(s): `f13ac4cc78`, `92dc515422`, `a6ebf02c66`, `003445004f`, `a61cca0f53`
 - Upstream base when introduced: `f5019b302d`
@@ -29,6 +29,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - A row never takes more than one line, and nothing running takes no space. On a narrow screen the start time goes first, then the description, never the glyph, the running time or the toggle.
 - The toggle shows what will really happen: the owner of the item answers a switch, and a switch that came too late says so.
 - Running rows come before finished ones, the oldest first in each group. A finished, queued row stays until the model has read its result.
+- A background command that is followed again after a restart keeps its start time and what was chosen for its result.
 - The timer repaints only this section, at most once a second. The glyph moves at the chat's speed while a turn runs, and with the timer in an idle session.
 
 ## Non-goals
@@ -40,6 +41,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - OpenCode keeps no state for an item. Its owner does, so a plugin can list and switch what it runs without the TUI knowing the plugin.
 - An item without `wake` has no toggle: nobody delivers its result. That is what stock OpenCode's own commands look like.
+- For a background command, the choice is also stored in its `job.json` (`ShellJobRecord.setWake`), so whoever follows it next announces it. The start time is read from there too: the job of a command followed again began with the restart.
 - Once a result is stored, its item names the message (`resultMessageID`). OpenCode drops the item after a later step, and starts the turn itself when a person switches a stored result.
 - The checked-in knob catalog of opencode-tools comes from a newer line of the fork and is refreshed once this ships.
 
@@ -60,6 +62,7 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 - `test/background/activity.test.ts` in `packages/opencode`, `test/routes/session/background-rows.test.ts` and `background-section.test.tsx` in `packages/tui` pass.
 - The TUI from source in a scratch tab with a fake provider: a command, a subagent and a monitor at once, each switched both ways, finished while idle, while working and after ESC. 12 of 12 checks pass together with `queued-note-waits`; without it, a queued result that lands in a turn's last step is answered once more.
+- With the three `bash-survives-restart` branches underneath, in the same scratch tab: a command queued before a TERM or a KILL of its tab stays queued, keeps its start time and starts no turn; one switched after the restart does what was chosen last; one that ended with no tab open is listed when the session opens. 19 of 19 checks pass, and 5 of 5 with `keep_on_restart` off.
 - Not run when this was written: the typecheck of all packages, the CPU measurement, a real tab.
 
 ## Timeline
@@ -68,4 +71,6 @@ Damian, relayed verbatim by `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 
 ## Current maintenance notes
 
+- Commands outlive a restart only with all three `bash-survives-restart` branches (OpenCode, opencode-tools, OMO). OMO turns `bash_background.keep_on_restart` on; without it the command ends with its tab and is reported lost.
+- With `keep_on_restart` off, a queued command that ends with its tab is reported lost by OMO, and that notice starts a turn.
 - After a tab restart, a subagent that a person queued starts a turn again when it fails, and its row says so. A stricter record field would be unreadable to older OMO versions.
