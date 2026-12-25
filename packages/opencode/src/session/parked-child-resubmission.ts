@@ -51,7 +51,7 @@ const Receipt = Schema.Struct({
   refusedAssistantID: Schema.optional(MessageID),
   /**
    * Prompts from before the linked input that a final recovery pause must tell apart from the ones stored since, which stored
-   * order cannot do with a history ahead of this machine's clock: those whose replies were all errors at admission (a cancel
+   * order cannot do once this machine's clock is set back: those whose replies were all errors at admission (a cancel
    * included), and those with no reply of their own. Neither is ever the run's result. One with no reply that a finished turn
    * read gets no relaunch answer either; one no finished turn read (also in `unreadInputs`) does, since its sender may still wait. Names
    * only what no earlier receipt of the journal names the same way; the newest naming counts.
@@ -59,7 +59,7 @@ const Receipt = Schema.Struct({
   earlierInputs: Schema.optional(Schema.Array(MessageID)),
   /** The ones of `earlierInputs` that no finished turn read. Vibeterm's message-id repair protects the ids in `earlierInputs`. */
   unreadInputs: Schema.optional(Schema.Array(MessageID)),
-  /** This machine's clock when the linked input was admitted; the input itself may be stamped later, after its history. */
+  /** This machine's clock when the linked input was admitted. */
   admittedAt: Schema.optional(Schema.Finite),
   recovery: Schema.optional(Schema.Literals(["never-dispatched", "outcome-unknown", "source-changed"])),
   fence: ExactOwnerFence,
@@ -170,7 +170,10 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!pause.error?.model || (evidence.kind !== "source-changed" && pause.error.model.providerID === input.selection.model.providerID &&
           pause.error.model.modelID === input.selection.model.modelID)) return refused("unsupported-route")
 
+      // Rows dated ahead of this machine's clock would sort after every step the linked turn stores, its last one included.
+      const admittedAt = Date.now()
       const history = yield* deps.sessions.messages({ sessionID: input.sessionID })
+      if (history.some(({ info }) => info.time.created > admittedAt)) return refused("unsafe")
       const retry = history.find(({ info }) => info.id === input.retryUserID)?.info
       if (retry?.role !== "user" ||
           history.some(({ info, parts }) => info.id === input.refusedAssistantID ||
@@ -241,7 +244,6 @@ export const admit = Effect.fnUntraced(function* (input: ParkedChildResubmission
       if (!currentDeadline()) return refused("expired")
       const current = yield* deps.pauses.get(input.sessionID)
       if (!current || !deps.waiter.current(current) || JSON.stringify(current) !== JSON.stringify(pause)) return refused("stale")
-      const admittedAt = Date.now()
       const time = { created: history.reduce((at, { info }) => Math.max(at, info.time.created + 1), admittedAt) }
       const receipt: Receipt = { operationID: input.operationID, fingerprint: bound, messageID: input.messageID,
         retryUserID: retry.id, sourceID, selection: input.selection, sourceDigest: evidence.sourceDigest,

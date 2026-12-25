@@ -137,9 +137,8 @@ export function reopenedHere(receipt: ParkedChildResubmission.Receipt) {
     receipt.waiterOwner?.owner === OwnerQuiescence.status().ownerID
 }
 
-// How long before its linked input a row stored after that input may be stamped. Admission stamps the input after the
-// newest row of its history, so a history ahead of this machine's clock puts it ahead too, by any amount; a row stored
-// since gets this clock. The bound therefore starts from the earlier of the input's time and the receipt's admission.
+// How long before its linked input a row stored after that input may be stamped: the clock can be set back after the
+// admission. The bound starts from the earlier of the input's time and the receipt's admission.
 const STORED_SINCE_MARGIN_MS = 60 * 60 * 1000
 
 /** The time from which every row stored since a receipt's linked input was admitted is stamped; none for an old receipt. */
