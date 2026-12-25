@@ -4543,6 +4543,39 @@ fileBacked.instance("a Stop before a prompt's run is recorded waits a minute at 
   60_000,
 )
 
+it.instance("a Stop stores the marks of the step and of the compaction together or not at all", () =>
+  Effect.gen(function* () {
+    const ctx = yield* refusedAfterTool(() => Effect.void)
+    const { sessionID } = ctx
+    const { db } = yield* Database.Service
+    yield* (yield* SessionCompaction.Service).create({ sessionID, agent: "build", model: ref, auto: true })
+    const releasing = yield* Deferred.make<void>()
+    const go = yield* Deferred.make<void>()
+    const lifting = yield* ctx.prompt.prompt(text(sessionID, "go on", { unpause: true })).pipe(
+      Effect.provideService(ChatMessageFixture, (parts) =>
+        isUnpauseNotice(parts)
+          ? Deferred.succeed(releasing, undefined).pipe(Effect.andThen(Deferred.await(go)))
+          : Effect.void,
+      ),
+      Effect.forkScoped,
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(go, undefined))
+    yield* awaitWithTimeout(Deferred.await(releasing), "the pause was never released", "15 seconds")
+    // The step is marked first, then the write of the compaction's mark fails.
+    yield* db.run(sql.raw(`CREATE TRIGGER refuse_mark BEFORE INSERT ON part WHEN NEW.data LIKE '%compaction_canceled%'
+      BEGIN SELECT RAISE(ABORT, 'mark refused'); END`))
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: [undefined], compaction: false })
+    yield* db.run(sql.raw("DROP TRIGGER refuse_mark"))
+    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+    expect(yield* cancelMarks(ctx, sessionID)).toEqual({ ended: ["cancel"], compaction: true })
+    yield* Deferred.succeed(go, undefined)
+    yield* awaitWithTimeout(Fiber.join(lifting), "the stopped prompt never returned", "15 seconds")
+  }),
+  { git: true },
+  60_000,
+)
+
 it.instance("a Stop leaves the copy of a session that moved to another machine unmarked", () =>
   Effect.gen(function* () {
     const ctx = yield* refusedAfterTool(() => Effect.void)
