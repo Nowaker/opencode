@@ -2106,8 +2106,6 @@ const layer = Layer.effect(
       resume?: PendingResume
       drained?: boolean
       pauseRead?: boolean
-      /** The time of the newest row the run has read or stored. With the clock set back it is ahead of the clock. */
-      newest: number
     }
     const runs = new Map<SessionID, Run>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
@@ -2129,7 +2127,8 @@ const layer = Layer.effect(
     ) {
       const stored = yield* MessageV2.filterCompactedEffect(sessionID).pipe(Effect.provideService(Database.Service, database))
       // The session was free for a new turn as soon as the cancel came. What that has stored since is not this run's.
-      const history = stored.filter((msg) => msg.info.time.created <= canceled.at)
+      const until = SessionAbort.canceledUntil(canceled, stored.map(({ info }) => info.time))
+      const history = stored.filter((msg) => msg.info.time.created <= until)
       // A step that was cut off has an error to tell. One that ended before the cancel came has nothing, nor does the step of
       // a command that was stopped.
       const last = newestStep(history).assistant
@@ -2138,7 +2137,7 @@ const layer = Layer.effect(
       // Canceled between two steps, a compaction that was due would still run on the next wake and bring the
       // canceled work back with it. One asked for since the cancel is not part of the canceled turn.
       const resume = leftUnfinished(history)
-      for (const { info } of pendingCompactions(history, canceled.at))
+      for (const { info } of pendingCompactions(history, until))
         yield* live.guard(sessionID, sessions.updatePart(canceledPart({ sessionID, messageID: info.id, resume })))
     }, (work, sessionID) => work.pipe(Effect.tapCause((cause) =>
       Effect.logWarning("canceled work not marked; the next input can bring it back", {
@@ -2150,13 +2149,13 @@ const layer = Layer.effect(
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
     ) =>
       Effect.suspend(() => {
-        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID), newest: 0 }
+        const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
         return work(run).pipe(
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
-            yield* storeCanceled(sessionID, { ...canceled, at: Math.max(canceled.at, run.newest) })
+            yield* storeCanceled(sessionID, canceled)
             if (!run.continuation) return
             const part = run.continuation
             yield* live.guard(sessionID, Effect.gen(function* () {
@@ -3933,6 +3932,8 @@ const layer = Layer.effect(
         takingUp.delete(sessionID)
         const ctx = yield* InstanceState.context
         const input = yield* Runner.CurrentInput
+        // A cancel takes from here what the run had read and stored when it came.
+        const abort: SessionAbort.State = (yield* SessionAbort.Current) ?? {}
         let structured: unknown
         let step = 0
         let ranDeferredTools = false
@@ -4002,13 +4003,13 @@ const layer = Layer.effect(
           const storedHistory = yield* MessageV2.filterCompactedEffect(sessionID).pipe(
             Effect.provideService(Database.Service, database),
           )
+          // Every step is stored behind all of the history. With the clock set back a finished one would sort before older
+          // rows, the turn would never look over, and its prompt would be sent and paid for again and again.
+          abort.newest = storedHistory.reduce((newest, { info }) => Math.max(newest, info.time.created), 0)
+          const nextTime = () => (abort.newest = MessageV2.timeAfter(abort.newest))
           const rule = queueRule(yield* config.get())
           const paused = yield* pauses.get(sessionID)
           if (resume !== run?.resume || released !== releasedInput.get(sessionID)) continue
-          // Every step is stored behind all of the history. With the clock set back a finished one would sort before older
-          // rows, the turn would never look over, and its prompt would be sent and paid for again and again.
-          run.newest = storedHistory.reduce((newest, { info }) => Math.max(newest, info.time.created), 0)
-          const nextTime = () => (run.newest = MessageV2.timeAfter(run.newest))
           const unwithdrawn = storedHistory.filter((msg) => !run.withdrawn.has(msg.info.id))
           // A subtask command whose step a killed engine left running may have done its work, so it never runs again. A run
           // finishes the subtask it starts before it reads history again, so one still running here is not this run's: its
@@ -4633,6 +4634,7 @@ const layer = Layer.effect(
               agent: lastUser.agent,
               model: lastUser.model,
               auto: true,
+              created: nextTime(),
               continuationMessageID: linked?.id ?? (promptOrigin ? lastUser.id : undefined),
             })
             continue
@@ -4981,6 +4983,7 @@ const layer = Layer.effect(
                   agent: lastUser.agent,
                   model: user.model,
                   auto: true,
+                  created: nextTime(),
                   overflow: !handle.message.finish && !linkedOverflow,
                   continuationMessageID: linked?.id ?? (promptOrigin ? lastUser.id : undefined),
                 })

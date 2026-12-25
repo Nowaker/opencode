@@ -272,6 +272,8 @@ export interface Interface {
     auto: boolean
     overflow?: boolean
     continuationMessageID?: MessageID
+    /** The request's time, from a run that knows its history. */
+    created?: number
   }) => Effect.Effect<void, MachineProvenance.ExecutionError>
   /**
    * Requests a compaction cut at a chosen message: everything older is summarized, everything from the cut on stays
@@ -831,6 +833,7 @@ const layer = Layer.effect(
       overflow?: boolean
       cut?: MessageID
       continuationMessageID?: MessageID
+      created?: number
     }) {
       const msg = yield* session.createMessage({
         id: MessageID.ascending(),
@@ -838,7 +841,7 @@ const layer = Layer.effect(
         model: input.model,
         sessionID: input.sessionID,
         agent: input.agent,
-        time: { created: yield* nextTime(input.sessionID) },
+        time: { created: input.created ?? (yield* nextTime(input.sessionID)) },
       })
       yield* session.updatePart({
         id: PartID.ascending(),
