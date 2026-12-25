@@ -4934,6 +4934,28 @@ for (const other of [false, true]) {
   )
 }
 
+for (const meanwhile of [false, true]) {
+  it.instance(`a prompt sent again ${meanwhile ? "before" : "after"} its first send ended, but was unqueued, is refused and never stored`, () =>
+    whileAbortedSaves(Effect.fnUntraced(function* (ctx) {
+      yield* ctx.llm.text("unexpected")
+      const taken = yield* ctx.send("never mind")
+      const again = ctx.prompt.prompt(text(ctx.sessionID, "never mind", { messageID: taken.messageID })).pipe(Effect.flip)
+      const retry = meanwhile ? yield* again.pipe(Effect.forkScoped({ startImmediately: true })) : undefined
+      yield* ctx.prompt.unqueue({ sessionID: ctx.sessionID, messageID: taken.messageID })
+      expect(retry?.pollUnsafe()).toBeUndefined()
+      yield* ctx.release
+      yield* taken.returned
+      const refused = yield* awaitWithTimeout(retry ? Fiber.join(retry) : again, "the second send never returned", "15 seconds")
+      expect(refused).toBeInstanceOf(SessionPrompt.AdmissionRejected)
+      yield* ctx.settled
+      expect((yield* ctx.sessions.messages({ sessionID: ctx.sessionID })).map(({ info }) => info.id)).not.toContain(taken.messageID)
+      expect(yield* ctx.llm.calls).toBe(1)
+    })),
+    { git: true },
+    60_000,
+  )
+}
+
 for (const guarded of [false, true]) {
   it.instance(`an unpause${guarded ? " of one exact pause" : ""} with a selection does not leave an aborted turn to the next prompt when its held prompt was unqueued`, () =>
     Effect.gen(function* () {

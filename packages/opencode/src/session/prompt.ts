@@ -1988,6 +1988,8 @@ const layer = Layer.effect(
         input.sessionID,
         Effect.gen(function* () {
           yield* rejectReceiptOverwrite(info.id, parts.map((part) => part.id))
+          // Again, for one unqueued since: its deletion is before this write or after it, never in between.
+          yield* rejectWithdrawn(input.sessionID, admittedInfo.id)
           const current = yield* SessionArchive.admit(sessions, input)
           yield* MessageHistoryState.assertWritable(current)
           // A chat.message hook can replace IDs before the row and parts reach the projector.
@@ -2130,8 +2132,9 @@ const layer = Layer.effect(
     // What the last run of each session that began has read, also once it has ended.
     const latestRun = new Map<SessionID, Pick<Run, "seen" | "withdrawn">>()
     // Unqueued prompts per session, shared by every run of it. A deletion can commit after the run that accepted
-    // it ended, and a read the next run started before that commit still returns the row; the set is never pruned
-    // for that reason (it holds only IDs a person unqueued).
+    // it ended, and a read the next run started before that commit still returns the row. And a client that lost the
+    // answer to its send repeats it, also after the prompt was taken back. So the set is never pruned (it holds only
+    // IDs a person unqueued).
     const withdrawals = new Map<SessionID, Set<MessageID>>()
     const withdrawn = (sessionID: SessionID) => {
       const known = withdrawals.get(sessionID)
@@ -2140,6 +2143,11 @@ const layer = Layer.effect(
       withdrawals.set(sessionID, fresh)
       return fresh
     }
+
+    const rejectWithdrawn = (sessionID: SessionID, messageID: MessageID) =>
+      Effect.suspend(() => withdrawals.get(sessionID)?.has(messageID)
+        ? new AdmissionRejected({ message: "This prompt was unqueued, so it was not stored again. Send it under a new message ID to run it." })
+        : Effect.void)
 
     // What an unpause has to go on with: prompts unqueued while the pause held them are not among it.
     const withoutWithdrawn = (sessionID: SessionID, { held, ...pause }: SessionPause.Info): SessionPause.Info => {
@@ -3400,6 +3408,7 @@ const layer = Layer.effect(
           yield* Deferred.succeed(accepted, undefined)
           return replied.value
         }
+        yield* rejectWithdrawn(input.sessionID, messageID)
         yield* SessionArchive.check(session, input)
         return yield* admit({ ...input, messageID }, accepted, expectedPause)
       }).pipe(
