@@ -3609,6 +3609,8 @@ const layer = Layer.effect(
           const cutTurn = (step > 0 || takesUp?.cutTurn === true) && lastAssistantMsg?.info.role === "assistant" &&
             !lastAssistantMsg.info.error && hasOutstandingTurn(lastAssistantMsg)
 
+          // All that the pause held was taken back or deleted, in a session that had nothing before.
+          if (!lastUser && takesUp) break
           if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
 
           if (turn.finished) {

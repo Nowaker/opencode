@@ -4674,6 +4674,20 @@ it.instance("an engine is not taken for gone because `ps` failed, nor for ever",
   }),
 )
 
+it.instance("an unpause ends a pause whose only prompt was deleted", () =>
+  Effect.gen(function* () {
+    const ctx = yield* holdingOne()
+    const sessionID = ctx.chat.id
+    const [held] = (yield* ctx.pauses.get(sessionID))!.held!
+    yield* ctx.sessions.removeMessage({ sessionID, messageID: MessageID.make(held!.messageID) })
+    yield* ctx.prompt.unpause({ sessionID })
+    yield* pollWithTimeout(
+      storedPause(sessionID).pipe(Effect.map((pause) => (pause === null ? true : undefined))), "the pause stayed", "15 seconds")
+    yield* idle(sessionID)
+    expect(yield* ctx.llm.calls).toBe(0)
+  }),
+)
+
 for (const first of ["a step", "a command", "a summary"] as const)
   it.instance(`the pause is gone from the database once ${first} of the next run is stored`, () =>
     Effect.gen(function* () {
