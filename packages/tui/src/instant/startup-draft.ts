@@ -37,6 +37,11 @@ const REQUEST = "startup-draft.request.json"
 const RECEIPT = "startup-draft.receipt.json"
 const MAX_BYTES = 1024 * 1024
 const RECHECK_MS = 200
+const HANDOVER_MS = 120_000
+
+// Milliseconds that only go forward, whatever is done to the system's clock. A worker counts from its own start, so each
+// thread's start is added.
+export const clock = () => performance.timeOrigin + performance.now()
 
 export function transfer(directory: string | undefined, sessionID: string | null): Transfer | undefined {
   if (!directory || !path.isAbsolute(directory)) return
@@ -44,11 +49,15 @@ export function transfer(directory: string | undefined, sessionID: string | null
 }
 
 // Whether Vibeterm may still replace the text of an accepted offer with what was typed there last. Until then an Enter
-// would send the older text. It ends with the commit, or once Vibeterm removes the directory.
-export function awaitsCommit(state: Transfer | undefined) {
-  if (state?.offer?.receipt.status !== "accepted" || state.finished) return false
-  if (state.deadline !== undefined && state.deadline <= Date.now()) return false
+// would send the older text. It ends with the commit, once Vibeterm removes the directory, or for good at the deadline.
+export function awaitsCommit(state: Transfer | undefined, now = clock()) {
+  if (state?.offer?.receipt.status !== "accepted" || over(state, now)) return false
   return validDirectory(state.directory, process.getuid?.()) === true
+}
+
+function over(state: Transfer, now = clock()) {
+  if (state.deadline !== undefined && state.deadline <= now) state.finished = true
+  return state.finished === true
 }
 
 // Only the current editor runs a watcher. Transferring it installs the new watcher before
@@ -59,7 +68,7 @@ export function watchStartupDraft(
   adopt: (draft: StartupDraft) => Receipt["status"],
   acknowledged: (draft: StartupDraft) => void,
 ) {
-  if (!state || state.finished || (state.deadline !== undefined && state.deadline <= Date.now())) return
+  if (!state || over(state)) return
   const directory = state.directory
   const uid = process.getuid?.()
   let watcher: fs.FSWatcher | undefined
@@ -75,7 +84,7 @@ export function watchStartupDraft(
   }
 
   function receive() {
-    if (!watcher || !state || state.finished) return
+    if (!watcher || !state || over(state)) return
     if (!validDirectory(directory, uid)) return close()
     // Taken before reading: a request that lands in between is read now and again, as a repeat, on the next recheck.
     seen = requestVersion(directory)
@@ -103,7 +112,7 @@ export function watchStartupDraft(
     }
     if (request.phase === "offer" && !earlier) {
       state.offer = { receipt, fingerprint }
-      state.deadline = Date.now() + 120_000
+      state.deadline = clock() + HANDOVER_MS
       armDeadline(state.deadline)
     }
     if (request.phase === "commit") {
@@ -122,7 +131,7 @@ export function watchStartupDraft(
   }
 
   function armDeadline(deadline: number) {
-    timer = setTimeout(close, Math.max(0, deadline - Date.now()))
+    timer = setTimeout(close, Math.max(0, deadline - clock()))
     timer.unref()
   }
 

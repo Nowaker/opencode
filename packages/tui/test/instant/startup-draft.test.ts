@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events"
 import fs, { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InstantSession } from "../../src/instant/session"
-import { awaitsCommit, transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
+import { awaitsCommit, clock, transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
 import { TuiLayout } from "../../src/layout"
 import { tmpdir } from "../fixture/fixture"
 
@@ -135,6 +135,27 @@ test("an edit of the first text keeps the final one out, and Enter sends the edi
 
   worker.editor.input(bytes("\r"))
   expect(worker.editor.queued).toBeDefined()
+})
+
+test("an unconfirmed text is held for two minutes, whatever the system's clock says, and never again after that", async () => {
+  await using tmp = await tmpdir()
+  const { state, ...worker } = fixture(tmp.path)
+  worker.request(offer)
+  const before = clock()
+  worker.receive()
+  const deadline = state?.deadline ?? 0
+  expect(deadline - before).toBeGreaterThanOrEqual(120_000)
+  expect(deadline - clock()).toBeLessThanOrEqual(120_000)
+
+  const system = spyOn(Date, "now").mockImplementation(() => before + 3_600_000)
+  try {
+    expect(awaitsCommit(state)).toBe(true)
+  } finally {
+    system.mockRestore()
+  }
+  expect(awaitsCommit(state, deadline - 1)).toBe(true)
+  expect(awaitsCommit(state, deadline)).toBe(false)
+  expect(awaitsCommit(state, deadline - 1)).toBe(false)
 })
 
 test("Enter is taken again once Vibeterm has given the handover up", async () => {
