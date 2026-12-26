@@ -4,10 +4,12 @@ import { DatabaseTransaction } from "@opencode-ai/core/database/transaction"
 import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionPauseEvent } from "@opencode-ai/schema/session-pause-event"
 import { sql } from "drizzle-orm"
-import { Context, Effect, Layer, Option, Schema } from "effect"
+import { Cause, Context, Effect, Layer, Option, Schema, Scope } from "effect"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { isRecord } from "@/util/record"
+import { Engine } from "@/owner/engine"
+import { OwnerQuiescence } from "@/owner/quiescence"
 import { MessageID, SessionID } from "./schema"
 import { Session } from "./session"
 import { SessionStatus } from "./status"
@@ -55,7 +57,42 @@ const PAUSED_INDEX_DEFINITION = `CREATE INDEX ${PAUSED_INDEX} ON session(id) WHE
 
 type PausedRow = { readonly id: string; readonly pause: string }
 
+/*
+ * An unpause that a run has to follow does not end the pause at once: an engine that died before that run began would
+ * leave a cut turn or a held prompt to nobody. The pause stays stored with `lifted`, the engine that lifted it, until the
+ * run has stored something. While that engine lives the pause is over, for every reader here. Once it is gone, or on
+ * another machine, the pause holds as before, with all it held, and can be lifted again. So it does when that engine
+ * closed the session before the run had stored anything, which it notes as `left`: it can live on without it. A pause
+ * that holds again keeps `lifted`, which says that somebody has asked for its end. Only this module knows of `lifted`:
+ * it is in no API, and an engine that never heard of it sees an ordinary pause.
+ */
+const Lifted = Schema.Struct({ ...Engine.Identity.fields, left: Schema.optional(Schema.Boolean) })
+type Lifted = typeof Lifted.Type
+const decodeLifted = Schema.decodeUnknownOption(Lifted)
+
+function liftedBy(metadata: Session.Info["metadata"]) {
+  return isRecord(metadata?.pause) ? Option.getOrUndefined(decodeLifted(metadata.pause.lifted)) : undefined
+}
+
+const mine = (engine: Lifted | undefined) => engine !== undefined && !engine.left && engine.owner === Engine.self().owner
+
+// Engines that are gone although a process has their number. Only `ps` can tell, which must not run while the database is
+// locked, so `SessionPause.get` asks outside a transaction and everybody else reads its last answer here.
+const gone = new Set<string>()
+const nameOf = (engine: Lifted) => `${engine.owner}/${engine.pid}/${engine.startedAt}`
+
+/** Whether the pause is over although it is still stored: the run that follows its unpause has not begun yet. */
+export function isLifted(metadata: Session.Info["metadata"]) {
+  const engine = liftedBy(metadata)
+  return engine !== undefined && !engine.left && (mine(engine) || (!gone.has(nameOf(engine)) && Engine.processElsewhere(engine)))
+}
+
+/** The pause that holds the session. */
 export function read(metadata: Session.Info["metadata"]): Info | undefined {
+  return isLifted(metadata) ? undefined : stored(metadata)
+}
+
+function stored(metadata: Session.Info["metadata"]): Info | undefined {
   const value = metadata?.pause
   if (!isRecord(value)) return undefined
   const pause = Option.getOrUndefined(decode(value))
@@ -63,6 +100,20 @@ export function read(metadata: Session.Info["metadata"]): Info | undefined {
   const retryMessageID = Option.getOrUndefined(decodeRetryMessageID(value.error.retryMessageID))
   return retryMessageID ? { ...pause, error: { ...pause.error, retryMessageID } } : pause
 }
+
+/** Whether `pause` has all that `lifted` had let go, as one does that was set before the run of that unpause had begun. */
+export function carries(pause: Info, lifted: Info) {
+  return pause.stoppedAt === lifted.stoppedAt && (lifted.held ?? []).every((item, index) => pause.held?.[index]?.at === item.at)
+}
+
+/**
+ * What became of an unpause whose run has stored nothing: there is nothing left to run (`done`), the run could not begin
+ * and the pause holds again (`failed`), or this engine closes the session and the unpause is still owed (`left`).
+ */
+export type Outcome = "done" | "failed" | "left"
+
+// How often an outcome the database refused is stored again, each time waiting for the writer as long as a request does.
+const SETTLE_RETRIES = 8
 
 export function sameSource(a: Source, b: Source) {
   return (["kind", "sessionID", "sessionTitle", "machine", "tool", "client"] as const).every((key) => a[key] === b[key])
@@ -278,6 +329,29 @@ export interface Interface {
   readonly get: (sessionID: SessionID) => Effect.Effect<Info | undefined>
   /** Stores the pause (or clears it with undefined), then tells status and the bus. */
   readonly write: (sessionID: SessionID, pause: Info | undefined) => Effect.Effect<void>
+  /** Ends the pause for a run that has to follow. It stays stored until that run is there (`begun`). */
+  readonly lift: (sessionID: SessionID, pause: Info) => Effect.Effect<void>
+  /**
+   * Stores what became of this engine's unpause of `pause`. If the database refuses, that is tried again for a while, and
+   * by the next pause or unpause here before it looks at the session.
+   */
+  readonly settle: (sessionID: SessionID, pause: Info, outcome: Outcome) => Effect.Effect<void>
+  /** A Stop, or a run that reads all there is, has decided since: an outcome still to be stored is `done`. */
+  readonly supersede: (sessionID: SessionID) => Effect.Effect<void>
+  /**
+   * The run that follows this engine's unpause of `pause` has begun. If the session was paused again meanwhile, that
+   * pause keeps nothing of this one: what it was handed is the run's now.
+   */
+  readonly begun: (sessionID: SessionID, pause: Info) => Effect.Effect<void>
+  /**
+   * Whether what this engine's unpause of `pause` let go is no longer its own: another engine has ended that pause, or one
+   * that took it over, and runs the session. Never for a subagent's loop that waited here.
+   */
+  readonly taken: (sessionID: SessionID, pause: Info) => Effect.Effect<boolean>
+  /** Whether the pause holds only because the engine that lifted it is gone: somebody has already asked for its end. */
+  readonly owed: (sessionID: SessionID) => Effect.Effect<boolean>
+  /** Held prompts were stored again under new IDs. The stored pause names them by those, also a lifted one. */
+  readonly follow: (sessionID: SessionID, moved: ReadonlyMap<string, MessageID>) => Effect.Effect<void>
   /** Check ownership and mutate durable state under the same SQLite write lock. */
   readonly mutate: <A, E, R>(
     input: Expected & { readonly sessionID: SessionID },
@@ -302,28 +376,143 @@ const layer = Layer.effect(
     const live = yield* LiveEvents.Service
     const events = yield* EventV2Bridge.Service
     const { db } = yield* Database.Service
+    const scope = yield* Scope.Scope
 
     const get = Effect.fn("SessionPause.get")(function* (sessionID: SessionID) {
       const session = yield* sessions.get(sessionID).pipe(Effect.option)
-      return Option.isSome(session) ? read(session.value.metadata) : undefined
+      if (Option.isNone(session)) return undefined
+      const { metadata } = session.value
+      const engine = liftedBy(metadata)
+      if (engine && !engine.left && Engine.processElsewhere(engine) &&
+        Option.isNone(yield* Effect.serviceOption(db.$client.transactionService))) {
+        const lives = yield* Engine.livesElsewhere(engine)
+        if (lives) gone.delete(nameOf(engine))
+        else if (lives === false) gone.add(nameOf(engine))
+      }
+      return read(metadata)
     })
 
-    const write = Effect.fn("SessionPause.write")(function* (sessionID: SessionID, pause: Info | undefined) {
+    const store = Effect.fnUntraced(function* (sessionID: SessionID, pause: Info | undefined, lifted?: Lifted) {
       const current = (yield* sessions.get(sessionID).pipe(Effect.orDie)).metadata ?? {}
       // A cleared pause stays as `null`, never a deleted key: Vibeterm's session sync adds every key the local row
       // lacks from the other machine's copy, so a deleted key came back from a peer still holding the old pause.
-      yield* sessions.setMetadata({ sessionID, metadata: { ...current, pause: pause ?? null } })
+      yield* sessions.setMetadata({ sessionID, metadata: { ...current, pause: pause ? { ...pause, ...(lifted && { lifted }) } : null } })
+    })
+
+    const announce = Effect.fnUntraced(function* (sessionID: SessionID, pause: Info | undefined) {
       const publicPause = pause?.error?.retryMessageID ? Option.getOrUndefined(decode(pause)) : pause
       yield* DatabaseTransaction.afterCommit(status.setPaused(sessionID, publicPause))
       yield* events.publish(Event.Updated, { sessionID, pause: publicPause ?? null })
     })
 
+    const write = Effect.fn("SessionPause.write")(function* (sessionID: SessionID, pause: Info | undefined) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const lifted = pause && liftedBy(metadata)
+      const before = lifted && stored(metadata)
+      const same = before && samePause(before, pause)
+      // A new pause that comes before the run of the last unpause has to bring back what that one still owed.
+      const next = before && !same && !(yield* get(sessionID)) ? { ...handOver(before, pause), state: pause.state } : pause
+      yield* store(sessionID, next, same ? lifted : undefined)
+      yield* announce(sessionID, next)
+    })
+
+    const follow = Effect.fn("SessionPause.follow")(function* (sessionID: SessionID, moved: ReadonlyMap<string, MessageID>) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const pause = stored(metadata)
+      if (!pause?.held?.some((item) => moved.has(item.messageID))) return
+      const next = { ...pause, held: pause.held.map((item) => ({ ...item, messageID: moved.get(item.messageID) ?? item.messageID })) }
+      yield* store(sessionID, next, liftedBy(metadata))
+      if (yield* get(sessionID)) yield* announce(sessionID, next)
+    })
+
+    const lift = Effect.fn("SessionPause.lift")(function* (sessionID: SessionID, pause: Info) {
+      yield* store(sessionID, pause, Engine.self())
+      yield* announce(sessionID, undefined)
+    })
+
+    const begun = Effect.fn("SessionPause.begun")(function* (sessionID: SessionID, pause: Info) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      // Everybody was told of the end when the pause was lifted, whoever did it.
+      if (liftedBy(metadata)) return yield* store(sessionID, undefined)
+      const current = stored(metadata)
+      if (!current) return
+      const { stoppedAt: _stoppedAt, cutTurn: _cutTurn, waiter: _waiter, error: _error, held, ...own } = current
+      // It was handed the held prompts first; what came in since follows them.
+      const since = held?.slice(pause.held?.length ?? 0)
+      const next = { ...own, ...(since?.length && { held: since }) }
+      yield* store(sessionID, next)
+      yield* announce(sessionID, next)
+    })
+
+    const taken = Effect.fn("SessionPause.taken")(function* (sessionID: SessionID, pause: Info) {
+      // The other engines leave the turn to the one whose loop waits in it, also when they end the pause.
+      if (pause.waiter?.owner === Engine.self().owner) return false
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      const current = stored(metadata)
+      const engine = liftedBy(metadata)
+      // One that nobody lifted, or that was lifted here, can be newer than the run another engine has made of this one.
+      return !current || (engine !== undefined && !mine(engine)) || !carries(current, pause)
+    })
+
+    const owed = Effect.fn("SessionPause.owed")(function* (sessionID: SessionID) {
+      const { metadata } = yield* sessions.get(sessionID).pipe(Effect.orDie)
+      return liftedBy(metadata) !== undefined && (yield* get(sessionID)) !== undefined
+    })
+
+    const unsettled = new Map<SessionID, { readonly pause: Info; outcome: Outcome }>()
+
+    // Inside the write lock: stores an outcome that is still waiting, unless the pause it is about is no longer there.
+    const settleWaiting = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const entry = unsettled.get(sessionID)
+      if (!entry) return
+      const session = yield* sessions.get(sessionID).pipe(Effect.option)
+      const metadata = Option.isSome(session) ? session.value.metadata : undefined
+      const pause = mine(liftedBy(metadata)) ? stored(metadata) : undefined
+      // Moved away meanwhile, the session is not this engine's to write, and its new home holds the pause.
+      if (pause && samePause(pause, entry.pause) && Option.isSome(yield* sessions.requireExecutionHome(sessionID).pipe(Effect.option))) {
+        yield* store(sessionID, entry.outcome === "done" ? undefined : pause, entry.outcome === "left" ? { ...Engine.self(), left: true } : undefined)
+        if (entry.outcome !== "done") yield* announce(sessionID, pause)
+      }
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
+        if (unsettled.get(sessionID) === entry) unsettled.delete(sessionID)
+      }))
+    })
+
+    const settle = Effect.fn("SessionPause.settle")(function* (sessionID: SessionID, pause: Info, outcome: Outcome) {
+      const entry = { pause, outcome }
+      unsettled.set(sessionID, entry)
+      const attempt = live.guard(sessionID, DatabaseTransaction.batch(db, settleWaiting(sessionID))).pipe(
+        Effect.as(true),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("lifted pause not settled", { "session.id": sessionID, outcome: entry.outcome, cause: Cause.pretty(cause) }).pipe(
+            Effect.as(false))),
+      )
+      if (yield* attempt) return
+      const again = Effect.gen(function* () {
+        for (let retry = 0; retry < SETTLE_RETRIES; retry++) {
+          yield* Effect.sleep(250 * 2 ** retry)
+          if (unsettled.get(sessionID) !== entry || (yield* attempt)) return
+        }
+      }).pipe(Effect.provideService(DatabaseTransaction.Deadline, DatabaseTransaction.standard))
+      // Until it is stored, an engine that goes away leaves an unpause that looks owed, so it counts as work.
+      yield* OwnerQuiescence.fork(again, scope).pipe(Effect.catchCause((cause) =>
+        Effect.logWarning("lifted pause left unsettled", { "session.id": sessionID, outcome, cause: Cause.pretty(cause) })))
+    })
+
+    const supersede = (sessionID: SessionID) =>
+      Effect.sync(() => {
+        const entry = unsettled.get(sessionID)
+        if (entry) entry.outcome = "done"
+      })
+
     // The session's publication lease comes before the write lock: taken inside it, by `write`, it would wait for a live
     // view being attached, which waits for this very transaction to read the session.
     const mutate: Interface["mutate"] = (input, f) =>
-      live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
+      // Asked ahead of the lock whether an engine that lifted the pause is gone.
+      get(input.sessionID).pipe(Effect.andThen(live.guard(input.sessionID, DatabaseTransaction.boundedBatch(
         db,
         Effect.gen(function* () {
+          yield* settleWaiting(input.sessionID)
           const current = yield* get(input.sessionID)
           if (input.expectedPauseAt !== undefined && current?.at !== input.expectedPauseAt)
             return yield* new ChangedError({ sessionID: input.sessionID })
@@ -331,7 +520,7 @@ const layer = Layer.effect(
             return yield* new ChangedError({ sessionID: input.sessionID })
           return yield* f(current)
         }),
-      )).pipe(Effect.catchTag("SqlError", Effect.die))
+      )))).pipe(Effect.catchTag("SqlError", Effect.die))
 
     /*
      * `GET /session/status` lists the paused sessions on every call, and OMO and codelight poll it several times a
@@ -345,9 +534,9 @@ const layer = Layer.effect(
       string,
       {
         readonly key: string
-        readonly pauses: Map<SessionID, Info>
+        readonly metadata: Map<SessionID, Session.Info["metadata"]>
         // Each paused row's decoded pause by its stored text, so a re-read decodes only the pauses that changed.
-        readonly decoded: Map<string, { readonly text: string; readonly pause: Info | undefined }>
+        readonly decoded: Map<string, { readonly text: string; readonly metadata: Session.Info["metadata"] }>
       }
     >()
 
@@ -362,7 +551,7 @@ const layer = Layer.effect(
       const indexed = probe?.index?.replace(/\s+/g, " ").trim() === PAUSED_INDEX_DEFINITION
       const key = probe ? `${probe.data}:${probe.changes}:${indexed}` : ""
       const cached = listed.get(ctx.project.id)
-      if (key && cached?.key === key) return new Map(cached.pauses)
+      if (key && cached?.key === key) return held(cached.metadata)
       const unindexed = db
         .all<PausedRow>(
           sql`select id, json_extract(${SessionTable.metadata}, '$.pause') as pause from ${SessionTable}
@@ -382,14 +571,12 @@ const layer = Layer.effect(
           const known = cached?.decoded.get(row.id)
           if (known?.text === row.pause) return [row.id, known] as const
           const value = Option.getOrUndefined(decodeJson(row.pause))
-          return [row.id, { text: row.pause, pause: isRecord(value) ? read({ pause: value }) : undefined }] as const
+          return [row.id, { text: row.pause, metadata: isRecord(value) ? { pause: value } : undefined }] as const
         }),
       )
-      const pauses = new Map(
-        [...decoded].flatMap(([id, entry]) => (entry.pause ? [[SessionID.make(id), entry.pause] as const] : [])),
-      )
-      listed.set(ctx.project.id, { key, pauses, decoded })
-      return new Map(pauses)
+      const metadata = new Map([...decoded].map(([id, entry]) => [SessionID.make(id), entry.metadata] as const))
+      listed.set(ctx.project.id, { key, metadata, decoded })
+      return held(metadata)
     })
 
     const inherited = Effect.fn("SessionPause.inherited")(function* (sessionID: SessionID, pause?: Info) {
@@ -406,9 +593,15 @@ const layer = Layer.effect(
       return rows.map((row) => SessionID.make(row.id))
     })
 
-    return Service.of({ get, write, mutate, list, inherited })
+    return Service.of({ get, write, lift, settle, supersede, begun, taken, owed, follow, mutate, list, inherited })
   }),
 )
+
+const held = (rows: Map<SessionID, Session.Info["metadata"]>) =>
+  new Map([...rows].flatMap(([id, metadata]) => {
+    const pause = read(metadata)
+    return pause ? [[id, pause] as const] : []
+  }))
 
 export const node = LayerNode.make({
   service: Service,

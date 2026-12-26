@@ -1818,11 +1818,12 @@ describe("session HttpApi", () => {
           }
           expect(reply.status, JSON.stringify(yield* responseJson(reply))).toBe(200)
           expect(commits).toHaveLength(1)
-          expect(commits[0]?.metadata?.pause).toBeNull()
+          // The clear and the claim of the turn are visible together. Until that turn stores something, the pause is only lifted.
+          expect(SessionPause.read(commits[0]?.metadata)).toBeUndefined()
           expect(commits[0]?.metadata?.vibeterm?.lastExecution?.executionId).toEqual(expect.any(String))
           expect(commits[0]?.metadata?.vibeterm?.lastExecution?.executionId)
             .not.toBe(before.metadata?.vibeterm?.lastExecution?.executionId)
-          expect(after.metadata?.pause).toBeNull()
+          expect(SessionPause.read(after.metadata)).toBeUndefined()
           if (selection) {
             expect(commits[0]?.agent).toBe("plan")
             expect(commits[0]?.model).toMatchObject({ id: "resume-model" })

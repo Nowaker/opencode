@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import os from "node:os"
 import { z } from "zod"
 import { MessageID, PartID } from "../../src/session/schema"
 import { model, withHistoryServer } from "./message-history-fixture"
@@ -56,5 +57,22 @@ test("v1 history refuses IDs Portal cannot use as a boundary without issuing a r
       },
       mutation: { version: 1, status: "rejected", reason: "unsupported-boundary" },
     })))
+  })
+}, 60_000)
+
+test("a pause bars v1 history only until it is lifted, or again once the engine that lifted it is gone", async () => {
+  await withHistoryServer(async ({ db, createSession, history }) => {
+    const sessionID = await createSession()
+    const store = db.query("UPDATE session SET metadata = ? WHERE id = ?")
+    const pause = { at: Date.now(), mode: "soft", state: "paused", source: { kind: "tui" } }
+    const engine = { owner: "another-engine", pid: process.pid, host: os.hostname(), startedAt: Date.now() }
+    const read = (lifted?: object) => {
+      store.run(JSON.stringify({ pause: { ...pause, ...(lifted && { lifted }) } }), sessionID)
+      return history(sessionID, { operation: "read" })
+    }
+    expect(await read()).toMatchObject({ status: "unavailable", reason: "paused" })
+    expect(await read(engine)).toMatchObject({ status: "ready" })
+    expect(await read({ ...engine, pid: 2 ** 30 })).toMatchObject({ status: "unavailable", reason: "paused" })
+    expect(await read({ ...engine, left: true })).toMatchObject({ status: "unavailable", reason: "paused" })
   })
 }, 60_000)

@@ -92,6 +92,7 @@ import { decodeDataUrl } from "@/util/data-url"
 import { isTextAttachment } from "@/util/media"
 import { Process } from "@/util/process"
 import { Cause, Clock, Deferred, Effect, Exit, Latch, Layer, Option, Scope, Semaphore, Context, Schema, Types } from "effect"
+import { isSqlError } from "effect/unstable/sql/SqlError"
 import { InstanceState } from "@/effect/instance-state"
 import { TaskTool, type TaskPromptOps } from "@/tool/task"
 import { SessionRunState } from "./run-state"
@@ -112,6 +113,7 @@ import { NotFoundError } from "@/storage/storage"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { OwnerQuiescence } from "@/owner/quiescence"
+import { Engine } from "@/owner/engine"
 import { Runner } from "@/effect/runner"
 import { BackgroundTask } from "./background-task"
 import type { ApprovedAction, ApprovedActionReceipt } from "@opencode-ai/plugin"
@@ -715,6 +717,8 @@ export class AdmissionRejected extends Schema.TaggedErrorClass<AdmissionRejected
 class SupersededPauseNotice extends AdmissionRejected {}
 // The history moved between its read and the write lock; the unpause reads it again outside the lock and retries.
 class HistoryMoved extends SessionPause.ChangedError {}
+// An engine that does not know of lifted pauses unpaused the session as well, before this run had stored anything.
+class RunsElsewhere extends Error {}
 const HISTORY_OBSERVATIONS = 3
 // One wait for the write lock takes up to a minute. The subagents of one unpause share these: how long it goes on
 // without releasing any, and how long at all.
@@ -837,6 +841,7 @@ const layer = Layer.effect(
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
+      yield* pauses.supersede(sessionID)
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
@@ -1030,13 +1035,14 @@ const layer = Layer.effect(
       sessionID: SessionID
       session: Session.Info
       msgs: SessionV1.WithParts[]
+      run: Run
     }) {
-      const { task, model, lastUser, sessionID, session, msgs } = input
+      const { task, model, lastUser, sessionID, session, msgs, run } = input
       const ctx = yield* InstanceState.context
       const promptOps = yield* ops()
       const { task: taskTool } = yield* registry.named()
       const taskModel = task.model ? yield* getModel(task.model.providerID, task.model.modelID, sessionID) : model
-      const assistantMessage: SessionV1.Assistant = yield* sessions.createMessage({
+      const assistantMessage: SessionV1.Assistant = yield* storeFirst(sessionID, run, sessions.createMessage({
         id: MessageID.ascending(),
         role: "assistant",
         parentID: task.messageID,
@@ -1050,7 +1056,7 @@ const layer = Layer.effect(
         modelID: taskModel.id,
         providerID: taskModel.providerID,
         time: { created: Date.now() },
-      })
+      }))
       let part: SessionV1.ToolPart = yield* sessions.updatePart({
         id: PartID.ascending(),
         messageID: assistantMessage.id,
@@ -1471,6 +1477,8 @@ const layer = Layer.effect(
       expectedPause?: PauseIdentity,
     ) {
       const promptOrigin = Option.getOrUndefined(decodePromptOrigin(input.promptOrigin))
+      // The admission reads the pause while it holds the write lock, where it cannot ask whether an engine is gone.
+      yield* pauses.get(input.sessionID)
       const nextTurn = yield* takeNextTurn(input)
       // promptOptions.agent/model/variant run this turn only and win over the prompt's own fields, which stay the
       // session's choice; the stored promptOptions marks the message so selection readers skip it (MessageV2.isOneTurn).
@@ -2040,6 +2048,8 @@ const layer = Layer.effect(
       readonly withdrawn: Set<MessageID>
       continuation?: SessionV1.TextPart
       resume?: PendingResume
+      /** The pause it goes on from, until it has stored something: until then the database still keeps that pause. */
+      lifted?: SessionPause.Info
       drained?: boolean
       pauseRead?: boolean
     }
@@ -2079,6 +2089,8 @@ const layer = Layer.effect(
         "session.id": sessionID, cause: Cause.pretty(cause),
       }))))
 
+    // What a run answers that stepped back for another engine's: the turn as it was, not how it ends.
+    const ranElsewhere = new WeakSet<SessionV1.WithParts>()
     const tracked = (
       sessionID: SessionID,
       work: (run: Run) => Effect.Effect<SessionV1.WithParts, MachineProvenance.ExecutionError>,
@@ -2086,7 +2098,11 @@ const layer = Layer.effect(
       Effect.suspend(() => {
         const run: Run = { seen: new Set(), withdrawn: withdrawn(sessionID) }
         runs.set(sessionID, run)
-        return work(run).pipe(
+        return pauses.supersede(sessionID).pipe(
+          Effect.andThen(work(run)),
+          Effect.catchDefect((defect) => (defect instanceof RunsElsewhere
+            ? lastAssistant(sessionID).pipe(Effect.tap((last) => Effect.sync(() => ranElsewhere.add(last))))
+            : Effect.die(defect))),
           Effect.onInterrupt(() => Effect.gen(function* () {
             const canceled = (yield* SessionAbort.Current)?.canceled
             if (!canceled) return
@@ -2099,6 +2115,16 @@ const layer = Layer.effect(
               yield* sessions.updatePart(waitForPrompt(stored))
             }))
           })),
+          // It ended before it stored anything: with nothing to do, by a Stop, or because it could not go on.
+          Effect.onExit((exit) => Effect.gen(function* () {
+            const pause = run.lifted
+            if (!pause) return
+            run.lifted = undefined
+            const canceled = (yield* SessionAbort.Current)?.canceled !== undefined
+            yield* pauses.settle(sessionID, pause, Exit.isSuccess(exit) || canceled
+              ? "done"
+              : Cause.hasInterruptsOnly(exit.cause) ? "left" : "failed")
+          })),
           // The session stays busy until its background snapshots are recorded, including after an abort or a failure, so
           // revert and the next turn never see a finished step without its snapshot hashes. That can take seconds, and
           // machine input that comes in then must find the marks above.
@@ -2108,6 +2134,29 @@ const layer = Layer.effect(
               if (runs.get(sessionID) === run) runs.delete(sessionID)
             }),
           ),
+        )
+      })
+
+    /**
+     * Stores the first thing a run does. With that in the history, a pause it goes on from is over for good. If another
+     * engine ended that pause meanwhile, the turn is that one's, and this run ends without a word.
+     */
+    const storeFirst = <A, E, R>(sessionID: SessionID, run: Run, store: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.suspend(() => {
+        const pause = run.lifted
+        if (!pause) return store
+        return live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+          if (yield* pauses.taken(sessionID, pause)) {
+            // What stands there now is not this run's to settle.
+            run.lifted = undefined
+            return yield* Effect.die(new RunsElsewhere())
+          }
+          const stored = yield* store
+          yield* pauses.begun(sessionID, pause)
+          return stored
+        }))).pipe(
+          Effect.tap(() => Effect.sync(() => { run.lifted = undefined })),
+          Effect.catch((error) => (isSqlError(error) ? Effect.die(error) : Effect.fail(error))),
         )
       })
 
@@ -2186,11 +2235,20 @@ const layer = Layer.effect(
     // Sessions whose next run takes up what an unpause let go: a turn the pause cut, or the prompts it held. The stored
     // history does not tell a turn a pause cut from one a person ended, whose waiting notes must start no turn.
     // An entry is for the run of the unpause that made it: left behind, it would start a turn at a later compaction.
+    // Until that run has stored something, the database keeps the pause, marked as lifted (`SessionPause.lift`).
     const takingUp = new Map<SessionID, SessionPause.Info>()
-    const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) =>
-      Effect.sync(() => {
-        if (takingUp.get(sessionID) === pause) takingUp.delete(sessionID)
+    // For an entry no run took.
+    const dropTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined, outcome: SessionPause.Outcome = "done") =>
+      Effect.suspend(() => {
+        if (!pause || takingUp.get(sessionID) !== pause) return Effect.void
+        takingUp.delete(sessionID)
+        return pauses.settle(sessionID, pause, outcome)
       })
+    // After the run of an unpause. An interrupt here is its caller's: the run goes on, and settles this itself.
+    const settleTakingUp = (sessionID: SessionID, pause: SessionPause.Info | undefined) => <A, E>(exit: Exit.Exit<A, E>) =>
+      Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+        ? Effect.void
+        : dropTakingUp(sessionID, pause, Exit.isSuccess(exit) ? "done" : "failed")
     // Subagent sessions holding their loop at a step boundary until the pause they inherited ends.
     const waiting = new Map<SessionID, Deferred.Deferred<void>>()
 
@@ -2320,15 +2378,20 @@ const layer = Layer.effect(
 
     /*
      * A person's pause takes over one a program set, which would otherwise end as soon as that program is done with it
-     * (a Meridian or tmux restart, a park). Any other pause already in place stays as it is.
+     * (a Meridian or tmux restart, a park). Every new pause takes over one whose unpause is still owed: left as it is, that
+     * one would be lifted soon, although somebody has just asked for the session to stop. Any other pause already in place
+     * stays as it is.
      */
     const pause = Effect.fn("SessionPrompt.pause")(function* (input: PauseInput, error?: SessionPause.Refusal, preserved?: boolean) {
       // An idle session is paused at once, so an ended run's snapshot parts are written first, as for a running one.
       if (!runs.has(input.sessionID)) yield* settleForPause(input.sessionID)
       const source = sourceOf(input.source)
-      const stays = (current: SessionPause.Info) => !SessionPause.byPerson(source) || SessionPause.byPerson(current.source)
+      const stays = (current: SessionPause.Info) =>
+        !SessionPause.byPerson(source) || SessionPause.byPerson(current.source)
+          ? Effect.map(pauses.owed(input.sessionID), (owed) => !owed)
+          : Effect.succeed(false)
       const existing = yield* pauses.get(input.sessionID)
-      if (existing && stays(existing)) return { sessionID: input.sessionID, pause: existing, changed: false }
+      if (existing && (yield* stays(existing))) return { sessionID: input.sessionID, pause: existing, changed: false }
       const at = Date.now()
       const next: SessionPause.Info = {
         at,
@@ -2340,8 +2403,8 @@ const layer = Layer.effect(
       }
       // The run may have ended while this waited for the write lock, so what it still has to do is asked inside it.
       const written = yield* pauses
-        .mutate({ sessionID: input.sessionID }, (current) => {
-          if (current && stays(current)) return Effect.succeed({ pause: current, changed: false, replaced: undefined })
+        .mutate({ sessionID: input.sessionID }, (current) => Effect.gen(function* () {
+          if (current && (yield* stays(current))) return { pause: current, changed: false, replaced: undefined }
           const pause = current
             ? {
                 ...SessionPause.handOver(current, next),
@@ -2349,8 +2412,9 @@ const layer = Layer.effect(
                 replaced: { at: current.at, source: current.source },
               }
             : { ...next, state: pauseState(input.sessionID) }
-          return pauses.write(input.sessionID, pause).pipe(Effect.as({ pause, changed: true, replaced: current }))
-        })
+          yield* pauses.write(input.sessionID, pause)
+          return { pause, changed: true, replaced: current }
+        }))
         .pipe(Effect.catchTag("PauseChangedError", Effect.die))
       const { replaced, ...result } = written
       if (!result.changed) return { sessionID: input.sessionID, ...result }
@@ -2374,7 +2438,7 @@ const layer = Layer.effect(
                 // One that holds the pause taken over follows it, or the end of that one would set it free.
                 const follows = own && replaced && own.root === (replaced.root ?? input.sessionID) &&
                   SessionPause.samePause(own, replaced)
-                if (own && !follows) return
+                if (own && !follows && !(yield* pauses.owed(id))) return
                 if (error && (!run || run.drained || runs.get(id) !== run)) return
                 yield* pauses.write(id, own
                   ? { ...SessionPause.handOver(own, { ...next, root: input.sessionID }), state: handedState(id, own) }
@@ -2424,12 +2488,27 @@ const layer = Layer.effect(
     const hasPauseExpectation = (input: SessionPause.Expected) =>
       input.expectedPauseAt !== undefined || input.expectedPauseSource !== undefined
 
-    // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run.
+    // Whether nothing goes on once this pause ends unless a run starts for it: the loop has stopped, or there is none. The
+    // `stoppedAt` of a pause that is still pending is not its own, but of one whose unpause it came right after. A run that
+    // goes on from an older pause steps back if this one has nothing of it (`SessionPause.taken`).
+    const stopsFor = (run: Run | undefined, pause: SessionPause.Info) =>
+      !run || run.drained === true || (pause.stoppedAt !== undefined && pause.state === "paused") ||
+      (run.lifted !== undefined && !SessionPause.carries(pause, run.lifted))
+
+    // Ends a session's pause in the open transaction. A loop still on its turn, or waiting in it, needs no new run. One
+    // that waits has stopped all the same: until it stores its next step, only the lifted pause says that it goes on.
     const endPause = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info) {
-      yield* pauses.write(sessionID, undefined)
       const run = runs.get(sessionID)
-      if (waiting.has(sessionID) || (pause.stoppedAt === undefined && (!pause.held?.length || (run && !run.drained)))) return
-      yield* DatabaseTransaction.afterCommit(Effect.sync(() => takingUp.set(sessionID, pause)))
+      // So does the run of an earlier unpause that has stored nothing yet and did not see this pause.
+      const goesOn = waiting.has(sessionID) || (run?.lifted !== undefined && !stopsFor(run, pause))
+      if (!goesOn && pause.stoppedAt === undefined && (!pause.held?.length || !stopsFor(run, pause)))
+        return yield* pauses.write(sessionID, undefined)
+      yield* pauses.lift(sessionID, pause)
+      yield* DatabaseTransaction.afterCommit(Effect.sync(() => {
+        // One that has ended since, or is about to, takes nothing any more.
+        if (goesOn && run && runs.get(sessionID) === run && (waiting.has(sessionID) || run.lifted)) run.lifted = pause
+        else takingUp.set(sessionID, pause)
+      }))
     })
 
     // Clears this session's own pause under the write lock. The pauses its subagents inherited are released after it.
@@ -2642,18 +2721,25 @@ const layer = Layer.effect(
      * the task that launched it would have delivered it.
      */
     const orphaned = Effect.fnUntraced(function* (sessionID: SessionID, pause: SessionPause.Info, inherited: boolean) {
-      if (pause.stoppedAt === undefined || runs.has(sessionID) || waiterElsewhere(pause.waiter)) return false
+      if (pause.stoppedAt === undefined || runs.has(sessionID) || Engine.processElsewhere(pause.waiter)) return false
       if (inherited) return true
       return (yield* sessions.get(sessionID).pipe(Effect.orDie)).parentID !== undefined
     })
 
     const resumeOrphan = Effect.fnUntraced(function* (sessionID: SessionID, executionRecorded: boolean) {
-      const child = yield* sessions.requireExecutionHome(sessionID)
-      const record = yield* backgroundRecord(child)
-      const exit = yield* drive(sessionID, undefined, () => true, executionRecorded).pipe(Effect.exit)
+      const lifted = takingUp.get(sessionID)
+      const record = yield* sessions.requireExecutionHome(sessionID).pipe(
+        Effect.flatMap(backgroundRecord),
+        Effect.onError(() => dropTakingUp(sessionID, lifted, "failed")),
+      )
+      const exit = yield* drive(sessionID, undefined, () => true, executionRecorded).pipe(
+        Effect.onExit(settleTakingUp(sessionID, lifted)),
+        Effect.exit,
+      )
       if (!record || (Exit.isFailure(exit) && (
         Cause.hasInterruptsOnly(exit.cause) || MachineProvenance.isExecutionError(Cause.squash(exit.cause))
       ))) return
+      if (Exit.isSuccess(exit) && ranElsewhere.has(exit.value)) return
       const outcome = Exit.isSuccess(exit)
         ? { ...BackgroundTask.outcome(exit.value), messageID: exit.value.info.id }
         : { state: "error" as const, text: Cause.pretty(exit.cause), messageID: undefined }
@@ -2691,7 +2777,6 @@ const layer = Layer.effect(
           Effect.catchCause((cause) =>
             Effect.logWarning("orphaned subagent not resumed", { "session.id": sessionID, cause: Cause.pretty(cause) }),
           ),
-          Effect.ensuring(dropTakingUp(sessionID, takingUp.get(sessionID))),
           (work) => OwnerQuiescence.fork(work, scope, false, true),
           OwnerQuiescence.subject(sessionID),
         )
@@ -2785,14 +2870,14 @@ const layer = Layer.effect(
       const guarded = hasPauseExpectation(input) ? yield* releaseGuarded(input) : undefined
       const current = guarded ? guarded.pause : yield* release(input)
       const { orphans, ...result } = yield* finishRelease(input, current).pipe(
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
+        Effect.onError(() => dropTakingUp(input.sessionID, current, "failed")),
       )
       if (!current) {
         yield* resumeOrphans(orphans)
         return { sessionID: input.sessionID, deferred: 0, ...result }
       }
       const deferred = guarded?.deferred ?? (yield* deferredParts(input.sessionID).pipe(
-        Effect.onError(() => dropTakingUp(input.sessionID, current)),
+        Effect.onError(() => dropTakingUp(input.sessionID, current, "failed")),
       )).length
       // A pending pause is just cancelled: the loop still running carries on. Otherwise the loop goes again only
       // when the pause left work: deferred calls, held prompts, or a turn it cut at a step boundary. A loop that
@@ -2802,17 +2887,18 @@ const layer = Layer.effect(
       // A loop between its last read and its end cannot be told from one that goes on, so that one goes again only for
       // a held prompt it has not read by then.
       const run = runs.get(input.sessionID)
-      const over = current.stoppedAt !== undefined || !run || run.drained === true
+      const over = stopsFor(run, current)
       const unreadHeld = () => !!current.held?.some(({ messageID }) =>
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
       if (
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
+        !Engine.processElsewhere(current.waiter) &&
         (over || !!current.held?.length)
       )
         yield* drive(input.sessionID, undefined, over ? () => true : unreadHeld, guarded !== undefined).pipe(
+          Effect.onExit(settleTakingUp(input.sessionID, current)),
           Effect.ignore,
-          Effect.ensuring(dropTakingUp(input.sessionID, current)),
           (run) => OwnerQuiescence.fork(run, scope),
         )
       else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
@@ -3061,6 +3147,7 @@ const layer = Layer.effect(
       message: SessionV1.WithParts
       parts: DeferredToolPart[]
       msgs: SessionV1.WithParts[]
+      run: Run
     }) {
       const assistant = input.message.info
       if (assistant.role !== "assistant") return "continue" as const
@@ -3174,7 +3261,7 @@ const layer = Layer.effect(
 
       for (const [index, part] of input.parts.entries()) {
         const execute = tools[part.tool]?.execute
-        yield* sessions.updatePart({
+        yield* storeFirst(input.sessionID, input.run, sessions.updatePart({
           ...part,
           state: {
             status: "running",
@@ -3182,7 +3269,7 @@ const layer = Layer.effect(
             metadata: part.state.metadata,
             time: { start: Date.now() },
           },
-        } satisfies SessionV1.ToolPart)
+        } satisfies SessionV1.ToolPart))
         const exit = execute
           ? yield* Effect.tryPromise({
               try: (signal) =>
@@ -3345,7 +3432,7 @@ const layer = Layer.effect(
         Effect.mapError(MachineProvenance.afterAdmission),
         // A caller that went away leaves its run going, which takes the entry itself.
         Effect.onExit((exit) =>
-          driven && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause) ? Effect.void : dropTakingUp(input.sessionID, cleared)),
+          driven ? settleTakingUp(input.sessionID, cleared)(exit) : dropTakingUp(input.sessionID, cleared, "failed")),
         Effect.ensuring(Effect.sync(() => starting.delete(start))),
         // The release showed the session as busy for a run to come. One that never came leaves nobody else to end that.
         Effect.ensuring(Effect.suspend(() => (start.idles ? idleWithoutRun(input.sessionID) : Effect.void))),
@@ -3402,6 +3489,7 @@ const layer = Layer.effect(
       function* (sessionID: SessionID, run: Run) {
         const takesUp = takingUp.get(sessionID)
         takingUp.delete(sessionID)
+        run.lifted = takesUp
         const ctx = yield* InstanceState.context
         const input = yield* Runner.CurrentInput
         let structured: unknown
@@ -3588,7 +3676,7 @@ const layer = Layer.effect(
           const deferred = lastAssistantMsg?.parts.filter(isDeferredToolPart) ?? []
           if (lastAssistantMsg && deferred.length > 0) {
             if (lastAssistant?.parentID === lastUser.id) input?.select(lastUser.id, resumed)
-            const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs })
+            const outcome = yield* runDeferred({ sessionID, session, message: lastAssistantMsg, parts: deferred, msgs, run })
             if (outcome === "stop") break
             continue
           }
@@ -3747,7 +3835,7 @@ const layer = Layer.effect(
           Busy.describe(stepSpan, `${step} · ${model.providerID}/${model.id}`)
 
           if (task?.type === "subtask") {
-            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs })
+            yield* handleSubtask({ task, model, lastUser, sessionID, session, msgs, run })
             continue
           }
 
@@ -3831,6 +3919,7 @@ const layer = Layer.effect(
               settled: unwithdrawn.filter((msg) => !filtered.includes(msg)),
               profileDeferred,
               claimQueued: claimQueued(run),
+              storeFirst: (store) => storeFirst(sessionID, run, store),
               onContinuation: (part) => { run.continuation = part },
               part: task,
               sessionID,
@@ -4053,7 +4142,7 @@ const layer = Layer.effect(
               time: { created: Date.now() },
               sessionID,
             }
-            yield* sessions.createMessage(msg)
+            yield* storeFirst(sessionID, run, sessions.createMessage(msg))
             run.continuation = undefined
 
             const finalizeInterruptedAssistant = Effect.gen(function* () {
@@ -4687,7 +4776,9 @@ const layer = Layer.effect(
         },
         // Stopped while it still waits to be recorded, which can take minutes: `tracked` has not begun by then.
         Effect.flatMap(SessionAbort.Current, (abort) =>
-          abort?.canceled ? storeCanceled(sessionID, abort.canceled) : Effect.void),
+          abort?.canceled
+            ? storeCanceled(sessionID, abort.canceled)
+            : dropTakingUp(sessionID, takingUp.get(sessionID), "left")),
       )
     })
 
@@ -5294,18 +5385,3 @@ export const node = LayerNode.make({
 })
 
 export * as SessionPrompt from "./prompt"
-
-/*
- * Whether another living engine on this host waits in the pause: it resumes the turn itself once it sees the pause
- * cleared, so it must not be driven here too.
- */
-function waiterElsewhere(waiter: SessionPause.Info["waiter"]) {
-  if (!waiter || waiter.owner === OwnerQuiescence.status().ownerID) return false
-  if (waiter.host !== os.hostname() || waiter.pid === process.pid) return false
-  try {
-    process.kill(waiter.pid, 0)
-    return true
-  } catch (error) {
-    return error instanceof Error && "code" in error && error.code === "EPERM"
-  }
-}
