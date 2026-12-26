@@ -1889,6 +1889,28 @@ it.instance("unpausing a session that is not paused leaves subagents an older pa
   }),
 )
 
+for (const [stuck, change] of [
+  ["whose pause is unreadable", sql`json_remove(metadata, '$.pause.source')`],
+  ["with a protected history", sql`json_set(metadata, '$.messageHistory', json('{}'))`],
+] as const) {
+  it.instance(`the newest left-behind subagent ${stuck} does not keep the older ones paused`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { db } = yield* Database.Service
+      const root = ctx.chat.id
+      const [older, newest] = yield* Effect.forEach(["Older", "Newest"], (title) => ctx.sessions.create({ parentID: root, title }))
+      const { pause } = yield* ctx.prompt.pause({ sessionID: root, source: { kind: "tui" } })
+      yield* ctx.pauses.write(older!.id, { ...(yield* ctx.pauses.get(older!.id))!, at: pause.at - 1 })
+      yield* ctx.pauses.write(root, undefined)
+      yield* db.run(sql`update ${SessionTable} set metadata = ${change} where id = ${newest!.id}`).pipe(Effect.orDie)
+
+      expect((yield* ctx.prompt.unpause({ sessionID: root })).changed).toBe(true)
+      expect(yield* ctx.pauses.get(older!.id)).toBeUndefined()
+      expect((yield* ctx.sessions.get(newest!.id)).metadata?.pause).toMatchObject({ root })
+    }),
+  )
+}
+
 for (const lift of ["unpause", "prompt on another model"] as const) {
   it.instance(`a caller that goes away during its ${lift} leaves no subagent paused`, () =>
     Effect.gen(function* () {

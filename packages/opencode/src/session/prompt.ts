@@ -2522,8 +2522,16 @@ const layer = Layer.effect(
       guarded: boolean,
     ) {
       const released: { readonly sessionID: SessionID; readonly pause: SessionPause.Info }[] = []
-      const newest = lifted ? undefined : (yield* pauses.inherited(sessionID))[0]
-      const own = lifted ?? (newest && (yield* pauses.get(newest)))
+      // The newest one that can go at all: a subagent whose pause is unreadable, or that may not be changed, would
+      // otherwise keep every older one paused for good.
+      const newest = Effect.gen(function* () {
+        for (const id of yield* pauses.inherited(sessionID)) {
+          const pause = yield* pauses.get(id)
+          if (pause && (yield* canInheritPauseChange(id, guarded))) return pause
+        }
+        return undefined
+      })
+      const own = lifted ?? (yield* newest)
       if (!own) return { released, skipped: 0 }
       // Answers whether the subagent is dealt with. One that cannot get the write lock must not keep the rest paused.
       const attempt = Effect.fnUntraced(function* (id: SessionID) {
