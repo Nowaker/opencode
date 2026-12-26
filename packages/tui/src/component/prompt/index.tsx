@@ -111,6 +111,7 @@ import { useComposerSeal } from "../../context/composer-seal"
 import { readLocalAttachment } from "./local-attachment"
 import { useLocation } from "../../context/location"
 import { TuiLayout } from "../../layout"
+import { isDerivedInput } from "@opencode-ai/core/v1/derived-input"
 import { AutomaticInput } from "../../routes/session/automatic-input"
 import { PromptFrame } from "./frame"
 import { InstantPrompt } from "../../instant"
@@ -895,6 +896,8 @@ export function Prompt(props: PromptProps) {
       // Compaction and the continuation after it repeat the choice of the turn they interrupt; nobody makes it there.
       const parts = sync.data.part[m.id] ?? []
       if (parts.some((part) => part.type === "compaction") || AutomaticInput.continuesCompaction(parts)) return false
+      // An OMO notice repeats what the session ran on some time ago. The server keeps it off a row it knows, too.
+      if (sessionPick() && isDerivedInput(parts)) return false
       return parts.some((part) => part.type !== "text" || !part.ignored)
     })
   })
@@ -932,16 +935,20 @@ export function Prompt(props: PromptProps) {
     // Applying a revert leaves an older message as the newest; that is not a choice made now.
     const older = !moved && message !== undefined && adopted.at !== undefined && message.at < adopted.at
     // A prompt that chooses something else changes the row first. While the row stays, a message that repeats the last
-    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant.
-    const repeats = !moved && row !== undefined && message !== undefined && (choice === adopted.choice ||
+    // one's choice is a copy, as compaction makes of a queued prompt, and a `!command` names no variant. The first
+    // message known is only history that loaded after the row: a model bump since then is on the row alone.
+    const late = !moved && adopted.message === undefined
+    const repeats = !moved && row !== undefined && message !== undefined &&
+      ((late && untrack(() => listed(row.agent) && local.model.valid(row.model))) ||
+      choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
-    const next = due ?? (moved ? (row ?? message) : message)
+    const next = due ?? (row && (switched || late) ? untrack(() => opened(row, message)) : moved ? (row ?? message) : message)
     Object.assign(adopted, {
       sessionID,
       ...keys,
       at: message?.at ?? known?.at,
-      choice: repeats ? adopted.choice : (choice ?? known?.choice),
+      choice: repeats ? (adopted.choice ?? choice) : (choice ?? known?.choice),
       ...(switched ? { missed: undefined } : {}),
     })
     if (!next || (!due && (older || repeats))) return
@@ -950,20 +957,35 @@ export function Prompt(props: PromptProps) {
         adopted.missed = next
         return
       }
-      follow(next, switched)
+      const stored = switched ? (row ?? message)?.model : undefined
+      // Changes nothing, but says that the model is missing.
+      if (stored && !local.model.valid(stored)) local.model.set({ providerID: stored.providerID, modelID: stored.modelID })
+      follow(next)
       adopted.pick = local.chosen()
       adopted.missed = undefined
     })
   })
 
-  function follow(next: SessionPick, switched: boolean) {
+  // What a session opens on: its row, and for an agent or a model this TUI does not have, the newest prompt's. The two
+  // are settled apart, so that a missing agent does not move the session to another model or account.
+  function opened(row: SessionPick, message?: SessionPick): SessionPick {
+    return {
+      agent: [row.agent, message?.agent].find(listed) ?? local.agent.current()?.name,
+      model: [row.model, message?.model].find((model) => model && local.model.valid(model)),
+    }
+  }
+
+  function listed(name: string | undefined) {
+    return local.agent.list().some((agent) => agent.name === name)
+  }
+
+  function follow(next: SessionPick) {
     // Only a primary agent, not a subagent, and never over a command line --agent.
-    if (!next.agent || !local.agent.list().some((x) => x.name === next.agent)) return
+    if (!next.agent || !listed(next.agent)) return
     if (!args.agent) local.agent.set(next.agent)
     const model = next.model
-    if (!model) return
-    // Opening a session reports a model this TUI does not have; following another client skips it quietly.
-    if (!switched && !sync.data.provider.find((item) => item.id === model.providerID)?.models[model.modelID]) return
+    // The model that stays keeps its own variant.
+    if (!model || !local.model.valid(model)) return
     local.model.set({ providerID: model.providerID, modelID: model.modelID })
     // A submission from here names the variant it was made with; setting it again would rewrite model.json each turn.
     if (model.variant !== local.model.variant.current()) local.model.variant.set(model.variant)
@@ -2445,10 +2467,13 @@ export function Prompt(props: PromptProps) {
       })
       if (editorParts.length > 0) editor.markSelectionSent()
     }
-    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again.
-    adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
-    adopted.pick = chosen
-    adopted.missed = undefined
+    // Sent on, a pick made by hand is the session's choice, and what comes after can move it again. A `!command` and a
+    // prompt with an agent, model or variant for its own turn leave the session's choice as it was.
+    if (currentMode !== "shell" && !hasProfile(startupTurnOptions()) && !hasProfile(nextTurnState()?.pending)) {
+      adopted.sent = { draftID: draft.draftID, sessionID: adopted.sessionID, as: chosen, pick: adopted.pick, missed: adopted.missed }
+      adopted.pick = chosen
+      adopted.missed = undefined
+    }
     setUnsent(undefined)
     history.append(
       {
