@@ -206,6 +206,18 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       return stopped !== undefined
     })
 
+    const sessionRunning = Effect.fn("ExperimentalHttpApi.sessionRunning")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      return yield* ToolBackground.running(background, ctx.params.sessionID)
+    })
+
+    const sessionStopLeft = Effect.fn("ExperimentalHttpApi.sessionStopLeft")(function* (ctx: {
+      params: { sessionID: SessionID }
+    }) {
+      return yield* ToolBackground.stopLeft(background, ctx.params.sessionID)
+    })
+
     const resource = Effect.fn("ExperimentalHttpApi.resource")(function* () {
       return yield* mcp.resources()
     })
@@ -223,6 +235,8 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
       .handle("worktreeReset", worktreeReset)
       .handle("session", session)
       .handle("sessionBackground", sessionBackground)
+      .handle("sessionRunning", sessionRunning)
+      .handle("sessionStopLeft", sessionStopLeft)
       .handle("backgroundCancel", backgroundCancel)
       .handle("resource", resource)
   }),

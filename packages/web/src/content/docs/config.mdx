@@ -411,7 +411,7 @@ The `bash` tool runs a command in the background when the model sets `run_in_bac
 - `on_timeout` - What a foreground command still running at its timeout does: `"background"` (default) keeps it running in the background, `"kill"` stops it.
 A running command also moves when it holds up the turn for too long, if [`tool_background`](#long-tool-calls) is set. With `on_timeout` set to `"kill"` it doesn't, because that asks for commands that never outlive their own timeout.
 
-Stopping the turn stops the command it still waits for. A command that is already in the background keeps running, whatever put it there.
+Stopping the turn stops the command it still waits for. A command that is already in the background keeps running, whatever put it there. If it moved there by itself, [another stop](#long-tool-calls) ends it.
 
 ---
 
@@ -463,6 +463,12 @@ These calls do not move:
 - any call, for Vibeterm's notice about background work, since each moved call's end would then move the next one
 
 Stopping the turn with Escape, an undo, or `POST /session/:id/abort` with `endsTurn=true` depends on what the call does. A command, a subagent or a call that only looks something up is stopped. Any other call that is already executing may be changing something, so it finishes in the background, and `shell.background.exited` then carries `turnStopped: true`. A call that has already moved goes on. A call the model was still writing never starts.
+
+A stopped session stays stopped: the end of a call that moved during that turn, a bash command included, also carries `turnStopped: true`, for whoever delivers it to keep it for the next prompt. Once another turn has begun, the end of such a call counts as any other.
+
+The TUI then says what still runs from that turn. One more Escape stops it, as do a click on the hint and `/abort`. That Escape has to come alone, a second after the line came up and with no other within a second, so that pressing Escape a few times too often stops the turn only. Work you or the model put in the background on purpose goes on. `GET /experimental/session/:id/background` lists what a session runs in the background, with `leftByStop` for what a second stop ends, and `POST /experimental/session/:id/background/stop` ends that.
+
+An undo stops the bash commands that moved by themselves in the part it takes back, before it restores the files, because they could write over them. It says which ones, and names what still runs.
 
 The events are the ones of [background commands](#background-commands), with two more fields: `tool` names the tool, and `startedAt` says when the call began. `status` is `unknown` when the call was no longer waited for, so it may have done its work. `POST /experimental/background/{jobID}/cancel` stops a moved call early.
 

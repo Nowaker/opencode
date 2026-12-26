@@ -10,6 +10,7 @@ import { OwnerQuiescence } from "@/owner/quiescence"
 import type { SessionAbort } from "@/session/abort"
 import type { MessageID, SessionID } from "@/session/schema"
 import { errorMessage } from "@/util/error"
+import { ShellID } from "./shell/id"
 import { ToolID } from "./schema"
 import { tail } from "./tail"
 import { ToolTimeout } from "./timeout"
@@ -163,6 +164,98 @@ export function shellDue(host: Host | undefined, times: Times | undefined) {
     })
 }
 
+/*
+ * The calls that moved to the background by themselves and still run, by job. Once a person stopped the turn a call moved
+ * in, its end must not start another one, a second stop ends the call too, and an undo of a bash command ends it. The
+ * first two hold until the session's next turn begins: from then on the model waits for the call again.
+ */
+type SelfMoved = { readonly sessionID: SessionID; thisTurn: boolean; stopped: boolean }
+const selfMoved = new Map<string, SelfMoved>()
+
+/** Notes a call as it moves. `run` tells whether its turn was stopped already. */
+export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined) {
+  selfMoved.set(id, { sessionID, thisTurn: true, stopped: run?.canceled?.endsTurn === true })
+}
+
+/** Forgets a call as it ends, and tells whether its turn was stopped, so that its end starts no other. */
+export function noteEnded(id: string) {
+  const stopped = selfMoved.get(id)?.stopped === true
+  selfMoved.delete(id)
+  return stopped
+}
+
+export function beginTurn(sessionID: SessionID) {
+  for (const call of selfMoved.values()) {
+    if (call.sessionID !== sessionID) continue
+    call.thisTurn = false
+    call.stopped = false
+  }
+}
+
+/** A person ended the session's turn. */
+export function stopTurn(sessionID: SessionID) {
+  for (const call of selfMoved.values()) if (call.sessionID === sessionID && call.thisTurn) call.stopped = true
+}
+
+export interface Running {
+  readonly id: string
+  readonly tool: string
+  /** The command, or what another tool was asked, on one line. */
+  readonly command: string
+  /** It moved by itself during the turn a person then stopped, so another stop ends it. */
+  readonly leftByStop: boolean
+}
+
+/** The session's commands and calls that run in the background, oldest first. */
+export const running = Effect.fn("ToolBackground.running")(function* (jobs: BackgroundJob.Interface, sessionID: SessionID) {
+  return (yield* jobs.list())
+    .filter(
+      (job) =>
+        job.status === "running" &&
+        (job.type === ShellID.ToolID || job.type === JOB_TYPE) &&
+        job.metadata?.background === true &&
+        job.metadata.parentSessionId === sessionID,
+    )
+    .toSorted((a, b) => a.started_at - b.started_at)
+    .map((job): Running => {
+      const { tool, command } = job.metadata ?? {}
+      return {
+        id: job.id,
+        tool: typeof tool === "string" ? tool : ShellID.ToolID,
+        command: oneLine(typeof command === "string" ? command : ""),
+        leftByStop: selfMoved.get(job.id)?.stopped === true,
+      }
+    })
+})
+
+/** Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. */
+export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (jobs: BackgroundJob.Interface, sessionID: SessionID) {
+  const left = (yield* running(jobs, sessionID)).filter((call) => call.leftByStop)
+  const stopped = yield* Effect.forEach(left, (call) => jobs.cancel(call.id), { concurrency: "unbounded" })
+  return left.filter((_, index) => stopped[index] !== undefined)
+})
+
+/**
+ * Stops the bash commands among `calls` that moved by themselves, whose writes could land on files an undo just put back,
+ * and returns once they are gone. The rest of what the session still runs is only named.
+ */
+export const stopUndone = Effect.fn("ToolBackground.stopUndone")(function* (
+  jobs: BackgroundJob.Interface,
+  sessionID: SessionID,
+  calls: ReadonlySet<string>,
+) {
+  const before = yield* running(jobs, sessionID)
+  const undone = before.filter((call) => {
+    const moved = selfMoved.get(call.id)
+    if (!moved || call.tool !== ShellID.ToolID || !calls.has(call.id)) return false
+    // The turn is taken back, so the end of its command starts no other.
+    moved.stopped = true
+    return true
+  })
+  yield* Effect.forEach(undone, (call) => jobs.cancel(call.id), { concurrency: "unbounded", discard: true })
+  return { stopped: undone, left: before.filter((call) => !undone.includes(call)) }
+})
+
 /** What the session's loop gives its tool calls. Calls of a session without one neither move nor outlive a stop. */
 export interface Host {
   /** Completes once a stored message that the running turn reads at its next step asks its calls to move. */
@@ -281,14 +374,17 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
       yield* Deferred.await(announced)
       const job = yield* host.jobs.get(id)
       const cut = tail(ending.output, NOTICE_LINES, NOTICE_BYTES)
+      const outputPath = ending.outputPath ?? (cut.cut ? yield* input.write(ending.output) : "")
+      // Asked last: a stop can still come while the output is written.
+      const turnStopped = noteEnded(id)
       yield* host.events.publish(ShellBackgroundEvent.Exited, {
         ...subject,
         status: ending.status,
-        ...(input.reason === "stopped" && { turnStopped: true }),
+        ...(turnStopped && { turnStopped: true }),
         ...(ending.status === "cancelled" &&
           job?.cancelReportedBy === "background_cancel" && { reportedBy: "background_cancel" as const }),
         durationMs: Math.max(0, Date.now() - startedAt),
-        outputPath: ending.outputPath ?? (cut.cut ? yield* input.write(ending.output) : ""),
+        outputPath,
         output: cut.text,
         ...(cut.cut && { outputCut: true }),
       })
@@ -315,12 +411,20 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
     return error instanceof ToolTimeout.Ended ? unknown(error) : { status: "failed" as const, output: errorMessage(error) }
   })
 
+  noteMoved(id, call.sessionID, input.run)
   const job = yield* host.jobs
     .start({
       id,
       type: JOB_TYPE,
       title: `${call.tool} ${subject.command}`,
-      metadata: { background: true, parentSessionId: call.sessionID, messageID: call.messageID, callID: call.callID },
+      metadata: {
+        background: true,
+        parentSessionId: call.sessionID,
+        messageID: call.messageID,
+        callID: call.callID,
+        tool: call.tool,
+        command: subject.command,
+      },
       canReportCancellation: Effect.sync(() => !Deferred.isDoneUnsafe(outcome)),
       run: follow.pipe(
         Effect.flatMap(publish),
@@ -346,7 +450,10 @@ const moveCall = Effect.fn("ToolBackground.move")(function* <A extends Output>(
         Effect.logWarning("a tool call could not move to the background", { tool: call.tool, cause }).pipe(Effect.as(undefined)),
       ),
     )
-  if (!job) return
+  if (!job) {
+    noteEnded(id)
+    return
+  }
 
   const progress = input.progress()
   const moved: Moved = {
@@ -423,7 +530,11 @@ const saveAttachment = Effect.fnUntraced(function* (attachment: { readonly mime:
 /** What the call was asked, on one line. */
 function summary(args: Record<string, unknown>) {
   const values = Object.values(args)
-  const text = (values.length === 1 && typeof values[0] === "string" ? values[0] : JSON.stringify(args)).replace(/\s+/g, " ").trim()
+  return oneLine(values.length === 1 && typeof values[0] === "string" ? values[0] : JSON.stringify(args))
+}
+
+function oneLine(value: string) {
+  const text = value.replace(/\s+/g, " ").trim()
   return text.length > MAX_SUMMARY_LENGTH ? `${text.slice(0, MAX_SUMMARY_LENGTH - 1)}…` : text
 }
 
