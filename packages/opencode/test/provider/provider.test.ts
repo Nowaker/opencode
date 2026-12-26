@@ -2544,3 +2544,61 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
     expect(keyedCount).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
+
+// As Vibeterm's loaner-tiers.ts writes a tier provider: the fast model is the regular one with a price and `speed` of its own.
+const fastTierModels = {
+  "claude-opus-4-8": { id: "claude-opus-4-8", name: "Claude Opus 4.8", provider: { npm: "@ai-sdk/anthropic" },
+    cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 } },
+  "claude-opus-4-8-fast": { id: "claude-opus-4-8", name: "Claude Opus 4.8 Fast", provider: { npm: "@ai-sdk/anthropic" },
+    cost: { input: 10, output: 50, cache_read: 1, cache_write: 12.5 }, options: { speed: "fast" } },
+}
+
+it.instance(
+  "a fast mode model that a config defines knows its regular model",
+  Effect.gen(function* () {
+    const { models } = (yield* list)[ProviderV2.ID.make("anthropic-prioritized")]
+    expect(models["claude-opus-4-8-fast"].standard).toMatchObject({ id: "claude-opus-4-8", cost: { input: 5, output: 25, cache: { read: 0.5, write: 6.25 } } })
+    expect(models["claude-opus-4-8"].standard).toBeUndefined()
+    // Pinned to one Meridian profile: its own regular model, not another profile's with the same wire id.
+    expect(models["work/claude-opus-4-8-fast"].standard?.id).toBe("work/claude-opus-4-8")
+  }),
+  {
+    config: {
+      provider: {
+        "anthropic-prioritized": {
+          npm: "@ai-sdk/anthropic",
+          options: { apiKey: "test-only", baseURL: closedBaseURL },
+          models: {
+            ...fastTierModels,
+            "work/claude-opus-4-8": fastTierModels["claude-opus-4-8"],
+            "work/claude-opus-4-8-fast": fastTierModels["claude-opus-4-8-fast"],
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "a fast mode model takes its regular price from the config, and none on another package",
+  Effect.gen(function* () {
+    const providers = yield* list
+    const { models } = providers[ProviderV2.ID.anthropic]
+    expect(models["claude-opus-4-8-fast"].standard).toMatchObject({ id: "claude-opus-4-8", cost: { input: 3, output: 25 } })
+    expect(models["claude-opus-4-7-fast"].standard).toBeUndefined()
+    const gpt = Object.values(providers[ProviderV2.ID.openai].models).filter((model) => model.id.endsWith("-fast"))
+    expect(gpt.length).toBeGreaterThan(0)
+    expect(gpt.filter((model) => model.standard)).toEqual([])
+  }),
+  {
+    config: {
+      provider: {
+        openai: { options: { apiKey: "test-only" } },
+        anthropic: {
+          options: { apiKey: "test-only" },
+          models: { "claude-opus-4-8": { cost: { input: 3, output: 25 } }, "claude-opus-4-7-fast": { provider: { npm: "@ai-sdk/openai-compatible" } } },
+        },
+      },
+    },
+  },
+)

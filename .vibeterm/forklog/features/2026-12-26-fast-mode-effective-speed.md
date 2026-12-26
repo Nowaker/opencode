@@ -31,6 +31,8 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 - Meridian dropped `speed: "fast"` until 2026-12-26, and accounts without usage credits are answered at regular speed, while opencode priced every such step at the fast rate, double.
 - Only the answer's `usage.speed` proves fast. A missing one is priced as regular, the likelier truth, but `ran as` is never shown for it: opencode records a model only when the answer named a speed. An older Meridian leaves it out of JSON (non-streaming) answers; an answer cut off before `message_start` has none either, and usually has no finished step.
 - A step whose answer says fast records the fast model itself, so a reader can tell proven fast from unknown.
+- The regular model is paired after the config is applied and before models are filtered: a config can define both models itself, as Vibeterm's `anthropic-prioritized` and `anthropic-unrestricted` do, or change the regular price. The one of the same name without `-fast` comes first, then any with the same api id. Without one, the catalog's pair stays.
+- The native LLM route (off by default) neither sends `speed` nor reports the answer's, so fast mode models stay on the AI SDK.
 - `modelID` stays the model asked for, because auto-switch and pins compare it.
 - Every step is priced on its own. The message's `cost` is their sum, and its `effectiveModelID` names the latest step's model, as `tokens` holds the latest step's.
 - Titles, compaction and subtasks go through the same `getUsage`; a title stores no cost.
@@ -40,11 +42,11 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
-| this file's first commit | 2026-12-26 | `standard` (regular model id and price) on Claude fast mode models; optional `effectiveModelID` on the assistant message and `step-finish`; both prices chosen in `getUsage`; footer and transcript text | `Provider.Model.standard` and `fromModelsDevProvider` in `provider/provider.ts`; `getUsage` in `session/session.ts`; `step-finish` in `session/processor.ts`; `buildAssistantInfo` and `buildPart` in `session/message-v2.ts`; `StepFinishPart` and `Assistant` in `packages/schema/src/v1/session.ts`; `ranAs` in `packages/tui/src/util/model.ts`; SDK v2 `types.gen.ts` and `packages/sdk/openapi.json` |
+| this file's first commit | 2026-12-26 | `standard` (regular model id and price) on Claude fast mode models; optional `effectiveModelID` on the assistant message and `step-finish`; both prices chosen in `getUsage`; footer and transcript text | `Provider.Model.standard`, `pairFastModels` and `fromModelsDevProvider` in `provider/provider.ts`; the `experimentalNativeLlm` condition in `session/llm.ts`; `getUsage` in `session/session.ts`; `step-finish` in `session/processor.ts`; `buildAssistantInfo` and `buildPart` in `session/message-v2.ts`; `StepFinishPart` and `Assistant` in `packages/schema/src/v1/session.ts`; `ranAs` in `packages/tui/src/util/model.ts`; SDK v2 `types.gen.ts` and `packages/sdk/openapi.json` |
 
 ## Verification
 
-- `packages/opencode`: `processor-meridian.test.ts` 51 pass, `compaction.test.ts` 87 pass and 1 existing skip, `provider.test.ts` 134 pass. `packages/tui`: `machine-footer.test.tsx` 3 pass, `transcript.test.ts` 20 pass, `model.test.ts` 2 pass.
+- `packages/opencode`: `processor-meridian.test.ts` 52 pass, `compaction.test.ts` 87 pass and 1 existing skip, `provider.test.ts` 136 pass, `llm.test.ts` 33 pass. `packages/tui`: `machine-footer.test.tsx` 3 pass, `transcript.test.ts` 20 pass, `model.test.ts` 2 pass.
 - With `session.ts` from `e351c93275` the price tests in `processor-meridian.test.ts` and `compaction.test.ts` fail.
 - Typechecks pass in `schema`, `opencode`, `core`, `client`, `sdk/js` and `tui`. `packages/client` generation changes nothing.
 - Not run: a built binary, because m1pro was short of disk space.
@@ -56,4 +58,4 @@ Relayed by `ses_fe8a27c6effe6KEx3TRNvOLgUo`:
 ## Current maintenance notes
 
 - After changing the schema run `./packages/sdk/js/script/build.ts`, then `bun dev generate > ../sdk/openapi.json` from `packages/opencode`.
-- The regular model comes from the catalog's fast mode (`experimental.modes.fast.provider.body.speed`). A `-fast` model that only a config defines has none and keeps its own price.
+- A fast mode model is one on an Anthropic package whose options say `speed: "fast"`, from the catalog (`experimental.modes.fast.provider.body`) or a config. One without a regular model in its provider or the catalog keeps its own name and price.

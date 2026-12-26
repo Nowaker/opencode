@@ -566,14 +566,15 @@ const serverTiming = [
   "meridian.broken;dur=soon",
 ].join(", ")
 
-function reply(text: string, speed?: string) {
+function reply(text: string, speed?: string, last?: string) {
   return [
     { type: "message_start", message: { id: "msg_timing", type: "message", role: "assistant", model: wireClaude, content: [],
       usage: { input_tokens: 10, output_tokens: 0, ...(speed && { speed }) }, stop_reason: null } },
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
     { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 5, ...(last && { speed: last }) } },
     { type: "message_stop" },
   ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")
 }
@@ -915,5 +916,27 @@ projected.live("a fast mode step is priced as the speed its answer proves, and n
     }), { config: {
       enabled_providers: [fast.providerID],
       provider: { [fast.providerID]: { options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" }, whitelist: [fast.modelID] } },
+    } })
+  }), 30_000)
+
+const native = testEffect(LayerNode.compile(LayerNode.group([routes, SessionProjector.node]), [
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalNativeLlm: true })],
+]))
+
+native.live("the native route leaves fast mode to the AI SDK, which sends the speed and reads it from the last usage too", () =>
+  Effect.gen(function* () {
+    const asked: unknown[] = []
+    const server = yield* serve(async (request) => {
+      asked.push(((await request.json()) as { speed?: string }).speed)
+      return new Response(reply("ok", undefined, "standard"), { headers: sse(request.headers.get("x-request-id") ?? "") })
+    })
+    const fast = { providerID: ProviderV2.ID.anthropic, modelID: ModelV2.ID.make("claude-opus-4-8-fast") }
+    yield* provideTmpdirInstance((dir) => Effect.gen(function* () {
+      const { handle } = yield* attempt(dir, fast)
+      expect(asked).toEqual(["fast"])
+      expect(handle.message.effectiveModelID).toBe(ModelV2.ID.make("claude-opus-4-8"))
+    }), { config: {
+      enabled_providers: [fast.providerID],
+      provider: { [fast.providerID]: { options: { baseURL: new URL("/v1", server.url).href, apiKey: "test-only" } } },
     } })
   }), 30_000)

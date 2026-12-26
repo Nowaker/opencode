@@ -1551,6 +1551,26 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
   }
 }
 
+/**
+ * Give each Claude fast mode model of a provider its regular model as finally configured: id and price. A config can
+ * define both itself (Vibeterm's `anthropic-prioritized`) or change either, so the catalog's pair only stands in when
+ * the provider has no regular model.
+ */
+function pairFastModels(models: Info["models"]) {
+  const claude = (model: Model) => model.api.npm === "@ai-sdk/anthropic" || model.api.npm === "@ai-sdk/google-vertex/anthropic"
+  for (const [key, model] of Object.entries(models)) {
+    if (!claude(model) || model.options.speed !== "fast") {
+      delete model.standard
+      continue
+    }
+    const regular = (item: Model | undefined) =>
+      item !== undefined && claude(item) && item.api.id === model.api.id && item.options.speed !== "fast"
+    // Models pinned to a Meridian profile share an api id, so the one of the same name comes first.
+    const found = [models[key.replace(/-fast$/, "")], ...Object.values(models)].find(regular)
+    if (found) model.standard = { id: found.id, cost: found.cost }
+  }
+}
+
 export function fromModelsDevProvider(provider: ModelsDev.Provider): Info {
   const models: Record<string, Model> = {}
   for (const [key, model] of Object.entries(provider.models)) {
@@ -2002,6 +2022,7 @@ const layer = Layer.effect(
 
           const configProvider = cfg.provider?.[providerID]
           const gateway = gatewayBehaviour(provider)
+          pairFastModels(provider.models)
 
           for (const [modelID, model] of Object.entries(provider.models)) {
             model.api.id = model.api.id ?? model.id ?? modelID
