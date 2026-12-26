@@ -201,6 +201,16 @@ function settlePart(part: SessionV1.Part, end: number): SessionV1.Part {
   return part
 }
 
+// Work the source session still has in the background reports its end there only. The answer the call got so far
+// promises that report, so without this the copy would wait for it.
+const disownBackgroundWork = Effect.fnUntraced(function* (background: BackgroundJob.Interface, part: SessionV1.Part) {
+  if (part.type !== "tool" || part.state.status !== "completed" || part.state.metadata.background !== true) return part
+  const id: unknown = part.state.metadata.jobId
+  if (typeof id !== "string" || (yield* background.get(id))?.status !== "running") return part
+  const output = `${part.state.output}\n\nThis session is a copy made while ${id} was running. It belongs to the original session, and only that one is told how it ends: do not wait for it here.`
+  return { ...part, state: { ...part.state, output } }
+})
+
 export function withoutRoutingJournals(metadata: Info["metadata"]) {
   const incoming: unknown = metadata?.vibeterm
   if (!isRecord(incoming)) return metadata
@@ -1040,7 +1050,7 @@ const layer: Layer.Layer<
 
         for (const part of msg.parts) {
           const p: SessionV1.Part = {
-            ...(settle ? settlePart(part, settledAt) : part),
+            ...(yield* disownBackgroundWork(background, settle ? settlePart(part, settledAt) : part)),
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,

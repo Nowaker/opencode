@@ -466,6 +466,8 @@ Stopping the turn with Escape, an undo, or `POST /session/:id/abort` with `endsT
 
 The events are the ones of [background commands](#background-commands), with two more fields: `tool` names the tool, and `startedAt` says when the call began. `status` is `unknown` when the call was no longer waited for, so it may have done its work. `POST /experimental/background/{jobID}/cancel` stops a moved call early.
 
+A fork made while a call runs in the background doesn't own the call: its result comes only to the original session, and the copy of the call in the fork says so.
+
 ---
 
 ### Queued prompts
