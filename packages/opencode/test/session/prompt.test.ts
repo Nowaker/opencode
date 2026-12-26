@@ -7596,11 +7596,12 @@ for (const delivers of ["nothing", "its end", "a late result"] as const)
         state: { status: "error", input: {}, error: LIMIT_ERROR },
         metadata: { fixture: { signature: "seen" } },
       })
-      expect((yield* call("half"))?.state).toMatchObject({ status: "error", error: "Tool execution aborted" })
+      expect((yield* call("half"))?.state).toMatchObject({ status: "error", error: "Tool execution aborted", metadata: { incomplete: true } })
       expect(settled).toEqual(["ended error", "half error"])
       expect(executed).toEqual(["ended"])
       expect(requests).toHaveLength(2)
-      expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR], ["half", "Tool execution aborted"]])
+      // The half received call was never complete, so the model does not hear of it.
+      expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR]])
       const [, broken] = yield* messages
       expect(broken.info).toMatchObject({ role: "assistant", finish: "tool-calls" })
       expect(broken.info.role === "assistant" && broken.info.error).toBeUndefined()
@@ -7626,7 +7627,6 @@ unix("the turn goes on after a command was stopped at its limit and the stream s
     expect(settled).toEqual(["ended completed", "half error"])
     expect(pairs(requests[1])).toEqual([
       ["ended", state.status === "completed" ? state.output : ""],
-      ["half", "Tool execution aborted"],
     ])
   }),
   60_000,
@@ -7653,7 +7653,6 @@ it.instance("a stalled stream is kept while a call it never announced still runs
     expect(requests).toHaveLength(2)
     expect(pairs(requests[1])).toEqual([
       ["ended", LIMIT_ERROR],
-      ["half", "Tool execution aborted"],
       ["beside", "finished beside it"],
     ])
   }),
@@ -7687,7 +7686,6 @@ it.instance("calls the stream never announced come last, in the order they start
     yield* finished
     expect(settled).toEqual(["beside completed", "ended error", "half error"])
     expect(pairs(requests[1])).toEqual([
-      ["half", "Tool execution aborted"],
       ["beside", expect.stringContaining("read once allowed")],
       ["ended", expect.stringContaining("tool call exceeded its 300ms limit")],
     ])
@@ -7719,7 +7717,6 @@ it.instance("a call that passes its limit before the stream announces it stands 
     ])
     expect(pairs(requests[1])).toEqual([
       ["ended", expect.stringContaining("tool call exceeded its 300ms limit")],
-      ["half", "Tool execution aborted"],
     ])
   }),
   60_000,
@@ -7845,7 +7842,7 @@ for (const [stalls, delivers, noHalf] of [
       expect(yield* givenUpAfter).toBeGreaterThanOrEqual(300_000)
       expect(executed).toEqual(["ended"])
       expect(settled).toEqual(["ended completed", ...(noHalf ? [] : ["half error"])])
-      expect(pairs(requests[1])).toEqual([["ended", "all well"], ...(noHalf ? [] : [["half", "Tool execution aborted"]])])
+      expect(pairs(requests[1])).toEqual([["ended", "all well"]])
     }),
     60_000,
   )
@@ -7861,7 +7858,6 @@ unix("the turn goes on after a command moved to the background and the stream st
     expect(settled).toEqual(["ended completed", "half error"])
     expect(pairs(requests[1])).toEqual([
       ["ended", expect.stringContaining("moved to the background")],
-      ["half", "Tool execution aborted"],
     ])
   }),
   60_000,

@@ -447,6 +447,8 @@ const layer = Layer.effect(
       const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
       const clock = yield* Clock.Clock
+      // The calls whose input the model is still sending, or never finished sending.
+      const receiving = new Set<string>()
       // When this attempt last heard of the model or of a call that ended.
       let heardAt: number | undefined
       // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
@@ -1051,6 +1053,7 @@ const layer = Layer.effect(
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
             yield* mutateTool(ensureToolCall(value))
+            receiving.add(value.id)
             return
 
           case "tool-input-delta":
@@ -1066,11 +1069,13 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
+            receiving.delete(value.id)
             yield* mutateTool(ensureToolCall(value))
             return
           }
 
           case "tool-call": {
+            receiving.delete(value.id)
             if (value.providerExecuted) executing.add(value.id)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
@@ -1423,7 +1428,11 @@ const layer = Layer.effect(
                     ...part.state,
                     status: "error",
                     error: started ? MessageV2.INTERRUPTED_CALL : "Tool execution aborted",
-                    metadata: { ...metadata, interrupted: true },
+                    metadata: {
+                      ...metadata,
+                      interrupted: true,
+                      ...(!started && receiving.has(toolCallID) && { incomplete: true }),
+                    },
                     time: { start: part.state.status === "running" ? part.state.time.start : end, end },
                   },
                 })
