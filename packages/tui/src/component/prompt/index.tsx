@@ -130,7 +130,7 @@ import { InstantPrompt } from "../../instant"
 import { InstantCaret } from "../../instant/caret"
 import { InstantCache } from "../../instant/cache"
 import { InstantRecord } from "../../instant/record"
-import { sameDraft, watchStartupDraft, type StartupDraft } from "../../instant/startup-draft"
+import { awaitsCommit, sameDraft, watchStartupDraft, type StartupDraft, type Transfer } from "../../instant/startup-draft"
 import type { InstantSession } from "../../instant/session"
 import { createPromptProfile } from "../../plugin/prompt-profile"
 import { copyText, onClick } from "../../ui/click"
@@ -313,10 +313,12 @@ type StashedStartup = {
   notice?: StartupNotice
   taken?: InstantSession.Queued
   draft?: StartupDraft
+  // Set while Vibeterm may still have a newer text than the draft: the next prompt does not send it either.
+  transfer?: Transfer
 }
 type StartupNotice =
   | ({ type: "queued"; mountedEnter?: "early" | "settled" } & InstantSession.Queued)
-  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" }
+  | { type: "changed" | "unseen" | "options" | "commands" | "unknown" | "interrupted" | "elsewhere" | "unavailable" | "reading" | "unread" | "unconfirmed" }
 let undoDepth = PromptUndoDepthDefault
 // Shared by every prompt so that undo survives the remount after a route change, which is what
 // lets undo after a submit bring back what was sent.
@@ -3129,6 +3131,7 @@ export function Prompt(props: PromptProps) {
   let importingStartup = false
   let lastText = ""
   let closeStartup: (() => void) | undefined
+  let startupTransfer: Transfer | undefined
   let startupOwner = 0
   const startupTarget = () => props.sessionID ?? null
   const ownsStartup = (sessionID: string | null) => props.visible !== false && startupTarget() === sessionID &&
@@ -3170,7 +3173,7 @@ export function Prompt(props: PromptProps) {
     const saved = occupied || passing ? undefined : (stashed ?? keptStartup.shift())
     if (!passing) stashed = undefined
     const instant = InstantPrompt.claim({ sessionID: target, occupied: occupied || passing || !!saved })
-    const transfer = InstantPrompt.claimDraft(target)
+    startupTransfer = InstantPrompt.claimDraft(target) ?? saved?.startup?.transfer
     startupFrom = target
     const pristine = !saved?.prompt.input && !store.prompt.input && !store.prompt.parts.length && edits() === 0 &&
       !Object.keys(promptOptions()).length
@@ -3201,7 +3204,7 @@ export function Prompt(props: PromptProps) {
     let offeredAt = restored && offered.revision === instant.revision ? edits() : undefined
     let initialOptions = promptOptions()
     let offeredCaret = restored ? readCaret().offset : undefined
-    closeStartup = watchStartupDraft(transfer, (request) => {
+    closeStartup = watchStartupDraft(startupTransfer, (request) => {
       if (!ownsStartup(target) || store.mode !== "normal" || disabled() || input.isDestroyed || submitting ||
           startupSubmission() !== undefined ||
           dialog.stack.length > 0 || untrack(handoffRevision) !== baseline || promptOptions() !== initialOptions)
@@ -3211,8 +3214,8 @@ export function Prompt(props: PromptProps) {
         return "conflict"
       if (request.phase === "offer"
         ? !pristine || edits() !== 0 || !!input.plainText || typing.draftID !== initialID
-        : !current || edits() !== offeredAt || typing.draftID !== current.draftID || input.plainText !== current.text ||
-          (startupNotice()?.type === "queued" && !sameDraft(current, request))) return "conflict"
+        : !current || edits() !== offeredAt || typing.draftID !== current.draftID || input.plainText !== current.text)
+        return "conflict"
       const caret = current && input.plainText === request.text ? readCaret() : undefined
       const moved = caret && (caret.offset !== offeredCaret || caret.selection)
       if (current && sameDraft(current, request) && resolvedProfile === current) resolvedProfile = request
@@ -3222,6 +3225,7 @@ export function Prompt(props: PromptProps) {
       baseline = untrack(handoffRevision)
       initialOptions = promptOptions()
       offeredCaret = readCaret().offset
+      if (startupNotice()?.type === "unconfirmed") setStartupNotice({ type: "interrupted" })
       return "accepted"
     }, (request) => {
       if (request.phase === "commit" && request.submit && input.plainText.trim() && startupNotice()?.type !== "queued")
@@ -3251,9 +3255,10 @@ export function Prompt(props: PromptProps) {
     }
     if (!instant.text) return
     if (instant.expired) startupFrom = instant.expired.sessionID
+    const refused = instant.notice && { type: instant.notice }
     setStartupNotice(instant.expired
-      ? landedNotice(target, instant.queued && { type: "interrupted" })
-      : instant.queued && { type: "queued", ...instant.queued })
+      ? landedNotice(target, instant.queued ? { type: "interrupted" } : refused)
+      : instant.queued ? { type: "queued", ...instant.queued } : refused)
     startupEdits = edits()
   }
 
@@ -3270,6 +3275,7 @@ export function Prompt(props: PromptProps) {
     const target = startupTarget()
     if (!InstantPrompt.expectsStartupDraft(target)) {
       mountStartup()
+      onCleanup(() => closeStartup?.())
       return
     }
     let mounted = false
@@ -3374,6 +3380,7 @@ export function Prompt(props: PromptProps) {
         profile: resolvedProfile === draft && (profileConfirmed || refusalShown) ? undefined : draft.profile,
         promptOptions: { ...startupTurnOptions(), ...promptOptions() },
       },
+      transfer: draft && awaitsCommit(startupTransfer) ? startupTransfer : undefined,
     }
   }
 
@@ -3400,8 +3407,12 @@ export function Prompt(props: PromptProps) {
         queueMountedEnter(startupSelection() ?? startupTaken?.selection)
       return true
     }
-    if (!request || store.mode !== "normal" || request.draftID !== typing.draftID || !input.plainText.trim())
-      return false
+    if (!request || request.draftID !== typing.draftID || !input.plainText.trim()) return false
+    if (awaitsCommit(startupTransfer)) {
+      setStartupNotice({ type: "unconfirmed" })
+      return true
+    }
+    if (store.mode !== "normal") return false
     if (startupSubmission() === edits() || startupNotice()?.type === "queued") return true
     queueMountedEnter(startupSelection())
     return true
@@ -3597,7 +3608,8 @@ export function Prompt(props: PromptProps) {
     const target = request ? request.sessionID : startupTarget()
     if (!startupReady() || !ownsStartup(target) || disabled() || dialog.stack.length > 0 ||
       workspace.creating() || move.creating() || auto()?.visible || !input || input.isDestroyed) return
-    if (request && (request.draftID !== typing.draftID || store.mode !== "normal")) return setStartupNotice(undefined)
+    if (request && (request.draftID !== typing.draftID || store.mode !== "normal"))
+      return notice?.type === "unconfirmed" ? undefined : setStartupNotice(undefined)
     const applying = request !== undefined && resolvedProfile !== request
     const profileReady = !request || resolveStartupProfile(request)
     // A waiting Enter says "Not submitted" below; without one, nothing else tells that the choice was not taken.

@@ -3,7 +3,7 @@ import { Clipboard } from "../clipboard"
 import { TuiLayout } from "../layout"
 import { open, type Target } from "./checkpoint"
 import { InstantSession } from "./session"
-import { watchStartupDraft, type Transfer } from "./startup-draft"
+import { awaitsCommit, watchStartupDraft, type Transfer } from "./startup-draft"
 
 // The instant startup prompt's input loop. It runs on its own thread because
 // the main thread is busy evaluating the rest of the CLI and cannot service
@@ -88,6 +88,7 @@ self.onmessage = (event) => {
     size = message.size
     session = InstantSession.create(message.init, undefined, {
       saveDraft: open(message.checkpoint),
+      awaitsCommit: () => awaitsCommit(draft),
       copy: (text) => {
         write(Clipboard.osc52(text))
         void Clipboard.copyNative(text)

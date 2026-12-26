@@ -53,6 +53,14 @@ export function transfer(directory: string | undefined, sessionID: string | null
   return { directory, sessionID }
 }
 
+// Whether Vibeterm may still replace the text of an accepted offer with what was typed there last. Until then an Enter
+// would send the older text. It ends with the commit, or once Vibeterm removes the directory.
+export function awaitsCommit(state: Transfer | undefined) {
+  if (state?.offer?.receipt.status !== "accepted" || state.finished) return false
+  if (state.deadline !== undefined && state.deadline <= Date.now()) return false
+  return validDirectory(state.directory, process.getuid?.()) === true
+}
+
 // Only the current editor runs a watcher. Transferring it installs the new watcher before
 // rereading the request, covering renames while there was no editor or watcher. macOS leaves some
 // renames unreported, so the request file is also looked at until the handover ends, Vibeterm removes the directory, or

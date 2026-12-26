@@ -127,6 +127,8 @@ export const StartupNotice = {
   options: "Not run: commands can't take prompt options",
   commands: "Not submitted: commands did not load",
   interrupted: "Not submitted: press Enter to send it",
+  // The text Vibeterm handed over first, before it says that nothing was typed there since; it keeps all of it in Drafts.
+  unconfirmed: "Not submitted: newer text may be in Drafts",
   elsewhere: "Typed for another session, not submitted",
   unknown: "Not run: no such command here",
   unavailable: "Agent/model you chose is not available here",

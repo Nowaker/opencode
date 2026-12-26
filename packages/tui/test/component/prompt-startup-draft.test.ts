@@ -33,8 +33,8 @@ async function publish(directory: string, draft: StartupDraft) {
 }
 
 test.each([
-  { scenario: "late disarmed commit", submit: false, again: false, undo: false },
-  { scenario: "late armed commit and second Enter", submit: true, again: true, undo: false },
+  { scenario: "Enter after an unarmed commit", submit: false, again: false, undo: false },
+  { scenario: "armed commit and second Enter", submit: true, again: true, undo: false },
   { scenario: "edit and undo, then explicit re-arm", submit: true, again: false, undo: true },
 ])("mounted draft dispatches once: $scenario", async ({ submit, again, undo }) => {
   await using tmp = await tmpdir()
@@ -53,9 +53,9 @@ test.each([
         return beforeAdmission.promise
       })
       try {
-        rig.input.pressEnter()
+        expect(await publish(tmp.path, { ...offer, phase: "commit", revision: 2, submit })).toBe("accepted")
+        if (!submit) rig.input.pressEnter()
         await scheduled.promise
-        const status = await publish(tmp.path, { ...offer, phase: "commit", revision: 2, submit })
         if (again) rig.input.pressEnter()
         if (undo) {
           rig.input.pressKey("x")
@@ -75,7 +75,6 @@ test.each([
         const post = await rig.post()
         expect(typed(post.sent)?.text).toBe(offer.text)
         expect(rig.prompts).toHaveLength(1)
-        expect(status).toBe("conflict")
       } finally {
         beforeAdmission.resolve()
         deferred.mockRestore()
@@ -84,6 +83,59 @@ test.each([
   } finally {
     claim.mockRestore()
   }
+})
+
+test.each([
+  { scenario: "the final text comes without its Enter", submit: false, edit: "", status: "accepted" },
+  { scenario: "the final text comes with its Enter", submit: true, edit: "", status: "accepted" },
+  { scenario: "the first text was edited here", submit: true, edit: "x", status: "conflict" },
+])("Enter on a first text sends nothing and says so, then the right text goes once: $scenario", async ({ submit, edit, status }) => {
+  const draft = drafted("an older text")
+  await handedOver({ draft }, async (rig, commit) => {
+    if (edit) rig.input.pressKey(edit)
+    await rig.advance(0)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+    expect(rig.prompts).toHaveLength(0)
+
+    const text = "an older text, finished"
+    expect(await commit(submit, { text, caret: text.length })).toBe(status)
+    if (!submit) await shows(rig, TuiLayout.StartupNotice.interrupted)
+    if (status === "conflict") await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    if (!submit || status === "conflict") {
+      for (let turns = 0; turns < 20; turns++) await rig.advance(0)
+      expect(rig.prompts).toHaveLength(0)
+      rig.input.pressEnter()
+    }
+    expect(typed((await rig.post()).sent)?.text).toBe(edit ? draft.text + edit : text)
+    expect(rig.prompts).toHaveLength(1)
+  })
+})
+
+test("Enter on a first text stays held in the prompt that follows a permission, until the final one is answered", async () => {
+  await handedOver({ draft: drafted("an older text") }, async (rig, commit) => {
+    await answerPermission(rig)
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    expect(rig.prompts).toHaveLength(0)
+    // This prompt did not take the first text from Vibeterm, which hears that and keeps its own.
+    expect(await commit(false, { text: "an older text, finished" })).toBe("conflict")
+    expect(rig.api.prompt.read().input).toBe("an older text")
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("an older text")
+  })
+})
+
+test("Enter on a first text sends it once Vibeterm has given the handover up", async () => {
+  await handedOver({ draft: drafted("all there is") }, async (rig, _commit, { directory }) => {
+    rig.input.pressEnter()
+    await shows(rig, TuiLayout.StartupNotice.unconfirmed)
+    expect(rig.prompts).toHaveLength(0)
+    await rm(directory, { recursive: true })
+    rig.input.pressEnter()
+    expect(typed((await rig.post()).sent)?.text).toBe("all there is")
+  })
 })
 
 type Rig = Parameters<Parameters<typeof whileRunning>[1]>[0]
@@ -207,7 +259,7 @@ test("a key typed after the TUI took over, before the session has loaded, cancel
 // Vibeterm hands over a draft in two messages: the text first, then, once its own input has settled, whether to send it.
 async function handedOver(
   input: { draft: StartupDraft; instant?: boolean; hydrate?: boolean; secondAgent?: boolean; session?: () => Promise<Response>; commands?: () => Response | Promise<Response> },
-  body: (rig: Rig, commit: (submit: boolean) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
+  body: (rig: Rig, commit: (submit: boolean, last?: Partial<StartupDraft>) => Promise<unknown>, handover: { directory: string; ended: () => boolean }) => Promise<void>,
 ) {
   await using tmp = await tmpdir()
   const { draft } = input
@@ -218,13 +270,14 @@ async function handedOver(
     ? [{ screen: true, text: draft.text, caret: draft.caret, placeholder: 0, revision: 0, homeBottomRows: 3, draft: { draft, revision: 0 } }]
     : []
   const claim = spyOn(InstantPrompt, "claim").mockImplementation((target) => (target ? claims.shift() : undefined))
-  const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? state : undefined))
+  const transfers = [state]
+  const claimDraft = spyOn(InstantPrompt, "claimDraft").mockImplementation((target) => (target ? transfers.shift() : undefined))
   try {
     await whileRunning({ commands: input.commands, hydrate: input.hydrate, secondAgent: input.secondAgent, session: input.session }, async (rig) => {
       if (!input.instant) expect(await publish(tmp.path, draft)).toBe("accepted")
       await rig.advance(0)
       expect(rig.api.prompt.read().input).toBe(draft.text)
-      await body(rig, (submit) => publish(tmp.path, { ...draft, phase: "commit", revision: draft.revision + 1, submit }), { directory: tmp.path, ended: () => state?.finished === true })
+      await body(rig, (submit, last) => publish(tmp.path, { ...draft, ...last, phase: "commit", revision: draft.revision + 1, submit }), { directory: tmp.path, ended: () => state?.finished === true })
         .finally(() => empty(rig))
     })
   } finally {
@@ -468,7 +521,7 @@ test.each([
   const promptOptions = { agent: "build", priority: "P1" } as const
   await handedOver({ draft: { ...drafted("a draft to keep"), promptOptions }, hydrate: true }, async (rig, commit) => {
     const history = await rig.history()
-    if (!edited) expect(await commit(true)).toBe("accepted")
+    expect(await commit(!edited)).toBe("accepted")
     if (edited) {
       rig.input.pressKey("x")
       await rig.advance(0)
@@ -621,8 +674,9 @@ test.each([
   { choice: "an agent that is gone", agent: "gone", sent: false },
   { choice: "an agent there is", agent: "build", sent: true },
 ])("Enter pressed before a handed-over draft has loaded still checks its choice of $choice", async ({ agent, sent }) => {
-  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent } }, hydrate: true }, async (rig) => {
+  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent } }, hydrate: true }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.queued)
     await history.answer(Response.json([]))
@@ -637,8 +691,9 @@ test.each([
 })
 
 test("an Enter pressed early sends on a chosen agent that brings its own model", async () => {
-  await handedOver({ draft: { ...drafted("on deep"), profile: { agent: "deep" } }, hydrate: true, secondAgent: true }, async (rig) => {
+  await handedOver({ draft: { ...drafted("on deep"), profile: { agent: "deep" } }, hydrate: true, secondAgent: true }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.queued)
     await history.answer(Response.json([]))
@@ -649,8 +704,9 @@ test("an Enter pressed early sends on a chosen agent that brings its own model",
 test("a second early Enter does not skip the check of a refused agent while the commands load", async () => {
   const commands = Promise.withResolvers<Response>()
   const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
-  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await history.answer(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
@@ -754,8 +810,9 @@ test("an Enter handed over with a choice that is not available says only that no
 })
 
 test("a permission between an early Enter and a refused agent does not hide the refusal", async () => {
-  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent: "gone" } }, hydrate: true }, async (rig) => {
+  await handedOver({ draft: { ...drafted("on the agent I chose"), profile: { agent: "gone" } }, hydrate: true }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await shows(rig, TuiLayout.StartupNotice.queued)
     await answerPermission(rig)
@@ -774,8 +831,9 @@ test("a permission between an early Enter and a refused agent does not hide the 
 test("a permission while slash text waits for the commands keeps the refused agent", async () => {
   const commands = Promise.withResolvers<Response>()
   const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
-  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await history.answer(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
@@ -794,8 +852,9 @@ test("a permission while slash text waits for the commands keeps the refused age
 test("Escape on slash text waiting for the commands says that the chosen agent was refused", async () => {
   const commands = Promise.withResolvers<Response>()
   const draft = { ...drafted("/tmp/foo is full"), profile: { agent: "gone" } }
-  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig) => {
+  await handedOver({ draft, hydrate: true, commands: () => commands.promise }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     rig.input.pressEnter()
     await history.answer(Response.json([]))
     for (let turns = 0; turns < 20; turns++) await rig.advance(0)
@@ -847,8 +906,9 @@ test.each([true, false])("a permission after a handed-over agent was applied lea
   const commands = Promise.withResolvers<Response>()
   const draft = { ...drafted(waiting ? "/tmp/foo is full" : "on deep"), profile: { agent: "deep" } }
   const session = async () => (await recorded()).clone()
-  await handedOver({ draft, hydrate: true, secondAgent: true, session, commands: () => commands.promise }, async (rig) => {
+  await handedOver({ draft, hydrate: true, secondAgent: true, session, commands: () => commands.promise }, async (rig, commit) => {
     const history = await rig.history()
+    expect(await commit(false)).toBe("accepted")
     if (waiting) rig.input.pressEnter()
     await history.answer(Response.json([]))
     await shows(rig, "Deep · Other")
