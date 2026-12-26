@@ -68,9 +68,9 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
   const entries = new Map<SessionID, Entry>()
   /**
    * What outlives a wind down: the number of the session's last one, to tell one that is over from one never heard of,
-   * whether the model has read that it should finish and nothing has taken that back, and whether somebody has let the
-   * session go or cut its turn, so that it did not end because it was asked to. A Stop puts a new entry here, which a
-   * cancel that is rolled back does not touch.
+   * whether the model has read that it should finish and nothing has taken that back, and whether it is `canceled`: its
+   * turn was cut, or somebody has let the session go or started something else in it, so no pause at rest may name it any
+   * more. What cannot be rolled back puts a new entry here, which a cancel that is rolled back does not touch.
    */
   const remembered = new Map<SessionID, { readonly last: number; told: boolean; canceled: boolean }>()
   let last = 0
@@ -149,11 +149,16 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
       return true
     })
 
+  /** Another turn or a shell command begins here. A pause at rest was decided on the turn before it, so it would hit this one. */
+  const followed = (sessionID: SessionID) => {
+    const known = remembered.get(sessionID)
+    if (known) remembered.set(sessionID, { ...known, canceled: true })
+  }
+
   /** Its turn is being stopped, or, given `at`, nobody knows whether that one was really asked for. */
   const stop = (sessionID: SessionID, at?: number) =>
     Effect.suspend(() => {
-      const known = remembered.get(sessionID)
-      if (known && (at === undefined || at === known.last)) remembered.set(sessionID, { ...known, canceled: true })
+      if (at === undefined || at === remembered.get(sessionID)?.last) followed(sessionID)
       const entry = entries.get(sessionID)
       if (!entry || (at !== undefined && at !== entry.info.at)) return Effect.void
       entries.delete(sessionID)
@@ -193,7 +198,7 @@ export function make(status: SessionStatus.Interface, running: (sessionID: Sessi
     return { take, answered: () => taken?.answered(), kept: () => taken?.kept() }
   }
 
-  return { named, refuse, ended, show, start, cancel, stop, runEnded, reminder }
+  return { named, refuse, ended, show, start, cancel, followed, stop, runEnded, reminder }
 }
 
 const wrap = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
