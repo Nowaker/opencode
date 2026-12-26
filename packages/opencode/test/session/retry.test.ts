@@ -32,6 +32,31 @@ function wrap(message: unknown): ReturnType<NamedError["toObject"]> {
   return { name: "", data: { message } }
 }
 
+describe("session.retry.isFault", () => {
+  const api = (statusCode: number, message = "boom") =>
+    new SessionV1.APIError({ message, statusCode, isRetryable: false }).toObject()
+  test.each([
+    ["an overloaded provider", api(529, "Overloaded"), true],
+    ["a server error", api(500), true],
+    ["a login that ended", api(401), true],
+    ["an account without credit", api(402), true],
+    ["a refused account", api(403), true],
+    ["no account left", api(429, "No routable Claude account: 3 accounts spent"), true],
+    ["an account without quota, said in the stream", new SessionV1.APIError({ message: "Quota exceeded.", isRetryable: false,
+      responseBody: JSON.stringify({ type: "error", error: { code: "insufficient_quota" } }) }).toObject(), true],
+    ["a plan without this use", new SessionV1.APIError({ message: "Upgrade.", isRetryable: false,
+      responseBody: JSON.stringify({ type: "response.failed", response: { error: { code: "usage_not_included" } } }) }).toObject(), true],
+    ["a missing key", new SessionV1.AuthError({ providerID: "test", message: "no key" }).toObject(), true],
+    ["a broken connection", wrap("fetch failed"), true],
+    ["a request too large", new SessionV1.ContextOverflowError({ message: "too long" }).toObject(), false],
+    ["an invalid request", api(400, "invalid request"), false],
+    ["an unknown model", api(404, "model not found"), false],
+    ["a summary without text", wrap("Compaction produced no accepted narrative"), false],
+  ])("%s: %#", (_name, error, expected) => {
+    expect(SessionRetry.isFault(error, retryProvider)).toBe(expected)
+  })
+})
+
 describe("session.retry.delay", () => {
   test("caps delay at 30 seconds when headers missing", () => {
     const error = apiError()

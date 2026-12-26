@@ -86,10 +86,20 @@ function json(input: unknown) {
   return undefined
 }
 
-/** Whether ChatGPT's safety filter refused the request, by the code in an `error` or a `response.failed` event. */
-export function refusedByFilter(input: unknown) {
+/** The code of an answer that says why a request failed, also in an `error` or a `response.failed` event. */
+function errorCode(input: unknown) {
   const body = json(input)
-  return (body?.error?.code ?? body?.response?.error?.code ?? body?.code) === "cyber_policy"
+  return body?.error?.code ?? body?.response?.error?.code ?? body?.code
+}
+
+/** Whether ChatGPT's safety filter refused the request. */
+export function refusedByFilter(input: unknown) {
+  return errorCode(input) === "cyber_policy"
+}
+
+/** Whether the account has no credit left, or a plan without this use. */
+export function refusedForBilling(input: unknown) {
+  return ["insufficient_quota", "usage_not_included"].includes(errorCode(input))
 }
 
 export type ParsedStreamError =
