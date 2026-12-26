@@ -19,6 +19,7 @@ import { Provider } from "@/provider/provider"
 import { AutoSwitch } from "@/session/auto-switch"
 import type { Runner } from "@/effect/runner"
 import { MessageID, SessionID } from "@/session/schema"
+import { LiveEvents } from "@/session/live-events"
 import { SessionPause } from "@/session/pause"
 import { Plugin } from "@/plugin"
 import { SessionProcessor } from "@/session/processor"
@@ -39,6 +40,7 @@ const layer = (flags: Parameters<typeof RuntimeFlags.layer>[0] = {}) =>
       Database.node,
       SessionPrompt.node,
       SessionPause.node,
+      LiveEvents.node,
       SessionProcessor.node,
       SessionRunState.node,
       SessionRevert.node,
@@ -1076,6 +1078,38 @@ it.live("a turn for a message that is stored already goes on, also while the end
       yield* Fiber.join(turn)
       yield* Fiber.join(next)
       expect(yield* ctx.status).toEqual({ type: "idle" })
+    }),
+    { git: true, config },
+  ),
+)
+
+it.live("an approved action that is on its way to a turn goes on, before and after it is stored", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const ctx = yield* setup(llm)
+      const { at, last } = yield* ended(ctx)
+      const sessions = yield* Session.Service
+      const live = yield* heldCall(yield* LiveEvents.Service, "guard")
+      const calls = yield* llm.calls
+      yield* llm.text("hello")
+      const settled = yield* ctx.prompt.settleApprovedAction({
+        sessionID: ctx.sessionID,
+        messageID: MessageID.ascending(),
+        actionID: "qac_FixtureRun01",
+        outcome: { kind: "exited", exitCode: 0, output: "completed" },
+      }).pipe(Effect.forkChild)
+      yield* live.reached
+      expect(yield* ctx.newest).toBe(last)
+      expect(yield* ctx.pauseAtRest(at, last)).toBe("over")
+      const recording = yield* heldCall(sessions, "recordExecution")
+      yield* live.release
+      expect(yield* Fiber.join(settled)).toMatchObject({ kind: "stored" })
+      yield* recording.reached
+      const newest = yield* ctx.newest
+      expect(newest).not.toBe(last)
+      expect(yield* ctx.pauseAtRest(at, newest)).toBe("over")
+      yield* recording.release
+      yield* awaitWithTimeout(llm.wait(calls + 1), "the turn never came", "60 seconds")
     }),
     { git: true, config },
   ),
