@@ -234,8 +234,9 @@ function turnGoesOn(msgs: SessionV1.WithParts[], step: SessionV1.WithParts) {
 function holdForTurnEnd(msgs: SessionV1.WithParts[]) {
   const last = MessageV2.latest(msgs).assistant
   const step = last && msgs.findLast((msg) => msg.info.id === last.id)
-  if (!last?.finish || last.error || !step) return msgs
-  if (!hasOutstandingTurn(step)) return msgs
+  // A step without a finish is one a killed engine left: its prompt has no answer yet, and goes on alone too.
+  if (!last || last.error || !step || (last.summary && !last.finish)) return msgs
+  if (!turnGoesOn(msgs, step)) return msgs
   const prompt = msgs.find((msg) => msg.info.id === last.parentID)?.info
   if (!prompt) return msgs
   return msgs.filter(

@@ -9678,7 +9678,7 @@ for (const rule of ["next_step", "turn_end"] as const) for (const model of [ref,
   )
 }
 
-for (const rule of ["next_step"] as const) {
+for (const rule of ["next_step", "turn_end"] as const) {
   it.instance(`a turn cut before a ! command goes on before a prompt for another model, with ${rule}`, () =>
     Effect.gen(function* () {
       const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
@@ -9696,6 +9696,35 @@ for (const rule of ["next_step"] as const) {
       yield* prompt.prompt(typedInput(sessionID, "the prompt", { model: other }))
       expect((yield* llm.hits).map((hit) => [hit.body.model, JSON.stringify(hit.body).includes("the prompt")])).toEqual([
         [ref.modelID, false], [other.modelID, true],
+      ])
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const rule of ["next_step", "turn_end"] as const) {
+  it.instance(`a prompt whose step a killed engine left empty goes to its own model again before a newer one on another, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* llm.text("the first answer")
+      yield* prompt.prompt(typedInput(sessionID, "the first prompt"))
+      const left = yield* prompt.prompt(typedInput(sessionID, "for the other model", { model: other, noReply: true }))
+      yield* prompt.prompt(typedInput(sessionID, "for the first model", { noReply: true }))
+      yield* sessions.createMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: left.info.id, mode: "build", agent: "build",
+        modelID: other.modelID, providerID: other.providerID, cost: 0, path: { cwd: "/", root: "/" },
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now() },
+      })
+      for (const text of ["from the other model", "from the first model", "asked again"]) yield* llm.text(text)
+      yield* prompt.prompt(typedInput(sessionID, "the new prompt"))
+      const texts = ["for the other model", "for the first model", "the new prompt"]
+      expect((yield* llm.hits).slice(1).map((hit) => [hit.body.model, ...texts.map((text) => JSON.stringify(hit.body).includes(text))])).toEqual([
+        [other.modelID, true, false, false],
+        [ref.modelID, true, true, true],
       ])
     }),
     { git: true },
