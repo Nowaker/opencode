@@ -302,7 +302,44 @@ export type AutoSwitchContext = {
   readonly effective: AutoSwitchRoute
 }
 
+/** A step that failed and that opencode itself would not try again. */
+export type StepFailure = {
+  readonly version: 1
+  readonly sessionID: string
+  readonly parentSessionID?: string
+  /** The user message the step answers. */
+  readonly messageID: string
+  /** The route the step ran on. */
+  readonly route: AutoSwitchRoute
+  /** Set while an automatic switch moved the step to `route`. Such a step can wait, but not go on with another model. */
+  readonly autoSwitch?: AutoSwitchContext
+  /** The error as the message would store it. */
+  readonly error: { readonly name: string; readonly data?: unknown }
+  /** Whether the step called a tool. It is then kept, and the turn goes on from its results. */
+  readonly toolCalled: boolean
+  /** When the newest step of the session that did not break off was over. */
+  readonly lastStepAt?: number
+}
+
+export type StepFailureDecision =
+  /** Pause the session and try the step again at `until` (epoch ms), or once somebody unpauses it. */
+  | { readonly kind: "wait"; readonly until?: number; readonly reason: string }
+  /** Go on at once with another model or effort, which the message and the session then name. */
+  | {
+      readonly kind: "reroute"
+      readonly model: { readonly providerID: string; readonly modelID: string; readonly variant?: string }
+      readonly reason: string
+    }
+
 export interface Hooks {
+  /**
+   * Asked before a failed step ends its turn, and before its error is stored or announced. opencode has used up its own
+   * retries by then. Without a decision the turn ends with the error. `reason` is shown in the conversation.
+   */
+  "experimental.session.step.failed"?: (
+    input: StepFailure,
+    output: { decision?: StepFailureDecision },
+  ) => Promise<void>
   "experimental.chat.autoSwitch.prepare"?: (
     input: {
       readonly version: 1

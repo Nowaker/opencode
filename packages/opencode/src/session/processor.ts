@@ -148,6 +148,14 @@ type Input = {
   stopSequences?: readonly string[]
   /** Failures in a row that ended the steps before this one. They count towards its retries. */
   failures?: number
+  /**
+   * Asked before a failure ends the step for good. When it answers true, the caller goes on with the turn: the step then
+   * ends without its error, which is neither stored nor announced.
+   */
+  takeFailure?: (failure: {
+    readonly error: NonNullable<SessionV1.Assistant["error"]>
+    readonly toolCalled: boolean
+  }) => Effect.Effect<boolean>
 }
 
 export interface Interface {
@@ -191,6 +199,7 @@ interface ProcessorContext extends Input {
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   refusal: SessionPause.Refusal | undefined
   retry: SessionRetry.Retry | undefined
+  taken: boolean
 }
 
 type StreamEvent = LLMEvent
@@ -354,6 +363,7 @@ const layer = Layer.effect(
         reasoningMap: {},
         refusal: undefined,
         retry: undefined,
+        taken: false,
       }
       // Meridian's answer to one attempt. The stages it reports, in its response headers and then in body comments
       // when a Claude stream flushed its headers before the model was started, become finished spans under the wait
@@ -1451,7 +1461,9 @@ const layer = Layer.effect(
         const retry = toolCalled && !singleDispatch && !refusal
           ? SessionRetry.next({ attempt, cause: e, provider: input.model.providerID, parse })
           : undefined
-        if (toolCalled && (retry || refusal)) {
+        const taken = !refusal && !retry && !ctx.assistantMessage.summary && !ctx.blocked && !SessionV1.AbortedError.isInstance(error) &&
+          input.takeFailure !== undefined && (yield* input.takeFailure({ error, toolCalled }))
+        if (toolCalled && (retry || refusal || taken)) {
           ctx.assistantMessage.finish = "tool-calls"
           // A rejected permission ends the turn, whatever became of the stream.
           if (ctx.blocked) return
@@ -1475,6 +1487,10 @@ const layer = Layer.effect(
           ctx.retry = retry
           return
         }
+        if (taken) {
+          ctx.taken = true
+          return
+        }
         ctx.assistantMessage.error = error
         if (!replacement) {
           yield* events.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
@@ -1495,6 +1511,7 @@ const layer = Layer.effect(
         ctx.needsCompaction = false
         ctx.refusal = undefined
         ctx.retry = undefined
+        ctx.taken = false
         routeRefusal = undefined
         tierRefusedBeforeInference = false
         hasEffects = false
@@ -1657,7 +1674,7 @@ const layer = Layer.effect(
             })),
           )
 
-          if (ctx.refusal || dispatchBlocked) return "stop"
+          if (ctx.refusal || ctx.taken || dispatchBlocked) return "stop"
           // A rejection ends the turn. A compaction would go on with it afterwards, and the next prompt gets one anyway.
           if (ctx.blocked) return "stop"
           if (ctx.needsCompaction) return "compact"

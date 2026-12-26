@@ -32,7 +32,8 @@ export const Held = Schema.Struct({
  */
 export interface Refusal extends Schema.Schema.Type<typeof Refusal> {}
 export const Refusal = Schema.Struct({
-  code: Schema.Literals(["no_routable_account", "loaner_tier_unavailable"]),
+  /** `step_failed` is no refusal of Meridian's: a plugin asked to wait out another failure, for the reason in `message`. */
+  code: Schema.Literals(["no_routable_account", "loaner_tier_unavailable", "step_failed"]),
   message: Schema.String,
   incident_id: optional(Schema.String),
   request_id: optional(Schema.String),
@@ -65,6 +66,8 @@ export const Info = Schema.Struct({
   source: Source,
   reason: optional(Schema.String),
   stoppedAt: optional(NonNegativeInt),
+  /** When the engine ends this pause by itself. Without it only an unpause does. */
+  resumeAt: optional(NonNegativeInt),
   /** The pause cut a turn between two steps. `stoppedAt` alone only says that a loop stopped, also one with nothing to do. */
   cutTurn: optional(Schema.Boolean),
   /** The ancestor session whose pause this one inherited. */
