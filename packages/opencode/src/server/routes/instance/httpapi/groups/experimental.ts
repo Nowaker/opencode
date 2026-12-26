@@ -102,6 +102,10 @@ export const RunningCall = Schema.Struct({
     description: "It moved by itself during the turn a person then stopped, so its end starts no turn",
   }),
 }).annotate({ identifier: "BackgroundCall" })
+export const StoppedCall = Schema.Struct({
+  ...RunningCall.fields,
+  ended: Schema.Boolean.annotate({ description: "False when the call was told to stop and has not ended after 10 seconds" }),
+}).annotate({ identifier: "BackgroundCallStopped" })
 
 export const ExperimentalPaths = {
   capabilities: "/experimental/capabilities",
@@ -280,7 +284,7 @@ export const ExperimentalApi = HttpApi.make("experimental")
         HttpApiEndpoint.post("sessionStopLeft", ExperimentalPaths.sessionStopLeft, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
-          success: described(Schema.Array(RunningCall), "What was stopped"),
+          success: described(Schema.Array(StoppedCall), "Every call it was to stop, and whether it has ended"),
           error: HttpApiError.BadRequest,
         }).annotateMerge(
           OpenApi.annotations({

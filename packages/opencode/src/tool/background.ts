@@ -1,5 +1,5 @@
 import path from "path"
-import { Cause, Context, Deferred, Effect, Exit, Latch, Option } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Latch, Option } from "effect"
 import { Identifier } from "@opencode-ai/core/id/id"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
@@ -45,6 +45,8 @@ const AFTER_MS = 60_000
 const TIMEOUT_MS = 2 * 60 * 60 * 1000
 /** A call this close to its end when the turn is stopped is not worth moving. Below the time its step waits for it. */
 const STOP_GRACE_MS = 100
+/** How long whoever stops what a turn left running waits for the calls to be gone. */
+const STOP_LEFT_MS = 10_000
 /** How much of a result its notice carries; the rest is in the output file. */
 const NOTICE_LINES = 400
 const NOTICE_BYTES = 16 * 1024
@@ -244,8 +246,15 @@ export const running = Effect.fn("ToolBackground.running")(function* (jobs: Back
 /** Stops what a stopped turn left running, and nothing that somebody put in the background on purpose. */
 export const stopLeft = Effect.fn("ToolBackground.stopLeft")(function* (jobs: BackgroundJob.Interface, sessionID: SessionID) {
   const left = (yield* running(jobs, sessionID)).filter((call) => call.leftByStop)
-  const stopped = yield* Effect.forEach(left, (call) => jobs.cancel(call.id), { concurrency: "unbounded" })
-  return left.filter((_, index) => stopped[index] !== undefined)
+  return yield* Effect.forEach(
+    left,
+    Effect.fnUntraced(function* (call) {
+      // What stops a command may not return. A call that had just ended by itself has ended all the same.
+      const stopping = yield* jobs.cancel(call.id).pipe(Effect.forkDetach({ startImmediately: true }))
+      return { ...call, ended: Option.isSome(yield* Fiber.join(stopping).pipe(Effect.timeoutOption(STOP_LEFT_MS))) }
+    }),
+    { concurrency: "unbounded" },
+  )
 })
 
 /**

@@ -10907,7 +10907,8 @@ describe.skipIf(process.platform === "win32")("tool_background", () => {
         yield* turn
         yield* Deferred.succeed(answer, undefined)
 
-        expect((yield* ToolBackground.stopLeft(jobs, sessionID)).map((item) => item.id)).toEqual([started.id])
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toMatchObject([{ id: started.id, ended: true }])
+        expect(yield* ToolBackground.stopLeft(jobs, sessionID)).toEqual([])
         expect(call.context.abort.aborted).toBe(true)
         expect(yield* held.ended()).toMatchObject([{ id: started.id, status: "cancelled", turnStopped: true }])
         expect((yield* ToolBackground.running(jobs, sessionID)).map((item) => item.id)).toEqual(["bash_on_purpose"])

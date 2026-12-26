@@ -129,7 +129,7 @@ function afterStop(body: (rig: PromptRig, end: () => void) => Promise<void>) {
       if (url.pathname !== `/experimental/session/${sessionID}/background/stop`) return
       const stopped = running.filter((call) => call.leftByStop)
       running = running.filter((call) => !call.leftByStop)
-      return json(stopped)
+      return json(stopped.map((call) => ({ ...call, ended: true })))
     },
   })
 }
