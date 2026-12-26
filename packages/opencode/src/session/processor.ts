@@ -1537,6 +1537,15 @@ const layer = Layer.effect(
           return [name, observed]
         }))
 
+        const interrupted = Effect.gen(function* () {
+          aborted = true
+          abort = yield* SessionAbort.metadata
+          const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
+          if (!ctx.assistantMessage.error && !dropped) {
+            yield* halt(new DOMException("Aborted", "AbortError"), replacement)
+          }
+        })
+
         return yield* Effect.gen(function* () {
           const outer = yield* Busy.here
           yield* Effect.gen(function* () {
@@ -1653,21 +1662,13 @@ const layer = Layer.effect(
                 }
               }),
             ),
-            Effect.onInterrupt(() =>
-              Effect.gen(function* () {
-                aborted = true
-                abort = yield* SessionAbort.metadata
-                const dropped = abort?.cause !== "cancel" && options?.dropped ? yield* options.dropped : false
-                if (!ctx.assistantMessage.error && !dropped) {
-                  yield* halt(new DOMException("Aborted", "AbortError"), replacement)
-                }
-              }),
-            ),
+            Effect.onInterrupt(() => interrupted),
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) => Effect.fail(Cause.squash(cause)),
             ),
-            Effect.catch((error) => halt(error, replacement)),
+            // A failed step may still wait for a plugin's decision when a Stop comes.
+            Effect.catch((error) => halt(error, replacement).pipe(Effect.onInterrupt(() => interrupted))),
             Effect.ensuring(Effect.suspend(() => {
               Busy.exit(retryWait)
               return cleanup()

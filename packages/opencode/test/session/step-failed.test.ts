@@ -3,6 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -23,7 +24,7 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { SessionStatus } from "../../src/session/status"
 import { SessionSummary } from "../../src/session/summary"
-import { TestInstance } from "../fixture/fixture"
+import { TestInstance, tmpdirScoped } from "../fixture/fixture"
 import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 
@@ -71,22 +72,27 @@ const summary = Layer.succeed(
   }),
 )
 
-const it = testEffect(LayerNode.compile(
-  LayerNode.group([
-    SessionPrompt.node,
-    SessionPause.node,
-    Session.node,
-    SessionProjector.node,
-    SessionStatus.node,
-    FSUtil.node,
-    LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
-  ]),
-  [
-    [SessionSummary.node, summary],
-    [Plugin.node, decidingPlugin],
-    [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
-  ],
-))
+const root = LayerNode.group([
+  SessionPrompt.node,
+  SessionPause.node,
+  Session.node,
+  SessionProjector.node,
+  SessionStatus.node,
+  Database.node,
+  FSUtil.node,
+  LayerNode.make({ service: TestLLMServer, layer: TestLLMServer.layer, deps: [] }),
+])
+const replacements = [
+  [SessionSummary.node, summary],
+  [Plugin.node, decidingPlugin],
+  [RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true, experimentalBackgroundSubagents: true })],
+] as const
+const it = testEffect(LayerNode.compile(root, replacements))
+const fileBacked = testEffect(LayerNode.compile(root, [
+  ...replacements,
+  [Database.node, Layer.unwrap(tmpdirScoped().pipe(Effect.map((dir) => Database.layerFromPath(path.join(dir, "held.sqlite")))))
+    .pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)), Layer.orDie)],
+]))
 
 const ref = { providerID: ProviderV2.ID.make("test"), modelID: ModelV2.ID.make("test-model") }
 const other = { ...ref, modelID: ModelV2.ID.make("other-model") }
@@ -272,7 +278,7 @@ it.instance("a step tried again after a wait is sent once a try, without opencod
     expect(plugin.asked).toHaveLength(2)
   }), { git: true }, 30_000)
 
-it.instance("while another process holds the database, the failed step is kept in memory and waits once it is free", () =>
+fileBacked.instance("while another process holds the database, the failed step is kept in memory and waits once it is free", () =>
   Effect.gen(function* () {
     const ctx = yield* setup()
     const { sessionID } = ctx
