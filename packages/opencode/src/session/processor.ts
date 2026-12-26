@@ -179,13 +179,21 @@ type EarlyToolResult =
   | { readonly type: "completed"; readonly output: ToolOutput }
   | { readonly type: "error"; readonly error: unknown }
 
-/** How a call ended: the event with which the stream reports it. */
-type EndedCall = {
+/** A call followed from its start on. */
+type FollowedCall = {
   readonly tool: string
   readonly input: Record<string, unknown>
-  readonly result: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>
-  readonly at: number
+  /** Its place in the message, should the stream never announce it. */
+  readonly partID: PartID
+  /** How it ended: the event with which the stream reports that. */
+  end?: { readonly event: Extract<LLMEvent, { type: "tool-result" | "tool-error" }>; readonly at: number }
 }
+
+// A result is stored in several steps that each take their processor's tool permit. Whoever holds it goes on without
+// asking again.
+const HeldToolPermit = Context.Reference<object | undefined>("@opencode/SessionProcessor/HeldToolPermit", {
+  defaultValue: () => undefined,
+})
 
 type SnapshotPublication = { allowed: boolean; readonly revoked: Latch.Latch }
 type SnapshotWork<A> = { readonly publication: SnapshotPublication; readonly fiber: Fiber.Fiber<A> }
@@ -432,7 +440,9 @@ const layer = Layer.effect(
       const abandoned = new Map<PartID, SessionV1.TextPart | SessionV1.ReasoningPart>()
       const mutate = <A, E, R>(work: Effect.Effect<A, E, R>) => live.guard(ctx.sessionID, work)
       const toolPermit = (yield* Semaphore.make(1)).withPermit
-      const mutateTool = <A, E, R>(work: Effect.Effect<A, E, R>) => toolPermit(mutate(work))
+      const mutateTool = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+        Effect.flatMap(HeldToolPermit, (held) =>
+          held === toolPermit ? work : toolPermit(mutate(work.pipe(Effect.provideService(HeldToolPermit, toolPermit)))))
       const promotedTools = new Set<string>()
       const settledTools = new Set<string>()
       const earlyResults = new Map<string, EarlyToolResult>()
@@ -442,11 +452,14 @@ const layer = Layer.effect(
       // The calls whose input the model is still sending, and when it last sent anything.
       const receiving = new Set<string>()
       let heardAt = 0
-      // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck.
+      // What runs and what has ended, by the tools themselves: the stream may be behind, or stuck. Only of the calls the
+      // provider runs does nobody but the stream know.
       const executing = new Set<string>()
-      const ended = new Map<string, EndedCall>()
+      const followed = new Map<string, FollowedCall>()
       const overdue: string[] = []
       const limitPassed = Latch.makeUnsafe(false)
+      const storedEarly = new Map<string, PartID>()
+      let givenUp = false
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -832,7 +845,7 @@ const layer = Layer.effect(
       }, mutate)
 
       const ensureToolCall = Effect.fn("SessionProcessor.ensureToolCall")(function* (
-        input: { id: string; name: string; providerExecuted?: boolean },
+        input: { id: string; name: string; providerExecuted?: boolean; partID?: PartID },
         initialize?: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
       ) {
         if (settledTools.has(input.id)) return undefined
@@ -847,7 +860,7 @@ const layer = Layer.effect(
         }
         if (!acceptingToolCalls) return undefined
         const initial: SessionV1.ToolPart = {
-          id: PartID.ascending(),
+          id: input.partID ?? PartID.ascending(),
           messageID: ctx.assistantMessage.id,
           sessionID: ctx.assistantMessage.sessionID,
           type: "tool",
@@ -1061,6 +1074,9 @@ const layer = Layer.effect(
 
           case "tool-call": {
             receiving.delete(value.id)
+            if (value.providerExecuted) executing.add(value.id)
+            const storedPart = storedEarly.get(value.id)
+            if (storedPart) return yield* describeStored(storedPart, value.providerMetadata)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
@@ -1159,6 +1175,7 @@ const layer = Layer.effect(
           }
 
           case "tool-result": {
+            executing.delete(value.id)
             if (value.result.type === "error") {
               yield* failToolCall(value.id, value.result.value)
               return
@@ -1195,6 +1212,7 @@ const layer = Layer.effect(
           }
 
           case "tool-error": {
+            executing.delete(value.id)
             yield* failToolCall(value.id, value.error ?? new Error(value.message))
             return
           }
@@ -1515,10 +1533,12 @@ const layer = Layer.effect(
 
       /** Follows a call from the start of its tool to its end. */
       const follow = (tool: string, input: unknown, id: string, work: unknown) => {
+        const call: FollowedCall = { tool, input: isRecord(input) ? input : { value: input }, partID: PartID.ascending() }
         executing.add(id)
-        const end = (result: EndedCall["result"], late: boolean) => {
+        followed.set(id, call)
+        const end = (event: NonNullable<FollowedCall["end"]>["event"], late: boolean) => {
           executing.delete(id)
-          ended.set(id, { tool, input: isRecord(input) ? input : { value: input }, result, at: clock.currentTimeMillisUnsafe() })
+          call.end = { event, at: clock.currentTimeMillisUnsafe() }
           if (!late) return
           overdue.push(id)
           limitPassed.openUnsafe()
@@ -1531,31 +1551,34 @@ const layer = Layer.effect(
 
       /** Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. */
       const storeEnd = Effect.fnUntraced(function* (id: string) {
-        const call = ended.get(id)
-        if (!call || settledTools.has(id)) return
-        yield* mutateTool(
-          Effect.gen(function* () {
-            const match = yield* ensureToolCall({ id, name: call.tool })
-            if (!match) return
-            promotedTools.add(id)
-            const { part } = match
-            if (part.state.status !== "pending") return
-            yield* session.updatePart({
-              ...part,
-              tool: call.tool,
-              state: { status: "running", input: call.input, metadata: part.state.metadata, time: { start: Date.now() } },
-            })
-          }),
-        )
-        yield* handleEvent(call.result)
-      })
+        const call = followed.get(id)
+        if (!call?.end || settledTools.has(id)) return
+        const match = yield* ensureToolCall({ id, name: call.tool, partID: call.partID })
+        if (!match) return
+        const { part } = match
+        if (!promotedTools.has(id)) storedEarly.set(id, part.id)
+        promotedTools.add(id)
+        if (part.state.status === "pending")
+          yield* session.updatePart({
+            ...part,
+            tool: call.tool,
+            state: { status: "running", input: call.input, metadata: part.state.metadata, time: { start: Date.now() } },
+          })
+        yield* handleEvent(call.end.event)
+      }, mutateTool)
+
+      /** The announcement of a call whose end is stored already still has what the provider wants to see again. */
+      const describeStored = Effect.fnUntraced(function* (partID: PartID, metadata: SessionV1.ToolPart["metadata"]) {
+        const part = yield* session.getPart({ partID, messageID: ctx.assistantMessage.id, sessionID: ctx.sessionID })
+        if (part?.type === "tool" && !part.metadata && metadata) yield* session.updatePart({ ...part, metadata })
+      }, mutateTool)
 
       /*
        * From the first call that passed its limit on, the step no longer depends on its stream: that call's end is stored
-       * at once. And the stream is given up, which fails it as if it had broken, once the model was silent for
-       * `STALLED_STREAM_MS` in the middle of a call, or has not taken up a result for as long. The provider's own
-       * `chunkTimeout` misses that when keepalives still arrive. A call that runs, or waits for a permission, is waited
-       * for, and one that has ended keeps its result.
+       * at once. And this ends, for the stream to be given up, once the model was silent for `STALLED_STREAM_MS` in the
+       * middle of a call, or has not taken up a result for as long. The provider's own `chunkTimeout` misses that when
+       * keepalives still arrive. A call that runs, or waits for a permission, is waited for. From the moment that none
+       * does, none is started any more.
        */
       const stalledStream = limitPassed.await.pipe(
         Effect.andThen(
@@ -1563,20 +1586,27 @@ const layer = Layer.effect(
             while (true) {
               for (const id of overdue.splice(0)) yield* storeEnd(id)
               const now = yield* Clock.currentTimeMillis
-              const waiting = [...ended].filter(([id]) => !settledTools.has(id)).map(([, { at }]) => at)
+              const waiting = [...followed].flatMap(([id, { end }]) => (end && !settledTools.has(id) ? [end.at] : []))
               const silent =
                 (receiving.size > 0 && now - heardAt >= STALLED_STREAM_MS) ||
                 (waiting.length > 0 && now - Math.max(heardAt, ...waiting) >= STALLED_STREAM_MS)
-              if (silent && executing.size === 0) break
+              if (silent && executing.size === 0) {
+                givenUp = true
+                return
+              }
               yield* Effect.sleep("1 second")
             }
-            for (const id of ended.keys()) yield* storeEnd(id)
-            return yield* Effect.fail(
-              new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
-            )
           }),
         ),
       )
+
+      /** Fails a stream that was given up as if it had broken, once the results it never brought are stored. */
+      const giveUp = Effect.gen(function* () {
+        for (const id of followed.keys()) yield* storeEnd(id)
+        return yield* Effect.fail(
+          new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
+        )
+      })
 
       const process = Effect.fn("SessionProcessor.process")(function* (
         streamInput: LLM.StreamInput,
@@ -1605,6 +1635,7 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
+              if (givenUp) throw new DOMException("The step was given up before this call started", "AbortError")
               toolCalled = true
               const work = Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
@@ -1676,12 +1707,14 @@ const layer = Layer.effect(
             })
 
             if (!stopSequences) {
-              yield* stream.pipe(
+              const stalled = yield* stream.pipe(
                 Stream.tap((event) => handleEvent(event)),
                 Stream.takeUntil(() => ctx.needsCompaction),
                 Stream.runDrain,
-                Effect.raceFirst(stalledStream),
+                Effect.as(false),
+                Effect.raceFirst(Effect.as(stalledStream, true)),
               )
+              if (stalled) yield* giveUp
               return
             }
             yield* stream.pipe(

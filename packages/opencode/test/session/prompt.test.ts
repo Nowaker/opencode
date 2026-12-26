@@ -7384,11 +7384,15 @@ it.instance(
 // The model calls `hang` or a command, which ends at its limit, and stops in the middle of its next call without closing the
 // stream. `beside` runs too, but nothing of that call ever arrives.
 const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: {
-  /** What the stream still brings of the ended call. */
-  delivers: "nothing" | "its error" | "a late result"
+  /** What the stream still brings of the ended call. All but its error comes once its end is stored. */
+  delivers: "nothing" | "its error" | "a late result" | "a late announcement"
   overdue?: { tool: string; args: Record<string, unknown> }
-  beside?: { tool: string; args: Record<string, unknown> }
+  beside?: { tool: string; args: Record<string, unknown>; first?: boolean }
   permission?: PermissionV1.Ruleset
+  /** The provider runs a call of its own meanwhile, until this is there. */
+  hosted?: Effect.Effect<unknown>
+  /** Runs right before a call's end is written. */
+  beforeEnd?: (callID: string, tools: Parameters<LLM.Interface["stream"]>[0]["tools"]) => void
 }) {
   const { directory } = yield* TestInstance
   yield* writeText(
@@ -7410,7 +7414,11 @@ const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: 
   const overdue = input.overdue ?? { tool: "hang", args: {} }
   const requests: ModelMessage[][] = []
   const executed: string[] = []
+  const stored = yield* Deferred.make<void>()
+  const taken = yield* Deferred.make<void>()
+  let offered: Parameters<LLM.Interface["stream"]>[0]["tools"] = {}
   const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages }) => {
+    if (!requests.length) offered = tools
     requests.push(structuredClone(messages))
     if (requests.length > 1)
       return Stream.make(
@@ -7424,36 +7432,59 @@ const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: 
       executed.push(toolCallId)
       return Promise.resolve(tools[tool].execute!(args, { toolCallId, messages: [], abortSignal: ctrl.signal }))
     }
+    const announced = input.delivers !== "a late announcement"
     const ended = Effect.promise(() => {
+      if (input.beside?.first) void run(input.beside, "beside")
       const work = run(overdue, "ended")
-      if (input.beside) void run(input.beside, "beside")
+      if (input.beside && !input.beside.first) void run(input.beside, "beside")
       return work.then(
         () => [],
         (error: Error) =>
-          input.delivers === "nothing"
-            ? []
-            : input.delivers === "its error"
-              ? [LLMEvent.toolError({ id: "ended", name: overdue.tool, message: error.message })]
-              : [LLMEvent.toolResult({ id: "ended", name: overdue.tool, result: { type: "text", value: "late result" } })],
+          input.delivers === "its error" ? [LLMEvent.toolError({ id: "ended", name: overdue.tool, message: error.message })] : [],
       )
     }).pipe(Stream.fromEffect, Stream.flatMap(Stream.fromIterable))
-    return Stream.make(
+    const announcement = [
       LLMEvent.toolInputStart({ id: "ended", name: overdue.tool }),
-      LLMEvent.toolCall({ id: "ended", name: overdue.tool, input: overdue.args }),
+      LLMEvent.toolCall({ id: "ended", name: overdue.tool, input: overdue.args, providerMetadata: { fixture: { signature: "seen" } } }),
+    ]
+    const late = Stream.fromIterable(
+      input.delivers === "a late result"
+        ? [LLMEvent.toolResult({ id: "ended", name: overdue.tool, result: { type: "text", value: "late result" } })]
+        : announced ? [] : announcement,
+    )
+    const hosted = { id: "hosted", name: "hosted_search", providerExecuted: true }
+    return Stream.fromIterable([
+      ...(announced ? announcement : []),
+      ...(input.hosted ? [LLMEvent.toolCall({ ...hosted, input: {} })] : []),
       LLMEvent.toolInputStart({ id: "half", name: "hang" }),
       LLMEvent.toolInputDelta({ id: "half", name: "hang", text: '{"command":' }),
-    ).pipe(
+    ]).pipe(
       Stream.concat(ended),
+      Stream.concat(Stream.fromEffectDrain(Deferred.await(stored))),
+      Stream.concat(late),
+      // Pulled only once the engine is done with what came before.
+      Stream.concat(Stream.fromEffectDrain(Deferred.succeed(taken, undefined))),
+      Stream.concat(
+        input.hosted
+          ? Stream.fromEffect(Effect.as(input.hosted, LLMEvent.toolResult({ ...hosted, result: { type: "text", value: "found" } })))
+          : Stream.empty,
+      ),
       Stream.concat(Stream.never),
       Stream.ensuring(Effect.sync(() => ctrl.abort())),
     )
   })
   yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+  // Every end written for a call. Writing the same one again only adds what the provider said of the call.
   const settled: string[] = []
+  const ends = new Map<string, string>()
   const updatePart = sessions.updatePart
   const written = spyOn(sessions, "updatePart").mockImplementation((part) => {
-    if (part.type === "tool" && (part.state.status === "error" || part.state.status === "completed"))
+    const end = part.type === "tool" && ["error", "completed"].includes(part.state.status) && JSON.stringify(part.state)
+    if (part.type === "tool" && end && ends.get(part.callID) !== end) {
+      ends.set(part.callID, end)
       settled.push(`${part.callID} ${part.state.status}`)
+      input.beforeEnd?.(part.callID, offered)
+    }
     return updatePart(part)
   })
   yield* Effect.addFinalizer(() => Effect.sync(() => written.mockRestore()))
@@ -7474,40 +7505,46 @@ const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: 
       "the command printed nothing",
       "20 seconds",
     )
-  yield* Effect.raceFirst(
-    pollWithTimeout(
-      call("ended").pipe(Effect.map((part) => (part && !["pending", "running"].includes(part.state.status) ? true : undefined))),
-      "the end of the call that passed its limit was never stored",
-      "20 seconds",
-    ),
-    input.overdue ? passing : Effect.never,
+  if (input.overdue) yield* clock.adjust("2 seconds")
+  yield* pollWithTimeout(
+    call("ended").pipe(Effect.map((part) => (part && !["pending", "running"].includes(part.state.status) ? true : undefined))),
+    "the end of the call that passed its limit was never stored",
+    "20 seconds",
   )
+  yield* Deferred.succeed(stored, undefined)
+  yield* awaitWithTimeout(Deferred.await(taken), "the stream's late events were never taken up", "10 seconds")
   const finished = awaitWithTimeout(Effect.raceFirst(Fiber.join(run), passing), "the turn never went on", "30 seconds")
   return { clock, call, messages, finished, requests, executed, settled }
 })
 
 const LIMIT_ERROR =
   "tool call exceeded its 300ms limit (tool default). It may already have taken effect: check before repeating it."
-/** What a request tells the model of each call: its result's text, or nothing if it has none. */
+/** What a request tells the model of each call, in its order: the texts of all its results. */
 const pairs = (request: ModelMessage[]) => {
   const parts = request.flatMap((message) => (typeof message.content === "string" ? [] : [...message.content]))
-  const results = new Map(parts.flatMap((part) =>
-    part.type === "tool-result" ? [[part.toolCallId, "value" in part.output ? String(part.output.value) : ""] as const] : []))
-  return parts.flatMap((part) => (part.type === "tool-call" ? [[part.toolCallId, results.get(part.toolCallId)] as const] : []))
+  const results = parts.flatMap((part) =>
+    part.type === "tool-result" ? [{ id: part.toolCallId, text: "value" in part.output ? String(part.output.value) : "" }] : [])
+  const calls = parts.flatMap((part) => (part.type === "tool-call" ? [part.toolCallId] : []))
+  expect(results.map(({ id }) => id).toSorted()).toEqual(calls.toSorted())
+  return calls.map((id) => [id, ...results.filter((result) => result.id === id).map(({ text }) => text)])
 }
 
-for (const delivers of ["nothing", "its error", "a late result"] as const)
+for (const delivers of ["nothing", "its error", "a late result", "a late announcement"] as const)
   it.instance(`the turn goes on after a call's limit when the stalled stream still brings ${delivers} of it`, () =>
     Effect.gen(function* () {
       const { finished, call, requests, executed, settled, messages } = yield* stalledAfterLimit({ delivers })
       const result = yield* finished
       expect(result.parts.some((part) => part.type === "text" && part.text === "went on")).toBe(true)
-      expect((yield* call("ended"))?.state).toMatchObject({ status: "error", input: {}, error: LIMIT_ERROR })
+      expect(yield* call("ended")).toMatchObject({
+        state: { status: "error", input: {}, error: LIMIT_ERROR },
+        metadata: { fixture: { signature: "seen" } },
+      })
       expect((yield* call("half"))?.state).toMatchObject({ status: "error", error: "Tool execution aborted" })
       expect(settled).toEqual(["ended error", "half error"])
       expect(executed).toEqual(["ended"])
       expect(requests).toHaveLength(2)
-      expect(pairs(requests[1])).toEqual([["ended", LIMIT_ERROR], ["half", "Tool execution aborted"]])
+      const told = [["ended", LIMIT_ERROR], ["half", "Tool execution aborted"]]
+      expect(pairs(requests[1])).toEqual(delivers === "a late announcement" ? told.toReversed() : told)
       const [, broken] = yield* messages
       expect(broken.info).toMatchObject({ role: "assistant", finish: "tool-calls" })
       expect(broken.info.role === "assistant" && broken.info.error).toBeUndefined()
@@ -7556,9 +7593,60 @@ it.instance("a stalled stream is kept while a call it never announced still runs
     yield* finished
     expect((yield* call("beside"))?.state).toMatchObject({ status: "completed", output: "finished beside it" })
     expect(requests).toHaveLength(2)
-    expect(new Map(pairs(requests[1]))).toEqual(
-      new Map([["ended", LIMIT_ERROR], ["half", "Tool execution aborted"], ["beside", "finished beside it"]]),
-    )
+    expect(pairs(requests[1])).toEqual([
+      ["ended", LIMIT_ERROR],
+      ["half", "Tool execution aborted"],
+      ["beside", "finished beside it"],
+    ])
+  }),
+  60_000,
+)
+
+it.instance("calls the stream never announced stand in the order they started, and none starts once it is given up", () =>
+  Effect.gen(function* () {
+    const permission = yield* Permission.Service
+    const file = path.join((yield* TestInstance).directory, "asked.txt")
+    yield* writeText(file, "read once allowed")
+    let refused: unknown
+    const { finished, requests, settled } = yield* stalledAfterLimit({
+      delivers: "a late announcement",
+      // Only tools that may write have a part from their start on.
+      beside: { tool: "read", args: { filePath: file }, first: true },
+      permission: [{ permission: "read", pattern: "*", action: "ask" }],
+      // While the results of the given up step are stored, the SDK gets to one more call.
+      beforeEnd: (callID, tools) => {
+        if (callID !== "beside") return
+        try {
+          void tools.read.execute!({ filePath: file }, { toolCallId: "too late", messages: [], abortSignal: AbortSignal.any([]) })
+        } catch (error) {
+          refused = error
+        }
+      },
+    })
+    const [asked] = yield* permission.list()
+    yield* permission.reply({ requestID: asked.id, reply: "once" })
+    yield* finished
+    expect(settled).toEqual(["ended error", "beside completed", "half error"])
+    expect(pairs(requests[1])).toEqual([
+      ["half", "Tool execution aborted"],
+      ["beside", expect.stringContaining("read once allowed")],
+      ["ended", LIMIT_ERROR],
+    ])
+    expect(refused).toMatchObject({ name: "AbortError" })
+  }),
+  60_000,
+)
+
+it.instance("a stalled stream is kept while the provider runs a call of its own", () =>
+  Effect.gen(function* () {
+    const found = yield* Deferred.make<void>()
+    const { clock, finished, call, requests } = yield* stalledAfterLimit({ delivers: "its error", hosted: Deferred.await(found) })
+    yield* clock.adjust("20 minutes")
+    expect(requests).toHaveLength(1)
+    yield* Deferred.succeed(found, undefined)
+    yield* finished
+    expect((yield* call("hosted"))?.state).toMatchObject({ status: "completed", output: "found" })
+    expect(requests).toHaveLength(2)
   }),
   60_000,
 )
