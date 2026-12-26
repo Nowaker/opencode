@@ -6,7 +6,7 @@
 - Integration branch: `dev-nowaker`
 - Development branch(es): `feat/wind-down-word`
 - First local commit: `517de4e35b`
-- Current local commit(s): `517de4e35b`, `33c2b20214`
+- Current local commit(s): `517de4e35b`, `33c2b20214`, `489bd223a4`, `5216628e85`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: not applicable, [the session pause](./2026-11-14-session-pause.md) is local
 
@@ -50,7 +50,7 @@ From the user, as relayed by coordinator [`ses_d6467fdc0ffeY32nimoecUgT9m`](http
 - Of a wind down that is over, the engine remembers its number and whether the model still has to be told to carry on, for the last 1,000 sessions. One whose model is still owed the correction is never forgotten.
 - `POST /session/:id/wind-down/cancel` takes back the wind down of `at` only, under the write lock. An unpause did that too, but it also lifted a pause that somebody had set in between. It has the guards of any other write: the session's home, a sealed owner, a protected history.
 - A pause at rest names the wind down and the last message its caller saw (`windDown` with `atRestAfter`). The message alone would not tell that somebody had let the session go by `/unpause`, since that stores nothing but a notice. `atRestAfter` alone is therefore a `400`.
-- For that the engine keeps for a session's last wind down whether its turn ended by itself (`remembered.canceled`). An unpause, a taken-back ask, a Stop, an exact abort and a pause that cut the turn all count against it, also after the turn's end. A cancel that is rolled back does not.
+- For that the engine keeps for a session's last wind down whether its turn ended by itself (`remembered.canceled`). An unpause, a taken-back ask, a Stop, an exact abort and a pause that cut the turn all count against it, also after the turn's end. A cancel that is rolled back does not. So does any later turn or shell command, from the moment it begins (`followed`): the pause was decided on the turn before it, and message IDs cannot tell that, since the caller may name the later turn's last message.
 - "At rest" is asked under the write lock (`restsAfter`), so whatever is stored later finds the pause: no turn runs or is about to, no pause is still stored whose end somebody asked for, no undo is pending, and nothing but notices came after the named message, which must still be there. An assistant's message counts as well: a turn started by "send now" stores no new prompt.
 - A turn is about to run from before its prompt is stored until a run has read it (`coming`), and a command or a shell command from before it is prepared. An unpause needs no such mark, since it lets the session go. Its own message can be the one that is named, so the messages alone don't tell. It is taken off as the run reads it, not when its sender hears the answer: otherwise a pause sent as the session turns idle would be refused for nothing. A run that only waits for its snapshots has ended.
 - `/global/health` says `windDown: 2` for all of it. No released engine ever said `1`.
@@ -68,6 +68,8 @@ From the user, as relayed by coordinator [`ses_d6467fdc0ffeY32nimoecUgT9m`](http
 |---|---|---|---|
 | `517de4e35b` | 2026-12-26 | The route, the word in the request, the named pause, the status field | `WindDown` in `packages/opencode/src/session/wind-down.ts`; `cancel`, `pauseFor`, `clearPause`, `endPause`, `createUserMessage`, `waitForUnpause`, `tracked`, `run.ending` and the `reminder` of `handle.process` in `prompt.ts`; `whileExact` in `run-state.ts`; `onRollback` in `packages/core/src/database/transaction.ts`; `StreamInput.reminder` in `llm.ts`; `markEffect` in `processor.ts`; `windDown` in `handlers/session.ts` and `isExactLocalWorkspaceRoute`; `setWindDown` in `status.ts`; `WindDown` in `packages/schema/src/session-status-event.ts` |
 | `33c2b20214` | 2026-12-26 | Taking one back by its number, the pause at rest, `windDown: 2` | `cancel`, `ended`, `refuse`, `remembered` in `wind-down.ts`; `cancelWindDown`, `coming`, `turnGoesOn`, `isNewest`, `restsAfter`, `decidedOn` in `prompt.ts`; `SessionPause.lifted`; `windDownCancel` in `handlers/session.ts` |
+| `489bd223a4` | 2026-12-26 | Test for an approved action on its way to a turn | `wind-down.test.ts` |
+| `5216628e85` | 2026-12-26 | A later turn or shell command ends the right to pause at rest; "send now" counts from its first check | `followed` in `wind-down.ts`; `sendNow`, `tracked`, `shell` in `prompt.ts` |
 
 ## Verification
 
@@ -78,7 +80,8 @@ On m4max on 2026-12-26, on top of [the unpause that survives a crash](./2026-12-
 - `vt-prompt-session` against a paused session with Vibeterm's plugins, under both queue rules: the delivery is held and answered after the unpause.
 - The branch run from source against a scratch Meridian (`5e3b6332`) with its real session resume and a fake provider: every request resumed the session, with the reminder, after it was gone, and with the one that takes it back after a pause and an unpause.
 - Real Claude (`claude-opus-5-6`, high) through the normal Meridian, on `5d25634ad1` run from source, 33 requests in 3 minutes. Asked in the middle of the second of four small parts, the model finished that part and ended its turn in its second request, three times of three, 6 to 14 s after the reminder. Its last text said what is done, what is not and how to go on. Each request with the reminder and the one after it read at least as many cached tokens as the one before, and none diverged. Against the same two steps without the reminder that took 52 to 158 more output tokens, between 48 fewer and 128 more tokens written to the cache, and 2 more uncached ones. Paused in the middle and unpaused, the model did the remaining parts, with the cache intact.
-- Taking one back and the pause at rest (`33c2b20214`), m4max: `wind-down.test.ts` 51 pass. A turn that is admitted but not stored, one that waits for its first row, one that is resumed after a crash, a command and a shell command in preparation, and a turn for a stored message are each held at that moment. Each of 20 rules was taken out by itself, and a test failed every time. `httpapi-session` 79, `pause` 173 and `httpapi-sdk` 18 pass. An approved action on its way to a turn is counted too, without a test of its own.
+- Taking one back and the pause at rest (`33c2b20214`), m4max: `wind-down.test.ts` 51 pass. A turn that is admitted but not stored, one that waits for its first row, one that is resumed after a crash, a command and a shell command in preparation, and a turn for a stored message are each held at that moment. Each of 20 rules was taken out by itself, and a test failed every time. `httpapi-session` 79, `pause` 173 and `httpapi-sdk` 18 pass.
+- `5216628e85`, m4max: `wind-down.test.ts` 57 pass, four of them new and failing on `489bd223a4`. Three of its five new rules were taken out by themselves, and a test failed every time. Not run on it: the other two rules, `pause`, `httpapi-session`, type check.
 - Not run: a long session, open todos with OMO's continuation, several tools at once and GPT, all with a real model; type check, the larger suites.
 
 ## Timeline
