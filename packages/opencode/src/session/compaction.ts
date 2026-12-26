@@ -18,7 +18,7 @@ import { Config } from "@/config/config"
 import { NotFoundError } from "@/storage/storage"
 import { NamedError } from "@opencode-ai/core/util/error"
 
-import { Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Context, Option, Schema, identity } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { isOverflow as overflow, usable } from "./overflow"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -227,6 +227,8 @@ type ProcessInput = {
   /** Earlier compactions left out of `messages` because they failed; the note of a chosen cut counts them. */
   readonly settled?: readonly SessionV1.WithParts[]
   readonly claimQueued?: (messages: SessionV1.WithParts[], commit: boolean) => SessionV1.WithParts[]
+  /** Stores the row of the summary, for a run that has to know when it stored its first one. */
+  readonly storeFirst?: (store: Effect.Effect<SessionV1.Assistant>) => Effect.Effect<SessionV1.Assistant>
   readonly onContinuation?: (part: SessionV1.TextPart) => void
   readonly onMoved?: (moves: ReadonlyMap<string, MessageID>) => void
   /** There is work to go on with: continue it after the summary even though the compaction was manual. */
@@ -637,7 +639,7 @@ const layer = Layer.effect(
         providerID: model.providerID,
         time: { created: yield* nextTime(input.sessionID) },
       }
-      yield* session.createMessage(msg)
+      yield* (input.storeFirst ?? identity)(session.createMessage(msg))
       const processor = yield* processors.create({
         assistantMessage: msg,
         sessionID: input.sessionID,

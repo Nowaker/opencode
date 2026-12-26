@@ -33,8 +33,9 @@ export interface Deadline {
   /** For work the caller forks to outlive it; the caller's own deadline when absent. */
   readonly detached?: Deadline
 }
+export const standard: Deadline = { until: (started) => started + DEFAULT_WAIT_MS }
 export const Deadline = Context.Reference<Deadline>("opencode/DatabaseTransaction.Deadline", {
-  defaultValue: () => ({ until: (started) => started + DEFAULT_WAIT_MS }),
+  defaultValue: () => standard,
 })
 export const patient: Deadline = { until: (started) => started + PATIENT_WAIT_MS }
 

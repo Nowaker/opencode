@@ -2888,6 +2888,115 @@ for (const [held, scanned] of [["inherited", false], ["inherited", true], ["user
   )
 }
 
+it.instance("an engine that dies between the unpause of a recovery pause and its run leaves an input that can be sent, once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "died-after-recovery-unpause")
+    const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
+    // What the session has stored is what that engine leaves, with its name in it.
+    const died = (metadata: Session.Info["metadata"]): Session.Info["metadata"] => JSON.parse(JSON.stringify(metadata), (_key, value) =>
+      value && typeof value === "object" && "owner" in value && "pid" in value ? { ...value, ...gone } : value)
+    yield* sessions.setMetadata({ sessionID: child.id, metadata: died((yield* sessions.get(child.id)).metadata) })
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+    expect(ParkedChildRecovery.unpausable(yield* pauses.get(child.id))).toBe(true)
+
+    const run = yield* Latch.make()
+    expect(yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.provideService(BeforeRun, run.await))).toMatchObject({ changed: true })
+    const { metadata } = yield* sessions.get(child.id)
+    yield* prompts.cancel(child.id)
+    yield* run.open
+    yield* pollWithTimeout(pauses.get(child.id), "the cancelled run left the input to nobody", "10 seconds")
+    yield* sessions.setMetadata({ sessionID: child.id, metadata: died(metadata) })
+
+    yield* prompts.recoverParkedChildren()
+    expect(ParkedChildRecovery.unpausable(yield* pauses.get(child.id))).toBe(true)
+    fixture.enqueue("anthropic", "Answer after the crash")
+    expect(yield* prompts.unpause({ sessionID: child.id })).toMatchObject({ changed: true })
+    yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+      messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.finish === "stop"))),
+      "the unpause after the crash sent nothing", "10 seconds")
+    expect(fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")).toHaveLength(1)
+  })),
+)
+
+it.instance("a pause that comes between the unpause of a recovery pause and its run takes nothing of it, and the input is sent once", () =>
+  withFixture((fixture) => Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const { child, handoff } = yield* lostBeforeDispatch(fixture, "paused-after-recovery-unpause")
+    const session = yield* sessions.get(child.id)
+    const gone = { owner: "replaced-engine", pid: Bun.spawnSync(["true"]).pid, host: hostname(), machineId, startedAt: Date.now() - 60_000 }
+    yield* ParkedChildResubmission.write(sessions, session, (ParkedChildResubmission.receipts(session) ?? []).map((entry) => ({ ...entry, waiterOwner: gone })))
+    expect(yield* prompts.recoverParkedChildren()).toBe(1)
+
+    const run = yield* Latch.make()
+    yield* prompts.unpause({ sessionID: child.id }).pipe(Effect.provideService(BeforeRun, run.await))
+    const { pause } = yield* prompts.pause({ sessionID: child.id, source: { kind: "tui" } })
+    expect(pause.source).toEqual({ kind: "tui" })
+    expect(pause.error).toBeUndefined()
+    expect(pause.recovery).toBeUndefined()
+    yield* run.open
+    const sent = () => fixture.captured.filter(({ method, wire }) => method === "POST" && wire === "anthropic")
+    fixture.enqueue("anthropic", "Answer after both pauses")
+    yield* prompts.unpause({ sessionID: child.id })
+    yield* pollWithTimeout(sessions.messages({ sessionID: child.id }).pipe(Effect.map((messages) =>
+      messages.find(({ info }) => info.role === "assistant" && info.parentID === handoff.messageID && info.finish === "stop"))),
+      "the input was never sent", "10 seconds")
+    yield* awaitWithTimeout(prompts.loop({ sessionID: child.id }).pipe(Effect.exit), "the child's run never ended", "10 seconds")
+    expect(sent()).toHaveLength(1)
+  })),
+)
+
+it.instance("a final recovery pause written over a lifted one stays final and keeps the prompts that one let go", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const retry = MessageID.ascending()
+    const at = Date.now() - 1_000
+    const held: SessionPause.Held = { messageID: MessageID.ascending(), at }
+    const parked: SessionPause.Info = { at, mode: "soft", state: "paused", stoppedAt: at, cutTurn: true,
+      source: { kind: "api", client: SessionPause.REFUSAL_CODE }, held: [held],
+      error: { code: SessionPause.REFUSAL_CODE, message: "No routable Claude account: fixture", api_error: null, retryMessageID: retry,
+        resubmissionEvidence: { kind: "first-step-no-effects", retryUserID: retry, refusedAssistantID: MessageID.ascending() } } }
+    yield* pauses.write(child.id, parked)
+    yield* pauses.lift(child.id, parked)
+    expect(yield* pauses.get(child.id)).toBeUndefined()
+
+    const final = ParkedChildRecovery.outcomeUnknownPause(undefined)
+    yield* pauses.write(child.id, final)
+    const pause = yield* pauses.get(child.id)
+    expect(pause).toEqual({ ...final, held: [held] })
+    expect(ParkedChildRecovery.isFinal(pause)).toBe(true)
+  }),
+)
+
+it.instance("a subagent that gets a recovery pause while its own subagents are released does not hand it to them", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const prompts = yield* SessionPrompt.Service
+    const pauses = yield* SessionPause.Service
+    const parent = yield* sessions.create({ title: "Parent" })
+    const child = yield* sessions.create({ parentID: parent.id, title: "Child" })
+    const grandchild = yield* sessions.create({ parentID: child.id, title: "Grandchild" })
+    const pause: SessionPause.Info = { at: Date.now(), mode: "soft", state: "paused", source: { kind: "tui" } }
+    yield* pauses.write(child.id, pause)
+    yield* pauses.write(grandchild.id, { ...pause, root: child.id })
+
+    const final = ParkedChildRecovery.outcomeUnknownPause(undefined)
+    const inherited = pauses.inherited
+    const spy = spyOn(pauses, "inherited").mockImplementationOnce((sessionID, own) =>
+      pauses.write(child.id, final).pipe(Effect.andThen(inherited(sessionID, own))))
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()))
+    yield* prompts.unpause({ sessionID: child.id })
+    expect(yield* pauses.get(child.id)).toEqual(final)
+    expect(yield* pauses.get(grandchild.id)).toBeUndefined()
+  }),
+)
+
 // A child recovered as never dispatched on this machine, then taken over: its old home may have sent the input since.
 const takenOverRecovery = Effect.fnUntraced(function* (fixture: ReturnType<typeof createProviderFixture>, operationID: string) {
   const sessions = yield* Session.Service
