@@ -331,6 +331,7 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
       env,
       stdin: "ignore",
       detached: false,
+      forceKillAfter: FOREGROUND_TERM_GRACE_MS,
     })
   }
 
@@ -340,6 +341,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     env,
     stdin: "ignore",
     detached: process.platform !== "win32",
+    // Without it the end of the job waits for the process to close, and one that never does keeps its place for good.
+    forceKillAfter: FOREGROUND_TERM_GRACE_MS,
   })
 }
 const parser = lazy(async () => {
@@ -508,6 +511,8 @@ export const ShellTool = Tool.define(
       let outputWasCut = () => false
       const incompleteOutput = () => outputIncomplete || outputWasCut()
       let expired = false
+      // The command had ended, but the rest of its output did not come within the call's limit.
+      let outputLost = false
       let aborted = false
       let capped = false
       let isProcessRunning = Effect.succeed(false)
@@ -902,20 +907,24 @@ export const ShellTool = Tool.define(
       // The limit ends the call and not only the wait for its command: whatever is left to do then gets this long.
       const withinGrace = <A, E, R>(work: Effect.Effect<A, E, R>) =>
         work.pipe(Effect.timeoutOption(Math.max(0, deadline + FOREGROUND_RESULT_LIMIT_MS - performance.now())))
+      /** Saves output that is too long to be shown, if there is time. Otherwise only its end is kept. */
+      const save = (text: string) => Effect.map(withinGrace(trunc.write(text)), Option.getOrUndefined)
       /** Fails the call with the output so far. What is left of its command is the registry's to clean up. */
       const failUnsettled = (reason: ForegroundShellError["reason"], message: string) =>
-        cancelUnsettledForeground(background, id, releaseJob).pipe(
-          Effect.andThen(() => {
-            const output = tail(bufferedOutput(), limits.maxLines, limits.maxBytes).text
-            const saved = file ? ` The captured output is in ${file}.` : ""
-            return failForeground(
-              new ForegroundShellError({
-                reason,
-                message: `${message}${saved}\n\n${output ? `Output so far:\n${output}` : "There was no output."}`,
-              }),
-            )
-          }),
-        )
+        Effect.gen(function* () {
+          yield* cancelUnsettledForeground(background, id, releaseJob)
+          const all = bufferedOutput()
+          const end = tail(all, limits.maxLines, limits.maxBytes)
+          const path = file || (end.cut ? yield* save(all) : undefined)
+          return yield* failForeground(
+            new ForegroundShellError({
+              reason,
+              message: `${message} It may already have taken effect: check before running it again.\n\n${
+                end.text ? `Output so far${path ? `, captured in ${path}` : ""}:\n${end.text}` : "There was no output."
+              }`,
+            }),
+          )
+        })
       const wait = (control?: typeof handoff) =>
         Effect.raceAll([
           background.wait({ id }).pipe(Effect.map(({ info }) => ({ kind: "settled", info }) as const)),
@@ -965,7 +974,7 @@ export const ShellTool = Tool.define(
         preview: last,
         path: file,
         trimmed: cut,
-        partial: incompleteOutput() || ((receipt?.status === "cancelled" || aborted || expired) && !readerFinished),
+        partial: outputLost || incompleteOutput() || ((receipt?.status === "cancelled" || aborted || expired) && !readerFinished),
       })
       let drainedSnapshot: ReturnType<typeof snapshotOutput> | undefined
       if (outcome.kind === "timeout") {
@@ -978,11 +987,8 @@ export const ShellTool = Tool.define(
             exited.code = exitReceipt
             releaseJob()
             // Native teardown can hold outputLock; the in-memory snapshot does not need to join it.
-            if (Option.isNone(yield* withinGrace(Deferred.await(outputDrained))))
-              return yield* failUnsettled(
-                "unsettled",
-                `Bash ${exitReceipt === null ? "was ended by a signal" : `exited with code ${exitReceipt}`}, but its output could not be read to the end within the timeout of ${input.timeout} ms.`,
-              )
+            outputLost = Option.isNone(yield* withinGrace(Deferred.await(outputDrained)))
+            if (outputLost) receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
             drainedSnapshot = snapshotOutput()
           } else if (!hasSpawned) {
             receipt = yield* cancelUnsettledForeground(background, id, releaseJob)
@@ -1020,12 +1026,13 @@ export const ShellTool = Tool.define(
             if (choice === "background") movedTo = yield* started("timeout")
             if (choice === "foreground") {
               const ended = yield* withinGrace(background.wait({ id }))
-              if (Option.isNone(ended))
-                return yield* failUnsettled(
-                  "unsettled",
-                  `Bash exited at its timeout of ${input.timeout} ms, but its output could not be read to the end.`,
-                )
-              receipt = ended.value.info
+              if (Option.isNone(ended) && exitReceipt === undefined)
+                return yield* failUnsettled("missing-exit", "Bash exited without a completion receipt.")
+              outputLost = Option.isNone(ended)
+              if (exitReceipt !== undefined) exited.code = exitReceipt
+              receipt = Option.isSome(ended)
+                ? ended.value.info
+                : yield* cancelUnsettledForeground(background, id, releaseJob)
             }
             if (choice === "settled") receipt = yield* background.get(id)
           } else {
@@ -1035,7 +1042,7 @@ export const ShellTool = Tool.define(
             if (Option.isNone(stopped))
               return yield* failUnsettled(
                 "unsettled",
-                `Bash exceeded its timeout of ${input.timeout} ms and could not be stopped. It may still be running.`,
+                `Bash exceeded its timeout of ${input.timeout} ms and could not be stopped, so it may still be running.`,
               )
             if (stopped.value) expired = true
             else receipt = yield* background.get(id)
@@ -1057,6 +1064,11 @@ export const ShellTool = Tool.define(
           `shell tool terminated command after exceeding timeout ${input.timeout} ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.`,
         )
       }
+      if (outputLost) {
+        meta.push(
+          `The command ended ${exited.code === null ? "by a signal" : `with exit code ${exited.code}`}, but the rest of its output did not arrive within the timeout of ${input.timeout} ms and is lost. What the command did is done.`,
+        )
+      }
       if (aborted) {
         // A stream that breaks stops its calls too, and nobody asked for that.
         const run = yield* SessionAbort.Current
@@ -1076,14 +1088,14 @@ export const ShellTool = Tool.define(
         Option.getOrElse(yield* withinGrace(outputLock.withPermits(1)(Effect.sync(snapshotOutput))), snapshotOutput)
       const end = tail(snapshot.text, limits.maxLines, limits.maxBytes)
       const truncated = snapshot.trimmed || end.cut || snapshot.partial
-      const outputPath = snapshot.path || (end.cut ? yield* trunc.write(snapshot.text) : undefined)
+      const outputPath = snapshot.path || (end.cut ? yield* save(snapshot.text) : undefined)
 
       let output = end.text
       if (!output) output = "(no output)"
 
       if (truncated && outputPath && !movedTo) {
         output = `...output truncated...\n\n${snapshot.partial ? "Captured" : "Full"} output saved to: ${outputPath}\n\n` + output
-      }
+      } else if (end.cut && !movedTo) output = `...output truncated, and there was no time to save all of it...\n\n` + output
 
       if (meta.length > 0) {
         output += "\n\n<shell_metadata>\n" + meta.join("\n") + "\n</shell_metadata>"
@@ -1094,6 +1106,7 @@ export const ShellTool = Tool.define(
           output: snapshot.preview || preview(output),
           exit: movedTo ? null : exited.code,
           truncated,
+          ...((expired || outputLost) && { timedOut: true }),
           ...(movedTo ? { background: true, jobId: id, outputPath: movedTo } : truncated && outputPath ? { outputPath } : {}),
         },
         output,
