@@ -4,6 +4,7 @@ import { Effect } from "effect"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
 import { cliIt } from "../../lib/cli-process"
+import { pollWithTimeout } from "../../lib/effect"
 import { tmuxTui } from "../../lib/tmux-tui"
 
 // The tmux that keeps input provenance may not be the installed one; name a build of it here to run both.
@@ -40,8 +41,17 @@ if (process.platform !== "win32") {
             yield* shown("first-reply")
             typed("/pause")
             yield* shown("/pause")
+            const cursor = () => Number(tui.tmux("input-coverage", "-t", tui.pane).match(/cursor (\d+)/)?.[1])
+            const before = provenance === "1" ? cursor() : 0
             typed("\r")
-            yield* shown("paused · /unpause")
+            yield* tui.until((screen) => /paused +\/unpause/.test(screen) || undefined, "paused")
+            // A key read before the opening fence proves nothing. The fence is 47 bytes, far longer than an Enter.
+            if (provenance === "1")
+              yield* pollWithTimeout(
+                Effect.sync(() => cursor() > before + 47 || undefined),
+                "tmux wrote no opening fence",
+                "15 seconds",
+              )
 
             // Only the submitting key counts, so each case gets its text from the other source.
             yield* llm.text("second-reply")
