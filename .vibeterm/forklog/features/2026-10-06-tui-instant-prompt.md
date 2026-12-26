@@ -87,6 +87,7 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 | Commit | Workday | Change | Stable seam |
 |---|---|---|---|
+| `f3d221d636`, `48121287d9`, `b290a96ca9`, `b322e245a2`, `3909cb5615`, `4f4500d2cf`, `ca8403e204` | 2026-12-26 | The first text of a draft Vibeterm hands over is not sent before Vibeterm has confirmed or replaced it, whatever tries to send it: Enter, the composer, a plugin or a menu command. A final text that comes after a permission is still taken if nobody touched the prompt, and refused when the agent, model or variant was changed since the draft came. Every handed-over draft whose Enter was not taken says so, also while the session retries. The wait ends after two minutes (`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`) | `awaitsCommit()` and `clock()` in `packages/tui/src/instant/startup-draft.ts`; `startupUnconfirmed()`, `appliedProfile`, `StashedStartup.selection` and `startupNoticeView()` in `component/prompt/index.tsx`; `StartupNotice.unconfirmed`, `.interrupted` and `startupNoticeShort` in `layout.ts`; `test/instant/startup-draft.test.ts`, `test/component/prompt-startup-draft.test.ts` |
 | `82592d24a1`, `25a6f2a368` | 2026-12-23 | A draft handed over by Vibeterm is taken also when macOS reports no file event: the request file is looked at every 200 ms until the handover ends or its directory is gone. Before, "wait in OpenCode" could keep the text and never send its Enter. Tests wait for the outcome instead of a turn count | `packages/tui/src/instant/startup-draft.ts`; `packages/tui/test/instant/startup-draft.test.ts` |
 | `4f69319ce3` | 2026-12-22 | A queued Enter on slash text, a mention or a handed-over draft ends in a sent prompt, a run command or a message. Taken-over text does not open the popup until it is edited; a lone `/name` runs its command, or says there is none; slash text waits up to 15 s for the server's commands; a command does not run on a draft with prompt options; Escape takes the Enter back | `queueStartupEnter()`, `refuseStartupCommand()`, `startupCommand()`, `startupCommandsPending` and the `onContentChange` condition in `component/prompt/index.tsx`; `StartupNotice.options`, `.commands` and `.unknown` in `layout.ts`; `test/component/prompt-startup-draft.test.ts` |
 | `51bdd23f73` | 2026-12-22 | An Enter queued on the instant screen is sent again. Since `1fb843478b` the text the real prompt took over counted as an edit, which cancels a queued Enter | `lastText` in `mountStartup()` in `component/prompt/index.tsx`; the last test in `test/component/prompt-startup-draft.test.ts` |
@@ -175,6 +176,7 @@ white "still loading" / red "changed" notices for Enter during loading.
 
 ## Timeline
 
+- 2026-12-26 [`ses_d6dd076b5ffeeAyAwaXUKx2Iwk`](../sessions/2026-12-26-handed-over-draft-first-text.md) - `f3d221d636` to `ca8403e204`: the first text of a handed-over draft is not sent before it is confirmed.
 - 2026-12-24 [`ses_d68025cadffeGgP6I9MAZi391s`](../sessions/2026-12-24-pauses-picks-status-row.md)
   - `82592d24a1`, `25a6f2a368`: a missed file event no longer loses the Enter. Known limit: with OpenCode busy for over 1.5 s at the commit, the text stays unsent without a message.
 - 2026-10-06
@@ -217,6 +219,9 @@ white "still loading" / red "changed" notices for Enter during loading.
   cancels a queued Enter.
 - An open autocomplete popup blocks a queued Enter. Anything new that opens it
   must leave taken-over text alone until the person edits it.
+
+- Anything new that can send the prompt must ask `startupUnconfirmed()` first. Otherwise it can send a text the person has already changed on Vibeterm's loading screen.
+- Known limit: when a permission is on screen exactly as the last keys go over, the older text comes back into the prompt, only the loading screen's line says that the last keys are under Drafts, and Enter then sends the older text. Only keys typed during the swap itself are affected.
 
 - Drop the fork commit once PR #53698 (or an equivalent) is in upstream `dev`.
 - An upstream bump must check the following:
