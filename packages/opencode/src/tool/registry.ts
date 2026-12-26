@@ -146,6 +146,8 @@ const layer = Layer.effect(
             // Plugins are untyped at runtime; anything but a positive number or `false` declares nothing.
             timeout:
               def.timeout === false || (typeof def.timeout === "number" && def.timeout > 0) ? def.timeout : undefined,
+            readOnly: def.readOnly === true,
+            background: def.background === false ? false : undefined,
             execute: (args, toolCtx) =>
               Effect.gen(function* () {
                 // Built-in tools decode through their Schema in Tool.wrap; plugin tools must get the same
@@ -162,6 +164,7 @@ const layer = Layer.effect(
                 const pluginCtx: PluginToolContext = {
                   ...toolCtx,
                   ask: (req) => bridge.promise(toolCtx.ask(req)),
+                  waitForPerson: (work) => bridge.promise((toolCtx.hold ?? ((effect) => effect))(Effect.promise(work))),
                   // The SDK callback returns void. Run the effects in call order
                   // without making the plugin wait for each persistence round trip.
                   metadata: (update) => {
@@ -283,6 +286,13 @@ const layer = Layer.effect(
         ])
           def.readOnly = true
 
+        // The model goes on from what these return: an answer, its own list, a file as it now is.
+        for (const def of [tool.invalid, tool.question, tool.todo, tool.plan, tool.edit, tool.write, tool.patch])
+          def.background = false
+        // A plugin's own version of one of them is the same to the model.
+        for (const def of custom)
+          def.background ??= Object.values(tool).find((builtin) => builtin.id === def.id)?.background
+
         return {
           custom,
           builtin: [
@@ -397,6 +407,7 @@ const layer = Layer.effect(
             timeout: tool.timeout,
             callTimeout: tool.callTimeout,
             readOnly: tool.readOnly,
+            background: tool.background,
           }
         }),
         { concurrency: "unbounded" },

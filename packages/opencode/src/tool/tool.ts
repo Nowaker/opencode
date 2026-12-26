@@ -46,6 +46,8 @@ export type Context<M extends Metadata = Metadata> = {
   messages: SessionV1.WithParts[]
   metadata(input: { title?: string; metadata?: M }): Effect.Effect<void>
   ask(input: Omit<PermissionV1.Request, "id" | "sessionID" | "tool">): Effect.Effect<void>
+  /** Runs what waits for a person: the call's limit stands still and it does not move to the background meanwhile. */
+  hold?<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R>
 }
 
 export interface ExecuteResult<M extends Metadata = Metadata> {
@@ -69,8 +71,10 @@ export interface Def<
   timeout?: number | false
   /** The timeout this call asks for itself, which raises its time limit (see `ToolTimeout.resolve`). */
   callTimeout?(args: Record<string, unknown>): number | undefined
-  /** Set by ToolRegistry for built-in tools that never modify the worktree; see ToolRegistry for the list. */
+  /** Never modifies the worktree or anything else. ToolRegistry sets it for built-in tools; a plugin's tool declares it. */
   readOnly?: boolean
+  /** `false`: a call of it never moves to the background by itself, however long it takes (`tool_background`). */
+  background?: false
 }
 export type DefWithoutID<
   Parameters extends Schema.Decoder<unknown> = Schema.Decoder<unknown>,

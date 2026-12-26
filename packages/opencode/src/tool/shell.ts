@@ -29,6 +29,8 @@ import { InstanceRef } from "@/effect/instance-ref"
 import { Identifier } from "@opencode-ai/core/id/id"
 import { ShellBackgroundEvent } from "@opencode-ai/schema/shell-background-event"
 import { ShellHandoff } from "./shell/handoff"
+import { ToolBackground } from "./background"
+import { tail } from "./tail"
 import { ShellBackgroundOutput } from "./shell/background-output"
 import {
   cancelUnsettledForeground,
@@ -44,6 +46,7 @@ import { SessionAbort } from "@/session/abort"
 export { Parameters } from "./shell/prompt"
 
 const MAX_METADATA_LENGTH = 30_000
+type Started = typeof ShellBackgroundEvent.Started.data.Type
 /** A bare sleep is a wait, not work: at its timeout it is stopped, never moved to the background. */
 const BARE_SLEEP = /^sleep\s+\S+$/
 /** How much of a background command's output its exit notice carries; the rest is in its output file. */
@@ -256,38 +259,6 @@ function preview(text: string) {
   return "...\n\n" + text.slice(-MAX_METADATA_LENGTH)
 }
 
-function tail(text: string, maxLines: number, maxBytes: number) {
-  const lines = text.split("\n")
-  if (lines.length <= maxLines && Buffer.byteLength(text, "utf-8") <= maxBytes) {
-    return {
-      text,
-      cut: false,
-    }
-  }
-
-  const out: string[] = []
-  let bytes = 0
-  for (let i = lines.length - 1; i >= 0 && out.length < maxLines; i--) {
-    const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
-    if (bytes + size > maxBytes) {
-      if (out.length === 0) {
-        const buf = Buffer.from(lines[i], "utf-8")
-        let start = buf.length - maxBytes
-        if (start < 0) start = 0
-        while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++
-        out.unshift(buf.subarray(start).toString("utf-8"))
-      }
-      break
-    }
-    out.unshift(lines[i])
-    bytes += size
-  }
-  return {
-    text: out.join("\n"),
-    cut: true,
-  }
-}
-
 const parse = Effect.fn("ShellTool.parse")(function* (command: string, ps: boolean) {
   const tree = yield* Effect.promise(() => parser().then((p) => (ps ? p.ps : p.bash).parse(command)))
   if (!tree) throw new Error("Failed to parse command")
@@ -474,7 +445,6 @@ export const ShellTool = Tool.define(
         runInBackground: boolean
         onTimeout: ShellPrompt.OnTimeout
         backgroundTimeoutMs: number | false
-        messageMinRuntimeMs: number
         observation: Effect.Success<ReturnType<typeof ShellBackgroundOutput.prepare>>
       },
       ctx: Tool.Context,
@@ -808,7 +778,7 @@ export const ShellTool = Tool.define(
         (worker) => Effect.sync(() => worker.interruptUnsafe()),
       )
 
-      const announce = Effect.fnUntraced(function* (reason: "requested" | "timeout" | "user" | "message") {
+      const announce = Effect.fnUntraced(function* (reason: Started["reason"]) {
         const outputPath = yield* outputFile()
         releaseJob()
         // Stored before anything can cut the call off, or its end would read as if the command might have ended too.
@@ -826,7 +796,7 @@ export const ShellTool = Tool.define(
         })
         return outputPath
       })
-      const started = (reason: "requested" | "timeout" | "user" | "message") =>
+      const started = (reason: Started["reason"]) =>
         announce(reason).pipe(
           Effect.ensuring(
             Effect.suspend(() => {
@@ -912,17 +882,17 @@ export const ShellTool = Tool.define(
           callID: ctx.callID,
         }).pipe(Effect.andThen(Effect.fail(error)))
 
-      const waitingMessage = yield* ShellHandoff.WaitingMessage
+      const due = yield* ToolBackground.Due
       // With `on_timeout: "kill"` no command outlives its timeout, which one in the background would.
-      if (handoff && waitingMessage && input.onTimeout === "background") {
+      if (handoff && due && input.onTimeout === "background") {
         yield* handoff.opened.pipe(
-          Effect.andThen(Effect.sleep(input.messageMinRuntimeMs)),
-          Effect.andThen(waitingMessage),
+          // Nothing is gained from a `sleep` in the background, so only a message moves it.
+          Effect.andThen(due({ onlyMessage: BARE_SLEEP.test(input.command.trim()) })),
           Effect.flatMap(handoff.move),
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
               ? Effect.void
-              : Effect.logWarning("shell could not check for a waiting message", { id, cause }),
+              : Effect.logWarning("shell could not tell when to move a command", { id, cause }),
           ),
           Effect.forkScoped,
         )
@@ -968,15 +938,11 @@ export const ShellTool = Tool.define(
       handoff?.close()
       let movedTo: string | undefined
       if (handoff?.accepted()) {
-        const arrival = handoff.movedBy()
+        const reason = handoff.movedBy()
         movedTo = yield* Effect.uninterruptible(
           Effect.gen(function* () {
-            // Listed before the check, so a cancel finds the command here or is seen here.
-            if (arrival && run) {
-              run.moved ??= new Map()
-              run.moved.set(id, { messageID: ctx.messageID, callID: ctx.callID ?? "" })
-              if (run.metadata) return
-            }
+            // A cancel is recorded on the run before it reaches the call's signal. It ends a command that has not moved.
+            if (reason && run?.metadata) return
             const prepared = yield* outputFile().pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("shell handoff could not open the output file", { id, cause }).pipe(
@@ -986,14 +952,13 @@ export const ShellTool = Tool.define(
             )
             if (!prepared) return
             if (!(yield* background.promote(id))) return
-            const outputPath = yield* started(arrival ? "message" : "user")
+            const outputPath = yield* started(reason === undefined ? "user" : reason === "time" ? reason : "message")
             yield* handoff.confirm
             return outputPath
           }),
         )
         if (movedTo) outcome = { kind: "user" }
         else {
-          run?.moved?.delete(id)
           yield* handoff.refuse
           outcome = yield* wait()
         }
@@ -1113,7 +1078,11 @@ export const ShellTool = Tool.define(
       if (movedTo) {
         meta.push(
           movedBy
-            ? `A message is waiting for you, so the command moved to the background as ${id}: you can read the message as soon as this step ends. The command is still running: do not start it again. If the message asks you to stop it, cancel background job ${id}. ${notice(movedTo)}`
+            ? `${
+                movedBy === "time"
+                  ? `The command took too long to wait for, so it moved to the background as ${id}.`
+                  : `A message is waiting for you, so the command moved to the background as ${id}: you can read the message as soon as this step ends. If the message asks you to stop it, cancel background job ${id}.`
+              } The command is still running: do not start it again, and start nothing that depends on its result before you have it. ${notice(movedTo)}`
             : outcome.kind === "user"
               ? `The user moved the command to the background as ${id}. ${notice(movedTo)}`
               : `The command was still running after the timeout of ${input.timeout} ms, so it moved to the background as ${id} instead of being stopped. ${notice(movedTo)}`,
@@ -1197,7 +1166,6 @@ export const ShellTool = Tool.define(
                     runInBackground: params.run_in_background === true,
                     onTimeout,
                     backgroundTimeoutMs: cfg.bash_background?.timeout ?? BACKGROUND_TIMEOUT_MS,
-                    messageMinRuntimeMs: ShellHandoff.onMessage(cfg).min_runtime,
                     observation,
                   },
                   ctx,

@@ -5,7 +5,15 @@ import { define, inventory } from "./event"
 import { NonNegativeInt, optional } from "./schema"
 import { SessionID } from "./session-id"
 
-/** A bash command now running in the background. */
+/** What runs in the background: a bash command, or with `tool` another tool's call that took too long to wait for. */
+const work = {
+  /** The tool, when it is not bash. `command` then says what it was asked. */
+  tool: optional(Schema.String),
+  /** When it began, in milliseconds since the epoch. */
+  startedAt: optional(NonNegativeInt),
+}
+
+/** Work now running in the background. `outputPath` is empty when its output is only known at its end. */
 export const Started = define({
   type: "shell.background.started",
   schema: {
@@ -14,8 +22,10 @@ export const Started = define({
     callID: Schema.String,
     id: Schema.String,
     command: Schema.String,
+    ...work,
     outputPath: Schema.String,
-    reason: Schema.Literals(["requested", "timeout", "user", "message"]),
+    /** `time`: it ran for `tool_background.after`. `stopped`: a person ended the turn while it was changing something. */
+    reason: Schema.Literals(["requested", "timeout", "user", "message", "time", "stopped"]),
     /** The longest it may run, counted from its start, or null for no limit. */
     timeoutMs: Schema.NullOr(NonNegativeInt),
     cancelToolReceipt: optional(Schema.Literal(1)),
@@ -38,19 +48,25 @@ export const Lines = define({
   },
 })
 
-/** A background bash command ended. `output` is the tail of what it printed; the whole output is in `outputPath`. */
+/** Background work ended. `output` is the tail of what it put out; the whole output is in `outputPath`, if it has one. */
 export const Exited = define({
   type: "shell.background.exited",
   schema: {
     sessionID: SessionID,
     id: Schema.String,
     command: Schema.String,
-    status: Schema.Literals(["completed", "failed", "timeout", "cancelled"]),
+    ...work,
+    /** `unknown`: nothing waited for its end, so it may have done its work. */
+    status: Schema.Literals(["completed", "failed", "timeout", "cancelled", "unknown"]),
+    /** The turn was stopped while it ran, so its end must not start another one. */
+    turnStopped: optional(Schema.Boolean),
     reportedBy: optional(Schema.Literal("background_cancel")),
     exitCode: optional(Schema.Int),
     durationMs: NonNegativeInt,
     outputPath: Schema.String,
     output: Schema.String,
+    /** `output` is not all of it. */
+    outputCut: optional(Schema.Boolean),
     finalLines: optional(Schema.Struct(lineBatch)),
   },
 })

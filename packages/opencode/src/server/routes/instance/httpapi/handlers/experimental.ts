@@ -1,6 +1,7 @@
 import { Account } from "@/account/account"
 import { Agent } from "@/agent/agent"
 import { BackgroundJob } from "@/background/job"
+import { ToolBackground } from "@/tool/background"
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import { RuntimeFlags } from "@/effect/runtime-flags"
@@ -190,7 +191,7 @@ export const experimentalHandlers = HttpApiBuilder.group(InstanceHttpApi, "exper
           : {
               source: "background_cancel",
               matches: (job) =>
-                job.type === ShellID.ToolID && job.metadata?.background === true && job.metadata.parentSessionId === sessionID,
+                (job.type === ShellID.ToolID || job.type === ToolBackground.JOB_TYPE) && job.metadata?.background === true && job.metadata.parentSessionId === sessionID,
             },
       )
       return stopped !== undefined

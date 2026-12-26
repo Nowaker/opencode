@@ -402,37 +402,69 @@ The `bash` tool runs a command in the background when the model sets `run_in_bac
   "$schema": "https://opencode.ai/config.json",
   "bash_background": {
     "timeout": 7200000,
-    "on_timeout": "background",
-    "on_message": {
-      "prompt": true,
-      "wake_now": true,
-      "wake_later": false,
-      "wake_never": false,
-      "min_runtime": 10000
-    }
+    "on_timeout": "background"
   }
 }
 ```
 
 - `timeout` - The longest a background command may run, in milliseconds counted from its start. It is then stopped and reported as timed out. Defaults to `1800000` (30 minutes); `false` removes the limit.
 - `on_timeout` - What a foreground command still running at its timeout does: `"background"` (default) keeps it running in the background, `"kill"` stops it.
-- `on_message` - Which messages move the session's running foreground commands to the background, so the turn reads the message at its next step while they keep running. Each kind of message has its own switch:
+A running command also moves when it holds up the turn for too long, if [`tool_background`](#long-tool-calls) is set. With `on_timeout` set to `"kill"` it doesn't, because that asks for commands that never outlive their own timeout.
+
+Stopping the turn stops the command it still waits for. A command that is already in the background keeps running, whatever put it there.
+
+---
+
+### Long tool calls
+
+With `tool_background`, a tool call that takes long moves to the background, so that the turn can go on. The model reads that the call still runs and that it must not make the same call again. The call itself is not touched: it keeps running, with the time limit it had.
+
+It is off unless you set it, because something has to bring the result to the session: OpenCode publishes `shell.background.exited` when the call ends and starts no turn for it. Vibeterm sets it and delivers the result. `{}` turns it on with the defaults.
+
+```json title="opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "tool_background": {
+    "after_message": 10000,
+    "after": 60000,
+    "timeout": 7200000,
+    "on_message": {
+      "prompt": true,
+      "wake_now": true,
+      "wake_later": false,
+      "wake_never": false
+    },
+    "tools": {
+      "webfetch": { "after": 20000 },
+      "myserver_deploy": false
+    }
+  }
+}
+```
+
+- `after_message` - How long a call must have run before a waiting message moves it, in milliseconds, or `false` for never. Defaults to `10000`. A message that arrives sooner moves the call when it reaches that age, unless it has ended.
+- `after` - How long a call may hold up the turn when no message waits, in milliseconds, or `false` for as long as it takes. Defaults to `60000`. It counts during a pause too, since a pause waits for the running step.
+- `timeout` - The longest a moved call may run when it has no [time limit](#tool-time-limits) of its own, in milliseconds counted from its start. Defaults to `7200000` (2 hours). It is then told to stop, and its outcome is reported as unknown.
+- `on_message` - Which messages count for `after_message`. Each early read costs one more model request, which is why the last two are off by default:
   - `prompt` - A prompt from a person: typed, sent over the API, or delivered for them by Vibeterm. Defaults to `true`.
   - `wake_now` - A message from another session, a schedule, a subagent's result or a notice that would start a turn on an idle session, such as a Vibeterm delivery with `wake=now`. Defaults to `true`.
   - `wake_later` - A Vibeterm delivery with `wake=later`. Defaults to `false`.
   - `wake_never` - A message that never starts a turn: a Vibeterm delivery with `wake=never`, or any other `noReply` note. Defaults to `false`.
-  - `min_runtime` - How long a command must have run before a message moves it, in milliseconds. Defaults to `10000`. A message that arrives sooner moves the command when it reaches that age, unless it has exited.
+- `tools` - Times for single tools, by tool ID: a built-in, plugin or MCP tool. A time you leave out is the general one. `false` means that calls of that tool never move.
 
-A message moves every foreground command of the current step, and the tool result tells the model why. A moved command is a background command from then on: `bash_background.timeout` limits it, counted from its start, instead of the `timeout` the model gave the call, and its exit is reported. Other tools in the same step still finish before the message is read. Each early read costs one more model request, which is why `wake_later` and `wake_never` are off by default.
+Every call of a step has its own clock, and the step ends once each of them has ended or moved. The clock stands still while a call waits for a permission or for a person.
 
-Stopping the turn also stops the commands a message moved during it: Escape, an undo, or `POST /session/:id/abort` with `endsTurn=true`. An abort without `endsTurn` leaves them running, because its caller goes on with the turn. Commands that the model, the user or a timeout put in the background keep running.
+These calls do not move:
 
-No message moves a command:
+- questions, file edits and the todo list, and a [custom tool](/docs/custom-tools#long-calls) that says so, unless `tools` has an entry for it
+- a subagent's calls, since it could then finish without their results
+- any call in `opencode run`, which exits when its turn ends
+- any call, for a message the running turn would not read next: with [`queued_prompts`](#queued-prompts) set to `"turn_end"`, for a prompt that `queued_prompts_match` keeps waiting (by default, one on another model), or while the session is paused
+- any call, for Vibeterm's notice about background work, since each moved call's end would then move the next one
 
-- when the running turn would not read the message next: with [`queued_prompts`](#queued-prompts) set to `"turn_end"`, for a prompt that `queued_prompts_match` keeps waiting (by default, one on another model), or while the session is paused
-- when the message is Vibeterm's notice about a background command, since each moved command's exit would then move the next one
-- in a subagent session, which could otherwise finish without the command's result
-- with `on_timeout` set to `"kill"`, which asks for commands that never outlive their own timeout
+Stopping the turn with Escape, an undo, or `POST /session/:id/abort` with `endsTurn=true` depends on what the call does. A command, a subagent or a call that only looks something up is stopped. Any other call that is already executing may be changing something, so it finishes in the background, and `shell.background.exited` then carries `turnStopped: true`. A call that has already moved goes on. A call the model was still writing never starts.
+
+The events are the ones of [background commands](#background-commands), with two more fields: `tool` names the tool, and `startedAt` says when the call began. `status` is `unknown` when the call was no longer waited for, so it may have done its work. `POST /experimental/background/{jobID}/cancel` stops a moved call early.
 
 ---
 
@@ -447,7 +479,7 @@ A prompt sent while a turn is running is stored at once. The `queued_prompts` op
 }
 ```
 
-- `"next_step"` (default) - The turn reads a prompt that matches it before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A running `bash` command can [move to the background](#background-commands) to let it read the prompt sooner. A prompt that does not match waits for its own turn, including when the running turn is paused and resumed.
+- `"next_step"` (default) - The turn reads a prompt that matches it before its next model request: once the running tool calls finish, never in the middle of a streamed reply. A tool call that takes long can [move to the background](#long-tool-calls) to let it read the prompt sooner. A prompt that does not match waits for its own turn, including when the running turn is paused and resumed.
 - `"turn_end"` - The turn finishes without it, then answers it as a turn of its own.
 
 With `"next_step"`, `queued_prompts_match` sets which prompts match the running turn:
