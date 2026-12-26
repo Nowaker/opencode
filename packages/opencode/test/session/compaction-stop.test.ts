@@ -76,7 +76,9 @@ for (const text of ["## Reserved\nfabricated", " \n<begin-records>fabricated", "
   it.live(`rejects an empty accepted narrative ${JSON.stringify(text)} without hiding source history`, () =>
     Effect.gen(function* () {
       const out = yield* compactionStopCase({ stream: Stream.make(start, delta(text), end) })
-      expect(out.result).toBe("stop")
+      // Tried once more at once. With one message there is nowhere to cut.
+      expect(out.result).toBe("failed")
+      expect(out.requests).toBe(2)
       expect(out.summary?.info).toHaveProperty("error")
       expect(out.completed).toEqual([])
       expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
@@ -106,10 +108,67 @@ it.live("fails compaction without retry when authoritative completion throws a r
   }),
 )
 
+it.live("does not take a stream without any text for a summary when no boundaries are set", () =>
+  Effect.gen(function* () {
+    const out = yield* compactionStopCase({ sequences: [], stream: Stream.empty })
+    expect(out.result).toBe("failed")
+    expect(out.requests).toBe(2)
+    expect(out.summary?.info).toHaveProperty("error")
+    expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
+    expect(out.seen).not.toContain(SessionCompaction.Event.Compacted.type)
+  }),
+)
+
+for (const sequences of [undefined, []]) {
+  const boundaries = sequences ? "without boundaries" : "with boundaries"
+  it.live(`tries again when a summary breaks off inside its text without a reason, ${boundaries}`, () =>
+    Effect.gen(function* () {
+      const out = yield* compactionStopCase({ sequences, stream: Stream.make(start, delta("half a summ")) })
+      expect(out.result).toBe("failed")
+      expect(out.requests).toBe(2)
+      expect(out.completed).toEqual([])
+      expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
+    }),
+  )
+
+  it.live(`lets plugins complete a text that the provider ended with a reason but never closed, ${boundaries}`, () =>
+    Effect.gen(function* () {
+      const out = yield* compactionStopCase({ sequences, stream: Stream.make(
+        start, delta("accepted"), LLMEvent.stepFinish({ index: 0, reason: "stop", usage: new Usage({ inputTokens: 8, outputTokens: 3 }) }),
+      ) })
+      expect(out.result).toBe("continue")
+      expect(out.requests).toBe(1)
+      expect(out.completed).toEqual(["accepted"])
+      expect(out.text?.text).toBe("accepted" + records)
+      expect(out.summary?.info).toMatchObject({ finish: "stop" })
+    }),
+  )
+}
+
+it.live("does not take the reason of a request that failed for that of the one after it", () => {
+  let sent = 0
+  const stream = Stream.suspend(() => sent++ === 0
+    ? Stream.concat(
+        Stream.make(start, delta("lost"), LLMEvent.stepFinish({ index: 0, reason: "stop", usage: new Usage({ inputTokens: 8, outputTokens: 3 }) })),
+        Stream.fail(new APICallError({ message: "overloaded", url: "http://127.0.0.1/summary", requestBodyValues: {}, statusCode: 503,
+          isRetryable: true, responseHeaders: { "retry-after-ms": "1" } })),
+      )
+    : Stream.make(start, delta("half a summ")))
+  return Effect.gen(function* () {
+    const out = yield* compactionStopCase({ sequences: [], stream })
+    expect(out.result).toBe("failed")
+    // The first try sent two requests, the second one.
+    expect(out.requests).toBe(3)
+    expect(out.completed).toEqual([])
+    expect(out.filtered.some((message) => message.info.id === out.original.id)).toBe(true)
+  })
+})
+
 it.live("leaves the no-policy delta publications byte-identical", () =>
   Effect.gen(function* () {
     const chunks = ["accepted\n## Res", "erved\nordinary text"]
-    const out = yield* compactionStopCase({ sequences: [], stream: Stream.make(start, ...chunks.map(delta), end) })
+    const out = yield* compactionStopCase({ sequences: [], stream: Stream.make(start, ...chunks.map(delta), end,
+      LLMEvent.stepFinish({ index: 0, reason: "stop", usage: new Usage({ inputTokens: 8, outputTokens: 3 }) })) })
     expect(out.deltas).toEqual(chunks)
     expect(out.completed).toEqual([chunks.join("")])
     expect(out.text?.text).toBe(chunks.join("") + records)
