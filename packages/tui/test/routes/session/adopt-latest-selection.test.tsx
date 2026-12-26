@@ -651,21 +651,36 @@ test("history that loads after the session's row does not take back a model bump
   })
 })
 
+// The newest prompt chose something that works, and the session's row names a model or an agent the server dropped.
 test.each([
   { what: "model", row: { agent: "build", model: { id: "retired", providerID: "test" } } },
   { what: "agent", row: { agent: "retired", model: { id: "model", providerID: "test" } } },
-])("history that loads after a row whose $what is gone gives the prompt its choice", async ({ row }) => {
+])("a session whose $what is gone opens on its newest prompt's choice", async ({ what, row }) => {
   const loaded = Promise.withResolvers<void>()
   const chose = { agent: "plan", model: { providerID: "test", modelID: "other", variant: "max" } }
   const history = (_url: URL, messages: readonly { info: { role: string } }[]) =>
     loaded.promise.then(() =>
       json(messages.map((entry) => (entry.info.role === "user" ? { ...entry, info: { ...entry.info, ...chose } } : entry))))
   await withApp({ width: 100, turns: true, choices: true, row, history }, async (rig) => {
-    await rig.until("the prompt to load on a default", () => rig.api.prompt.profile?.().model?.modelID === "model")
+    const at = () => rig.api.prompt.snapshot()
+    // The row first: the prompt is up and has it, and no message yet.
+    await rig.until("the prompt to have the row", () =>
+      at().sessionID === sessionID && at().ready && rig.api.state.session.get(sessionID)?.model?.id === row.model.id)
+    if (what === "model") await rig.until("the missing model to be named", () => rig.frame().includes("test/retired is not valid"))
     expect(rig.messageIDs()).toEqual([])
     loaded.resolve()
     await rig.ready("second answer")
     expect(await picked(rig, 1)).toEqual({ ...bumped("max"), agent: "plan" })
+
+    // Both at once: opened again, from a home screen that is on something else.
+    rig.api.route.navigate("home")
+    await rig.until("the home prompt", () => at().sessionID === null && at().ready)
+    expect(rig.api.prompt.setProfile?.({ sessionID: null, agent: "build", model: { providerID: "test", modelID: "model" } })?.status)
+      .toBe("applied")
+    rig.api.route.navigate("session", { sessionID })
+    await rig.until("this session's prompt", () => at().sessionID === sessionID && at().ready)
+    await rig.ready("second answer")
+    expect(await picked(rig, 2)).toEqual({ ...bumped("max"), agent: "plan" })
   })
 })
 

@@ -812,7 +812,9 @@ export function Prompt(props: PromptProps) {
       choice === adopted.choice ||
       (message.model.variant === undefined &&
         choice === untrack(() => identity({ agent: local.agent.current()?.name, model: local.model.current() }))))
-    const next = due ?? (moved ? (row ?? message) : message)
+    // Opening a session whose row names what this TUI does not have: the newest prompt's choice, if that one works.
+    const gone = switched && row && message && untrack(() => !available(row) && available(message)) ? row : undefined
+    const next = due ?? (moved && !gone ? (row ?? message) : message)
     Object.assign(adopted, {
       sessionID,
       ...keys,
@@ -826,6 +828,8 @@ export function Prompt(props: PromptProps) {
         adopted.missed = next
         return
       }
+      // Says that the session's own model is missing.
+      if (gone) follow(gone, true)
       follow(next, switched)
       adopted.pick = local.chosen()
       adopted.missed = undefined
