@@ -3337,7 +3337,8 @@ const underLock = <A, E, R>(work: Effect.Effect<A, E, R>) =>
 /*
  * The write lock is shared by every opencode process on the machine. Unpausing a coordinator on m4max held it for 55
  * and 78 s (2026-12-18): one transaction read the whole history and released every subagent's inherited pause.
- * Each transaction these actions run is bounded by a constant, whatever the history and the subagent tree.
+ * Each transaction these actions run is bounded by a constant, whatever the history and the subagent tree: the largest took
+ * 81 statements with 50 messages as with 1500 (2026-12-26).
  */
 it.instance(
   "pause, unpause and prompt admission hold the write lock for a bounded number of statements in a long session",
