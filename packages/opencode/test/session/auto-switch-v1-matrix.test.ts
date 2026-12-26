@@ -71,6 +71,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   readonly manualThinking?: boolean
   /** The switch is turned off once GPT got its first request. */
   readonly oneStepAway?: boolean
+  /** The session is a subagent's. Its run waits while it is parked, so fork the prompt. */
+  readonly child?: boolean
   readonly port?: number
   readonly compaction?: ConfigV1.Info["compaction"]
   readonly observePreference?: (preference: string, returnPreference: string) => void
@@ -121,7 +123,8 @@ const setup = Effect.fnUntraced(function* (fixtureOptions: {
   } satisfies Partial<ConfigV1.Info>
   const sessions = yield* Session.Service
   const prompts = yield* SessionPrompt.Service
-  const session = yield* sessions.create({ title: "Meridian routing matrix", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const parent = fixtureOptions.child ? yield* sessions.create({ title: "Parent" }) : undefined
+  const session = yield* sessions.create({ parentID: parent?.id, title: "Meridian routing matrix", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
     .pipe(Effect.provideService(MatrixConfig, config))
   const run = <A, E, R>(work: Effect.Effect<A, E, R>, owner: SessionID | undefined = session.id) => work.pipe(
     Effect.provideService(MatrixConfig, config),
@@ -747,22 +750,29 @@ it.instance("parks a Luna refusal when Haiku lacks the approved explicit effort"
   }),
 )
 
-it.instance("does not attest a parked continuation after a tool step", () =>
-  Effect.gen(function* () {
-    const source = { ...gpt, modelID: ModelV2.ID.make("gpt-6-luna"), variant: "low" }
-    const target = { ...claude, modelID: ModelV2.ID.make("claude-haiku-5-5"), variant: "low" }
-    const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true })
-    ctx.fixture.enqueue("openai", { tool: gptTool }, refusal)
+// The proof lets a parked child's step be sent again, so a child whose tool already ran must have none.
+for (const afterTool of [false, true]) {
+  it.instance(`a parked child ${afterTool ? "has no resubmission proof after a tool step" : "that did nothing yet has resubmission proof"}`, () =>
+    Effect.gen(function* () {
+      const source = { ...gpt, modelID: ModelV2.ID.make("gpt-6-luna"), variant: "low" }
+      const target = { ...claude, modelID: ModelV2.ID.make("claude-haiku-5-5"), variant: "low" }
+      const ctx = yield* setup({ routes: { source, target }, disableClaudeEffort: true, child: true })
+      ctx.fixture.enqueue("openai", ...(afterTool ? [{ tool: gptTool }] : []), refusal)
 
-    yield* ctx.submit(submission(ctx.sessionID, source, "Write the fixture todo and report its result."))
+      const input = submission(ctx.sessionID, source, "Write the fixture todo and report its result.")
+      yield* ctx.submit(input).pipe(Effect.forkChild)
 
-    expectPosts(ctx.fixture, ["/v1/responses", "/v1/responses"])
-    const pauses = yield* SessionPause.Service
-    const pause = yield* pauses.get(ctx.sessionID)
-    expect(pause?.error?.code).toBe("no_routable_account")
-    expect(pause?.error?.resubmissionEvidence).toBeUndefined()
-  }),
-)
+      const pauses = yield* SessionPause.Service
+      const pause = yield* pollWithTimeout(
+        pauses.get(ctx.sessionID).pipe(Effect.map((pause) => (pause?.state === "paused" ? pause : undefined))),
+        "the child did not park at its refused step", "10 seconds")
+      expectPosts(ctx.fixture, afterTool ? ["/v1/responses", "/v1/responses"] : ["/v1/responses"])
+      expect(pause.error).toMatchObject({ code: "no_routable_account", retryMessageID: input.messageID })
+      if (afterTool) expect(pause.error?.resubmissionEvidence).toBeUndefined()
+      else expect(pause.error?.resubmissionEvidence).toMatchObject({ kind: "first-step-no-effects", retryUserID: input.messageID })
+    }),
+  )
+}
 
 for (const cause of ["unsupported-output", "context-budget", "missing response marker", "profile pin"] as const) {
   it.instance(`parks for ${cause} without sending an alternate request`, () =>
