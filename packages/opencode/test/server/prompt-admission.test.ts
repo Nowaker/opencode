@@ -240,6 +240,11 @@ test("owner health advertises the atomic unpaused admission capability", async (
   expect(await response.json()).toMatchObject({ healthy: true, "inbox.admission.unpaused-guard.v1": true })
 }, 60_000)
 
+test("owner health says that a switched turn can go on after its own tool calls", async () => {
+  await using server = await fixture()
+  expect(await (await server.health()).json()).toMatchObject({ "session.auto-switch.continues-after-tool-call.v1": true })
+}, 60_000)
+
 test("owner health advertises only the admission-time archived unpause capability", async () => {
   await using server = await fixture()
   const response = await server.health()

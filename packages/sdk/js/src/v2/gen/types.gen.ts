@@ -8205,6 +8205,7 @@ export type GlobalHealthResponses = {
     mcpTools?: 1
     "inbox.admission.unpaused-guard.v1"?: true
     "session.unpause.archived-guard.v2"?: true
+    "session.auto-switch.continues-after-tool-call.v1"?: true
   }
 }
 

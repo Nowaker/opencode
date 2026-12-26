@@ -4149,7 +4149,16 @@ const layer = Layer.effect(
               // Engine-owned and after the comparison above, so that guard still sees only plugin edits, and the
               // preferred and alternate attempts get the same request.
               const recovered = RecoveryPointerProjection.project(attemptMessages)
-              const requestMessages = input.projectHistory ? recovered : withoutForeignReasoning(recovered, model)
+              projectionReason = input.projectHistory
+                ? AutoSwitchTranscript.cannotCross({ messages: recovered, model })
+                : undefined
+              if (projectionReason) {
+                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projectionReason })
+                return "blocked" as const
+              }
+              const requestMessages = input.projectHistory
+                ? AutoSwitchTranscript.withoutForeignReasoning(recovered, model)
+                : withoutForeignReasoning(recovered, model)
 
               // An interrupted/aborted assistant turn (no finish reason, or an
               // error) can survive as the trailing history message and get
@@ -4170,27 +4179,16 @@ const layer = Layer.effect(
                 return converted.slice(0, Math.max(before.length, end))
               })
 
-              const projected = input.projectHistory
-                ? AutoSwitchTranscript.project({ messages: requestMessages, model })
-                : undefined
-              if (projected?.kind === "blocked") {
-                projectionReason = projected.reason
-                yield* Effect.logInfo("auto-switch history blocked", { sessionID, reason: projected.reason })
-                return "blocked" as const
-              }
-
               const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
                 sys.skills(agent).pipe(Busy.track("prompt.system", { detail: "skills" })),
                 sys.environment(model).pipe(Busy.track("prompt.system", { detail: "environment" })),
                 instruction.system().pipe(Effect.orDie, Busy.track("prompt.system", { detail: "instructions" })),
                 sys.mcp(agent, session.permission).pipe(Busy.track("prompt.system", { detail: "mcp" })),
-                projected
-                  ? Effect.succeed(projected.messages)
-                  : convert.pipe(
-                      Busy.track("prompt.messages", {
-                        detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
-                      }),
-                    ),
+                convert.pipe(
+                  Busy.track("prompt.messages", {
+                    detail: `${requestMessages.length} messages · ${requestMessages.reduce((sum, msg) => sum + msg.parts.length, 0)} parts`,
+                  }),
+                ),
               ]).pipe(Busy.track("prompt.build"))
               const system = [
                 ...env,

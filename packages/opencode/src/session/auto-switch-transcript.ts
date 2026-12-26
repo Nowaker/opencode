@@ -1,5 +1,5 @@
 import type { SessionV1 } from "@opencode-ai/core/v1/session"
-import { asSchema, type ImagePart, type ModelMessage, type TextPart, type Tool, type ToolCallPart, type ToolResultPart } from "ai"
+import { asSchema, type ModelMessage, type Tool } from "ai"
 import type { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 import { inlineImage, inlineImageTokenReserve } from "./auto-switch-image"
@@ -18,7 +18,7 @@ export type BlockReason =
 type Blocked = { readonly kind: "blocked"; readonly reason: BlockReason }
 
 type ProjectionInput = {
-  readonly messages: readonly SessionV1.WithParts[]
+  readonly messages: SessionV1.WithParts[]
   readonly model: Pick<Provider.Model, "providerID"> & {
     readonly api: Pick<Provider.Model["api"], "npm">
     readonly capabilities: {
@@ -44,7 +44,7 @@ type BudgetInput = {
 const blocked = (reason: BlockReason): Blocked => ({ kind: "blocked", reason })
 const toolName = /^[A-Za-z0-9_-]{1,64}$/
 
-/** What a session that has switched before sends on its own route: all it holds but what the other provider thought. */
+/** What a session that has switched sends, at home and away: all it holds but what the respective other provider thought. */
 export function withoutForeignReasoning(messages: SessionV1.WithParts[], model: ProjectionInput["model"]) {
   const destination = MeridianRouting.routeProvider(model.providerID)
   if (!destination) return messages
@@ -91,135 +91,74 @@ export function continuesForeignCalls(messages: SessionV1.WithParts[], model: Pr
   return false
 }
 
-// What a session sends while the other provider serves it. Keep this independent of destination identity.
-export function project(
-  input: ProjectionInput,
-): Blocked | { readonly kind: "projected"; readonly messages: ModelMessage[] } {
+/**
+ * Why the history can't be sent to the other provider, if it can't. Apart from this, a session sends there what it
+ * sends at home: all but what the respective other provider thought.
+ */
+export function cannotCross(input: ProjectionInput): BlockReason | undefined {
   const capabilities = input.model.capabilities
-  const anthropic = input.model.api.npm === "@ai-sdk/anthropic"
-  if (!anthropic && input.model.api.npm !== "@ai-sdk/openai") return blocked("unsafe-history")
-  if (!capabilities.input.text || !capabilities.output.text) return blocked("unsupported-output")
+  if (input.model.api.npm !== "@ai-sdk/anthropic" && input.model.api.npm !== "@ai-sdk/openai") return "unsafe-history"
+  if (!capabilities.input.text || !capabilities.output.text) return "unsupported-output"
 
-  const messages: ModelMessage[] = []
-  let callCount = 0
-  let nativeReasoning = false
-  let freshUser = false
-  let lastToolWasForeign = false
-  const destination = MeridianRouting.routeProvider(input.model.providerID)
-  for (const message of input.messages) {
+  for (const message of MessageV2.withoutFailedCompactions(input.messages)) {
     const info = message.info
     const assistant = info.role === "assistant" ? info : undefined
-    const origin = assistant && MeridianRouting.routeProvider(assistant.providerID)
     const settled = assistant?.time.completed !== undefined
-    if (info.role === "user" && info.format?.type === "json_schema") return blocked("unsupported-output")
-    if (assistant?.structured !== undefined) return blocked("unsupported-output")
-    if (assistant?.summary) return blocked("unsafe-history")
+    if (info.role === "user" && info.format?.type === "json_schema") return "unsupported-output"
+    if (assistant?.structured !== undefined) return "unsupported-output"
 
     const seen = new Set<string>()
-    const content: (TextPart | ToolCallPart)[] = []
-    const userContent: (TextPart | ImagePart)[] = []
-    const results: ToolResultPart[] = []
-    const flush = () => {
-      if (content.length) messages.push({ role: "assistant", content: content.splice(0) })
-      if (results.length) messages.push({ role: "tool", content: results.splice(0) })
-    }
     for (const part of MessageV2.replayable(message)) {
       switch (part.type) {
         case "text":
           if ((!assistant && part.ignored) || part.text === "") continue
-          if (assistant && !settled) return blocked("unsafe-history")
+          if (assistant && !settled) return "unsafe-history"
           if (hasEvidence(part.metadata?.openai?.annotations) || hasEvidence(part.metadata?.anthropic?.citations)) {
-            return blocked("unsafe-history")
+            return "unsafe-history"
           }
-          const text = { type: "text", text: part.text } as const
-          if (assistant) content.push(text)
-          if (!assistant) userContent.push(text)
-          continue
-        case "reasoning":
-          if (!settled) return blocked("unsafe-history")
-          if (origin && origin === destination) nativeReasoning = true
           continue
         case "tool": {
-          if (!assistant) return blocked("unsafe-history")
+          if (!assistant) return "unsafe-history"
           const caller: unknown = part.metadata?.anthropic?.caller?.type
           if (
             part.metadata?.providerExecuted ||
             part.tool === "tool_search" ||
             (caller != null && caller !== "direct")
           ) {
-            return blocked("hosted-tool")
+            return "hosted-tool"
           }
           if (!capabilities.toolcall || !toolName.test(part.tool) || part.metadata?.openai?.namespace != null) {
-            return blocked("unsupported-tool")
+            return "unsupported-tool"
           }
-          if (typeof part.callID !== "string" || !part.callID || seen.has(part.callID))
-            return blocked("incomplete-tool")
-          const output = toolOutput(part.state)
-          if (!output) return blocked("incomplete-tool")
-          if (part.state.status === "completed" && part.state.attachments?.length) return blocked("unsupported-media")
-          if (
-            !settled ||
-            typeof output.value !== "string" ||
-            !isRecord(part.state.input) ||
-            !isPortableJson(part.state.input)
-          ) {
-            return blocked("incomplete-tool")
-          }
+          if (typeof part.callID !== "string" || !part.callID || seen.has(part.callID)) return "incomplete-tool"
           seen.add(part.callID)
-          lastToolWasForeign = !!origin && origin !== destination
-          const toolCallId = `call_portable_${++callCount}`
-          content.push({ type: "tool-call", toolName: part.tool, toolCallId, input: structuredClone(part.state.input) })
-          results.push({
-            type: "tool-result",
-            toolName: part.tool,
-            toolCallId,
-            output,
-          })
+          // A call that failed or was interrupted is over and stays so. One that is pending or running has no outcome yet.
+          if (!settled || (part.state.status !== "completed" && part.state.status !== "error")) return "incomplete-tool"
+          if (!isRecord(part.state.input) || !isPortableJson(part.state.input)) return "incomplete-tool"
+          if (part.state.status === "completed" && part.state.attachments?.length) return "unsupported-media"
           continue
         }
-        case "step-start":
-          if (!assistant) return blocked("unsafe-history")
-          flush()
-          continue
+        case "reasoning":
         case "step-finish":
         case "patch":
         case "snapshot":
         case "retry":
-          if (!settled) return blocked("unsafe-history")
+          if (!settled) return "unsafe-history"
           continue
-        case "file": {
-          const image = !assistant && capabilities.input.image && inlineImage(part)
-          if (!image) return blocked("unsupported-media")
-          userContent.push(image)
+        case "file":
+          if (assistant || !capabilities.input.image || !inlineImage(part)) return "unsupported-media"
           continue
-        }
-        case "agent":
+        case "step-start":
         case "compaction":
+          continue
+        case "agent":
         case "subtask":
-          return blocked("unsafe-history")
+          return "unsafe-history"
         default:
           return unknownPart(part)
       }
     }
-
-    if (assistant) {
-      flush()
-      continue
-    }
-    if (!userContent.length) continue
-    messages.push({ role: "user", content: userContent })
-    freshUser = message.parts.some(
-      (part) => part.type === "text" && !part.ignored && !part.synthetic && !!part.text.trim(),
-    )
-    if (freshUser) nativeReasoning = false
   }
-  const first = messages[0]?.role
-  const last = messages.at(-1)?.role
-  if (first !== "user" || (last !== "user" && last !== "tool")) return blocked("unsafe-history")
-  // An open native tool continuation may require the exact signed reasoning
-  // or encrypted item. Claude return is only qualified after fresh user input.
-  if (nativeReasoning || (anthropic && !(last === "user" ? freshUser : lastToolWasForeign))) return blocked("unsafe-history")
-  return { kind: "projected", messages }
 }
 
 // How many bytes of a request make one token, at least. In 95% of about a thousand real sessions, Claude counted one
@@ -265,7 +204,7 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
     for (const message of input.messages) {
       const parts = typeof message.content === "string" ? [message.content] : message.content
       for (const part of parts) {
-        remaining -= typeof part !== "string" && part.type === "image" ? inlineImageTokenReserve : tokens(part)
+        remaining -= typeof part !== "string" && isImage(part) ? inlineImageTokenReserve : tokens(part)
       }
       if (remaining < 0) return blocked("context-budget")
     }
@@ -285,21 +224,12 @@ export async function checkBudget(input: BudgetInput): Promise<Blocked | { reado
   }
 }
 
-// A call that failed or was interrupted is over and stays so, as it does on its own provider: with it blocked, no later
-// prompt could go on from this history. One that is pending or running has no outcome yet.
-function toolOutput(state: SessionV1.ToolPart["state"]) {
-  if (state.status === "error") {
-    const partial = MessageV2.interruptedOutput(state)
-    return partial !== undefined
-      ? { type: "text" as const, value: partial }
-      : { type: "error-text" as const, value: state.error }
-  }
-  if (state.status !== "completed" || state.time.compacted !== undefined || state.metadata?.truncated) return
-  return { type: "text" as const, value: state.output }
+function unknownPart(_part: never): BlockReason {
+  return "unsafe-history"
 }
 
-function unknownPart(_part: never): Blocked {
-  return blocked("unsafe-history")
+function isImage(part: { readonly type: string; readonly mediaType?: string }) {
+  return part.type === "image" || (part.type === "file" && !!part.mediaType?.startsWith("image/"))
 }
 
 function hasEvidence(value: unknown) {
