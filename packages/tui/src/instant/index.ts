@@ -11,7 +11,7 @@ import { InstantCache } from "./cache"
 import { open, type Target } from "./checkpoint"
 import { InstantConfig } from "./config"
 import { InstantSession } from "./session"
-import { transfer, watchStartupDraft, type Transfer } from "./startup-draft"
+import { awaitsCommit, transfer, watchStartupDraft, type Transfer } from "./startup-draft"
 import type { Message, Reply } from "./worker"
 
 export { InstantConfig }
@@ -42,6 +42,7 @@ export type Handoff = {
   selection?: { start: number; end: number }
   placeholder: number
   queued?: InstantSession.Queued
+  notice?: InstantSession.Notice
   draft?: InstantSession.AdoptedDraft
   revision: number
   cachedSelection?: InstantCache.Selection
@@ -168,7 +169,10 @@ const size = () => ({ width: process.stdout.columns || 80, height: process.stdou
 
 // On this thread the terminal is ours or the renderer's, and either way the
 // TUI's own clipboard path (OSC 52 plus the system clipboard) can write to it.
-const host = { copy: (text: string) => void Clipboard.write(text).catch(() => {}) }
+const host = {
+  copy: (text: string) => void Clipboard.write(text).catch(() => {}),
+  awaitsCommit: () => awaitsCommit(startupDraft),
+}
 
 function workerPath() {
   if (typeof OPENCODE_INSTANT_WORKER_PATH !== "undefined") return OPENCODE_INSTANT_WORKER_PATH
@@ -553,6 +557,7 @@ export function claim(target?: { sessionID: string | null; occupied?: boolean })
     selection: self.core.editor.selection(),
     placeholder: self.init.placeholder,
     queued: state.queued,
+    notice: state.notice,
     draft: elsewhere ? undefined : state.draft,
     revision: state.revision,
     cachedSelection: self.core.selection(),

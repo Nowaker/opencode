@@ -1,9 +1,10 @@
 import { expect, spyOn, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import fs, { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import fs, { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InstantSession } from "../../src/instant/session"
-import { transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
+import { awaitsCommit, transfer, watchStartupDraft, type StartupDraft } from "../../src/instant/startup-draft"
+import { TuiLayout } from "../../src/layout"
 import { tmpdir } from "../fixture/fixture"
 
 const offer: StartupDraft = {
@@ -20,7 +21,8 @@ const init: InstantSession.Init = {
 }
 const bytes = (input: string) => Buffer.from(input)
 
-function fixture(directory: string, editor = InstantSession.create(init), state = transfer(directory, offer.sessionID)) {
+function fixture(directory: string, before?: InstantSession.State, state = transfer(directory, offer.sessionID)) {
+  const editor = InstantSession.create(init, before, { awaitsCommit: () => awaitsCommit(state) })
   return {
     editor,
     state,
@@ -48,7 +50,7 @@ test("a commit in the ownership gap reaches the successor and arms exactly once 
   expect(worker.editor.queued).toBeUndefined()
   expect(worker.editor.editor.caret).toBe(6)
 
-  const gap = fixture(tmp.path, InstantSession.create(init, worker.editor.state()), structuredClone(worker.state))
+  const gap = fixture(tmp.path, worker.editor.state(), structuredClone(worker.state))
   gap.request(commit)
   const receipt = gap.receive()
   expect(receipt).toEqual({ version: 1, handoffID: "handoff", phase: "commit", revision: 1, status: "accepted" })
@@ -62,16 +64,78 @@ test("a commit in the ownership gap reaches the successor and arms exactly once 
   expect(gap.editor.queued).toBeUndefined()
 })
 
-test("a competing commit preserves independent Enter on the edited destination", async () => {
+const painted = (editor: InstantSession.Session) =>
+  editor.compute(120, 40).grid.map((row) => row.map((cell) => cell.ch).join("")).join("\n")
+
+test("Enter on a first text sends nothing and says so, across the ownership gap, until the final text is there", async () => {
+  await using tmp = await tmpdir()
+  const worker = fixture(tmp.path)
+  worker.request(offer)
+  worker.receive()
+  worker.editor.input(bytes("\r"))
+  expect(worker.editor.queued).toBeUndefined()
+  expect(painted(worker.editor)).toContain(TuiLayout.StartupNotice.unconfirmed)
+
+  const gap = fixture(tmp.path, worker.editor.state(), structuredClone(worker.state))
+  expect(painted(gap.editor)).toContain(TuiLayout.StartupNotice.unconfirmed)
+  gap.editor.input(bytes("\r"))
+  expect(gap.editor.queued).toBeUndefined()
+
+  gap.request({ ...commit, submit: false })
+  expect(gap.receive()).toMatchObject({ phase: "commit", status: "accepted" })
+  expect(gap.editor.editor.text).toBe(commit.text)
+  expect(gap.editor.queued).toBeUndefined()
+  expect(painted(gap.editor)).toContain(TuiLayout.StartupNotice.interrupted)
+
+  gap.editor.input(bytes("\r"))
+  expect(gap.editor.queued).toBeDefined()
+  expect(painted(gap.editor)).toContain(TuiLayout.StartupNotice.queued)
+})
+
+test("a final text that comes with its Enter is sent, also after an early Enter that was not taken", async () => {
+  await using tmp = await tmpdir()
+  const worker = fixture(tmp.path)
+  worker.request(offer)
+  worker.receive()
+  worker.editor.input(bytes("\r"))
+
+  worker.request(commit)
+  expect(worker.receive()).toMatchObject({ phase: "commit", status: "accepted" })
+  expect(worker.editor.editor.text).toBe(commit.text)
+  expect(worker.editor.queued).toBeDefined()
+  expect(worker.editor.notice).toBeUndefined()
+})
+
+test("an edit of the first text keeps the final one out, and Enter sends the edit only after that", async () => {
   await using tmp = await tmpdir()
   const worker = fixture(tmp.path)
   worker.request(offer)
   worker.receive()
   worker.editor.input(bytes("!\r"))
+  expect(worker.editor.queued).toBeUndefined()
 
   worker.request(commit)
   expect(worker.receive()).toMatchObject({ phase: "commit", status: "conflict" })
   expect(worker.editor.editor.text).toBe("Fix 🎯! this")
+  expect(worker.editor.queued).toBeUndefined()
+  expect(painted(worker.editor)).toContain(TuiLayout.StartupNotice.unconfirmed)
+
+  worker.editor.input(bytes("\r"))
+  expect(worker.editor.queued).toBeDefined()
+})
+
+test("Enter is taken again once Vibeterm has given the handover up", async () => {
+  await using tmp = await tmpdir()
+  const directory = path.join(tmp.path, "channel")
+  mkdirSync(directory, { mode: 0o700 })
+  const worker = fixture(directory)
+  worker.request(offer)
+  worker.receive()
+  worker.editor.input(bytes("\r"))
+  expect(worker.editor.queued).toBeUndefined()
+
+  rmSync(directory, { recursive: true })
+  worker.editor.input(bytes("\r"))
   expect(worker.editor.queued).toBeDefined()
 })
 

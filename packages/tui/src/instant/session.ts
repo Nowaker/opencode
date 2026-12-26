@@ -7,7 +7,7 @@ import type { InstantConfig } from "./config"
 import { InstantEditor } from "./editor"
 import { InstantFrame } from "./frame"
 import { InstantKeys } from "./keys"
-import { sameDraft, type StartupDraft } from "./startup-draft"
+import type { StartupDraft } from "./startup-draft"
 
 // The instant startup prompt's state and input handling, without any process
 // I/O, so the same code runs in the worker thread that serves the prompt while
@@ -29,6 +29,8 @@ export type Init = {
 // Set when Enter was pressed while loading: the agent, model and variant the
 // screen showed then (undefined when it showed none).
 export type Queued = { selection?: InstantCache.Selection; inherited?: true }
+// Why an Enter on a handed-over draft was not taken; see TuiLayout.StartupNotice.
+export type Notice = "unconfirmed" | "interrupted"
 export type AdoptedDraft = { readonly draft: StartupDraft; readonly revision: number }
 
 export type State = {
@@ -38,6 +40,7 @@ export type State = {
   scroll: number
   spinner: number
   queued?: Queued
+  notice?: Notice
   revision: number
   draft?: AdoptedDraft
   // The TUI command a click on the screen asked for, run once the TUI loads.
@@ -68,8 +71,11 @@ export const modesOff = () => MOUSE_OFF + KEYS_OFF
 export const leave = () => MOUSE_OFF + KEYS_OFF + "\x1b[0 q\x1b]112\x07\x1b[?1049l\x1b[?25h"
 
 // `copy` puts the text a drag selected on the clipboard; the caller owns the
-// terminal and the clipboard tools, so it decides how.
-export function create(init: Init, state?: State, host: { copy?: (text: string) => void; saveDraft?: Save } = {}) {
+// terminal and the clipboard tools, so it decides how. `awaitsCommit` says
+// whether a newer text may still replace the handed-over one.
+export type Host = { copy?: (text: string) => void; saveDraft?: Save; awaitsCommit?: () => boolean }
+
+export function create(init: Init, state?: State, host: Host = {}) {
   let editor = InstantEditor.create(
     { text: state?.text, caret: state?.caret, anchor: state?.anchor },
     { lineDiscard: init.config.lineDiscard },
@@ -79,6 +85,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
   let scroll = state?.scroll ?? 0
   let spinner = state?.spinner ?? 0
   let queued = state?.queued
+  let notice = state?.notice
   let revision = state?.revision ?? 0
   let draft = state?.draft
   let clicked = state?.action
@@ -136,6 +143,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
         : TuiLayout.promptPlaceholder("normal", TuiLayout.HomePlaceholders.normal[init.placeholder]),
       scroll,
       queued: !!queued,
+      notice,
       action: clicked,
       mark: mark && !samePoint(mark.from, mark.to) ? mark : undefined,
       spinner,
@@ -166,6 +174,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     if (backlog && key.name === "j" && key.ctrl) return
     if (key.name === "escape") {
       queued = undefined
+      notice = undefined
       clicked = undefined
       return
     }
@@ -173,7 +182,10 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     const action = InstantEditor.match(bindings, key)
     if (!action) return
     if (action === "submit") {
-      if ((init.screen || draft) && editor.text.trim()) queued = { selection: selection() }
+      if (!(init.screen || draft) || !editor.text.trim()) return
+      if (draft && host.awaitsCommit?.()) return void (notice = "unconfirmed")
+      notice = undefined
+      queued = { selection: selection() }
       return
     }
     if (action === "clear") return void editor.clear()
@@ -188,6 +200,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     if (editor.text !== before) {
       revision++
       queued = undefined
+      notice = undefined
     }
     if (editor.text !== before || editor.caret !== caret || editor.anchor !== anchor) saveDraft()
     return result
@@ -261,6 +274,9 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     get queued() {
       return queued
     },
+    get notice() {
+      return notice
+    },
     get action() {
       return clicked
     },
@@ -277,7 +293,6 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
     adopt(request: StartupDraft) {
       if (request.phase === "offer" ? revision !== 0 || !!editor.text : !draft || draft.revision !== revision)
         return "conflict" as const
-      if (queued && draft && !sameDraft(draft.draft, request)) return "conflict" as const
       const current = editor.snapshot()
       editor = InstantEditor.create(
         draft && current.text === request.text && (current.caret !== draft.draft.caret || current.anchor !== undefined)
@@ -285,13 +300,16 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
         { lineDiscard: init.config.lineDiscard },
       )
       draft = { draft: request, revision }
+      if (notice) notice = "interrupted"
       dirty = true
       saveDraft()
       return "accepted" as const
     },
     acknowledge(request: StartupDraft) {
-      if (request.phase === "commit" && request.submit && editor.text.trim())
+      if (request.phase === "commit" && request.submit && editor.text.trim()) {
+        notice = undefined
         queued ??= { selection: selection(), inherited: true }
+      }
       dirty = true
     },
     // Feeds raw input; a lone Escape stays pending until flushEscape().
@@ -327,7 +345,7 @@ export function create(init: Init, state?: State, host: { copy?: (text: string) 
       return "\x1b[?2026h" + InstantFrame.spinnerFrame(frame, spinner) + cursorTo(frame) + "\x1b[?2026l"
     },
     state(): State {
-      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, revision, draft, action: clicked }
+      return { text: editor.text, caret: editor.caret, anchor: editor.anchor, scroll, spinner, queued, notice, revision, draft, action: clicked }
     },
   }
 }
