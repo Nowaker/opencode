@@ -370,6 +370,7 @@ export function make(input: {
           {
             directory: params.cwd,
             sessionID: params.sessionId,
+            route: "acp",
           },
           { throwOnError: true },
         ),
