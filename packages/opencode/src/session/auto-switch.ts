@@ -187,6 +187,11 @@ export function claudeCounterpart(agent: string, route: { readonly providerID: s
   if (identity(agent) === "hephaestus") return "Sisyphus - ultraworker"
 }
 
+/** Whether the agent never runs on this route: Hephaestus only runs on GPT, Sisyphus only off it. */
+export function wrongCompany(agent: string, route: { readonly providerID: string; readonly modelID: string }) {
+  return (gptCounterpart(agent, route) ?? claudeCounterpart(agent, route)) !== undefined
+}
+
 export function sameCandidate(candidate: AutoSwitchSchema.Route, resolved: AutoSwitchSchema.Route) {
   return (
     same(candidate, resolved) ||

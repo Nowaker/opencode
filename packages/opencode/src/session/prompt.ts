@@ -474,6 +474,9 @@ function choseProfile(msgs: SessionV1.WithParts[], msg: SessionV1.WithParts) {
   return !!previous && !sameProfile(previous, info)
 }
 
+// Providers whose sessions never leave the accounts they stand for.
+const ACCOUNT_CLASSES: ReadonlySet<string> = new Set(["anthropic-cybersec", "anthropic-restricted"])
+
 // Whether the prompt's own fields, resolved to `profile`, name something other than the session's stored choice.
 function namesOtherProfile(input: Pick<PromptInput, "agent" | "model" | "variant">, profile: Profile, session: Session.Info) {
   const own = chosenProfile(session)
@@ -1511,6 +1514,33 @@ const layer = Layer.effect(
       return { profile: pending.profile, pending }
     })
 
+    /*
+     * The agent's own model, for a prompt whose agent never runs on the model it came with. A model its sender named for
+     * this prompt stays, and the agent changes instead (`claudeCounterpart`, `gptCounterpart`). One the prompt only
+     * carries over from the session gives way: the agent is what was meant. Work bound to a class of accounts and a
+     * coordinator a person keeps on its route (`vibeterm-coordinator-route`) are left as they are.
+     */
+    const ownModel = Effect.fnUntraced(function* (input: PromptInput, agentName: string | undefined) {
+      if (!agentName || isDerivedInput(input.parts) || input.parts.every((part) => part.type === "text" && part.ignored)) return
+      const row = yield* db
+        .select({ model: SessionTable.model, metadata: SessionTable.metadata })
+        .from(SessionTable)
+        .where(eq(SessionTable.id, input.sessionID))
+        .get()
+        .pipe(Effect.orDie)
+      if (!row?.model) return
+      const current = { providerID: row.model.providerID, modelID: row.model.id }
+      if (input.model && !sameRoute(input.model, current)) return
+      if (!AutoSwitch.wrongCompany(agentName, current) || ACCOUNT_CLASSES.has(current.providerID)) return
+      const vibeterm: unknown = row.metadata?.vibeterm
+      const kept: unknown = isRecord(vibeterm) ? vibeterm.coordinatorRoute : undefined
+      if (isRecord(kept) && kept.sessionId === input.sessionID && kept.route === "keep") return
+      const own = (yield* agents.get(agentName))?.model
+      if (!own || AutoSwitch.wrongCompany(agentName, own)) return
+      const found = yield* provider.getModel(own.providerID, own.modelID).pipe(Effect.option)
+      return Option.isSome(found) ? { model: own, instead: current.modelID } : undefined
+    })
+
     const createUserMessage = Effect.fn("SessionPrompt.createUserMessage")(function* (
       input: PromptInput,
       expectedPause?: PauseIdentity,
@@ -1523,7 +1553,8 @@ const layer = Layer.effect(
       const once = nextTurn ? { ...input.promptOptions, ...nextTurn.profile } : input.promptOptions
       const requestedAgent = once?.agent ?? input.agent
       const ownAgent = once?.agent === undefined || once.agent === input.agent
-      const counterpartModel = once?.model ?? input.model
+      const own = once?.model ? undefined : yield* ownModel(input, requestedAgent)
+      const counterpartModel = once?.model ?? own?.model ?? input.model
       // A model-only delivery to a Hephaestus session inherits Hephaestus, which OMO refuses for a non-GPT model.
       const counterpart = requestedAgent && counterpartModel && AutoSwitch.claudeCounterpart(requestedAgent, counterpartModel)
       const agentName = counterpart && (yield* agents.get(counterpart)) ? counterpart : requestedAgent
@@ -1542,11 +1573,11 @@ const layer = Layer.effect(
       }
 
       const model =
-        once?.model ?? (ownAgent ? (input.model ?? ag.model) : (ag.model ?? input.model)) ?? (yield* currentModel(input.sessionID))
+        once?.model ?? own?.model ?? (ownAgent ? (input.model ?? ag.model) : (ag.model ?? input.model)) ?? (yield* currentModel(input.sessionID))
       const same = ag.model && model.providerID === ag.model.providerID && model.modelID === ag.model.modelID
       const keepsInputModel = input.model
         ? model.providerID === input.model.providerID && model.modelID === input.model.modelID
-        : once?.model === undefined && ownAgent
+        : once?.model === undefined && ownAgent && !own
       const requestedVariant = once?.variant ?? (keepsInputModel ? input.variant : undefined)
       if (once && MessageV2.isOneTurn({ role: "user", promptOptions: once })) {
         yield* Effect.logInfo("applying one-turn prompt profile", {
@@ -1908,7 +1939,7 @@ const layer = Layer.effect(
           agent: agentName,
           model: counterpartModel,
           messageID: input.messageID,
-          variant: once?.variant ?? input.variant,
+          variant: once?.variant ?? (own ? variant : input.variant),
         },
         { message: info, parts: resolvedParts },
       )
@@ -2047,10 +2078,23 @@ const layer = Layer.effect(
             const before = yield* MessageV2.get({ sessionID: input.sessionID, messageID: info.id }).pipe(
               Effect.provideService(Database.Service, database), Effect.option)
             const marked = Option.isSome(before) && before.value.info.role === "user" && before.value.info.profileChosen
-            if (marked || namesOtherProfile(input, requested, current)) admittedInfo.profileChosen = true
+            if (marked || (!own && namesOtherProfile(input, requested, current))) admittedInfo.profileChosen = true
           }
           yield* sessions.createMessage(admittedInfo)
           for (const part of parts) yield* sessions.updatePart(part)
+          // A hook may have named another profile since.
+          if (own && sameRoute(admittedInfo.model, own.model)) {
+            const line = yield* sessions.createMessage({
+              id: MessageID.ascending(), role: "user", sessionID: input.sessionID, agent: admittedInfo.agent, model: admittedInfo.model,
+              time: { created: yield* MessageV2.nextTime(input.sessionID).pipe(Effect.provideService(Database.Service, database)) },
+            })
+            const { providerID, modelID, variant } = admittedInfo.model
+            yield* sessions.updatePart({
+              id: PartID.ascending(), messageID: line.id, sessionID: input.sessionID, type: "text", ignored: true,
+              text: `Went on with ${modelID} on ${providerID}${variant ? ` (${variant})` : ""}: ` +
+                `${admittedInfo.agent} does not run on ${own.instead}, which this session was still set to.`,
+            })
+          }
           if (nextTurn?.pending) {
             yield* sessions.updateNextTurn({
               sessionID: input.sessionID,
