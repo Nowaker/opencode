@@ -97,7 +97,7 @@ import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useCommandSlashes,
 import { useTuiConfig } from "../../config"
 import { AdvancedLine } from "./advanced-line"
 import { StatusButton, StatusMessage } from "./status-message"
-import { createLeftRunning, leftRunningText } from "./left-running"
+import { createLeftRunning, escapesIn, leftRunningText } from "./left-running"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
 import { autoSwitchTransport, createAutoSwitch, movedEarly } from "./auto-switch"
@@ -481,9 +481,17 @@ export function Prompt(props: PromptProps) {
     failed: (error) =>
       toast.show({ title: "Failed to stop background work", message: errorMessage(error), variant: "error" }),
   })
-  event.on("shell.background.exited", (evt) => {
-    if (evt.properties.sessionID === props.sessionID) leftRunning.refresh()
-  })
+  for (const type of ["shell.background.started", "shell.background.exited"] as const)
+    event.on(type, (evt) => {
+      if (evt.properties.sessionID === props.sessionID) leftRunning.refresh()
+    })
+  // Before the keymap: a dialog, the find bar or a question takes an Escape without the prompt knowing.
+  const hearEscape = (key: KeyEvent) => {
+    const escapes = escapesIn(key)
+    if (escapes) leftRunning.heard(escapes === "several")
+  }
+  renderer.keyInput.prependListener("keypress", hearEscape)
+  onCleanup(() => renderer.keyInput.off("keypress", hearEscape))
   // Runs an auto-switch control, or says why it cannot run; it never touches the draft or sends a prompt.
   function autoSwitchAction(run: () => string | undefined) {
     const refusal = run()
@@ -930,7 +938,8 @@ export function Prompt(props: PromptProps) {
     const sessionID = props.sessionID
     if (!sessionID) return
     if (status().type === "idle") {
-      if (leftRunning.visible()) return leftRunning.stop()
+      // Several Escapes read at once arrive here too, as alt+escape.
+      if (leftRunning.visible()) return leftRunning.quiet() ? leftRunning.stop() : undefined
       toast.show({ message: "Session is not running", variant: "info", duration: 2000 })
       return
     }
@@ -1243,7 +1252,6 @@ export function Prompt(props: PromptProps) {
         hidden: true,
         enabled: status().type !== "idle" || leftRunning.visible(),
         run: () => {
-          leftRunning.press(!auto()?.visible && input.focused && store.mode !== "shell")
           if (auto()?.visible) return
           if (!input.focused) return
           // TODO: this should be its own command
@@ -1252,8 +1260,7 @@ export function Prompt(props: PromptProps) {
             return
           }
           if (!props.sessionID) return
-          // Its Escape is one that comes alone, which `press` waits for.
-          if (status().type === "idle") return
+          if (status().type === "idle") return leftRunning.press()
 
           setStore("interrupt", store.interrupt + 1)
 

@@ -169,22 +169,35 @@ export function shellDue(host: Host | undefined, times: Times | undefined) {
  * in, its end must not start another one, a second stop ends the call too, and an undo of a bash command ends it. The
  * first two hold until the session's next turn begins: from then on the model waits for the call again.
  */
-type SelfMoved = { readonly sessionID: SessionID; thisTurn: boolean; stopped: boolean }
+type SelfMoved = {
+  readonly sessionID: SessionID
+  /** The run it moved in. A stop marks that itself, also after the call moved. */
+  readonly run: SessionAbort.State | undefined
+  thisTurn: boolean
+  stopped: boolean
+}
 const selfMoved = new Map<string, SelfMoved>()
+const turnsBegan = new Map<SessionID, number>()
 
-/** Notes a call as it moves. `run` tells whether its turn was stopped already. */
+const leftByStop = (call: SelfMoved | undefined) =>
+  call !== undefined && (call.stopped || (call.thisTurn && call.run?.canceled?.endsTurn === true))
+
+/** Notes a call as it moves. */
 export function noteMoved(id: string, sessionID: SessionID, run: SessionAbort.State | undefined) {
-  selfMoved.set(id, { sessionID, thisTurn: true, stopped: run?.canceled?.endsTurn === true })
+  // A stopped run can still be ending while the session's next turn has begun, which waits for the call.
+  const over = run?.canceled !== undefined && run.canceled.at <= (turnsBegan.get(sessionID) ?? 0)
+  selfMoved.set(id, { sessionID, run, thisTurn: !over, stopped: false })
 }
 
 /** Forgets a call as it ends, and tells whether its turn was stopped, so that its end starts no other. */
 export function noteEnded(id: string) {
-  const stopped = selfMoved.get(id)?.stopped === true
+  const stopped = leftByStop(selfMoved.get(id))
   selfMoved.delete(id)
   return stopped
 }
 
 export function beginTurn(sessionID: SessionID) {
+  turnsBegan.set(sessionID, Date.now())
   for (const call of selfMoved.values()) {
     if (call.sessionID !== sessionID) continue
     call.thisTurn = false
@@ -192,7 +205,7 @@ export function beginTurn(sessionID: SessionID) {
   }
 }
 
-/** A person ended the session's turn. */
+/** A person ends the session's turn, which a pause may have split into several runs. */
 export function stopTurn(sessionID: SessionID) {
   for (const call of selfMoved.values()) if (call.sessionID === sessionID && call.thisTurn) call.stopped = true
 }
@@ -223,7 +236,7 @@ export const running = Effect.fn("ToolBackground.running")(function* (jobs: Back
         id: job.id,
         tool: typeof tool === "string" ? tool : ShellID.ToolID,
         command: oneLine(typeof command === "string" ? command : ""),
-        leftByStop: selfMoved.get(job.id)?.stopped === true,
+        leftByStop: leftByStop(selfMoved.get(job.id)),
       }
     })
 })
@@ -252,7 +265,16 @@ export const stopUndone = Effect.fn("ToolBackground.stopUndone")(function* (
     moved.stopped = true
     return true
   })
-  yield* Effect.forEach(undone, (call) => jobs.cancel(call.id), { concurrency: "unbounded", discard: true })
+  // Reported as told, because the message with the call is taken back too, and a notice stored now would end the undo:
+  // every stored message makes it permanent. One that has just ended by itself is only waited for.
+  yield* Effect.forEach(
+    undone,
+    (call) =>
+      jobs
+        .cancel(call.id, { matches: () => true, source: "background_cancel" })
+        .pipe(Effect.flatMap((stopped) => (stopped ? Effect.void : jobs.cancel(call.id)))),
+    { concurrency: "unbounded", discard: true },
+  )
   return { stopped: undone, left: before.filter((call) => !undone.includes(call)) }
 })
 

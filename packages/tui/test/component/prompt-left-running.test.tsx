@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test"
-import { ALONE_MS, createLoneEscape, leftRunningText } from "../../src/component/prompt/left-running"
+import { ALONE_MS, createLoneEscape, escapesIn, leftRunningText } from "../../src/component/prompt/left-running"
 import { directory, json } from "../fixture/tui-sdk"
 import { wait, withPrompt, type PromptRig } from "../fixture/prompt-app"
 
@@ -31,25 +31,30 @@ describe("an Escape while the line stands", () => {
       timer = undefined
       run()
     }
-    return { escape, seen, pass }
+    // `taken`: a dialog or a list takes the key, so the prompt never gets it.
+    const press = (taken = false) => {
+      escape.heard(false)
+      if (!taken) escape.press()
+    }
+    return { escape, seen, pass, press }
   }
 
   test("stops the calls when it comes alone", () => {
-    const { escape, seen, pass } = clocked()
+    const { escape, seen, pass, press } = clocked()
     escape.shown(true)
     pass(ALONE_MS)
-    escape.press(true)
+    press()
     expect(seen).toEqual({ stops: 0, pending: true })
     pass(ALONE_MS)
     expect(seen).toEqual({ stops: 1, pending: false })
   })
 
   test("a burst that stops the turn stops nothing else", () => {
-    const { escape, seen, pass } = clocked()
-    for (const press of [1, 2, 3, 4]) {
+    const { escape, seen, pass, press } = clocked()
+    for (const count of [1, 2, 3, 4]) {
       // The second one ended the turn, and the line came up.
-      if (press === 3) escape.shown(true)
-      escape.press(true)
+      if (count === 3) escape.shown(true)
+      press()
       pass(200)
     }
     pass(10 * ALONE_MS)
@@ -57,27 +62,45 @@ describe("an Escape while the line stands", () => {
   })
 
   test("a late pair, as Vibeterm presses it, stops nothing", () => {
-    const { escape, seen, pass } = clocked()
+    const { escape, seen, pass, press } = clocked()
     escape.shown(true)
     pass(5_000)
-    escape.press(true)
+    press()
     pass(300)
-    escape.press(true)
+    press()
+    pass(10 * ALONE_MS)
+    expect(seen).toEqual({ stops: 0, pending: false })
+  })
+
+  test("one right after another that a dialog took stops nothing", () => {
+    const { escape, seen, pass, press } = clocked()
+    escape.shown(true)
+    pass(5_000)
+    press(true)
+    pass(300)
+    press()
     pass(10 * ALONE_MS)
     expect(seen).toEqual({ stops: 0, pending: false })
   })
 
   test("one that an open list takes, or that comes as the line goes away, stops nothing", () => {
-    const { escape, seen, pass } = clocked()
+    const { escape, seen, pass, press } = clocked()
     escape.shown(true)
     pass(5_000)
-    escape.press(false)
+    press(true)
     pass(5_000)
-    escape.press(true)
+    press()
     escape.shown(false)
     pass(5_000)
     expect(seen).toEqual({ stops: 0, pending: false })
   })
+})
+
+test("several Escapes in one read are told from one", () => {
+  expect(escapesIn({ name: "escape", raw: "\x1b" })).toBe("one")
+  expect(escapesIn({ name: "escape", raw: "\x1b\x1b", meta: true })).toBe("several")
+  expect(escapesIn({ name: "", raw: "\x1b\x1b\x1b" })).toBe("several")
+  expect(escapesIn({ name: "a", raw: "a" })).toBeUndefined()
 })
 
 test("the line counts commands and other calls, and names them", () => {
@@ -157,5 +180,23 @@ test("the line goes away when the call ends by itself", async () => {
     })
     await shows(rig, line, false)
     expect(stops(rig)).toBe(0)
+  })
+})
+
+test("Escapes read in one go stop nothing, and one alone stops the call", async () => {
+  await afterStop(async (rig) => {
+    await shows(rig, line)
+    // What counts is how long the line has been up and how long no Escape came.
+    const moment = () => Bun.sleep(ALONE_MS + 200)
+    await moment()
+    for (const burst of ["\x1b\x1b", "\x1b\x1b\x1b"]) {
+      await rig.press(burst)
+      await moment()
+      expect(stops(rig)).toBe(0)
+      expect(await rig.settle()).toContain(line)
+    }
+    await rig.press("\x1b")
+    await shows(rig, line, false)
+    expect(stops(rig)).toBe(1)
   })
 })
