@@ -4,9 +4,9 @@
 
 - Status: active
 - Integration branch: `dev-nowaker`
-- Development branch(es): `turn-reads-once` (on `c3d5302847`, linked resubmission)
+- Development branch(es): `turn-reads-once` (on `c3d5302847`, linked resubmission), `compact-answers-waiting` on top of it
 - First local commit: `002d87c805`
-- Current local commit(s): `002d87c805`, `f971049c78`, `d63ff6882b`, `a5aa05ebc6`
+- Current local commit(s): `002d87c805`, `f971049c78`, `d63ff6882b`, `a5aa05ebc6`, `4a99586fcb`
 - Upstream base when introduced: `f5019b302d`
 - Last checked against upstream: `f5019b302d`
 
@@ -21,12 +21,14 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 - A prompt sent to a session whose history is ahead of this machine's clock gets its answer. It was stored and never answered, with no error.
 - A prompt for another model after a `!` command goes straight to its model. The command's model used to get a request about the command's output first.
 - With `queued_prompts: "turn_end"`, a prompt whose engine was killed before anything came back goes to its own model again, not to that of the newest waiting prompt.
+- A prompt an engine never read before it was killed is answered after a `/compact`. It used to be summarized and left without an answer.
 
 ## Goals
 
 - A step a killed engine left empty holds other waiting prompts back at turn end, so its own prompt goes out again alone.
 - The reply of a `!` command opens no turn. A turn cut before the command still goes on first.
 - Input that arrives in a session ahead of the clock is stored behind its newest row.
+- A `/compact` at rest leaves input nothing has read behind the summary, where it is answered.
 
 ## Non-goals
 
@@ -41,6 +43,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 - Findings 3 and 4 were dropped on 2026-12-26 with the coordinator's agreement. m4max's database, 31,801 sessions with replicas from other machines, had 18 subagent commands in 6 sessions, and none had an unread prompt waiting in front of it.
 - A fix for them that keeps the IDs: the command's follow-up text names the newest input the turn had read when the command started, and every place that works out "read up to here" from a step's parent uses that when the parent is a command or its follow-up: `projectTurnHistory`, `holdForTurnEnd`, `unreadAfter`, `promptWaits`, `readByTurn`, `MessageV2.answered` and the TUI's delivery badges. No row moves. The seven readers have to agree, and an older engine ignores the field.
 - The repeat of a prompt behind a step from the future was fixed by `98473782b6`; `002d87c805` only holds it.
+- At rest, a `/compact` starts no turn on a note alone (`noReply`), nor on what waited when a person stopped the session (`ended`, or a step's cancel error). A prompt sent after such a stop and never read is summarized too: the mark has no time to tell the two apart.
 
 ## Changes
 
@@ -50,6 +53,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 | `f971049c78` | 2026-12-26 | A `!` command's reply does not count as a step whose turn goes on | `isShellReply`, `turnGoesOn` in `packages/opencode/src/session/prompt.ts` |
 | `d63ff6882b` | 2026-12-26 | A step without a finish holds waiting prompts back at turn end | `holdForTurnEnd` in `prompt.ts` |
 | `a5aa05ebc6` | 2026-12-26 | Input goes behind rows from the future; a shell reply does not end before it starts | `arrivalTime`, `arrivesAfter` in `message-v2.ts`; `shellImpl` in `prompt.ts` |
+| `4a99586fcb` | 2026-12-26 | A `/compact` at rest leaves unread input behind the summary | `profileDeferred` in the compaction step of `runLoop` in `prompt.ts` |
 
 ## Verification
 
@@ -57,6 +61,7 @@ The forks coordinator [`ses_d63d4bd4cffe1wuhnRs1HsBQAu`](https://portal.vibeterm
 - `prompt.test.ts`, 358 tests, three whole runs on a busy machine: one clean, two with one failure each, in different tests ("cancel stores the unrelated abort before the foreground Bash result", "/compact after a rejected permission starts no turn on a note"). Each passes 6 of 6 alone, on this branch and on the source of `c3d5302847`.
 - The check for a `!` command, the look behind it, the time read at admission and the clamp of the reply's end were each taken out to see their tests fail.
 - The reporter's probes on `55e8981a99`, with real `opencode serve` processes from this source, a scratch home and a fake provider: `clock.ts` and `clock2.ts` one request in each of 10 cases; `b.ts "killed before"` sends P1 to model B again.
+- `4a99586fcb` on m4max: `prompt` 362, `compaction` 87, `pause` 143 pass, 0 fail. The checks for a note, an ended step and a canceled step were each taken out to see a test fail.
 - Manual surface: not yet tried in a real tab.
 
 ## Timeline
