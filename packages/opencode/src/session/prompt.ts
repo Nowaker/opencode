@@ -756,12 +756,17 @@ const HISTORY_OBSERVATIONS = 3
 const RELEASE_STALL_MS = 60_000
 const RELEASE_LIMIT_MS = 5 * 60_000
 // A wait whose time came while the session was being written to, or this engine was about to be replaced, tries again
-// this much later. A subagent's wait without a time looks this often whether another engine ended it.
+// this much later. A wait looks this often whether another engine ended it.
 const RESUME_AGAIN_MS = 60_000
 const WAIT_LOOK_MS = 15 * 60_000
 type PauseIdentity = Pick<SessionPause.Info, "at" | "source">
+type WaitTimer = { readonly pause: SessionPause.Info; fiber?: Fiber.Fiber<void>; ends: boolean }
 // A receipt an unpause reopened and is still handing to a run, and whether a run waited for it then.
 type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; readonly waited: boolean }
+// A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
+// without a run has to end that. `lifted`: the wait whose time came, once its run was asked for. `canceled` stays set
+// when a run that began stopped takes `stopped` off.
+type Start = { readonly sessionID: SessionID; stopped: boolean; idles: boolean; lifted?: SessionPause.Info; canceled?: boolean }
 // The receipts the current unpause or admission reopened and has not passed on to a run it started.
 const Reopenings = Context.Reference<Set<Reopened> | undefined>("opencode/Reopenings", { defaultValue: () => undefined })
 const RecoverChildWait = Context.Reference<boolean>("opencode/RecoverChildWait", { defaultValue: () => false })
@@ -864,26 +869,25 @@ const layer = Layer.effect(
     })
 
     // Admitted prompts whose run has not started yet: Stop finds no run to end for them, so it marks them.
-    // `idles`: a pause release showed the session as busy, and whoever is left without a run has to end that.
-    const starting = new Set<{ readonly sessionID: SessionID; stopped: boolean; idles: boolean }>()
+    const starting = new Set<Start>()
 
     const cancel: Interface["cancel"] = Effect.fn("SessionPrompt.cancel")(function* (sessionID, options) {
       yield* Effect.logInfo("cancel", { "session.id": sessionID })
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
-      for (const start of starts) start.stopped = true
+      for (const start of starts) start.stopped = start.canceled = true
       const run = runs.get(sessionID)
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
+      // First, and to its end: a wait whose time comes now leaves the input it released, and names the run it asked for.
+      const timer = waitTimers.get(sessionID)
+      if (timer?.fiber) yield* Fiber.interrupt(timer.fiber)
       // The input a lifted pause was to go on with. Left here, it would hide the next prompt from its own run, which can
       // start as soon as the session is free and so before the canceled run has ended.
       releasedInput.delete(sessionID)
-      // Before the cancel, so that a wait whose time comes now either has its run already or never gets one.
-      const timer = waitTimers.get(sessionID)
-      if (timer?.fiber) yield* Fiber.interrupt(timer.fiber)
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
-      yield* endWait(sessionID, options)
+      yield* endWait(sessionID, options, run && !run.drained ? undefined : starts.find((start) => start.lifted)?.lifted)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.length)) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2556,33 +2560,41 @@ const layer = Layer.effect(
     // is the retry, and opencode's own quick ones would multiply them.
     const waitedOut = new Map<SessionID, MessageID>()
     // One timer per waiting session: nothing else runs for it, and nothing is read before its time.
-    const waitTimers = new Map<SessionID, { fiber?: Fiber.Fiber<void>; ends: boolean }>()
+    const waitTimers = new Map<SessionID, WaitTimer>()
     // Once somebody else ended or took over the wait. The timer itself ends it by the same way, and is not stopped then.
-    const stopTimer = (sessionID: SessionID) => Effect.suspend(() => {
+    const stopTimer = (sessionID: SessionID, pause?: SessionPause.Info) => Effect.suspend(() => {
       const timer = waitTimers.get(sessionID)
-      return timer?.fiber && !timer.ends ? Fiber.interrupt(timer.fiber) : Effect.void
+      return timer?.fiber && !timer.ends && (!pause || SessionPause.samePause(timer.pause, pause))
+        ? Fiber.interrupt(timer.fiber) : Effect.void
     })
     const startWait: (sessionID: SessionID, pause: SessionPause.Info) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, pause) {
       const { resumeAt } = pause
-      const timer: { fiber?: Fiber.Fiber<void>; ends: boolean } = { ends: false }
+      const timer: WaitTimer = { pause, ends: false }
       waitTimers.set(sessionID, timer)
       const held = Effect.map(pauses.get(sessionID), (current) => current !== undefined && SessionPause.samePause(current, pause))
+      const lift = Effect.suspend(() => {
+        const start: Start = { sessionID, stopped: false, idles: false }
+        starting.add(start)
+        // Refused while this engine is sealed: the one that replaces it goes on, or this one once the seal is off.
+        return OwnerQuiescence.activity(unpause({
+          sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+        }, start)).pipe(Effect.onExit((exit) => Effect.sync(() => {
+          if (Exit.isFailure(exit) || !start.lifted) starting.delete(start)
+        })))
+      })
       const wait = Effect.gen(function* () {
-        if (resumeAt === undefined) yield* Effect.sleep(WAIT_LOOK_MS)
-        // Again when the clock was set back meanwhile.
-        else while (Date.now() < resumeAt) yield* Effect.sleep(resumeAt - Date.now())
-        while (yield* held) {
-          if (resumeAt !== undefined) {
-            timer.ends = true
-            // Refused while this engine is sealed: the one that replaces it goes on, or this one once the seal is off.
-            const exit = yield* OwnerQuiescence.activity(unpause({
-              sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
-            })).pipe(Effect.exit)
-            if (Exit.isSuccess(exit)) return
-            timer.ends = false
-            yield* Effect.logWarning("a failed step is not tried again yet", { "session.id": sessionID, cause: Cause.pretty(exit.cause) })
-          }
-          yield* Effect.sleep(resumeAt === undefined ? WAIT_LOOK_MS : RESUME_AGAIN_MS)
+        while (true) {
+          // Another engine may end the wait too, and nothing here would hear of it.
+          const left = resumeAt === undefined ? WAIT_LOOK_MS : resumeAt - Date.now()
+          if (left > 0) yield* Effect.sleep(Math.min(left, WAIT_LOOK_MS))
+          if (!(yield* held)) return
+          if (resumeAt === undefined || Date.now() < resumeAt) continue
+          timer.ends = true
+          const exit = yield* lift.pipe(Effect.exit)
+          if (Exit.isSuccess(exit)) return
+          timer.ends = false
+          yield* Effect.logWarning("a failed step is not tried again yet", { "session.id": sessionID, cause: Cause.pretty(exit.cause) })
+          yield* Effect.sleep(RESUME_AGAIN_MS)
         }
       })
       timer.fiber = yield* wait.pipe(
@@ -2597,31 +2609,36 @@ const layer = Layer.effect(
       )
     })
 
-    // A Stop ends a wait for good: the step is not tried again, and its turn is over.
-    const endWait: (sessionID: SessionID, options?: SessionAbort.CancelOptions) => Effect.Effect<void> = Effect.fnUntraced(function* (sessionID, options) {
-      const resting = yield* pauses.get(sessionID)
-      if (!resting || !SessionPause.waitsOutFailure(resting)) return
-      const messageID = resting.error?.retryMessageID
-      const line = messageID && (yield* failureLine(sessionID, messageID))
-      // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
-      yield* pauses.mutate({ sessionID, expectedPauseAt: resting.at, expectedPauseSource: resting.source }, () => Effect.gen(function* () {
-        yield* pauses.write(sessionID, undefined)
-        const asked = messageID
-          ? yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database), Effect.option)
-          : Option.none<SessionV1.WithParts>()
-        if (Option.isNone(asked) || asked.value.info.role !== "user") return
-        const { id: parentID, agent, model } = asked.value.info
-        if (line) yield* sessions.updatePart({
-          ...line, text: SessionPause.failureNoticeText({ reason: "Stopped. The failed step is not tried again." }), metadata: { stepFailure: parentID },
-        })
-        const error = MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
-          providerID: model.providerID, aborted: true,
-          abort: { cause: "cancel", ...(options?.requester && { requester: options.requester }) },
-        })
-        yield* errorReply({ sessionID, parentID, agent, model, error,
-          created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
-      })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
-    }, Effect.catchCause((cause) => Effect.logWarning("a stopped wait was not marked", { cause: Cause.pretty(cause) })))
+    // A Stop ends a wait for good: the step is not tried again, and its turn is over. `lifted` is a wait whose time came
+    // just before the Stop, with its pause gone and the run it asked for not begun.
+    const endWait: (sessionID: SessionID, options?: SessionAbort.CancelOptions, lifted?: SessionPause.Info) => Effect.Effect<void> =
+      Effect.fnUntraced(function* (sessionID, options, lifted) {
+        const resting = yield* pauses.get(sessionID)
+        const ended = resting ?? lifted
+        if (!ended || !SessionPause.waitsOutFailure(ended)) return
+        const messageID = ended.error?.retryMessageID
+        const line = messageID && (yield* failureLine(sessionID, messageID))
+        const expected = resting && { expectedPauseAt: resting.at, expectedPauseSource: resting.source }
+        // One write: with the wait gone and no reply stored, the next prompt would take the stopped input up again.
+        yield* pauses.mutate({ sessionID, ...expected }, (current) => Effect.gen(function* () {
+          if (!resting && current) return
+          if (resting) yield* pauses.write(sessionID, undefined)
+          const asked = messageID
+            ? yield* MessageV2.get({ sessionID, messageID }).pipe(Effect.provideService(Database.Service, database), Effect.option)
+            : Option.none<SessionV1.WithParts>()
+          if (Option.isNone(asked) || asked.value.info.role !== "user") return
+          const { id: parentID, agent, model } = asked.value.info
+          if (line) yield* sessions.updatePart({
+            ...line, text: SessionPause.failureNoticeText({ reason: "Stopped. The failed step is not tried again." }), metadata: { stepFailure: parentID },
+          })
+          const error = MessageV2.fromError(new DOMException("Aborted", "AbortError"), {
+            providerID: model.providerID, aborted: true,
+            abort: { cause: "cancel", ...(options?.requester && { requester: options.requester }) },
+          })
+          yield* errorReply({ sessionID, parentID, agent, model, error,
+            created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
+        })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+      }, Effect.catchCause((cause) => Effect.logWarning("a stopped wait was not marked", { cause: Cause.pretty(cause) })))
 
     const descendants = (sessionID: SessionID): Effect.Effect<Session.Info[]> =>
       Effect.gen(function* () {
@@ -3035,13 +3052,16 @@ const layer = Layer.effect(
 
     // Wake readers only after the transaction committed, outside its inherited connection context.
     const finishRelease = Effect.fnUntraced(function* (input: UnpauseInput, root: SessionPause.Info | undefined) {
+      // Releasing the subagents can take minutes. A session that went on and waits again by then is not this release's.
+      const waiter = waiting.get(input.sessionID)
       const { released, skipped } = yield* releaseInherited(input.sessionID, root, hasPauseExpectation(input))
       const cleared = [...(root ? [{ sessionID: input.sessionID, pause: root }] : []), ...released]
       const orphans: SessionID[] = []
       for (const { sessionID, pause } of cleared) {
         if (pause.held?.length) releasing.set(sessionID, [...(releasing.get(sessionID) ?? []), ...pause.held])
-        yield* stopTimer(sessionID)
-        const signal = waiting.get(sessionID)?.signal
+        yield* stopTimer(sessionID, pause)
+        const waits = waiting.get(sessionID)
+        const signal = sessionID === input.sessionID && waits !== waiter ? undefined : waits?.signal
         if (signal) yield* Deferred.succeed(signal, undefined)
         // The run that waited was cancelled as the pause cleared: its input is not sent from another run.
         else if (!reopening.get(sessionID)?.waited && (yield* orphaned(sessionID, pause, sessionID !== input.sessionID))) {
@@ -3243,7 +3263,7 @@ const layer = Layer.effect(
       )).pipe(Effect.ensuring(resume ? Deferred.succeed(resume.committed, false) : Effect.void))
     })
 
-    const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput) {
+    const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput, start?: Start) {
       yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
@@ -3271,21 +3291,27 @@ const layer = Layer.effect(
       const over = current.stoppedAt !== undefined || !run || run.drained === true
       const unreadHeld = () => !!current.held?.some(({ messageID }) =>
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
+      // Another engine's loop waits in this pause and takes its turn up itself.
+      const elsewhere = !reopened && !run && waiterElsewhere(current.waiter)
+      if (elsewhere) releasedInput.delete(input.sessionID)
       if (
+        !elsewhere &&
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
         !(reopened && !reopening.has(input.sessionID) && !run) &&
         (over || !!current.held?.length)
-      )
+      ) {
+        if (start) start.lifted = current
         yield* startReleased(
           input.sessionID,
-          drive(input.sessionID, undefined, over ? () => true : unreadHeld, guarded !== undefined).pipe(
+          drive(input.sessionID, undefined, over ? () => !start?.canceled : unreadHeld, guarded !== undefined, start).pipe(
             Effect.ignore,
             Effect.ensuring(dropTakingUp(input.sessionID, current)),
+            Effect.ensuring(Effect.sync(() => { if (start) starting.delete(start) })),
           ),
           (run) => OwnerQuiescence.fork(run, scope),
         )
-      else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
+      } else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
       yield* resumeOrphans(orphans, guarded !== undefined)
       return { sessionID: input.sessionID, deferred, ...result }
       // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
@@ -4601,10 +4627,13 @@ const layer = Layer.effect(
           const reroute = Effect.fnUntraced(function* (decision: Extract<StepFailure.Answer, { kind: "reroute" }>) {
             reroutes++
             const { model } = decision
-            const current = yield* sessions.get(sessionID).pipe(Effect.orDie)
-            const follows = current.model?.providerID === lastUser.model.providerID && current.model.id === lastUser.model.modelID &&
-              (current.model.variant ?? "default") === (lastUser.model.variant ?? "default")
-            yield* applyResumeSelection(lastUser, { agent: lastUser.agent, model }, follows)
+            yield* live.guard(sessionID, DatabaseTransaction.batch(db, Effect.gen(function* () {
+              const current = yield* sessions.get(sessionID).pipe(Effect.orDie)
+              const follows = (current.agent ?? lastUser.agent) === lastUser.agent &&
+                current.model?.providerID === lastUser.model.providerID && current.model.id === lastUser.model.modelID &&
+                (current.model.variant ?? "default") === (lastUser.model.variant ?? "default")
+              yield* applyResumeSelection(lastUser, { agent: lastUser.agent, model }, follows)
+            }))).pipe(Effect.catchTag("SqlError", Effect.die))
             yield* failureNotice(sessionID, lastUser.id, decision.reason)
             nextInput = lastUser.id
           })

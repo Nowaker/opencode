@@ -1489,6 +1489,8 @@ const layer = Layer.effect(
         }
         if (taken) {
           ctx.taken = true
+          // Dropped once the caller has stored what becomes of it. Until then it must not read as a step that ended whole.
+          if (!toolCalled) ctx.assistantMessage.finish = undefined
           return
         }
         ctx.assistantMessage.error = error
