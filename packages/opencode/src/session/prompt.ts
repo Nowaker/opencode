@@ -212,6 +212,20 @@ function isLoopTask(msg: SessionV1.WithParts) {
   return msg.parts.some((part) => part.type === "compaction" || part.type === "subtask")
 }
 
+/** The reply of a `!` command. It has no finish, like a step a killed engine left, but such a step starts with a step-start. */
+function isShellReply({ info, parts }: SessionV1.WithParts) {
+  return info.role === "assistant" && !info.finish && !parts.some((part) => part.type === "step-start") &&
+    parts.some((part) => part.type === "tool" && part.tool === ShellID.ToolID)
+}
+
+/** Whether the turn whose newest step is `step` goes on. A `!` command asks for no answer: the step before it decides. */
+function turnGoesOn(msgs: SessionV1.WithParts[], step: SessionV1.WithParts) {
+  if (!isShellReply(step)) return hasOutstandingTurn(step)
+  const last = newestStep(msgs.filter((msg) => !isShellReply(msg))).assistant
+  const before = last && !last.error && msgs.find((msg) => msg.info.id === last.id)
+  return !!before && hasOutstandingTurn(before)
+}
+
 /*
  * With `queued_prompts: "turn_end"`, a turn still in its tool chain reads no user input stored after its own prompt.
  * Those prompts and notes stay in history and the loop answers them once the turn ends. A compaction or subtask
@@ -307,7 +321,7 @@ function projectTurnHistory(
   const step = last && msgs.find((msg) => msg.info.id === last.id)
   // A pending continuation opens a turn of its own, though the step it was cut off after ended on tool calls.
   const active = !pinned && !canceled && !continuation && parent?.role === "user" && !!step && !last?.error &&
-    hasOutstandingTurn(step)
+    turnGoesOn(msgs, step)
   if (!pinned && !linked && rule.turnEnd && !canceled && !continuation && (active || !parent || !hasCompactionCohort(msgs, parent))) {
     return holdForTurnEnd(msgs)
   }

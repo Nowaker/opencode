@@ -9659,3 +9659,46 @@ for (const rule of ["next_step", "turn_end"] as const) {
     30_000,
   )
 }
+
+for (const rule of ["next_step", "turn_end"] as const) for (const model of [ref, other]) {
+  it.instance(`a prompt after a ! command gets the only request, on ${model === ref ? "the same" : "another"} model, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo ran" })
+      for (const answer of ["the answer", "asked again"]) yield* llm.text(answer)
+      const last = yield* prompt.prompt(typedInput(sessionID, "the prompt", { model }))
+      expect((yield* llm.hits).map((hit) => [hit.body.model, JSON.stringify(hit.body).includes("the prompt")])).toEqual([[model.modelID, true]])
+      expect(last.parts.some((part) => part.type === "text" && part.text === "the answer")).toBe(true)
+    }),
+    { git: true },
+    30_000,
+  )
+}
+
+for (const rule of ["next_step"] as const) {
+  it.instance(`a turn cut before a ! command goes on before a prompt for another model, with ${rule}`, () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig((url) => ({ ...twoModelCfg(url), queued_prompts: rule }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { id: sessionID } = yield* sessions.create({ title: "Pinned", permission: allowAll })
+      const asked = yield* prompt.prompt(typedInput(sessionID, "the cut work", { noReply: true }))
+      yield* sessions.createMessage({
+        id: MessageID.ascending(), sessionID, role: "assistant", parentID: asked.info.id, mode: "build", agent: "build",
+        modelID: ref.modelID, providerID: ref.providerID, cost: 0, path: { cwd: "/", root: "/" }, finish: "tool-calls",
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: Date.now(), completed: Date.now() },
+      })
+      yield* prompt.shell({ sessionID, agent: "build", model: ref, command: "echo ran" })
+      for (const answer of ["the work is done", "the answer", "asked again"]) yield* llm.text(answer)
+      yield* prompt.prompt(typedInput(sessionID, "the prompt", { model: other }))
+      expect((yield* llm.hits).map((hit) => [hit.body.model, JSON.stringify(hit.body).includes("the prompt")])).toEqual([
+        [ref.modelID, false], [other.modelID, true],
+      ])
+    }),
+    { git: true },
+    30_000,
+  )
+}
