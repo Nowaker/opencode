@@ -10,7 +10,8 @@ import { EventV2Bridge } from "@/event-v2-bridge"
 import { describe, expect, spyOn, test } from "bun:test"
 import { APICallError } from "ai"
 import { LLMEvent } from "@opencode-ai/llm"
-import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { ChildProcessSpawner } from "effect/unstable/process"
 import path from "path"
 import { closeSync, constants, openSync } from "fs"
@@ -7377,6 +7378,142 @@ it.instance(
       )
     }),
   30_000,
+)
+
+// The model calls `hang`, which ends at its limit, and stops in the middle of its next call without closing the stream.
+const stalledAfterLimit = Effect.fn("test.stalledAfterLimit")(function* (input: {
+  /** What the stream still brings of the ended call. */
+  delivers: "nothing" | "its error" | "a late result"
+  /** Runs beside it, and the stream brings its result. */
+  beside?: Effect.Effect<string>
+}) {
+  const { directory } = yield* TestInstance
+  yield* writeText(
+    path.join(directory, ".opencode", "tool", "hang.ts"),
+    "export default { description: 'never finishes', args: {}, timeout: 300, execute: () => new Promise(() => {}) }\n",
+  )
+  yield* useServerConfig(providerCfg)
+  const prompt = yield* SessionPrompt.Service
+  const sessions = yield* Session.Service
+  const llm = yield* LLM.Service
+  const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+  const requests: string[] = []
+  const executed: string[] = []
+  const stream = spyOn(llm, "stream").mockImplementation(({ tools, messages }) => {
+    requests.push(JSON.stringify(messages))
+    if (requests.length > 1)
+      return Stream.make(
+        LLMEvent.textStart({ id: "final" }),
+        LLMEvent.textDelta({ id: "final", text: "went on" }),
+        LLMEvent.textEnd({ id: "final" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop" }),
+      )
+    const ctrl = new AbortController()
+    const ended = Effect.promise(() => {
+      executed.push("hang")
+      return Promise.resolve(tools.hang.execute!({}, { toolCallId: "ended", messages: [], abortSignal: ctrl.signal })).then(
+        () => [],
+        (error: Error) =>
+          input.delivers === "nothing"
+            ? []
+            : input.delivers === "its error"
+              ? [LLMEvent.toolError({ id: "ended", name: "hang", message: error.message })]
+              : [LLMEvent.toolResult({ id: "ended", name: "hang", result: { type: "text", value: "late result" } })],
+      )
+    }).pipe(Stream.fromEffect, Stream.flatMap(Stream.fromIterable))
+    const beside = input.beside
+      ? Stream.concat(
+          Stream.make(
+            LLMEvent.toolInputStart({ id: "beside", name: "beside" }),
+            LLMEvent.toolCall({ id: "beside", name: "beside", input: {} }),
+          ),
+          Stream.fromEffect(
+            input.beside.pipe(
+              Effect.map((value) => LLMEvent.toolResult({ id: "beside", name: "beside", result: { type: "text", value } })),
+            ),
+          ),
+        )
+      : Stream.empty
+    const next = Stream.make(
+      LLMEvent.toolInputStart({ id: "ended", name: "hang" }),
+      LLMEvent.toolCall({ id: "ended", name: "hang", input: {} }),
+      LLMEvent.toolInputStart({ id: "half", name: "hang" }),
+      LLMEvent.toolInputDelta({ id: "half", name: "hang", text: '{"command":' }),
+    )
+    return next.pipe(
+      Stream.concat(Stream.merge(ended, beside)),
+      Stream.concat(Stream.never),
+      Stream.ensuring(Effect.sync(() => ctrl.abort())),
+    )
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => stream.mockRestore()))
+  const errors: string[] = []
+  const updatePart = sessions.updatePart
+  const written = spyOn(sessions, "updatePart").mockImplementation((part) => {
+    if (part.type === "tool" && part.state.status === "error") errors.push(part.callID)
+    return updatePart(part)
+  })
+  yield* Effect.addFinalizer(() => Effect.sync(() => written.mockRestore()))
+
+  const clock = yield* TestClock.make()
+  yield* clock.setTime(Date.now())
+  yield* user(chat.id, "go")
+  const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.provideService(Clock.Clock, clock), Effect.forkScoped)
+  const calls = Effect.map(sessions.messages({ sessionID: chat.id }), (messages) =>
+    messages.flatMap((message) => message.parts.filter((part): part is SessionV1.ToolPart => part.type === "tool")),
+  )
+  const call = (id: string) => Effect.map(calls, (parts) => parts.find((part) => part.callID === id))
+  yield* pollWithTimeout(
+    call("ended").pipe(Effect.map((part) => (part?.state.status === "error" ? true : undefined))),
+    "the call that passed its limit never became an error",
+    "20 seconds",
+  )
+  const finished = awaitWithTimeout(
+    Effect.raceFirst(Fiber.join(run), clock.adjust("1 second").pipe(Effect.forever)),
+    "the turn never went on",
+    "30 seconds",
+  )
+  return { clock, calls, call, finished, requests, executed, errors, sessionID: chat.id, sessions }
+})
+
+const LIMIT_ERROR = "tool call exceeded its 300ms limit (tool default)"
+for (const delivers of ["nothing", "its error", "a late result"] as const)
+  it.instance(`the turn goes on after a call's limit when the stalled stream still brings ${delivers} of it`, () =>
+    Effect.gen(function* () {
+      const { finished, call, requests, executed, errors, sessions, sessionID } = yield* stalledAfterLimit({ delivers })
+      const result = yield* finished
+      expect(result.parts.some((part) => part.type === "text" && part.text === "went on")).toBe(true)
+      expect((yield* call("ended"))?.state).toMatchObject({ status: "error", input: {}, error: LIMIT_ERROR })
+      expect((yield* call("half"))?.state).toMatchObject({ status: "error", error: "Tool execution aborted" })
+      expect(errors).toEqual(["ended", "half"])
+      expect(executed).toEqual(["hang"])
+      expect(requests).toHaveLength(2)
+      expect(requests[1]).toContain(LIMIT_ERROR)
+      expect(requests[1]).not.toContain("late result")
+      const [, broken] = yield* sessions.messages({ sessionID })
+      expect(broken.info).toMatchObject({ role: "assistant", finish: "tool-calls" })
+      expect(broken.info.role === "assistant" && broken.info.error).toBeUndefined()
+      expect(broken.parts.find((part) => part.type === "retry")).toMatchObject({
+        attempt: 1,
+        error: { data: { message: expect.stringContaining("silent for 5m") } },
+      })
+    }),
+    60_000,
+  )
+
+it.instance("a stalled stream is kept while another call of its step still runs", () =>
+  Effect.gen(function* () {
+    const release = yield* Deferred.make<string>()
+    const { clock, finished, call, requests } = yield* stalledAfterLimit({ delivers: "its error", beside: Deferred.await(release) })
+    yield* clock.adjust("20 minutes")
+    expect((yield* call("beside"))?.state.status).toBe("running")
+    expect(requests).toHaveLength(1)
+    yield* Deferred.succeed(release, "finished beside it")
+    yield* finished
+    expect((yield* call("beside"))?.state).toMatchObject({ status: "completed", output: "finished beside it" })
+    expect(requests).toHaveLength(2)
+  }),
+  60_000,
 )
 
 unix(

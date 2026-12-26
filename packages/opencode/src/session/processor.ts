@@ -4,7 +4,7 @@ import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Schedule, Scope, Schema, Semaphore } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Latch, Layer, Context, Schedule, Scope, Schema, Semaphore } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -28,6 +28,7 @@ import { MeridianTiming } from "@/provider/meridian-timing"
 import { Question } from "@/question"
 import { FOREGROUND_ATTEMPT, FOREGROUND_RESULT_LIMIT_MS, type ResultOwner } from "@/tool/shell/foreground"
 import { ShellID } from "@/tool/shell/id"
+import { ToolTimeout } from "@/tool/timeout"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -112,6 +113,17 @@ export interface Handle {
       attachments?: SessionV1.FilePart[]
     },
   ) => Effect.Effect<void>
+  /**
+   * Records a call that was ended at its limit as an error, whether or not the model's stream still delivers that. A
+   * stream that is silent in the middle of a further call is then given up, see `STALLED_STREAM_MS`.
+   */
+  readonly endToolCall?: (dispatch: {
+    readonly callID: string
+    readonly tool: string
+    readonly input: Record<string, unknown>
+    readonly error: unknown
+    readonly attempt?: object
+  }) => Effect.Effect<void>
   readonly foregroundResult?: (dispatch: {
     readonly callID: string
     readonly input: Record<string, unknown>
@@ -195,6 +207,9 @@ interface ProcessorContext extends Input {
 
 type StreamEvent = LLMEvent
 type ToolDeferral = NonNullable<ReturnType<typeof SessionPause.deferredOf>>
+
+/** As long as the default `chunkTimeout`. */
+export const STALLED_STREAM_MS = 300_000
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionProcessor") {}
 
@@ -418,6 +433,10 @@ const layer = Layer.effect(
       const earlyResults = new Map<string, EarlyToolResult>()
       const foreground = new Map<ToolCall["done"], ForegroundPublication>()
       let acceptingToolCalls = true
+      const callEnded = Latch.makeUnsafe(false)
+      // The calls whose input the model is still sending, and when it last sent anything.
+      const receiving = new Set<string>()
+      let heardAt = 0
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -793,6 +812,49 @@ const layer = Layer.effect(
         return true
       }, mutateTool)
 
+      const endToolCall: NonNullable<Handle["endToolCall"]> = Effect.fn("SessionProcessor.endToolCall")(function* (dispatch) {
+        callEnded.openUnsafe()
+        const match = yield* ensureToolCall({ id: dispatch.callID, name: dispatch.tool })
+        if (!match || (dispatch.attempt && dispatch.attempt !== (match.call.foregroundAttempt ?? streamAttempt))) return
+        const state = match.part.state
+        if (state.status !== "pending" && state.status !== "running") return
+        earlyResults.delete(dispatch.callID)
+        const end = Date.now()
+        yield* session.updatePart({
+          ...match.part,
+          state: {
+            status: "error",
+            input: state.status === "running" ? state.input : dispatch.input,
+            error: errorMessage(dispatch.error),
+            metadata: state.metadata,
+            time: { start: state.status === "running" ? state.time.start : end, end },
+          },
+        })
+        yield* settleToolCall(dispatch.callID)
+      }, mutateTool)
+
+      /*
+       * Fails the stream of a step once a call of it was ended at its limit and the model has said nothing for
+       * `STALLED_STREAM_MS` in the middle of another one. The provider's own `chunkTimeout` misses that when keepalives
+       * still arrive. Calls that still run are waited for.
+       */
+      const stalledStream = callEnded.await.pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const waiting = Object.keys(ctx.toolcalls)
+            const silent = (yield* Clock.currentTimeMillis) - heardAt >= STALLED_STREAM_MS
+            return silent && waiting.length > 0 && waiting.every((id) => receiving.has(id))
+          }).pipe(Effect.repeat({ until: (stalled) => stalled, schedule: Schedule.spaced("1 second") })),
+        ),
+        Effect.andThen(
+          Effect.fail(
+            new Error(
+              `The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of a tool call`,
+            ),
+          ),
+        ),
+      )
+
       const finishReasoning = Effect.fn("SessionProcessor.finishReasoning")(function* (reasoningID: string) {
         if (!(reasoningID in ctx.reasoningMap)) return
         // oxlint-disable-next-line no-self-assign -- reactivity trigger
@@ -953,6 +1015,7 @@ const layer = Layer.effect(
 
       const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
         if (value.type !== "step-start" && value.type !== "provider-error") hasEffects = true
+        if (value.type !== "tool-result" && value.type !== "tool-error") heardAt = yield* Clock.currentTimeMillis
         switch (value.type) {
           case "reasoning-start":
             setPhase("llm.reasoning")
@@ -1008,6 +1071,7 @@ const layer = Layer.effect(
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
             yield* mutateTool(ensureToolCall(value))
+            receiving.add(value.id)
             return
 
           case "tool-input-delta":
@@ -1023,11 +1087,13 @@ const layer = Layer.effect(
 
           case "tool-input-end": {
             setPhase(undefined)
+            receiving.delete(value.id)
             yield* mutateTool(ensureToolCall(value))
             return
           }
 
           case "tool-call": {
+            receiving.delete(value.id)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
@@ -1580,6 +1646,7 @@ const layer = Layer.effect(
                 Stream.tap((event) => handleEvent(event)),
                 Stream.takeUntil(() => ctx.needsCompaction),
                 Stream.runDrain,
+                Effect.raceFirst(stalledStream),
               )
               return
             }
@@ -1697,6 +1764,7 @@ const layer = Layer.effect(
         },
         updateToolCall,
         completeToolCall,
+        endToolCall,
         foregroundResult,
         process,
         waitForSnapshots,

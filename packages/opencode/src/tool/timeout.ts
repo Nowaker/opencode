@@ -16,6 +16,15 @@ export interface Call {
   readonly hold: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 }
 
+/** The call was ended at its limit. */
+export class ExceededError extends Error {
+  override readonly name = "ToolTimeoutExceededError"
+
+  constructor(limitMs: number, limit: Limit) {
+    super(`tool call exceeded its ${format(limitMs)} limit (${limit.source})`)
+  }
+}
+
 export const DEFAULT_MS = 30 * 60 * 1000
 
 /** Room a tool's own per-call timeout gets to stop the work and report it before the hard limit ends the call. */
@@ -94,7 +103,7 @@ export function run<A, E>(
   const arm = () => {
     state.started = Date.now()
     state.timer = setTimeout(() => {
-      const error = new Error(`tool call exceeded its ${format(limitMs)} limit (${limit.source})`)
+      const error = new ExceededError(limitMs, limit)
       controller.abort(error)
       if (state.fiber) Effect.runFork(Fiber.interrupt(state.fiber))
       expired.reject(error)

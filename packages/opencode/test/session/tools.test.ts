@@ -17,6 +17,7 @@ import { MessageID, PartID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
 import { SessionTools } from "@/session/tools"
 import { Tool } from "@/tool/tool"
+import { ForegroundShellError } from "@/tool/shell/foreground"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { Plugin } from "@/plugin"
@@ -486,12 +487,16 @@ snapshotPreflight.instance("aborted snapshot preflight never dispatches write-ca
   12_000,
 )
 
-const callTool = Effect.fn("test.callTool")(function* (name: string, args: Record<string, unknown> = {}) {
+const callTool = Effect.fn("test.callTool")(function* (
+  name: string,
+  args: Record<string, unknown> = {},
+  processor: Parameters<typeof SessionTools.resolve>[0]["processor"] = makeLimitProcessor(),
+) {
   const tools = yield* SessionTools.resolve({
     agent,
     model,
     session: { id: sessionID, permission: [] } as unknown as Session.Info,
-    processor: makeLimitProcessor(),
+    processor,
     bypassAgentCheck: false,
     messages: [],
     promptOps: {} as never,
@@ -565,6 +570,29 @@ testEffect(limitLayer({ tools: [hangingPlugin], config: { tool_timeout: { defaul
       expect(result).toEqual({ ok: false, error: "tool call exceeded its 100ms limit (tool default)" })
     }),
 )
+
+for (const [failure, ends] of [
+  [new ForegroundShellError({ reason: "unsettled", message: "past its timeout" }), true],
+  [new ForegroundShellError({ reason: "startup-failed", message: "no shell" }), false],
+  [new Error("an ordinary failure"), false],
+] as const) {
+  const failing: Tool.Def = {
+    id: "failing",
+    description: "fails",
+    parameters: Schema.Struct({}),
+    jsonSchema: { type: "object", properties: {} },
+    execute: () => Effect.die(failure),
+  }
+  testEffect(limitLayer({ tools: [failing] })).live(`${ends ? "tells" : "does not tell"} the step of a call that ended with "${failure.message}"`, () =>
+    Effect.gen(function* () {
+      const ended: unknown[] = []
+      const endToolCall: SessionProcessor.Handle["endToolCall"] = (call) => Effect.sync(() => void ended.push(call))
+      const result = yield* callTool("failing", { some: "input" }, { ...makeLimitProcessor(), endToolCall })
+      expect(result).toEqual({ ok: false, error: failure.message })
+      expect(ended).toEqual(ends ? [{ callID, tool: "failing", input: { some: "input" }, error: failure, attempt: undefined }] : [])
+    }),
+  )
+}
 
 const asking: Tool.Def = {
   id: "asking",
