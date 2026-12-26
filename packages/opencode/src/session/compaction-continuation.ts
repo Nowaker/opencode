@@ -56,7 +56,7 @@ export function recoveredHistory(messages: SessionV1.WithParts[]) {
   const markers = new Set(messages.flatMap((msg) => recovered.has(msg.info.id) && msg.info.role === "user" &&
     msg.parts.some((part) => part.type === "compaction") ? [msg.info.id] : []))
   return messages.filter(({ info }) => !markers.has(info.id) &&
-    !(info.role === "assistant" && info.summary && info.error && markers.has(info.parentID)))
+    !(info.role === "assistant" && info.summary && (info.error || !info.finish) && markers.has(info.parentID)))
 }
 
 /** The canceled compactions a continuation has already settled. */
@@ -184,7 +184,7 @@ export function pendingCompactions(messages: SessionV1.WithParts[], canceledAt: 
 }
 
 function isAttemptOf(request: SessionV1.User, info: SessionV1.Info) {
-  return info.role === "assistant" && !!info.summary && !!info.error && info.parentID === request.id
+  return info.role === "assistant" && !!info.summary && (!!info.error || !info.finish) && info.parentID === request.id
 }
 
 /** The history without the debts: neither the canceled requests with their attempts nor continuations that wait. */
@@ -212,6 +212,10 @@ type Boundary =
       /** The provider refused the request it cut into as too large. Media count for that, and are gone afterwards. */
       readonly tooLarge?: false | "media" | "tokens"
       readonly tailStart?: { readonly part: SessionV1.CompactionPart; readonly id: MessageID }
+      /** Stores the summary's finish, from which on the history starts at it. */
+      readonly finish: Effect.Effect<unknown>
+      /** A prompt that no step has answered stays in the kept part, so its answer is not a plugin's to decide. */
+      readonly unanswered?: boolean
     }
 
 type Asked = Pick<SessionV1.User, "promptOptions" | "format" | "system">
@@ -279,7 +283,8 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       (aborted || boundary.waits === "canceled" || (boundary.waits === "owed" && !explicit))
     // A replayed prompt is itself the interrupted work, so only a turn that changes profile needs the continuation too.
     const continues = resumed && (!replay || replacement !== undefined)
-    if (continues && !waiting && enabled === undefined) {
+    const unanswered = boundary.kind === "summarized" && boundary.unanswered === true
+    if (continues && !waiting && !unanswered && enabled === undefined) {
       return { restore: profile } as const
     }
     // `experimental.compaction.autocontinue` decides what follows a completed summary. Work a person canceled comes back
@@ -288,6 +293,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
     const requeue = boundary.kind === "summarized" && !boundary.resume && boundary.queued.length === 0 ? [] : queue
     const tailStart = boundary.kind === "summarized" ? boundary.tailStart : undefined
     if (!carry && !replay && !requeue.length && !tailStart) {
+      if (boundary.kind === "summarized") yield* boundary.finish
       input.onCommit?.()
       return "idle" as const
     }
@@ -298,6 +304,7 @@ export const settleContinuation = Effect.fnUntraced(function* (input: Input) {
       const committed = input.onCommit
       if (committed) yield* DatabaseTransaction.afterCommit(Effect.sync(committed))
       if (tailStart) yield* session.updatePart({ ...tailStart.part, tail_start_id: tailStart.id })
+      if (boundary.kind === "summarized") yield* boundary.finish
       const copies = new Map<string, MessageID>()
       let continuation: SessionV1.TextPart | undefined
       if (replay) yield* copyPrompt(replay, replacement, true)

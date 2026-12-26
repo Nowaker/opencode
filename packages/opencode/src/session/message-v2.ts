@@ -668,7 +668,10 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of withoutFailedCompactions(input)) {
+  const history = withoutFailedCompactions(input)
+  const summarized = new Set(history.flatMap((msg) =>
+    msg.info.role === "assistant" && isFinishedSummary(msg) ? [msg.info.parentID] : []))
+  for (const msg of history) {
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
@@ -724,7 +727,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           }
         }
 
-        if (part.type === "compaction") {
+        // Without its summary behind it the model would take this for a question of the person.
+        if (part.type === "compaction" && summarized.has(msg.info.id)) {
           userMessage.parts.push({
             type: "text",
             text: "What did we do so far?",
@@ -1153,7 +1157,11 @@ export function isCompactionNote(part: Part) {
   return part.type === "text" && part.metadata?.compaction_note === true
 }
 
-/** Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. */
+/**
+ * Drops every compaction that failed, its request with its attempt: neither says anything about the conversation. So does
+ * a summary without a finish, whatever it holds: it is being written, or its engine was killed or stopped before what
+ * stays behind it was stored. Its request stays, as it can still wait.
+ */
 export function withoutFailedCompactions(msgs: WithParts[]) {
   const failed = new Set(
     msgs.flatMap((msg) =>
@@ -1162,7 +1170,8 @@ export function withoutFailedCompactions(msgs: WithParts[]) {
   )
   for (const msg of msgs)
     if (msg.info.role === "assistant" && msg.info.summary && !msg.info.error) failed.delete(msg.info.parentID)
-  return failed.size === 0 ? msgs : msgs.filter((msg) => !failed.has(msg.info.id))
+  const left = msgs.filter((msg) => !failed.has(msg.info.id) && (!isSummary(msg) || isFinishedSummary(msg)))
+  return left.length === msgs.length ? msgs : left
 }
 
 /**
