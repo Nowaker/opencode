@@ -37,6 +37,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
 - A waiting session looks at its pause every 15 minutes, for an unpause another engine wrote. That is its only database read before its time.
 - A Stop between the end of a wait and the start of its run finds no pause and no run. Whoever ends a wait (its time, an unpause, a prompt) therefore names it in `starting` as its pause goes (`Start.lifted`), and the Stop stores the turn's end before it returns. A subagent that wakes from its pause waits for a Stop on its way to it (`stopping`).
+- Known: outside a wait, a prompt stopped before its first step gets no reply, as before this branch.
 - Known: a Stop whose write fails after the long wait for the database only logs that, as every Stop does. The session then still shows its wait.
 - A subagent whose run waits in another living engine is not run here when it is unpaused here: that engine takes the turn up at its next look, up to 15 minutes later. The pause names that engine from its first write.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
@@ -51,7 +52,7 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `533749951e` | 2026-12-26 | Hephaestus and Sisyphus go back to their own model | `ownModel`, `ACCOUNT_CLASSES` in `prompt.ts`; `wrongCompany` in `auto-switch.ts` |
 | `5af1b59a78` | 2026-12-26 | Findings of the review: Esc and `/abort`, a Stop between two writes, a prompt sent twice, a plugin that breaks or hangs | `stoppable` in `packages/tui/src/component/prompt/index.tsx`; `endWait`, `park`, `stopTimer`, `correctedBefore` in `prompt.ts`; `ask` in `step-failure.ts`; `trigger` in `plugin/index.ts` |
 | `b9715ce4b1` | 2026-12-26 | Second review: a Stop just as a wait ends, a wait in another engine, a wait begun during a release | `Start`, `cancel`, `startWait`, `endWait`, `finishRelease`, `unpause`, `reroute` in `prompt.ts`; `halt` in `processor.ts` |
-| `3e7bba12e7`, `f8cf404d6e`, `f80924765a`, `cc4af20af0`, `77058eb375`, `9c090d5657` | 2026-12-26 | Third to eighth review: a Stop against every way a wait ends, the waiting engine named with the pause | `Start`, `stopping`, `cancel`, `endWait`, `endPause`, `unpause`, `liftPause`, `admit`, `park`, `waitForUnpause` in `prompt.ts` |
+| `3e7bba12e7`, `f8cf404d6e`, `f80924765a`, `cc4af20af0`, `77058eb375`, `9c090d5657`, `e04e9b586b` | 2026-12-26 | Third to ninth review: a Stop against every way a wait ends, the waiting engine named with the pause | `Start`, `stopping`, `cancel`, `endWait`, `endPause`, `unpause`, `liftPause`, `admit`, `park`, `waitForUnpause` in `prompt.ts` |
 
 ## Verification
 
