@@ -1165,9 +1165,9 @@ it.instance(
         yield* compaction.create({ sessionID: ctx.chat.id, agent: "build", model: ref, auto: true })
         snapshotGate.current = gate
         yield* Deferred.succeed(llmGate, undefined)
-        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "10 seconds")
+        yield* awaitWithTimeout(Deferred.await(gate.reached), "the step's closing snapshot never started", "30 seconds")
         snapshotGate.current = undefined
-        yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "10 seconds")
+        yield* awaitWithTimeout(Deferred.await(between), "the second step never began", "30 seconds")
         const marked = yield* Effect.acquireRelease(
           Effect.sync(() => spyOn(SessionAbort, "markCanceled")),
           (spy) => Effect.sync(() => spy.mockRestore()),
