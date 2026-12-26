@@ -35,7 +35,9 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 - The agent and not the model stays when a session is still set to the other company's model (`ownModel`). A prompt names a model only when it differs from the session's own: every client sends the session's model along. Such a named model wins, and the agent changes, as since `aff13c832e`.
 - The dropped step and its wait are one write, and so are a Stop's end of the wait and the reply that marks the turn aborted. Between two writes a Stop left an input the next prompt took up again.
 - A prompt that comes again under its ID (the inbox sends one twice) still names the model it first came with. `correctedBefore` keeps the stored one.
-- Known: a subagent that waits without a time looks at its pause every 15 minutes, for an unpause another engine wrote. That is its only database read.
+- A waiting session looks at its pause every 15 minutes, for an unpause another engine wrote. That is its only database read before its time.
+- A Stop between the end of a wait and the start of its run finds no run to end. The timer therefore names the start it asks for (`Start.lifted`), and a Stop then ends the turn itself.
+- A subagent whose run waits in another living engine is not run here when it is unpaused here: that engine takes the turn up at its next look, up to 15 minutes later.
 - Rejected: ending the turn after six hours. A subagent's parent would take the failure for its answer.
 
 ## Changes
@@ -47,10 +49,12 @@ Damian, passed on by the forks coordinator `ses_d63d4bd4cffe1wuhnRs1HsBQAu`:
 | `fe29b05dc9` | 2026-12-26 | A Stop while the plugin decides | `interrupted` in `process` in `processor.ts` |
 | `533749951e` | 2026-12-26 | Hephaestus and Sisyphus go back to their own model | `ownModel`, `ACCOUNT_CLASSES` in `prompt.ts`; `wrongCompany` in `auto-switch.ts` |
 | `5af1b59a78` | 2026-12-26 | Findings of the review: Esc and `/abort`, a Stop between two writes, a prompt sent twice, a plugin that breaks or hangs | `stoppable` in `packages/tui/src/component/prompt/index.tsx`; `endWait`, `park`, `stopTimer`, `correctedBefore` in `prompt.ts`; `ask` in `step-failure.ts`; `trigger` in `plugin/index.ts` |
+| `b9715ce4b1` | 2026-12-26 | Second review: a Stop just as a wait ends, a wait in another engine, a wait begun during a release | `Start`, `cancel`, `startWait`, `endWait`, `finishRelease`, `unpause`, `reroute` in `prompt.ts`; `halt` in `processor.ts` |
 
 ## Verification
 
 - `step-failed.test.ts`, `own-company.test.ts`, `stream-recovery.test.ts` and `retry.test.ts`, on mini.
+- On `b9715ce4b1`: `parked-child-resubmission` 207, `processor-effect` 20, `pause` 143, `step-failed` with `own-company` 33 pass, on mini.
 - `pause` and `pause-refusal` 153 pass, `prompt` and `tier-park-wire` 347 pass and 1 skip, `gpt-primary` and `gpt-primary-http` 21 pass, on mini.
 - What waiting costs, on hania-arch under strace, 60 seconds each: ten waiting sessions, five of them subagents, took no database lock and 480 ms CPU. The same server with those ten deleted took 490 and 450 ms. Five subagents under a person's pause, which still polls, took 895 locks.
 - Not tried against a real Meridian that sends `error.recovery`.
