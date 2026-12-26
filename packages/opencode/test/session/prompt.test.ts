@@ -7766,6 +7766,81 @@ it.instance("a stalled stream is kept while a call beside it waits for a permiss
   60_000,
 )
 
+// The real SDK runs a tool to its end while the step is held at what stands beside the call in the stream. Then the stream
+// ends. On e351c93275 the result is lost by an error and by a Stop, with or without the announcement; before a normal end,
+// a pause and a compaction the SDK delivers everything that is still queued.
+for (const announced of [true, false]) for (const way of ["a normal end", "an error", "a Stop", "a pause", "a compaction"] as const)
+  it.instance(`a finished ${announced ? "" : "but unannounced "}call keeps its result when ${way} ends the stream`, () =>
+    Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      yield* writeText(
+        path.join(directory, ".opencode", "tool", "quick.ts"),
+        "export default { description: 'answers at once', args: {}, execute: async () => 'quick result' }\n",
+      )
+      const compacts = way === "a compaction"
+      const { llm } = yield* useServerConfig((url) => ({ ...providerCfg(url), ...(compacts && { compaction: { auto: true } }) }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const pauses = yield* SessionPause.Service
+      const models = yield* LLM.Service
+      const chat = yield* sessions.create({ title: "Pinned", permission: [{ permission: "*", pattern: "*", action: "allow" }] })
+      const answer = (announced ? reply().tool("quick", {}).text("beside it") : reply().reason("beside it").tool("quick", {}))
+        .usage({ input: compacts ? 97_000 : 10, output: 10 })
+      const item = way === "a Stop" ? answer.hang().item() : answer.item()
+      if (way === "an error" && item.type === "sse")
+        item.tail[item.tail.length - 1] = { error: { message: "server had an error", type: "server_error", code: "server_error" } }
+      yield* llm.push(item)
+      for (const n of [1, 2, 3, 4]) yield* llm.text(`answer ${n}`)
+      yield* user(chat.id, "go")
+
+      const ran = yield* Deferred.make<void>()
+      const held = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const stream = models.stream
+      const following = spyOn(models, "stream").mockImplementation((input) => {
+        const execute = input.tools.quick?.execute
+        if (!execute) return stream(input)
+        const quick: typeof execute = (args, options) =>
+          Promise.resolve(execute(args, options)).finally(() => Deferred.doneUnsafe(ran, Effect.void))
+        return stream({ ...input, tools: { ...input.tools, quick: { ...input.tools.quick, execute: quick } } })
+      })
+      const updatePart = sessions.updatePart
+      const holding = spyOn(sessions, "updatePart").mockImplementation((part) =>
+        part.type === (announced ? "text" : "reasoning") && !Deferred.isDoneUnsafe(held)
+          ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(updatePart(part)))
+          : updatePart(part))
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined).pipe(Effect.andThen(Effect.sync(() => {
+        following.mockRestore()
+        holding.mockRestore()
+      }))))
+
+      const run = yield* prompt.loop({ sessionID: chat.id }).pipe(Effect.exit, Effect.forkScoped)
+      yield* awaitWithTimeout(Deferred.await(held), "the step never got to what stands beside the call", "10 seconds")
+      yield* awaitWithTimeout(Deferred.await(ran), "the tool never ran while the step was held", "10 seconds")
+      if (way === "a pause") yield* prompt.pause({ sessionID: chat.id, source: { kind: "tui" } })
+      if (way === "a Stop") yield* awaitWithTimeout(cancelHeld(chat.id, release), "the Stop never ended", "20 seconds")
+      yield* Deferred.succeed(release, undefined)
+      if (way === "a pause")
+        yield* pollWithTimeout(
+          pauses.get(chat.id).pipe(Effect.map((pause) => (pause?.state === "paused" ? true : undefined))),
+          "the turn never paused",
+          "20 seconds",
+        )
+      else yield* awaitWithTimeout(Fiber.join(run), "the turn never ended", "30 seconds")
+
+      const [, step] = yield* sessions.messages({ sessionID: chat.id })
+      expect(step.parts.flatMap((part) => (part.type === "tool" ? [part.state] : []))).toMatchObject([
+        { status: "completed", output: "quick result" },
+      ])
+      if (way === "an error") {
+        const [, retried] = yield* llm.inputs
+        expect(JSON.stringify(retried).split("quick result")).toHaveLength(2)
+      }
+      if (way === "a pause") yield* prompt.cancel(chat.id)
+    }),
+    60_000,
+  )
+
 unix(
   "records a Bash spawn failure as a tool error and continues the same turn",
   () =>

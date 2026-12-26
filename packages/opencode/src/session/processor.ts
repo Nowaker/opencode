@@ -458,7 +458,8 @@ const layer = Layer.effect(
       // The calls whose `tool-call` was handled, and whether one is being handled: that may ask for a permission.
       const announced = new Set<string>()
       let announcing = false
-      let givenUp = false
+      // From here on no call starts, and what has ended is stored without its announcement.
+      let streamOver = false
       const snapshotWork = (watched: readonly SnapshotWork<unknown>[] = []) => {
         const entries = [...watched, ...(pending.get(ctx.sessionID) ?? [])]
         if (ctx.snapshot) entries.push(ctx.snapshot)
@@ -1545,22 +1546,28 @@ const layer = Layer.effect(
       }
 
       /**
-       * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. Until
-       * the stream is given up, that waits for the call's announcement, which gives it its place and checks it.
+       * Stores how a call ended, unless the stream has brought that already. What it still brings of it is ignored. While
+       * the stream lives, that waits for the call's announcement, which gives it its place and checks it.
        */
       const storeEnd = Effect.fnUntraced(function* (id: string) {
         const call = followed.get(id)
-        if (!call?.end || settledTools.has(id) || !(announced.has(id) || givenUp)) return
+        if (!call?.end || settledTools.has(id) || !(announced.has(id) || streamOver)) return
         const match = yield* ensureToolCall({ id, name: call.tool })
         if (!match) return
         const { part } = match
-        promotedTools.add(id)
-        if (part.state.status === "pending")
+        // What its announcement would have done. The tool itself may have reported progress before.
+        if (!promotedTools.has(id) && (part.state.status === "pending" || part.state.status === "running"))
           yield* session.updatePart({
             ...part,
             tool: call.tool,
-            state: { status: "running", input: call.input, metadata: part.state.metadata, time: { start: Date.now() } },
+            state: {
+              status: "running",
+              input: call.input,
+              metadata: part.state.metadata,
+              time: part.state.status === "running" ? part.state.time : { start: Date.now() },
+            },
           })
+        promotedTools.add(id)
         yield* handleEvent(call.end.event)
       }, mutateTool)
 
@@ -1594,7 +1601,7 @@ const layer = Layer.effect(
                 (receiving.size > 0 && now - heardAt >= STALLED_STREAM_MS) ||
                 (waiting.length > 0 && now - Math.max(heardAt, ...waiting) >= STALLED_STREAM_MS)
               if (silent && executing.size === 0 && !announcing) {
-                givenUp = true
+                streamOver = true
                 return
               }
               yield* Effect.sleep("1 second")
@@ -1603,13 +1610,15 @@ const layer = Layer.effect(
         ),
       )
 
-      /** Fails a stream that was given up as if it had broken, once the results it never brought are stored. */
-      const giveUp = Effect.gen(function* () {
-        // Those it never announced get their place now, behind all others and in the order they started.
-        for (const id of followed.keys()) yield* storeEnd(id)
-        return yield* Effect.fail(
-          new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
-        )
+      /**
+       * Whichever way the stream ended, stores the ends it did not bring: a call that has run must not read as cut off, and
+       * a retry has to know of it. The SDK delivers them all before it closes a stream that ends well, but not when it
+       * fails or is interrupted. Calls it never announced get their place now, behind all others and in the order they
+       * started. One that still runs is the clean-up's.
+       */
+      const storeEnds = Effect.suspend(() => {
+        streamOver = true
+        return Effect.forEach([...followed.keys()], storeEnd, { discard: true })
       })
 
       const process = Effect.fn("SessionProcessor.process")(function* (
@@ -1639,7 +1648,7 @@ const layer = Layer.effect(
           const execute = tool.execute
           if (execute)
             observed.execute = observeTool(function (this: unknown, ...args: Parameters<typeof execute>) {
-              if (givenUp) throw new DOMException("The step was given up before this call started", "AbortError")
+              if (streamOver) throw new DOMException("The step was over before this call started", "AbortError")
               toolCalled = true
               const work = Busy.within("tool.run", { parent: request, session: ctx.sessionID, detail: name }, () =>
                 execute.apply(this, args),
@@ -1689,6 +1698,7 @@ const layer = Layer.effect(
               }),
             )
             stopped = undefined
+            streamOver = false
             acceptedNarrative = false
             yield* status.set(ctx.sessionID, { type: "busy" })
             const bash = tools[ShellID.ToolID]
@@ -1717,8 +1727,12 @@ const layer = Layer.effect(
                 Stream.runDrain,
                 Effect.as(false),
                 Effect.raceFirst(Effect.as(stalledStream, true)),
+                Effect.onExit(() => storeEnds),
               )
-              if (stalled) yield* giveUp
+              if (stalled)
+                yield* Effect.fail(
+                  new Error(`The model's stream timed out: it was silent for ${ToolTimeout.format(STALLED_STREAM_MS)} in the middle of its step`),
+                )
               return
             }
             yield* stream.pipe(
