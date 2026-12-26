@@ -764,9 +764,15 @@ type WaitTimer = { readonly pause: SessionPause.Info; fiber?: Fiber.Fiber<void>;
 // A receipt an unpause reopened and is still handing to a run, and whether a run waited for it then.
 type Reopened = { readonly sessionID: SessionID; readonly waiterID: string; readonly waited: boolean }
 // A run asked for that has not begun yet. `idles`: a pause release showed the session as busy, and whoever is left
-// without a run has to end that. `lifted`: the wait whose time came, once its run was asked for. `canceled` stays set
-// when a run that began stopped takes `stopped` off.
-type Start = { readonly sessionID: SessionID; stopped: boolean; idles: boolean; lifted?: SessionPause.Info; canceled?: boolean }
+// without a run has to end that. `lifted`: the wait that ended, once its run was asked for: from then on a Stop ends its
+// turn, and before that the unpause does. `canceled` stays set when a run that began stopped takes `stopped` off.
+type Start = {
+  readonly sessionID: SessionID
+  stopped: boolean
+  idles: boolean
+  lifted?: SessionPause.Info
+  canceled?: SessionAbort.CancelOptions
+}
 // The receipts the current unpause or admission reopened and has not passed on to a run it started.
 const Reopenings = Context.Reference<Set<Reopened> | undefined>("opencode/Reopenings", { defaultValue: () => undefined })
 const RecoverChildWait = Context.Reference<boolean>("opencode/RecoverChildWait", { defaultValue: () => false })
@@ -876,7 +882,7 @@ const layer = Layer.effect(
       // The run this ends may not have taken its entry yet, and whoever started it may be gone.
       const pause = takingUp.get(sessionID)
       const starts = [...starting].filter((start) => start.sessionID === sessionID)
-      for (const start of starts) start.stopped = start.canceled = true
+      for (const start of starts) Object.assign(start, { stopped: true, canceled: options ?? {} })
       const run = runs.get(sessionID)
       const canceled = { at: Date.now(), endsTurn: options?.endsTurn === true }
       // First, and to its end: a wait whose time comes now leaves the input it released, and names the run it asked for.
@@ -887,7 +893,11 @@ const layer = Layer.effect(
       releasedInput.delete(sessionID)
       yield* state.cancel(sessionID, options)
       yield* dropTakingUp(sessionID, pause)
-      yield* endWait(sessionID, options, run && !run.drained ? undefined : starts.find((start) => start.lifted)?.lifted)
+      const lifted = starts.find((start) => start.lifted)?.lifted
+      const retried = lifted?.error?.retryMessageID
+      // A run that got as far as a step has told of its end there.
+      const told = run && !run.drained && retried !== undefined && Option.isSome(yield* reply(sessionID, retried))
+      yield* endWait(sessionID, options, told ? undefined : lifted)
       // A run stores what the cancel ended as it stops. Before one began, nobody else does.
       if ((run && !run.drained) || (!pause && !starts.length)) return
       // Its writes share a minute, as the closing writes of a run do. It has logged what it could not store.
@@ -2572,16 +2582,10 @@ const layer = Layer.effect(
       const timer: WaitTimer = { pause, ends: false }
       waitTimers.set(sessionID, timer)
       const held = Effect.map(pauses.get(sessionID), (current) => current !== undefined && SessionPause.samePause(current, pause))
-      const lift = Effect.suspend(() => {
-        const start: Start = { sessionID, stopped: false, idles: false }
-        starting.add(start)
-        // Refused while this engine is sealed: the one that replaces it goes on, or this one once the seal is off.
-        return OwnerQuiescence.activity(unpause({
-          sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
-        }, start)).pipe(Effect.onExit((exit) => Effect.sync(() => {
-          if (Exit.isFailure(exit) || !start.lifted) starting.delete(start)
-        })))
-      })
+      // Refused while this engine is sealed: the one that replaces it goes on, or this one once the seal is off.
+      const lift = OwnerQuiescence.activity(unpause({
+        sessionID, source: pause.source, expectedPauseAt: pause.at, expectedPauseSource: pause.source,
+      }))
       const wait = Effect.gen(function* () {
         while (true) {
           // Another engine may end the wait too, and nothing here would hear of it.
@@ -2638,6 +2642,7 @@ const layer = Layer.effect(
           yield* errorReply({ sessionID, parentID, agent, model, error,
             created: yield* MessageV2.nextTime(sessionID).pipe(Effect.provideService(Database.Service, database)) })
         })).pipe(Effect.catchTag("PauseChangedError", () => Effect.void))
+        if (waitedOut.get(sessionID) === messageID) waitedOut.delete(sessionID)
       }, Effect.catchCause((cause) => Effect.logWarning("a stopped wait was not marked", { cause: Cause.pretty(cause) })))
 
     const descendants = (sessionID: SessionID): Effect.Effect<Session.Info[]> =>
@@ -3263,7 +3268,19 @@ const layer = Layer.effect(
       )).pipe(Effect.ensuring(resume ? Deferred.succeed(resume.committed, false) : Effect.void))
     })
 
-    const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput, start?: Start) {
+    const unpause = Effect.fn("SessionPrompt.unpause")(function* (request: UnpauseInput) {
+      const waited = yield* pauses.get(request.sessionID)
+      if (!waited || !SessionPause.waitsOutFailure(waited)) return yield* liftPause(request)
+      // Between the end of a wait and its run there is neither a pause nor a run for a Stop to end.
+      const start: Start = { sessionID: request.sessionID, stopped: false, idles: false }
+      starting.add(start)
+      return yield* liftPause(request, start).pipe(Effect.onExit((exit) => Effect.sync(() => {
+        if (Exit.isFailure(exit) || !start.lifted) starting.delete(start)
+      })))
+      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
+    }, handingOver, Effect.uninterruptible)
+
+    const liftPause = Effect.fnUntraced(function* (request: UnpauseInput, start?: Start) {
       yield* retireUnsendable(request.sessionID)
       // The TUI sends its current model with every unpause; a linked turn stays on the route its parent chose.
       const input = request.selection && (yield* storedLinkedTurn(request.sessionID)) ? { ...request, selection: undefined } : request
@@ -3293,9 +3310,12 @@ const layer = Layer.effect(
         !run?.seen.has(MessageID.make(messageID)) && !run?.withdrawn.has(MessageID.make(messageID)))
       // Another engine's loop waits in this pause and takes its turn up itself.
       const elsewhere = !reopened && !run && waiterElsewhere(current.waiter)
-      if (elsewhere) releasedInput.delete(input.sessionID)
+      const canceled = start?.canceled
+      if (elsewhere || canceled) releasedInput.delete(input.sessionID)
+      if (canceled) yield* endWait(input.sessionID, canceled, current)
       if (
         !elsewhere &&
+        !canceled &&
         needsResume(current, deferred) &&
         !orphans.includes(input.sessionID) &&
         !(reopened && !reopening.has(input.sessionID) && !run) &&
@@ -3311,11 +3331,10 @@ const layer = Layer.effect(
           ),
           (run) => OwnerQuiescence.fork(run, scope),
         )
-      } else if (!orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
-      yield* resumeOrphans(orphans, guarded !== undefined)
+      } else if (canceled || !orphans.includes(input.sessionID)) yield* dropTakingUp(input.sessionID, current)
+      yield* resumeOrphans(canceled ? orphans.filter((id) => id !== input.sessionID) : orphans, guarded !== undefined)
       return { sessionID: input.sessionID, deferred, ...result }
-      // A caller that goes away halfway, as Portal on a phone does, would leave subagents paused and their work idle.
-    }, handingOver, Effect.uninterruptible)
+    })
 
     const discard = Effect.fn("SessionPrompt.discard")(function* (input: DiscardInput) {
       const observed = yield* observeHistory(input.sessionID)
@@ -3503,7 +3522,12 @@ const layer = Layer.effect(
           }
         }
         if (!current) {
-          const next = { ...pauseRecord(parkInput, refusal), ...(input.resumeAt !== undefined && { resumeAt: input.resumeAt }) }
+          const next = {
+            ...pauseRecord(parkInput, refusal),
+            ...(input.resumeAt !== undefined && { resumeAt: input.resumeAt }),
+            // Named from the start: another engine that lifts the pause before this child's loop waits in it leaves it the turn.
+            ...(waits && input.session.parentID && { waiter: ParkedChildRecovery.localOwner() }),
+          }
           yield* pauses.write(sessionID, next)
           return { pause: next, created: true }
         }

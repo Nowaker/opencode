@@ -32,20 +32,28 @@ import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 import { httpError, reply, TestLLMServer } from "../lib/llm-server"
 
 // The plugin under test: `decide` answers for it, once `ready` lets it, and `asked` keeps what opencode told it.
-const plugin: { decide: (failure: StepFailure) => StepFailureDecision | undefined; ready: Effect.Effect<void>; after: Effect.Effect<void>; asked: StepFailure[] } = {
+const plugin: {
+  decide: (failure: StepFailure) => StepFailureDecision | undefined
+  ready: Effect.Effect<void>
+  after: Effect.Effect<void>
+  /** Runs before every message opencode stores, its own notices too. */
+  message: Effect.Effect<void>
+  asked: StepFailure[]
+} = {
   decide: () => undefined,
+  message: Effect.void,
   ready: Effect.void,
   after: Effect.void,
   asked: [],
 }
-// Held between a run being asked for and its runner being there, which `asked` tells.
-const runner: { ready: Effect.Effect<void>; asked: Effect.Effect<unknown> } = { ready: Effect.void, asked: Effect.void }
+// Runs between a run being asked for and its runner being there.
+const runner: { ready: Effect.Effect<void> } = { ready: Effect.void }
 beforeEach(() => {
   runner.ready = Effect.void
-  runner.asked = Effect.void
   plugin.decide = () => undefined
   plugin.ready = Effect.void
   plugin.after = Effect.void
+  plugin.message = Effect.void
   plugin.asked = []
 })
 const decidingPlugin = LayerNode.make({
@@ -58,7 +66,7 @@ const decidingPlugin = LayerNode.make({
         ...real,
         trigger: (name, input, output) =>
           name !== "experimental.session.step.failed"
-            ? real.trigger(name, input, output)
+            ? Effect.suspend(() => (name === "chat.message" ? plugin.message : Effect.void)).pipe(Effect.andThen(real.trigger(name, input, output)))
             : Effect.gen(function* () {
                 const failure = input as StepFailure
                 plugin.asked.push(failure)
@@ -78,8 +86,7 @@ const gatedRunState = LayerNode.make({
   service: SessionRunState.Service,
   layer: Layer.effect(SessionRunState.Service, Effect.map(SessionRunState.Service, (real) => SessionRunState.Service.of({
     ...real,
-    ensureRunning: (...args) => Effect.suspend(() => runner.asked).pipe(
-      Effect.andThen(Effect.suspend(() => runner.ready)), Effect.andThen(real.ensureRunning(...args))),
+    ensureRunning: (...args) => Effect.suspend(() => runner.ready).pipe(Effect.andThen(real.ensureRunning(...args))),
   }))).pipe(Layer.provide(SessionRunState.node.implementation as Layer.Layer<SessionRunState.Service>)),
   deps: [BackgroundJob.node, SessionStatus.node, Session.node, Database.node],
 })
@@ -380,31 +387,44 @@ it.instance("a Stop ends the wait and its turn, and the next prompt is answered 
     expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
   }), { git: true }, 30_000)
 
-it.instance("a Stop just after a wait's time came, before its run is there, still ends the turn", () =>
-  Effect.gen(function* () {
-    const ctx = yield* setup()
-    const { sessionID } = ctx
-    const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
-    plugin.decide = () => {
-      runner.asked = Deferred.succeed(asked, undefined)
-      runner.ready = Deferred.await(ready)
-      return { kind: "wait", until: Date.now() + 40, reason: REASON }
-    }
-    yield* ctx.llm.push(broken(), reply().text("the next answer").stop())
-    const stopped = ask(sessionID)
-    yield* ctx.prompt.prompt(stopped)
-    yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
-    expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
-    yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
-    yield* Deferred.succeed(ready, undefined)
-    expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
-      { info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }])
+for (const [when, byTimer, gate] of [
+  ["a wait's time came, before its run is there", true, "run"],
+  ["an unpause ended a wait, before its run is there", false, "run"],
+  ["an unpause ended a wait, before a run is asked for", false, "notice"],
+] as const) {
+  it.instance(`a Stop just after ${when}, still ends the turn`, () =>
+    Effect.gen(function* () {
+      const ctx = yield* setup()
+      const { sessionID } = ctx
+      const [asked, ready] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()]
+      const hold = () => {
+        const held = Deferred.succeed(asked, undefined).pipe(Effect.andThen(Deferred.await(ready)))
+        if (gate === "run") runner.ready = held
+        else plugin.message = held
+      }
+      plugin.decide = () => {
+        if (byTimer) hold()
+        return { kind: "wait", until: Date.now() + (byTimer ? 40 : HOUR), reason: REASON }
+      }
+      yield* ctx.llm.push(broken(), reply().text("the next answer").stop())
+      const stopped = ask(sessionID)
+      yield* ctx.prompt.prompt(stopped)
+      const lifting = yield* (byTimer ? Effect.void : Effect.sync(hold).pipe(Effect.andThen(ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })),
+        Effect.asVoid)).pipe(Effect.forkChild)
+      yield* awaitWithTimeout(Deferred.await(asked), "the wait never ended", "10 seconds")
+      expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
+      yield* ctx.prompt.cancel(sessionID, { requester: "tui", endsTurn: true })
+      yield* Deferred.succeed(ready, undefined)
+      yield* Fiber.join(lifting)
+      expect(replies(yield* ctx.sessions.messages({ sessionID }))).toMatchObject([
+        { info: { parentID: stopped.messageID, error: { name: "MessageAbortedError" } } }])
 
-    const next = ask(sessionID, "something else")
-    yield* ctx.prompt.prompt(next)
-    expect(yield* steps(ctx.llm)).toHaveLength(2)
-    expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
-  }), { git: true }, 30_000)
+      const next = ask(sessionID, "something else")
+      yield* ctx.prompt.prompt(next)
+      expect(yield* steps(ctx.llm)).toHaveLength(2)
+      expect(replies(yield* ctx.sessions.messages({ sessionID })).at(-1)).toMatchObject({ text: "the next answer", info: { parentID: next.messageID } })
+    }), { git: true }, 30_000)
+}
 
 for (const [who, source] of [
   ["a person", { kind: "tui" }],
@@ -444,10 +464,15 @@ it.instance("a subagent waits inside its turn, so its caller only ever sees the 
     }
     GlobalBus.on("event", on)
     yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", on)))
+    // Before the loop waits, opencode writes the line about the failure. Another engine may lift the pause already then.
+    const waiters: unknown[] = []
+    plugin.message = Effect.suspend(() => ctx.pauses.get(sessionID)).pipe(
+      Effect.map((pause) => { if (pause) waiters.push(pause.waiter?.pid) }))
     plugin.decide = () => ({ kind: "wait", until: Date.now() + 200, reason: REASON })
     yield* ctx.llm.push(broken(), reply().text("done").stop())
     const result = yield* awaitWithTimeout(ctx.prompt.prompt(ask(sessionID)), "the subagent never answered", "10 seconds")
     expect(seen).toContain("paused")
+    expect(waiters).toEqual([process.pid])
     expect(plugin.asked).toMatchObject([{ parentSessionID: ctx.sessionID }])
     expect(replies([result])).toMatchObject([{ text: "done" }])
   }), { git: true }, 30_000)
@@ -486,7 +511,7 @@ it.instance("a subagent that waits in another engine is left to that one when it
     // The parent process stands for the engine that waits: it lives, and is not this one.
     yield* ctx.pauses.write(sessionID, { ...pause, waiter: { owner: "another", pid: process.ppid, host: hostname() } })
     let runs = 0
-    runner.asked = Effect.sync(() => { runs++ })
+    runner.ready = Effect.sync(() => { runs++ })
     yield* ctx.prompt.unpause({ sessionID, source: { kind: "tui" } })
     expect(yield* ctx.pauses.get(sessionID)).toBeUndefined()
     expect(runs).toBe(0)
